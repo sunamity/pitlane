@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -24,9 +25,10 @@ import (
 
 // Options configure New.
 type Options struct {
-	DataDir   string       // database, logs, git mirrors, admin.token
-	PublicURL string       // shown in invites; default: http://<ListenAddr> on a tailnet, else the URL the invite request came in on
-	Logger    *slog.Logger // default slog.Default()
+	DataDir   string           // database, logs, git mirrors, admin.token
+	PublicURL string           // shown in invites; default: http://<ListenAddr> on a tailnet, else the URL the invite request came in on
+	Logger    *slog.Logger     // default slog.Default()
+	Now       func() time.Time // clock of the server and its store; tests inject a fake one
 	// DownloadsDir holds the release binaries the installer downloads (GET /dl/{file});
 	// default <DataDir>/downloads.
 	DownloadsDir string
@@ -46,12 +48,17 @@ type Server struct {
 	relay *gitrelay.Relay
 	log   *slog.Logger
 
+	handlerMap map[string]handler
+
 	mu      sync.Mutex
 	waiting map[string]int // "org/machine" -> open lease polls
 
 	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
 	gitSlots   chan struct{}
 	uploadWait time.Duration // uploadSlotWait; tests shorten it
+
+	// cop refuses cross-origin state-changing requests authenticated by the session cookie.
+	cop *http.CrossOriginProtection
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -92,6 +99,9 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 	if opts.DataDir == "" {
 		return nil, errors.New("server: DataDir is required")
 	}
@@ -102,10 +112,11 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
-		uploadWait: uploadSlotWait}
+		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection()}
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
 		LogDir:  filepath.Join(opts.DataDir, "logs"),
+		Now:     opts.Now,
 		Waiting: s.waitingMachines,
 	})
 	if err != nil {
@@ -117,8 +128,11 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.store, s.relay = st, relay
+	s.handlerMap = s.handlers()
 	return s, nil
 }
+
+func (s *Server) now() time.Time { return s.opts.Now() }
 
 // Close closes the store. Stop Run and the HTTP server first.
 func (s *Server) Close() error { return s.store.Close() }

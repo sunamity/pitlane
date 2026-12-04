@@ -205,7 +205,19 @@ docker login ghcr.io -u <your GitHub user>
 - **Containers are hardened**: no `mount`, no device nodes, no raw sockets, `no-new-privileges` (so `sudo` in a job does not work) and at most `pids_limit` processes. Images that need more than `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE` will fail; run such steps at image build time.
 - **Network.** Jobs run on a Docker bridge network and can reach the LAN, the tailnet and the Pitlane server, like any process on the machine. If jobs must not reach those, firewall the machine or the runtime's bridge network (e.g. drop traffic from the Docker bridge subnet to the tailnet and LAN ranges, allowing only what tests need). An isolated job network with egress control is not built yet.
 
-## 6. Drain, pause, remove
+## 6. Web UI
+
+`pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, or a `submit` or `operate` token for people who should only see and run jobs. Machine tokens cannot log in.
+
+- **What it shows.** The queue (running jobs, queued jobs in serving order with why each waits, recent jobs; filters by state, project, label and text; counts and a 24 h chart), each job with its title and description, live log (ANSI colours, search, follow, download), attempts and outputs, machines with their capacity, projects with their version history, diffs and a YAML editor, the event log, settings, tokens and usage. <kbd>⌘K</kbd> jumps to a job by id or title; `g q`, `g m`, `g p` go to the queue, machines and projects; `j`/`k`, Enter and `c` work in the queue.
+- **Same operations as the API.** The UI is a client of the public `/v1` API. Every button calls an operation with the logged-in token's scopes, so the UI can do nothing a token could not do with the CLI. A `submit` token sees no admin pages, and the server refuses them (403) if requested directly.
+- **Live.** Pages update from the event stream; the job log streams as it is written.
+- **Sessions.** Logging in (`POST /v1/session`) stores a session (only a hash of its id) for 30 days after the last visit, in an HttpOnly, SameSite=Strict cookie (Secure when the server is reached over TLS). The cookie authenticates the API for the browser; every state-changing request also sends the session's CSRF token (`X-Pitlane-CSRF`), and cross-site requests are refused. **Log out** ends the session; revoking the token ends all of its sessions at once.
+- **Add a machine** on the Machines page creates an invite and shows the command to run on the new machine; set `public_url` in `serve.yaml` so it shows the address machines should use.
+
+The UI is embedded in the binary (`web/dist`, built from `web/` and committed); there is nothing else to deploy, and it loads nothing from other sites. Its Content-Security-Policy allows scripts only from the server. To change the UI, edit `web/src`, then `make ui` and commit `web/dist`; `cd web && PITLANE_DEV_SERVER=http://127.0.0.1:7420 npm run dev` serves it with live reload against a running server.
+
+## 7. Drain, pause, remove
 
 ```sh
 pitlane machines                    # state, free capacity, running jobs
@@ -217,7 +229,7 @@ pitlane machine remove mbp-alice   # forget it and revoke its token; its running
 
 To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it, `remove` it, then on the machine run `pitlane machine leave`. This stops and removes the LaunchAgent or systemd unit and the agent config. Docker volumes (git mirrors and caches) stay; remove them with `docker volume ls -q --filter label=dev.pitlane.agent=mbp-alice | xargs docker volume rm`.
 
-## 7. Upgrade
+## 8. Upgrade
 
 - **Server:** install the new binary and `sudo systemctl restart pitlane`, then `sudo GH_TOKEN="$(gh auth token)" pitlane release fetch` so the installer hands out the same version. Agents retry with backoff. A restart shorter than the lease TTL goes unnoticed by running jobs; a longer one requeues them.
 - **Machines:** drain, re-run the install command, resume. On a machine that already joined, the installer replaces the binary and `machine join` restarts the agent; the join code is not used, so an expired one works. By hand: replace the binary, restart the agent, resume:
@@ -227,7 +239,7 @@ To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it
   On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. If you pin `helper_image`, move it to the matching `ghcr.io/sunamity/pitlane-base:<version>`.
 - Check with `pitlane version` and `pitlane machines` (each machine's `version`).
 
-## 8. Backup and restore
+## 9. Backup and restore
 
 All state lives in `data_dir` (`/var/lib/pitlane`):
 
@@ -250,7 +262,7 @@ Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl 
 
 Restore: stop the server, put the files back in `data_dir` (owned by `pitlane`), and start it. Machines keep working: their tokens are in the database.
 
-## 9. Disk use
+## 10. Disk use
 
 What grows, and what bounds it (settings via `pitlane settings`, agent fields in `agent.yaml`):
 
@@ -259,7 +271,7 @@ What grows, and what bounds it (settings via `pitlane settings`, agent fields in
 - **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
 - **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<project>`) and the project's cache volumes. It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; images and anything else are left to you.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 Start with `pitlane doctor`: on the server it checks the database, disk space, git, projects, online machines and the clock. On a machine it also checks the agent config, the Docker socket and Tailscale. Every failing check prints a `next` step.
 

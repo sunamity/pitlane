@@ -67,6 +67,8 @@ func buildTools() []tool {
 			"command":      {"type": "string", "description": "shell command for an allow_command scope"},
 			"repo_path":    {"type": "string", "description": "path to the git work tree (default: the MCP server's working directory)"},
 			"labels":       {"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "labels, e.g. {\"requester\":\"agent\"}"},
+			"title":        {"type": "string", "description": "one line saying what the job is for, shown to people (at most 120 characters)"},
+			"description":  {"type": "string", "description": "markdown: what the change does, why it is being tested, links to the PR or issue (at most 8 KiB)"},
 			"priority":     {"type": "integer"},
 			"wait_seconds": {"type": "integer", "description": "how long to wait for the result (default 300, max 3600; 0 returns at once)"},
 		}, []string{"project"}),
@@ -293,7 +295,8 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	if _, err := gitsnap.Upload(ctx, c, project, top, commit); err != nil {
 		return nil, err
 	}
-	req := api.SubmitRequest{Project: project, Scope: scope, Commit: commit, Command: command, Priority: int(intArg(args, "priority", 0))}
+	req := api.SubmitRequest{Project: project, Scope: scope, Commit: commit, Command: command, Priority: int(intArg(args, "priority", 0)),
+		Title: str(args["title"]), Description: str(args["description"])}
 	if len(labels) > 0 {
 		req.Labels = labels
 	}

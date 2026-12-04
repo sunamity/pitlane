@@ -33,6 +33,9 @@ var (
 	qSince   = Param{"since", "integer", "event sequence to start after"}
 	qTypes   = Param{"types", "string", "comma-separated event types"}
 	qHave    = Param{"have", "string", "comma-separated commits the machine already has"}
+	qHours   = Param{"hours", "integer", "window in hours (default 24, max 168)"}
+	qNewest  = Param{"newest", "boolean", "newest first: the latest `limit` events after `since`"}
+	qJob     = Param{"job", "string", "only events about this job id"}
 )
 
 // Ops is the complete API. Paths are relative to the server root.
@@ -44,9 +47,16 @@ var Ops = []Op{
 	{Name: "downloads.get", Method: "GET", Path: "/dl/{file}", Scope: ScopeNone, Summary: "A release binary (pitlane-<os>-<arch>), install.sh, SHA256SUMS or its signature SHA256SUMS.sig from the server's downloads_dir, for the installer.", Query: []Param{{"file", "string", "pitlane-{darwin,linux}-{arm64,amd64}, install.sh, SHA256SUMS or SHA256SUMS.sig"}}, Body: "raw"},
 	{Name: "doctor", Method: "GET", Path: "/v1/doctor", Scope: ScopeSubmit, Summary: "Server health checks with a next step for each failure.", Out: Doctor{}, MCP: true},
 
+	// who am I, and web sessions (the browser UI logs in with a token and then uses a cookie)
+	{Name: "session.me", Method: "GET", Path: "/v1/me", Scope: ScopeAny, Summary: "Who is calling: the token's name, scopes and kind (token or machine), and whether it came as a bearer token or a web session.", Out: Me{}, MCP: true},
+	{Name: "session.get", Method: "GET", Path: "/v1/session", Scope: ScopeNone, Summary: "This browser's web session (cookie): user, scopes, and the CSRF token to send as X-Pitlane-CSRF on writes. 401 when not logged in.", Out: SessionInfo{}},
+	{Name: "session.create", Method: "POST", Path: "/v1/session", Scope: ScopeNone, Summary: "Log in to the web UI: exchange a submit, operate or admin token for an HttpOnly session cookie.", In: LoginRequest{}, Out: SessionInfo{}},
+	{Name: "session.delete", Method: "DELETE", Path: "/v1/session", Scope: ScopeNone, Summary: "Log out: end this browser's web session (send X-Pitlane-CSRF)."},
+
 	// jobs
 	{Name: "jobs.submit", Method: "POST", Path: "/v1/jobs", Scope: ScopeSubmit, Summary: "Queue a job for a commit already uploaded (git.negotiate/git.upload). Returns the job, or the identical active job it joined.", In: SubmitRequest{}, Out: SubmitResult{}, MCP: true},
 	{Name: "jobs.list", Method: "GET", Path: "/v1/jobs", Scope: ScopeSubmit, Summary: "List jobs, newest first, filtered by state, project and labels.", Query: []Param{qState, qProject, qLabel, qLimit}, Out: []Job{}, MCP: true},
+	{Name: "jobs.stats", Method: "GET", Path: "/v1/jobs/stats", Scope: ScopeSubmit, Summary: "Job counts per state, plus the jobs that finished in the last `hours` per state and per hour.", Query: []Param{qProject, qLabel, qHours}, Out: JobStats{}, MCP: true},
 	{Name: "jobs.get", Method: "GET", Path: "/v1/jobs/{id}", Scope: ScopeSubmit, Summary: "One job.", Query: []Param{pathID}, Out: Job{}, MCP: true},
 	{Name: "jobs.wait", Method: "GET", Path: "/v1/jobs/{id}/wait", Scope: ScopeSubmit, Summary: "Wait until the job is final or wait_ms passes; returns the job either way.", Query: []Param{pathID, qWait}, Out: Job{}, MCP: true},
 	{Name: "jobs.cancel", Method: "POST", Path: "/v1/jobs/{id}/cancel", Scope: ScopeSubmit, Summary: "Cancel a job (submitters: their own jobs; operate: any).", Query: []Param{pathID}, In: CancelRequest{}, Out: CancelResult{}, MCP: true},
@@ -80,7 +90,7 @@ var Ops = []Op{
 	{Name: "projects.list", Method: "GET", Path: "/v1/projects", Scope: ScopeSubmit, Summary: "Projects at their current version.", Out: []Project{}, MCP: true},
 	{Name: "projects.get", Method: "GET", Path: "/v1/projects/{project}", Scope: ScopeSubmit, Summary: "A project's current version.", Query: []Param{{"project", "string", "project name"}}, Out: Project{}, MCP: true},
 	{Name: "projects.apply", Method: "POST", Path: "/v1/projects/{project}/apply", Scope: ScopeAdmin, Summary: "Validate and store a new project version (dry_run shows the diff only). Queued jobs keep their frozen spec.", Query: []Param{{"project", "string", "project name"}}, In: ApplyRequest{}, Out: ApplyResult{}, MCP: true},
-	{Name: "projects.history", Method: "GET", Path: "/v1/projects/{project}/history", Scope: ScopeSubmit, Summary: "All versions of a project, newest first.", Query: []Param{{"project", "string", "project name"}}, Out: []Project{}, MCP: true},
+	{Name: "projects.history", Method: "GET", Path: "/v1/projects/{project}/history", Scope: ScopeSubmit, Summary: "All versions of a project, newest first, each with its YAML and the diff against the version before.", Query: []Param{{"project", "string", "project name"}}, Out: []ProjectVersion{}, MCP: true},
 	{Name: "projects.rollback", Method: "POST", Path: "/v1/projects/{project}/rollback", Scope: ScopeAdmin, Summary: "Re-apply an earlier version as a new version.", Query: []Param{{"project", "string", "project name"}}, In: RollbackRequest{}, Out: ApplyResult{}, MCP: true},
 	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeSubmit, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, scheduling knobs.", Out: Settings{}, MCP: true},
 	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeSubmit, Summary: "Learned usage per project scope: measured estimate against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
@@ -92,8 +102,8 @@ var Ops = []Op{
 	{Name: "tokens.revoke", Method: "DELETE", Path: "/v1/tokens/{name}", Scope: ScopeAdmin, Summary: "Revoke a token.", Query: []Param{{"name", "string", "token name"}}, MCP: true},
 
 	// events, audit, usage
-	{Name: "events.watch", Method: "GET", Path: "/v1/events", Scope: ScopeSubmit, Summary: "Server-sent events from `since` (Last-Event-ID also works).", Query: []Param{qSince, qTypes}, Body: "sse"},
-	{Name: "events.list", Method: "GET", Path: "/v1/events/list", Scope: ScopeSubmit, Summary: "Events after `since` as a JSON page (also the audit log: events with an actor).", Query: []Param{qSince, qTypes, qLimit}, Out: []Event{}, MCP: true},
+	{Name: "events.watch", Method: "GET", Path: "/v1/events", Scope: ScopeSubmit, Summary: "Server-sent events from `since` (Last-Event-ID also works).", Query: []Param{qSince, qTypes, qJob}, Body: "sse"},
+	{Name: "events.list", Method: "GET", Path: "/v1/events/list", Scope: ScopeSubmit, Summary: "Events after `since` as a JSON page, oldest first or with newest=true newest first (also the audit log: events with an actor).", Query: []Param{qSince, qTypes, qJob, qLimit, qNewest}, Out: []Event{}, MCP: true},
 	{Name: "usage.report", Method: "GET", Path: "/v1/usage", Scope: ScopeAdmin, Summary: "Resource usage since a time (RFC 3339, default 30 days ago).", Query: []Param{{"from", "string", "RFC 3339 start"}}, Out: Usage{}, MCP: true},
 }
 
@@ -111,6 +121,9 @@ func OpByName(name string) (Op, bool) {
 func ScopeAllows(scopes []string, need string) bool {
 	if need == ScopeNone {
 		return true
+	}
+	if need == ScopeAny {
+		return len(scopes) > 0
 	}
 	for _, s := range scopes {
 		switch {

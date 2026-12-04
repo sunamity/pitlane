@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +22,7 @@ import (
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/jsonschema"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 	"gopkg.in/yaml.v3"
 )
 
@@ -119,37 +119,17 @@ func (a *App) readSpec(path string) (api.ProjectSpec, error) {
 	if err != nil {
 		return spec, err
 	}
-	// YAML parses JSON too. A top-level `limits:` (as in the documented example) is a server
-	// setting, not part of the project: drop it with a hint instead of failing.
-	var doc yaml.Node
-	if err := yaml.Unmarshal(b, &doc); err != nil {
-		return spec, fmt.Errorf("%s: %w", path, err)
-	}
-	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
-		m := doc.Content[0]
-		for i := 0; i+1 < len(m.Content); i += 2 {
-			if m.Content[i].Value != "limits" {
-				continue
-			}
-			var limits map[string]string
-			_ = m.Content[i+1].Decode(&limits)
-			keys := make([]string, 0, len(limits))
-			for k, v := range limits {
-				keys = append(keys, "--limit "+k+"="+v)
-			}
-			sort.Strings(keys)
-			fmt.Fprintf(a.Stderr, "pitlane: note: `limits` is a server setting and is not applied with the project; use: pitlane settings set %s\n", strings.Join(keys, " "))
-			m.Content = append(m.Content[:i], m.Content[i+2:]...)
-			break
+	spec, limits, err := store.ParseSpec(b)
+	if len(limits) > 0 {
+		keys := make([]string, 0, len(limits))
+		for k, v := range limits {
+			keys = append(keys, "--limit "+k+"="+v)
 		}
+		sort.Strings(keys)
+		fmt.Fprintf(a.Stderr, "pitlane: note: `limits` is a server setting and is not applied with the project; use: pitlane settings set %s\n", strings.Join(keys, " "))
 	}
-	if b, err = yaml.Marshal(&doc); err != nil {
-		return spec, err
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	if err := dec.Decode(&spec); err != nil {
-		return spec, fmt.Errorf("%s: %w", path, err)
+	if err != nil {
+		return spec, fmt.Errorf("%s: %s", path, api.AsError(err).Message)
 	}
 	if spec.Project == "" {
 		return spec, fmt.Errorf("%s: `project:` is required", path)

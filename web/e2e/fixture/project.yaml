@@ -1,0 +1,11 @@
+# Fixture project for web/e2e. __IMAGE__ is replaced with the base image the run uses.
+project: web-e2e
+image: __IMAGE__
+timeout: 10m
+scopes:
+  stream:
+    command: ./stream.sh
+    cost: { cpus: 1, memory: 256MiB }
+  run:
+    allow_command: true
+    cost: { cpus: 1, memory: 256MiB }

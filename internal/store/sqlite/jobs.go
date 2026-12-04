@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
@@ -13,7 +14,8 @@ import (
 
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
-	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries`
+	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
+	title, description`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
@@ -23,8 +25,7 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey,
-		&j.OOMRetries)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description)
 	if err != nil {
 		return j, err
 	}
@@ -140,6 +141,85 @@ func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, lim
 	return out, rows.Err()
 }
 
+func (s *Store) JobStats(ctx context.Context, org string, f api.JobFilter, since time.Time) (api.JobStats, error) {
+	st := api.JobStats{Counts: map[string]int{}, Finished: map[string]int{}, Since: since.UTC()}
+	for _, state := range api.AllStates {
+		st.Counts[state] = 0
+	}
+	start := since.UTC().Truncate(time.Hour)
+	now := s.now()
+	for h := start; h.Before(now) || h.Equal(start); h = h.Add(time.Hour) {
+		st.Hourly = append(st.Hourly, api.HourStat{Hour: h})
+	}
+	query := `SELECT state, labels, finished_at FROM jobs WHERE org = ?`
+	args := []any{org}
+	if f.Project != "" {
+		query += ` AND project = ?`
+		args = append(args, f.Project)
+	}
+	if len(f.Labels) == 0 {
+		// Without a label filter, count in SQL and only read the window's finished jobs.
+		q := `SELECT state, COUNT(*) FROM jobs WHERE org = ?`
+		if f.Project != "" {
+			q += ` AND project = ?`
+		}
+		rows, err := s.db.QueryContext(ctx, q+` GROUP BY state`, args...)
+		if err != nil {
+			return st, err
+		}
+		for rows.Next() {
+			var state string
+			var n int
+			if err := rows.Scan(&state, &n); err != nil {
+				rows.Close()
+				return st, err
+			}
+			st.Counts[state] += n
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return st, err
+		}
+		query += ` AND finished_at >= ?`
+		args = append(args, ms(since))
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state, labels string
+		var finished sql.NullInt64
+		if err := rows.Scan(&state, &labels, &finished); err != nil {
+			return st, err
+		}
+		if len(f.Labels) > 0 {
+			if !labelsMatch(fromJSON[map[string]string](labels), f.Labels) {
+				continue
+			}
+			st.Counts[state]++
+		}
+		if !finished.Valid || finished.Int64 < ms(since) {
+			continue
+		}
+		st.Finished[state]++
+		i := int(fromMs(finished.Int64).Sub(start) / time.Hour)
+		if i < 0 || i >= len(st.Hourly) {
+			continue
+		}
+		switch state {
+		case api.StatePassed:
+			st.Hourly[i].Passed++
+		case api.StateFailed:
+			st.Hourly[i].Failed++
+		default:
+			st.Hourly[i].Other++
+		}
+	}
+	return st, rows.Err()
+}
+
 func labelsMatch(have, want map[string]string) bool {
 	for k, v := range want {
 		if have[k] != v {
@@ -177,6 +257,10 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	if !store.ValidCommit(req.Commit) {
 		return api.SubmitResult{}, api.E(api.CodeBadRequest, "pass the full commit hash (git rev-parse HEAD)", "commit %q is not a full object name", req.Commit)
 	}
+	title, description, err := store.JobContext(req)
+	if err != nil {
+		return api.SubmitResult{}, err
+	}
 	p, ok, err := currentProject(ctx, t, org, req.Project)
 	if err != nil {
 		return api.SubmitResult{}, err
@@ -213,11 +297,12 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	id := newID("j")
 	_, err = t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible, title, description)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
 		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
-		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible)
+		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible,
+		title, description)
 	if err != nil {
 		return res, err
 	}

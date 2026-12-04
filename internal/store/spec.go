@@ -1,15 +1,19 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
@@ -417,4 +421,60 @@ func FairKey(labels map[string]string, actor string) string {
 		return "requester:" + r
 	}
 	return "token:" + actor
+}
+
+// ParseSpec reads a ProjectSpec from YAML (or JSON) and rejects unknown fields. A top-level
+// `limits:` (as in the documented example) is a server setting, not part of the project: it is
+// dropped and returned, so the caller can point to the settings instead of failing.
+func ParseSpec(b []byte) (api.ProjectSpec, map[string]string, error) {
+	var spec api.ProjectSpec
+	var limits map[string]string
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return spec, nil, api.E(api.CodeInvalidSpec, "", "%v", err)
+	}
+	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+		m := doc.Content[0]
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value != "limits" {
+				continue
+			}
+			_ = m.Content[i+1].Decode(&limits)
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			break
+		}
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return spec, limits, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(out))
+	dec.KnownFields(true)
+	if err := dec.Decode(&spec); err != nil && !errors.Is(err, io.EOF) {
+		return spec, limits, api.E(api.CodeInvalidSpec, "", "%v", err)
+	}
+	return spec, limits, nil
+}
+
+// JobContext validates and normalizes a submission's title and description: the title is trimmed
+// and must be one line of at most api.TitleMax characters; the description is markdown of at most
+// api.DescriptionMax bytes (line endings normalized to \n, trailing whitespace trimmed).
+func JobContext(req api.SubmitRequest) (title, description string, err error) {
+	title = strings.TrimSpace(req.Title)
+	if strings.ContainsAny(title, "\r\n") {
+		return "", "", api.E(api.CodeBadRequest, "put details in description", "title must be one line")
+	}
+	if n := utf8.RuneCountInString(title); n > api.TitleMax {
+		return "", "", api.E(api.CodeBadRequest, "shorten the title; put details in description",
+			"title is %d characters, at most %d", n, api.TitleMax)
+	}
+	if !utf8.ValidString(title) || !utf8.ValidString(req.Description) {
+		return "", "", api.E(api.CodeBadRequest, "", "title and description must be UTF-8")
+	}
+	description = strings.TrimRight(strings.ReplaceAll(req.Description, "\r\n", "\n"), " \t\r\n")
+	if len(description) > api.DescriptionMax {
+		return "", "", api.E(api.CodeBadRequest, "shorten the description; link to the details instead",
+			"description is %d bytes, at most %d", len(description), api.DescriptionMax)
+	}
+	return title, description, nil
 }

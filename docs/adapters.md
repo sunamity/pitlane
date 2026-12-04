@@ -26,6 +26,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | --- | --- | --- |
 | `jobs.submit` | `POST /v1/jobs` | submit |
 | `jobs.list` | `GET /v1/jobs?state=&project=&label=k=v&limit=` | submit |
+| `jobs.stats` | `GET /v1/jobs/stats?project=&label=k=v&hours=24` | submit |
 | `jobs.get` / `jobs.wait` | `GET /v1/jobs/{id}` / `GET /v1/jobs/{id}/wait?wait_ms=` | submit |
 | `jobs.cancel` | `POST /v1/jobs/{id}/cancel` | submit (own jobs), operate (any) |
 | `jobs.cancel_matching` | `POST /v1/jobs/cancel` with `{"filter":{"labels":{…}}}` | operate |
@@ -64,7 +65,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 - `id` is the event's `seq`, strictly increasing. On reconnect, send `Last-Event-ID: <last seq>` (or `?since=`). The server replays everything after it, so you miss nothing across restarts. Persist the last seq if you must survive your own restarts.
 - Lines starting with `:` are keep-alives (every 15 s). Ignore them.
 - There is no server-side label filter. Every job event carries the job's `labels`; filter on them client-side.
-- `GET /v1/events/list?since=&types=&limit=` returns the same events as a JSON page. It is also the audit log: events with an `actor` (token name) were caused by that token.
+- `GET /v1/events/list?since=&types=&limit=` returns the same events as a JSON page (`newest=true`: the latest `limit` events, newest first). It is also the audit log: events with an `actor` (token name) were caused by that token.
 
 | Type | Emitted when | `data` (v0.1) |
 | --- | --- | --- |
@@ -138,6 +139,17 @@ Labels are free-form `key=value` pairs that Pitlane stores, returns, filters on 
 
 Keep values short, and never put secrets in labels: everyone with a `submit` token can read them.
 
+### Title and description
+
+Labels are for machines; the **title** and **description** are for people. Give every job you submit both, so whoever opens the web UI or `pitlane job <id>` sees what is being tested and why:
+
+| Field | CLI | Limits |
+| --- | --- | --- |
+| `title` | `--title "Add VAT export to invoices"` | one line, at most 120 characters (trimmed) |
+| `description` | `--description "…"` or `--description-file FILE` (`-` reads stdin) | markdown, at most 8 KiB |
+
+Over HTTP and MCP they are the `title` and `description` fields of `jobs.submit` (and `jobs_run`). A good description says what the change does, why it is being tested now, and links the PR or issue. The web UI renders it as markdown without raw HTML; only `http(s)` and `mailto` links stay clickable. Neither field is part of the dedupe key: a submission that joins an identical active job keeps that job's title and description, like its labels. The title is also in the `data` of every job event, so a watcher can show it without a lookup.
+
 ## 3. Recipes
 
 ### (a) Hand-off from an existing job-directory queue
@@ -155,6 +167,8 @@ pitlane submit --project example --scope "$scope" \
   --snapshot --repo "$repo" \
   --label source=local-queue --label "local-queue.job=$(basename "$job")" \
   --label "requester=$(cat "$job/requester" 2>/dev/null || echo unknown)" \
+  --title "$(head -n1 "$job/title" 2>/dev/null || echo "local-queue job $(basename "$job")")" \
+  --description "$(cat "$job/description.md" 2>/dev/null)" \
   --if-idle --claim-timeout 20s --decline-on-requeue \
   --race-cmd "test -e '$job/local-slot-free'" \
   --on-start "echo \"running on \$PITLANE_MACHINE as \$PITLANE_JOB_ID\" > '$job/state'" \
@@ -198,6 +212,7 @@ Goal: coding agents in some runtime request test runs, and each result goes back
    ```sh
    pitlane submit --project example --scope unit --snapshot --repo "$WORKTREE" \
      --label session="$SESSION_ID" --label requester="$AGENT_NAME" --label source=agent-runtime \
+     --title "$TASK_SUMMARY" --description-file "$SESSION_DIR/why.md" \
      --detach --json
    ```
 3. One long-lived watcher per runtime (not per job) reads `GET /v1/events?types=job.started,job.requeued,job.finished`. It keeps only events whose `labels.session` belongs to a live session and resumes with `Last-Event-ID` after reconnecting.

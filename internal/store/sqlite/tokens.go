@@ -77,6 +77,9 @@ func (s *Store) ListTokens(ctx context.Context, org string) ([]api.Token, error)
 
 func (s *Store) RevokeToken(ctx context.Context, org, name, actor string) error {
 	return s.tx(ctx, func(t *txn) error {
+		if _, err := t.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash IN (SELECT hash FROM tokens WHERE org = ? AND name = ?)`, org, name); err != nil {
+			return err
+		}
 		res, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, name)
 		if err != nil {
 			return err

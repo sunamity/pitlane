@@ -1,0 +1,526 @@
+import * as React from "react"
+import { Link, useNavigate, useSearch } from "@tanstack/react-router"
+import { useQuery } from "@tanstack/react-query"
+import { CircleDashedIcon, FolderGit2Icon, HistoryIcon, HourglassIcon, SearchIcon, ServerIcon, TagIcon, XIcon } from "lucide-react"
+import { useAppActions } from "@/components/app-actions"
+import { Avatar, Labels, LiveDot } from "@/components/bits"
+import { JobRowMenu } from "@/components/job-row-menu"
+import { Page } from "@/components/shell"
+import { FinishedSparkline } from "@/components/sparkline"
+import { stateLabel, StatusIcon } from "@/components/status-icon"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Kbd } from "@/components/ui/kbd"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { useNow } from "@/hooks/use-now"
+import { q } from "@/lib/api/queries"
+import { FINAL_STATES, isActive, JOB_STATES, type Job, type JobState } from "@/lib/api/types"
+import { formatAgo, formatDateTime, formatDuration, formatUntil } from "@/lib/format"
+import { useHotkeys } from "@/lib/hotkeys"
+import { servingOrder, waitReasons, type WaitReason } from "@/lib/queue"
+import { useSession } from "@/lib/session"
+import { cn } from "@/lib/utils"
+
+export interface QueueSearch {
+  state?: string
+  project?: string
+  label?: string
+  q?: string
+}
+
+/** A server wait_reason ("needs 6 CPUs and 16GiB; most free …") as table text and tooltip. */
+function serverReason(r: string): WaitReason {
+  const head = r.split(";")[0]!.replace(/^starting: (\S+) has room$/, "Starting on $1")
+  return { short: head.charAt(0).toUpperCase() + head.slice(1), detail: r.charAt(0).toUpperCase() + r.slice(1) + ".", kind: "capacity" }
+}
+
+function parseLabel(l?: string): Record<string, string> | undefined {
+  if (!l) return undefined
+  const i = l.indexOf("=")
+  return i > 0 ? { [l.slice(0, i)]: l.slice(i + 1) } : undefined
+}
+
+function textMatch(j: Job, s: string) {
+  const hay = [j.id, j.title ?? "", j.project, j.scope, j.spec.command, j.machine ?? "", j.submitted_by, ...Object.entries(j.labels ?? {}).flat()].join(" ").toLowerCase()
+  return s
+    .toLowerCase()
+    .split(/\s+/)
+    .every((t) => hay.includes(t))
+}
+
+// ---- filter bar ----
+
+function FilterChip({ icon: Icon, label, value, children, onClear }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void }) {
+  return (
+    <div className={cn("flex h-7 items-center rounded-md border text-xs transition-colors", value ? "border-border bg-subtle" : "border-dashed border-border")}>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button type="button" className={cn("flex h-full items-center gap-1.5 rounded-md px-2 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring", value && "rounded-r-none pr-1.5")}>
+            <Icon className="size-3.5 text-muted-foreground" />
+            <span className={cn(value ? "text-muted-foreground" : "text-foreground/80")}>{label}</span>
+            {value && <span className="max-w-40 truncate font-medium text-foreground">{value}</span>}
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-56">
+          {children}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {value && (
+        <button type="button" onClick={onClear} className="flex h-full items-center rounded-r-md border-l px-1 text-muted-foreground hover:bg-hover hover:text-foreground" aria-label={`Clear ${label}`}>
+          <XIcon className="size-3" />
+        </button>
+      )}
+    </div>
+  )
+}
+
+function FilterBar({ jobs, projects, search, counts }: { jobs: Job[]; projects: string[]; search: QueueSearch; counts: Record<string, number> }) {
+  const navigate = useNavigate({ from: "/" })
+  const set = (patch: Partial<QueueSearch>) => navigate({ search: (s) => ({ ...s, ...patch }), replace: true })
+  const inputRef = React.useRef<HTMLInputElement>(null)
+  const [text, setText] = React.useState(search.q ?? "")
+  React.useEffect(() => setText(search.q ?? ""), [search.q])
+
+  useHotkeys([{ keys: "/", handler: () => inputRef.current?.focus() }])
+
+  const labelKeys = new Map<string, Set<string>>()
+  for (const j of jobs) for (const [k, v] of Object.entries(j.labels ?? {})) (labelKeys.get(k) ?? labelKeys.set(k, new Set()).get(k)!).add(v)
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <FilterChip icon={CircleDashedIcon} label="State" value={search.state ? (search.state === "active" ? "Active" : stateLabel(search.state as JobState)) : undefined} onClear={() => set({ state: undefined })}>
+        <DropdownMenuRadioGroup value={search.state ?? ""} onValueChange={(v) => set({ state: v || undefined })}>
+          <DropdownMenuRadioItem value="">All states</DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="active">
+            Active <span className="ml-auto text-2xs text-muted-foreground tabular">{(counts.queued ?? 0) + (counts.running ?? 0)}</span>
+          </DropdownMenuRadioItem>
+          <DropdownMenuSeparator />
+          {JOB_STATES.map((s) => (
+            <DropdownMenuRadioItem key={s} value={s}>
+              <StatusIcon state={s} />
+              {stateLabel(s)}
+              <span className="ml-auto text-2xs text-muted-foreground tabular">{counts[s] ?? 0}</span>
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </FilterChip>
+      <FilterChip icon={FolderGit2Icon} label="Project" value={search.project} onClear={() => set({ project: undefined })}>
+        <DropdownMenuRadioGroup value={search.project ?? ""} onValueChange={(v) => set({ project: v || undefined })}>
+          <DropdownMenuRadioItem value="">All projects</DropdownMenuRadioItem>
+          <DropdownMenuSeparator />
+          {projects.map((p) => (
+            <DropdownMenuRadioItem key={p} value={p}>
+              {p}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </FilterChip>
+      <FilterChip icon={TagIcon} label="Label" value={search.label} onClear={() => set({ label: undefined })}>
+        <div className="max-h-80 overflow-y-auto">
+          <DropdownMenuRadioGroup value={search.label ?? ""} onValueChange={(v) => set({ label: v || undefined })}>
+            {[...labelKeys.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, vs]) => (
+              <React.Fragment key={k}>
+                <DropdownMenuLabel className="text-2xs font-medium text-muted-foreground">{k}</DropdownMenuLabel>
+                {[...vs].sort().map((v) => (
+                  <DropdownMenuRadioItem key={v} value={`${k}=${v}`} className="text-xs">
+                    <span className="truncate">{v}</span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </React.Fragment>
+            ))}
+          </DropdownMenuRadioGroup>
+        </div>
+      </FilterChip>
+      <div className="relative flex h-7 min-w-0 basis-full items-center sm:ml-1 sm:max-w-64 sm:basis-auto sm:flex-1">
+        <SearchIcon className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
+        <input
+          ref={inputRef}
+          data-filter-input
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value)
+            set({ q: e.target.value || undefined })
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              if (text) {
+                setText("")
+                set({ q: undefined })
+              }
+              e.currentTarget.blur()
+            }
+          }}
+          placeholder="Filter by title, id, label…"
+          className="h-full w-full rounded-md border border-transparent bg-transparent pr-7 pl-7 text-xs outline-none placeholder:text-muted-foreground hover:bg-hover focus:border-border focus:bg-background"
+        />
+        {!text && <Kbd className="absolute right-1.5">/</Kbd>}
+      </div>
+    </div>
+  )
+}
+
+// ---- table ----
+
+type Section = { key: string; title: string; icon: React.ReactNode; jobs: Job[]; note?: string }
+
+const COLS = "grid-cols-[28px_minmax(0,1fr)_auto] md:grid-cols-[28px_72px_minmax(0,1fr)_minmax(0,212px)_172px_64px_56px_44px]"
+
+function ReasonCell({ reason }: { reason?: WaitReason }) {
+  if (!reason) return null
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <HourglassIcon className="size-3 shrink-0 text-faint" />
+          <span className="truncate">{reason.short}</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" className="max-w-72 text-pretty">
+        {reason.detail}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+function Scope({ job: j }: { job: Job }) {
+  return (
+    <>
+      {j.project}
+      <span className="px-0.5 font-normal text-faint">/</span>
+      {j.scope}
+    </>
+  )
+}
+
+function Row({ job: j, selected, reason, now, position }: { job: Job; selected: boolean; reason?: WaitReason; now: number; position?: number }) {
+  const navigate = useNavigate()
+  // Run time: live while running, final once finished; a queued job has none yet.
+  const elapsed =
+    j.state === "running" && j.started_at
+      ? now - Date.parse(j.started_at)
+      : j.started_at && j.finished_at
+        ? Date.parse(j.finished_at) - Date.parse(j.started_at)
+        : undefined
+  // When: submitted for active jobs (how long it has been in the system), finished otherwise.
+  const when = j.finished_at ?? j.created_at
+  return (
+    <div
+      role="row"
+      data-job-id={j.id}
+      aria-selected={selected}
+      onClick={() => navigate({ to: "/jobs/$id", params: { id: j.id } })}
+      className={cn(
+        "group/row relative grid h-10 cursor-default items-center gap-x-3 border-b border-border/60 pr-2 pl-4 text-sm md:h-9 md:pl-5",
+        COLS,
+        selected ? "bg-accent" : "hover:bg-hover",
+      )}
+    >
+      {selected && <span className="absolute inset-y-0 left-0 w-0.5 bg-brand" aria-hidden />}
+      <span className="flex items-center" role="cell">
+        <StatusIcon state={j.state} />
+      </span>
+      <span role="cell" className="hidden font-mono text-xs text-faint md:block">
+        {j.id.slice(0, 8)}
+      </span>
+      <span role="cell" className="flex min-w-0 flex-col md:flex-row md:items-baseline md:gap-2.5">
+        {/* Desktop: the title leads; project/scope and the command follow, muted. No title: project/scope leads. */}
+        <span className="flex min-w-0 items-baseline gap-2.5">
+          <Link
+            to="/jobs/$id"
+            params={{ id: j.id }}
+            className="min-w-0 truncate font-medium text-foreground outline-none"
+            onClick={(e) => e.stopPropagation()}
+            tabIndex={-1}
+            title={j.title}
+          >
+            {j.title ?? <Scope job={j} />}
+          </Link>
+          {position !== undefined && <span className="shrink-0 text-2xs text-faint tabular md:hidden">#{position}</span>}
+        </span>
+        {j.title && (
+          <span className="hidden shrink-0 text-xs text-muted-foreground md:inline">
+            <Scope job={j} />
+          </span>
+        )}
+        <span className="hidden min-w-0 flex-[1_1000_0%] truncate font-mono text-xs text-faint md:inline" title={j.spec.command}>
+          {j.spec.command}
+        </span>
+        <span className="truncate text-xs text-muted-foreground md:hidden">
+          {j.title && (
+            <>
+              <Scope job={j} />
+              <span className="px-1 text-faint">·</span>
+            </>
+          )}
+          {j.state === "queued"
+            ? `${reason?.short ?? "Queued"}${j.estimated_start ? ` · starts ${formatUntil(j.estimated_start, now)}` : ""}`
+            : j.labels?.pr
+              ? `#${j.labels.pr}`
+              : (j.labels?.branch ?? j.labels?.requester ?? "")}
+        </span>
+      </span>
+      <span role="cell" className="hidden min-w-0 md:flex">
+        <Labels labels={j.labels} max={2} skip={["requester"]} />
+      </span>
+      <span role="cell" className="hidden min-w-0 md:flex">
+        {j.state === "queued" ? (
+          <ReasonCell reason={reason} />
+        ) : j.machine ? (
+          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <ServerIcon className="size-3 shrink-0 text-faint" />
+            <span className="truncate">{j.machine}</span>
+            {j.attempt > 1 && <span className="rounded-[4px] bg-muted px-1 text-2xs text-muted-foreground">attempt {j.attempt}</span>}
+          </span>
+        ) : (
+          <span className="text-xs text-faint">—</span>
+        )}
+      </span>
+      <span role="cell" className="hidden text-right text-xs text-muted-foreground tabular md:block">
+        {elapsed !== undefined ? (
+          <span className={cn(j.state === "running" && "text-foreground/90")}>{formatDuration(elapsed)}</span>
+        ) : j.state === "queued" && j.estimated_start ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="text-brand/90">starts {formatUntil(j.estimated_start, now)}</span>
+            </TooltipTrigger>
+            <TooltipContent side="left">Expected to start {formatDateTime(j.estimated_start)}</TooltipContent>
+          </Tooltip>
+        ) : null}
+      </span>
+      <span role="cell" className="flex items-center justify-end gap-2 text-right text-xs text-muted-foreground tabular">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span>
+              <span className="md:hidden">{j.state === "running" && elapsed !== undefined ? formatDuration(elapsed) : formatAgo(when, now).replace(" ago", "")}</span>
+              <span className="hidden md:inline">{formatAgo(when, now).replace(" ago", "")}</span>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="left" className="flex-col items-start gap-0.5 tabular">
+            <span>Submitted {formatDateTime(j.created_at)}</span>
+            {j.started_at && <span>Started {formatDateTime(j.started_at)}</span>}
+            {j.finished_at && <span>Finished {formatDateTime(j.finished_at)}</span>}
+          </TooltipContent>
+        </Tooltip>
+      </span>
+      <span role="cell" className="hidden items-center justify-end gap-1 md:flex">
+        <span className="group-hover/row:hidden group-aria-selected/row:hidden">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span>
+                <Avatar name={j.labels?.requester ?? j.submitted_by} />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="left">
+              {j.labels?.requester && j.labels.requester !== j.submitted_by ? `${j.labels.requester} via ${j.submitted_by}` : `Submitted by ${j.submitted_by}`}
+            </TooltipContent>
+          </Tooltip>
+        </span>
+        <JobRowMenu job={j} className="hidden group-hover/row:inline-flex group-aria-selected/row:inline-flex data-[state=open]:inline-flex" />
+      </span>
+    </div>
+  )
+}
+
+function SectionHeader({ s }: { s: Section }) {
+  return (
+    <div role="row" className="sticky top-0 z-10 flex h-8 items-center gap-2 border-b border-border/60 bg-subtle/95 pr-4 pl-4 backdrop-blur-sm md:pl-5">
+      {s.icon}
+      <span className="text-xs font-medium text-foreground">{s.title}</span>
+      <span className="text-xs text-muted-foreground tabular">{s.jobs.length}</span>
+      {s.note && <span className="ml-auto hidden truncate text-2xs text-faint sm:block">{s.note}</span>}
+    </div>
+  )
+}
+
+// ---- page ----
+
+export function QueuePage() {
+  const search = useSearch({ from: "/app/" })
+  const navigate = useNavigate()
+  const now = useNow()
+  const { requestCancel } = useAppActions()
+  const { canCancel } = useSession()
+  const mobile = useIsMobile()
+  const labels = parseLabel(search.label)
+  const filter = { project: search.project, labels }
+  // The server filters by project and label; the text search is local.
+  const one = search.state ? (search.state === "active" ? ["queued", "running"] : [search.state]) : undefined
+  const runningQ = useQuery({ ...q.jobs({ ...filter, states: ["running"], limit: 200 }), enabled: !one })
+  const queuedQ = useQuery({ ...q.jobs({ ...filter, states: ["queued"], limit: 200 }), enabled: !one })
+  const recentQ = useQuery({ ...q.jobs({ ...filter, states: [...FINAL_STATES], limit: 50 }), enabled: !one })
+  const oneQ = useQuery({ ...q.jobs({ ...filter, states: one, limit: 200 }), enabled: !!one })
+  const stats = useQuery(q.stats(filter))
+  const machines = useQuery(q.machines())
+  const settings = useQuery(q.settings())
+  const projects = useQuery(q.projects())
+  const pending = one ? oneQ.isPending : runningQ.isPending || queuedQ.isPending || recentQ.isPending
+  const error = one ? oneQ.error : runningQ.error ?? queuedQ.error ?? recentQ.error
+
+  const loaded = React.useMemo(
+    () => (one ? (oneQ.data ?? []) : [...(runningQ.data ?? []), ...(queuedQ.data ?? []), ...(recentQ.data ?? [])]),
+    [one, oneQ.data, runningQ.data, queuedQ.data, recentQ.data],
+  )
+  const jobs = React.useMemo(() => (search.q ? loaded.filter((j) => textMatch(j, search.q!)) : loaded), [loaded, search.q])
+
+  const allQueued = loaded.filter((j) => j.state === "queued")
+  // The server explains waiting jobs (wait_reason); the local rules are a fallback for older servers.
+  const reasons = React.useMemo(() => {
+    const out = new Map<string, WaitReason>()
+    const missing = allQueued.some((j) => !j.wait_reason)
+    const local = missing && machines.data && settings.data ? waitReasons(allQueued, loaded.filter((j) => j.state === "running"), machines.data, settings.data, now) : undefined
+    for (const j of allQueued) {
+      const r = j.wait_reason ? serverReason(j.wait_reason) : local?.get(j.id)
+      if (r) out.set(j.id, r)
+    }
+    return out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, machines.data, settings.data, Math.floor(now / 10_000)])
+  const order = servingOrder(allQueued)
+
+  const sections: Section[] = [
+    { key: "running", title: "Running", icon: <StatusIcon state="running" />, jobs: jobs.filter((j) => j.state === "running").sort((a, b) => Date.parse(a.started_at!) - Date.parse(b.started_at!)) },
+    { key: "queued", title: "Queued", icon: <StatusIcon state="queued" />, jobs: servingOrder(jobs.filter((j) => j.state === "queued")), note: "In serving order · priority, then oldest first" },
+    { key: "recent", title: "Recent", icon: <HistoryIcon className="size-3.5 text-muted-foreground" />, jobs: jobs.filter((j) => !isActive(j.state)).sort((a, b) => Date.parse(b.finished_at ?? b.created_at) - Date.parse(a.finished_at ?? a.created_at)) },
+  ].filter((s) => s.jobs.length > 0)
+
+  const flat = sections.flatMap((s) => s.jobs)
+  const [selected, setSelected] = React.useState<string | null>(null)
+  const selIndex = flat.findIndex((j) => j.id === selected)
+
+  const move = (d: number) => {
+    const i = selIndex < 0 ? (d > 0 ? 0 : flat.length - 1) : Math.min(flat.length - 1, Math.max(0, selIndex + d))
+    const id = flat[i]?.id
+    if (!id) return
+    setSelected(id)
+    document.querySelector(`[data-job-id="${id}"]`)?.scrollIntoView({ block: "nearest" })
+  }
+  useHotkeys([
+    { keys: "j", handler: () => move(1) },
+    { keys: "k", handler: () => move(-1) },
+    { keys: "ArrowDown", handler: () => move(1) },
+    { keys: "ArrowUp", handler: () => move(-1) },
+    { keys: "Enter", handler: () => selected && navigate({ to: "/jobs/$id", params: { id: selected } }) },
+    { keys: "Escape", handler: () => setSelected(null) },
+    {
+      keys: "c",
+      handler: () => {
+        const j = flat[selIndex]
+        if (j && (j.state === "queued" || j.state === "running") && canCancel(j)) requestCancel(j)
+      },
+    },
+  ], [flat, selIndex, selected])
+
+  const counts = stats.data?.counts ?? {}
+  const hourlyTotal = (stats.data?.hourly ?? []).reduce((a, h) => a + h.passed + h.failed + h.other, 0)
+  const hourlyPassed = (stats.data?.hourly ?? []).reduce((a, h) => a + h.passed, 0)
+  const passRate = hourlyTotal ? Math.round((hourlyPassed / hourlyTotal) * 100) : 0
+  const filtered = !!(search.state || search.project || search.label || search.q)
+
+  return (
+    <Page crumbs={[{ label: "Queue" }]}>
+      <div className="flex min-h-full flex-col">
+        <div className="flex flex-col gap-2 border-b px-4 py-2.5 md:px-5 lg:flex-row lg:items-center lg:gap-4">
+          <div className="min-w-0 flex-1">
+            <FilterBar jobs={loaded} projects={(projects.data ?? []).map((p) => p.name).sort()} search={search} counts={counts} />
+          </div>
+          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <span className="flex items-center gap-1.5">
+              <LiveDot />
+              <span className="tabular">
+                <span className="font-medium text-foreground">{counts.running ?? 0}</span> running
+              </span>
+            </span>
+            <span className="tabular">
+              <span className="font-medium text-foreground">{counts.queued ?? 0}</span> queued
+            </span>
+            <span className="hidden h-3.5 w-px bg-border md:block" />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="hidden items-center gap-2.5 md:flex">
+                  {mobile ? null : stats.data ? <FinishedSparkline hourly={stats.data.hourly ?? []} /> : <Skeleton className="h-6 w-[132px]" />}
+                  <span className="tabular">
+                    <span className="font-medium text-foreground">{hourlyTotal}</span> in 24h · {passRate}% passed
+                  </span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Jobs finished per hour, last 24 hours{filtered ? " (filtered)" : ""}</TooltipContent>
+            </Tooltip>
+          </div>
+        </div>
+
+        <div role="table" aria-label="Jobs" className="flex-1">
+          {error ? (
+            <div className="flex flex-col items-center gap-1 py-24 text-center text-sm">
+              <p className="font-medium">Could not load the queue</p>
+              <p className="text-muted-foreground">{(error as Error).message}</p>
+            </div>
+          ) : pending ? (
+            <div className="space-y-px p-4">
+              {Array.from({ length: 10 }, (_, i) => (
+                <Skeleton key={i} className="h-8 w-full" />
+              ))}
+            </div>
+          ) : sections.length === 0 && filtered ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-24 text-center">
+              <CircleDashedIcon className="size-6 text-faint" />
+              <p className="text-sm font-medium">No jobs match these filters</p>
+              <Button variant="outline" size="sm" onClick={() => navigate({ to: "/", search: {} })}>
+                Clear filters
+              </Button>
+            </div>
+          ) : sections.length === 0 ? (
+            <div className="mx-auto flex max-w-md flex-col items-center gap-2 px-6 py-24 text-center">
+              <CircleDashedIcon className="size-6 text-faint" />
+              <p className="text-sm font-medium">No jobs yet</p>
+              <p className="text-sm text-muted-foreground">Submit one from a git work tree; it shows up here as soon as it is queued.</p>
+              <code className="mt-2 rounded-md border bg-subtle px-3 py-2 text-left font-mono text-xs">pitlane run --project NAME --title &quot;What this tests&quot; -- make test</code>
+            </div>
+          ) : (
+            sections.map((s) => (
+              <div key={s.key} role="rowgroup">
+                <SectionHeader s={s} />
+                {s.jobs.map((j) => (
+                  <Row
+                    key={j.id}
+                    job={j}
+                    now={now}
+                    selected={selected === j.id}
+                    reason={reasons.get(j.id)}
+                    position={j.state === "queued" ? order.findIndex((o) => o.id === j.id) + 1 : undefined}
+                  />
+                ))}
+              </div>
+            ))
+          )}
+          {!pending && sections.length > 0 && (
+            <div className="hidden items-center gap-4 px-5 py-3 text-2xs text-faint md:flex">
+              <span className="flex items-center gap-1">
+                <Kbd>J</Kbd>
+                <Kbd>K</Kbd> move
+              </span>
+              <span className="flex items-center gap-1">
+                <Kbd>↵</Kbd> open
+              </span>
+              <span className="flex items-center gap-1">
+                <Kbd>C</Kbd> cancel
+              </span>
+              <span className="flex items-center gap-1">
+                <Kbd>/</Kbd> filter
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </Page>
+  )
+}

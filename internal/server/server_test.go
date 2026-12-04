@@ -57,6 +57,19 @@ func TestPublicAndAuth(t *testing.T) {
 	if len(ms) != 1 || !slices.Contains(ms[0].Labels, "linux") || ms[0].Jobs == nil {
 		t.Fatalf("machines: %+v", ms)
 	}
+
+	// jobs.stats is its own route, not jobs.get with id "stats".
+	var st api.JobStats
+	h.call("GET", "/v1/jobs/stats?hours=3", h.admin, nil, &st)
+	if len(st.Counts) != len(api.AllStates) || len(st.Hourly) < 3 || st.Finished == nil {
+		t.Fatalf("jobs.stats: %+v", st)
+	}
+	h.fail("GET", "/v1/jobs/stats?label=nope", h.admin, nil, api.CodeBadRequest)
+	var evs []api.Event
+	h.call("GET", "/v1/events/list?newest=true&limit=2", h.admin, nil, &evs)
+	if len(evs) != 2 || evs[0].Seq <= evs[1].Seq {
+		t.Fatalf("events.list newest: %+v", evs)
+	}
 }
 
 func TestJobLifecycle(t *testing.T) {

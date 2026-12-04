@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // emit appends an event in the transaction and marks it as a change.
@@ -25,24 +26,44 @@ func (t *txn) emit(ctx context.Context, ev api.Event) error {
 	return err
 }
 
-// jobEvent is an event about a job, carrying its labels so consumers filter without a lookup.
+// jobEvent is an event about a job, carrying its labels (so consumers filter without a lookup)
+// and its title, if any, in data.
 func jobEvent(typ, actor string, j api.Job, data map[string]any) api.Event {
+	if j.Title != "" {
+		if data == nil {
+			data = map[string]any{}
+		}
+		data["title"] = j.Title
+	}
 	return api.Event{Org: j.Org, Type: typ, Actor: actor, JobID: j.ID, Machine: j.Machine, Project: j.Project, Labels: j.Labels, Data: data}
 }
 
-func (s *Store) Events(ctx context.Context, org string, since int64, types []string, limit int) ([]api.Event, error) {
+func (s *Store) Events(ctx context.Context, org string, q store.EventQuery) ([]api.Event, error) {
+	return s.events(ctx, org, q, "ASC")
+}
+
+func (s *Store) LatestEvents(ctx context.Context, org string, q store.EventQuery) ([]api.Event, error) {
+	return s.events(ctx, org, q, "DESC")
+}
+
+func (s *Store) events(ctx context.Context, org string, eq store.EventQuery, order string) ([]api.Event, error) {
+	limit := eq.Limit
 	if limit <= 0 || limit > 1000 {
 		limit = 1000
 	}
 	q := `SELECT seq, org, type, at, actor, job_id, machine, project, labels, data FROM events WHERE org = ? AND seq > ?`
-	args := []any{org, since}
-	if len(types) > 0 {
-		q += ` AND type IN (` + placeholders(len(types)) + `)`
-		for _, t := range types {
+	args := []any{org, eq.Since}
+	if len(eq.Types) > 0 {
+		q += ` AND type IN (` + placeholders(len(eq.Types)) + `)`
+		for _, t := range eq.Types {
 			args = append(args, t)
 		}
 	}
-	q += ` ORDER BY seq LIMIT ?`
+	if eq.Job != "" {
+		q += ` AND job_id = ?`
+		args = append(args, eq.Job)
+	}
+	q += ` ORDER BY seq ` + order + ` LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {

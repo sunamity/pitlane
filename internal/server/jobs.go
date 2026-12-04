@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/store"
@@ -71,6 +72,20 @@ func (s *Server) shownJob(c *call, id string) (api.Job, error) {
 	js := []api.Job{j}
 	err = s.store.Annotate(c.r.Context(), c.org(), js)
 	return js[0], err
+}
+
+func (s *Server) jobsStats(c *call) (any, error) {
+	labels, err := labelsParam(c)
+	if err != nil {
+		return nil, err
+	}
+	hours, err := queryInt(c, "hours", 24)
+	if err != nil {
+		return nil, err
+	}
+	hours = min(max(hours, 1), 168)
+	since := s.now().Add(-time.Duration(hours) * time.Hour)
+	return s.store.JobStats(c.r.Context(), c.org(), api.JobFilter{Project: c.r.URL.Query().Get("project"), Labels: labels}, since)
 }
 
 func (s *Server) jobsWait(c *call) (any, error) {

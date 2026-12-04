@@ -1,0 +1,67 @@
+import { createRootRoute, createRoute, createRouter, Outlet } from "@tanstack/react-router"
+import { Shell } from "@/components/shell"
+import { EventsPage } from "@/routes/events"
+import { JobPage } from "@/routes/job"
+import { LoginPage } from "@/routes/login"
+import { MachinesPage } from "@/routes/machines"
+import { NotFound } from "@/routes/not-found"
+import { ProjectPage, type ProjectSearch } from "@/routes/project"
+import { ProjectsPage } from "@/routes/projects"
+import { QueuePage, type QueueSearch } from "@/routes/queue"
+import { SettingsPage } from "@/routes/settings"
+import { TokensPage } from "@/routes/tokens"
+import { UsagePage } from "@/routes/usage"
+
+const str = (v: unknown) => (typeof v === "string" && v ? v : undefined)
+
+const root = createRootRoute({ component: Outlet, notFoundComponent: NotFound })
+
+const login = createRoute({
+  getParentRoute: () => root,
+  path: "/login",
+  component: LoginPage,
+  validateSearch: (s: Record<string, unknown>): { next?: string } => ({ next: str(s.next) }),
+})
+
+// Everything else needs a session and lives in the app shell.
+const app = createRoute({ getParentRoute: () => root, id: "app", component: Shell })
+
+const queue = createRoute({
+  getParentRoute: () => app,
+  path: "/",
+  component: QueuePage,
+  validateSearch: (s: Record<string, unknown>): QueueSearch => ({ state: str(s.state), project: str(s.project), label: str(s.label), q: str(s.q) }),
+})
+const job = createRoute({ getParentRoute: () => app, path: "/jobs/$id", component: JobPage })
+const machines = createRoute({
+  getParentRoute: () => app,
+  path: "/machines",
+  component: MachinesPage,
+  validateSearch: (s: Record<string, unknown>): { add?: boolean } => ({ add: s.add === true || s.add === "true" ? true : undefined }),
+})
+const projects = createRoute({ getParentRoute: () => app, path: "/projects", component: ProjectsPage })
+const project = createRoute({
+  getParentRoute: () => app,
+  path: "/projects/$name",
+  component: ProjectPage,
+  validateSearch: (s: Record<string, unknown>): ProjectSearch => ({ tab: str(s.tab) as ProjectSearch["tab"], from: Number(s.from) || undefined }),
+})
+const events = createRoute({
+  getParentRoute: () => app,
+  path: "/events",
+  component: EventsPage,
+  validateSearch: (s: Record<string, unknown>): { type?: string } => ({ type: str(s.type) }),
+})
+const settings = createRoute({ getParentRoute: () => app, path: "/settings", component: SettingsPage })
+const tokens = createRoute({ getParentRoute: () => app, path: "/tokens", component: TokensPage })
+const usage = createRoute({ getParentRoute: () => app, path: "/usage", component: UsagePage })
+
+const routeTree = root.addChildren([login, app.addChildren([queue, job, machines, projects, project, events, settings, tokens, usage])])
+
+export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true })
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router
+  }
+}

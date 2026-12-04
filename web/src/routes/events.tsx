@@ -1,0 +1,142 @@
+import { Link, useNavigate, useSearch } from "@tanstack/react-router"
+import { useQuery } from "@tanstack/react-query"
+import { ServerIcon } from "lucide-react"
+import { Avatar } from "@/components/bits"
+import { LoadError } from "@/components/load-error"
+import { Page } from "@/components/shell"
+import { PageTitle } from "@/components/simple-table"
+import { StatusIcon } from "@/components/status-icon"
+import { Skeleton } from "@/components/ui/skeleton"
+import { useNow } from "@/hooks/use-now"
+import { q } from "@/lib/api/queries"
+import type { PitlaneEvent } from "@/lib/api/types"
+import { formatAgo, formatDateTime } from "@/lib/format"
+import { cn } from "@/lib/utils"
+
+// Groups of event types for the filter; each is a `types` query.
+const GROUPS: { key: string; label: string; types: string[] }[] = [
+  { key: "jobs", label: "Jobs", types: ["job.queued", "job.started", "job.requeued", "job.finished", "job.cancel_requested", "job.prioritized", "job.preempted"] },
+  { key: "finished", label: "Finished", types: ["job.finished"] },
+  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.state", "machine.removed"] },
+  { key: "config", label: "Projects & settings", types: ["project.applied", "settings.changed"] },
+  { key: "tokens", label: "Tokens", types: ["token.created", "token.revoked"] },
+]
+
+function JobRef({ e }: { e: PitlaneEvent }) {
+  if (!e.job_id) return null
+  const title = typeof e.data?.title === "string" ? e.data.title : undefined
+  return (
+    <Link to="/jobs/$id" params={{ id: e.job_id }} className="text-foreground hover:underline">
+      {title ?? <span className="font-mono text-xs">{e.job_id.slice(0, 8)}</span>}
+    </Link>
+  )
+}
+
+function describe(e: PitlaneEvent) {
+  const d = e.data ?? {}
+  const scope = e.project && d.scope ? `${e.project}/${String(d.scope)}` : e.project
+  switch (e.type) {
+    case "job.queued":
+      return <>queued <JobRef e={e} />{scope && <span className="text-muted-foreground"> · {scope}</span>}</>
+    case "job.started":
+      return <>started <JobRef e={e} /> on <b className="font-medium">{e.machine}</b> (attempt {String(d.attempt)})</>
+    case "job.requeued":
+      return <>requeued <JobRef e={e} /> from {e.machine}{d.reason ? `: ${String(d.reason)}` : ""}</>
+    case "job.finished":
+      return <><JobRef e={e} /> finished {String(d.state)}{d.exit_code !== undefined && d.exit_code !== null && <> (exit {String(d.exit_code)})</>}</>
+    case "job.cancel_requested":
+      return <>asked to cancel <JobRef e={e} /></>
+    case "job.prioritized":
+      return <>moved <JobRef e={e} /> to the front</>
+    case "job.preempted":
+      return <>preempted <JobRef e={e} /> on {e.machine}</>
+    case "machine.state":
+      return <>set <b className="font-medium">{e.machine}</b> to {String(d.state)}</>
+    case "machine.joined":
+      return <><b className="font-medium">{e.machine}</b> joined{d.platform ? ` (${String(d.platform)})` : ""}</>
+    case "machine.invited":
+      return <>created a join code</>
+    case "machine.removed":
+      return <>removed <b className="font-medium">{e.machine}</b></>
+    case "project.applied":
+      return <>applied <Link to="/projects/$name" params={{ name: e.project ?? "" }} className="font-medium hover:underline">{e.project}</Link> v{String(d.version)}</>
+    case "settings.changed":
+      return <>changed the settings</>
+    case "token.created":
+      return <>created token <b className="font-medium">{String(d.name ?? "")}</b></>
+    case "token.revoked":
+      return <>revoked token <b className="font-medium">{String(d.name ?? "")}</b></>
+    default:
+      return <>{e.type}</>
+  }
+}
+
+export function EventsPage() {
+  const now = useNow(10_000)
+  const { type } = useSearch({ from: "/app/events" })
+  const navigate = useNavigate()
+  const group = GROUPS.find((g) => g.key === type)
+  const events = useQuery(q.events({ types: group?.types, limit: 300 }))
+  const list = events.data ?? []
+  return (
+    <Page crumbs={[{ label: "Events" }]}>
+      <div className="mx-auto max-w-[920px] px-4 py-5 md:px-6">
+        <PageTitle title="Events" sub="Everything that happened on this server, newest first and live. Events with an actor are the audit log." />
+        <div className="mb-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Event types">
+          {[{ key: "", label: "All" }, ...GROUPS].map((g) => (
+            <button
+              key={g.key}
+              type="button"
+              role="tab"
+              aria-selected={(type ?? "") === g.key}
+              onClick={() => navigate({ to: "/events", search: g.key ? { type: g.key } : {}, replace: true })}
+              className={cn(
+                "h-7 rounded-md border px-2.5 text-xs transition-colors",
+                (type ?? "") === g.key ? "border-border bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground hover:bg-hover hover:text-foreground",
+              )}
+            >
+              {g.label}
+            </button>
+          ))}
+        </div>
+        {events.isError ? (
+          <LoadError error={events.error} what="events" />
+        ) : events.isPending ? (
+          <Skeleton className="h-64 rounded-lg" />
+        ) : list.length === 0 ? (
+          <p className="rounded-lg border border-dashed py-12 text-center text-sm text-muted-foreground">No events{group ? ` of this kind` : ""} yet.</p>
+        ) : (
+          <ol className="rounded-lg border bg-card">
+            {list.map((e) => {
+              const st = e.type === "job.finished" ? String(e.data?.state ?? "") : e.type === "job.started" ? "running" : e.type === "job.queued" ? "queued" : e.type === "job.preempted" ? "preempted" : undefined
+              return (
+                <li key={e.seq} className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-3 border-b border-border/60 px-4 py-2 text-sm last:border-0">
+                  <span className="flex justify-center">{st ? <StatusIcon state={st} /> : <span className="size-1.5 rounded-full bg-st-neutral" />}</span>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {e.actor?.startsWith("machine:") ? (
+                      <>
+                        <ServerIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="shrink-0 font-medium">{e.actor.slice("machine:".length)}</span>
+                      </>
+                    ) : e.actor ? (
+                      <>
+                        <Avatar name={e.actor} />
+                        <span className="shrink-0 font-medium">{e.actor}</span>
+                      </>
+                    ) : (
+                      <span className="shrink-0 text-muted-foreground">system</span>
+                    )}
+                    <span className="min-w-0 truncate text-muted-foreground [&_b]:text-foreground">{describe(e)}</span>
+                  </span>
+                  <span className="text-xs text-muted-foreground tabular" title={formatDateTime(e.at)}>
+                    {formatAgo(e.at, now)}
+                  </span>
+                </li>
+              )
+            })}
+          </ol>
+        )}
+      </div>
+    </Page>
+  )
+}

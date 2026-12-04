@@ -27,6 +27,15 @@ pitlane login --server http://pitlane.example.ts.net:7420 --token "$(sudo cat /v
 pitlane project apply examples/projects/node.yaml    # adapt: image, setup, scopes and costs
 ```
 
+Or use the web UI: open `http://<server>:7420/` and log in with a token (the admin token, or one from `pitlane token create`). It shows the queue with each job's title and why queued jobs wait, live job logs, machines (with **Add machine**), projects with their history and a YAML editor, events, settings, tokens and usage. The actions it offers follow the token's scope. Press <kbd>⌘K</kbd> to jump anywhere.
+
+Give the jobs you submit a title and a description, so people can see what is being tested and why:
+
+```sh
+pitlane run --project web-app --title "Add VAT export to invoices" \
+  --description-file why.md -- npm test
+```
+
 **3. Add a machine.** On the server, put the release binaries where the installer finds them, once per version: `sudo GH_TOKEN="$(gh auth token)" pitlane release fetch`. Then:
 
 ```sh

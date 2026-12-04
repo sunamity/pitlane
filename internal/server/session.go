@@ -1,0 +1,214 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+// Web UI sessions: a random id in an HttpOnly cookie, stored as a hash, bound to the hash of the
+// token it was opened with. The principal is resolved from the token on every request, so revoking
+// the token (which also deletes its sessions) or changing its scopes applies at once. The cookie
+// authenticates /v1 like a bearer token; state-changing requests also need the session's CSRF
+// token in X-Pitlane-CSRF and must pass Go's cross-origin protection.
+const (
+	SessionTTL = 30 * 24 * time.Hour
+	// sessionRefresh: a session is extended (sliding expiry) at most this often, so page views
+	// do not write to the database every time.
+	sessionRefresh = time.Hour
+)
+
+// Session is a logged-in browser: the principal behind the token it logged in with.
+type Session struct {
+	ID        string // the cookie value; never logged
+	CSRF      string // required in X-Pitlane-CSRF on every state-changing request
+	Principal store.Principal
+	ExpiresAt time.Time
+	Extended  bool // the expiry moved; the cookie is re-sent
+}
+
+func (sess Session) info() api.SessionInfo {
+	return api.SessionInfo{User: sess.Principal.Name, Scopes: sess.Principal.Scopes, CSRF: sess.CSRF, ExpiresAt: sess.ExpiresAt.UTC()}
+}
+
+// Login opens a session for a token secret. Machine tokens cannot log in.
+func (s *Server) Login(ctx context.Context, secret string) (Session, error) {
+	tokenHash := hashSecret(secret)
+	p, err := s.store.Authenticate(ctx, api.DefaultOrg, tokenHash)
+	if err != nil {
+		return Session{}, err
+	}
+	if p.Machine != "" || !api.ScopeAllows(p.Scopes, api.ScopeSubmit) {
+		return Session{}, api.E(api.CodeForbidden, "log in with a submit, operate or admin token", "token %s cannot open the web UI", p.Name)
+	}
+	now := s.now()
+	if err := s.store.DeleteExpiredSessions(ctx, api.DefaultOrg, now); err != nil {
+		return Session{}, err
+	}
+	id := newSecret("pls_")
+	expires := now.Add(SessionTTL)
+	if err := s.store.CreateSession(ctx, api.DefaultOrg, store.Session{IDHash: hashSecret(id), TokenHash: tokenHash, CreatedAt: now, ExpiresAt: expires}); err != nil {
+		return Session{}, err
+	}
+	return Session{ID: id, CSRF: csrfToken(id), Principal: p, ExpiresAt: expires, Extended: true}, nil
+}
+
+// Session resolves a session id from the cookie (code unauthorized when it is unknown, expired
+// or its token was revoked) and slides its expiry.
+func (s *Server) Session(ctx context.Context, id string) (Session, error) {
+	idHash := hashSecret(id)
+	row, err := s.store.Session(ctx, api.DefaultOrg, idHash)
+	if err != nil {
+		return Session{}, err
+	}
+	now := s.now()
+	if !now.Before(row.ExpiresAt) {
+		_ = s.store.DeleteSession(ctx, api.DefaultOrg, idHash)
+		return Session{}, api.E(api.CodeUnauthorized, "log in again", "the session expired")
+	}
+	p, err := s.store.Authenticate(ctx, api.DefaultOrg, row.TokenHash)
+	if err != nil {
+		return Session{}, err
+	}
+	sess := Session{ID: id, CSRF: csrfToken(id), Principal: p, ExpiresAt: row.ExpiresAt}
+	if row.ExpiresAt.Sub(now) < SessionTTL-sessionRefresh {
+		sess.ExpiresAt = now.Add(SessionTTL)
+		if err := s.store.ExtendSession(ctx, api.DefaultOrg, idHash, sess.ExpiresAt); err != nil {
+			return Session{}, err
+		}
+		sess.Extended = true
+	}
+	return sess, nil
+}
+
+// Logout deletes a session.
+func (s *Server) Logout(ctx context.Context, id string) error {
+	return s.store.DeleteSession(ctx, api.DefaultOrg, hashSecret(id))
+}
+
+// csrfToken derives the session's CSRF token from its id. Only the holder of the (HttpOnly)
+// session cookie can learn it, through session.get.
+func csrfToken(id string) string {
+	sum := sha256.Sum256([]byte("pitlane-csrf\x00" + id))
+	return hex.EncodeToString(sum[:])
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, sess Session) {
+	http.SetCookie(w, &http.Cookie{Name: api.SessionCookie, Value: sess.ID, Path: "/", Expires: sess.ExpiresAt,
+		MaxAge: int(time.Until(sess.ExpiresAt).Seconds()), HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: api.SessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+}
+
+// cookieSession returns the request's web session, re-sending the cookie when its expiry slid
+// and clearing it when it is no longer valid. ok is false when the request has no session cookie.
+func (s *Server) cookieSession(w http.ResponseWriter, r *http.Request) (sess Session, ok bool, err error) {
+	c, err := r.Cookie(api.SessionCookie)
+	if err != nil || c.Value == "" {
+		return Session{}, false, nil
+	}
+	sess, err = s.Session(r.Context(), c.Value)
+	if err != nil {
+		if api.IsCode(err, api.CodeUnauthorized) {
+			clearSessionCookie(w, r)
+			return Session{}, true, api.E(api.CodeUnauthorized, "log in again (POST /v1/session)", "the session is unknown, expired or its token was revoked")
+		}
+		return Session{}, true, err
+	}
+	if sess.Extended {
+		setSessionCookie(w, r, sess)
+	}
+	return sess, true, nil
+}
+
+// safeMethod reports whether a request method never changes state.
+func safeMethod(m string) bool {
+	return m == http.MethodGet || m == http.MethodHead || m == http.MethodOptions
+}
+
+// checkCookieWrite guards a state-changing request authenticated by the session cookie: it must
+// come from this origin (Sec-Fetch-Site / Origin) and carry the session's CSRF token.
+func (s *Server) checkCookieWrite(r *http.Request, sess Session, needCSRF bool) error {
+	if err := s.cop.Check(r); err != nil {
+		return api.E(api.CodeForbidden, "send the request from the web UI's own origin", "cross-origin request refused")
+	}
+	if needCSRF && subtle.ConstantTimeCompare([]byte(r.Header.Get(api.HeaderCSRF)), []byte(sess.CSRF)) != 1 {
+		return api.E(api.CodeForbidden, "send the csrf value of GET /v1/session as "+api.HeaderCSRF, "missing or invalid %s header", api.HeaderCSRF)
+	}
+	return nil
+}
+
+// ---- session operations ----
+
+func (s *Server) sessionMe(c *call) (any, error) {
+	me := api.Me{Name: c.p.Name, Scopes: c.p.Scopes, Kind: "token", Auth: c.auth}
+	if c.p.Machine != "" {
+		me.Kind, me.Machine = "machine", c.p.Machine
+	}
+	if me.Scopes == nil {
+		me.Scopes = []string{}
+	}
+	return me, nil
+}
+
+func (s *Server) sessionGet(c *call) (any, error) {
+	c.w.Header().Set("Cache-Control", "no-store")
+	sess, ok, err := s.cookieSession(c.w, c.r)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, api.E(api.CodeUnauthorized, "log in: POST /v1/session with a token", "not logged in")
+	}
+	return sess.info(), nil
+}
+
+func (s *Server) sessionCreate(c *call) (any, error) {
+	c.w.Header().Set("Cache-Control", "no-store")
+	if err := s.checkCookieWrite(c.r, Session{}, false); err != nil {
+		return nil, err
+	}
+	var req api.LoginRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		return nil, api.E(api.CodeBadRequest, "paste a token (pitlane tokens create, or the admin token)", "token is required")
+	}
+	sess, err := s.Login(c.r.Context(), token)
+	if err != nil {
+		if api.IsCode(err, api.CodeUnauthorized) {
+			return nil, api.E(api.CodeUnauthorized, "check the token; revoked tokens cannot log in", "that token is unknown or was revoked")
+		}
+		return nil, err
+	}
+	setSessionCookie(c.w, c.r, sess)
+	return sess.info(), nil
+}
+
+func (s *Server) sessionDelete(c *call) (any, error) {
+	c.w.Header().Set("Cache-Control", "no-store")
+	sess, ok, err := s.cookieSession(c.w, c.r)
+	if err != nil || !ok {
+		clearSessionCookie(c.w, c.r)
+		return nil, nil // nothing to end
+	}
+	if err := s.checkCookieWrite(c.r, sess, true); err != nil {
+		return nil, err
+	}
+	if err := s.Logout(c.r.Context(), sess.ID); err != nil {
+		return nil, err
+	}
+	clearSessionCookie(c.w, c.r)
+	return nil, nil
+}

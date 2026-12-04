@@ -248,7 +248,7 @@ func testEventsAndChanges(t *testing.T, e *env) {
 		t.Fatalf("events: %+v", evs)
 	}
 	all := e.events()
-	after, err := e.s.Events(e.ctx, org, all[len(all)-2].Seq, nil, 10)
+	after, err := e.s.Events(e.ctx, org, store.EventQuery{Since: all[len(all)-2].Seq, Limit: 10})
 	e.must(err)
 	if len(after) != 1 || after[0].Seq != all[len(all)-1].Seq {
 		t.Fatalf("since: %+v", after)

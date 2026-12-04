@@ -78,6 +78,9 @@ func Run(t *testing.T, open Factory) {
 		{"OOMRetry", testOOMRetry},
 		{"SnapshotCache", testSnapshotCache},
 		{"PreemptAfterOffline", testPreemptAfterOffline},
+		{"Sessions", testSessions},
+		{"JobStats", testJobStats},
+		{"JobContext", testJobContext},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -255,7 +258,7 @@ func (e *env) settings(mut func(*api.Settings)) {
 
 func (e *env) events(types ...string) []api.Event {
 	e.t.Helper()
-	evs, err := e.s.Events(e.ctx, org, 0, types, 1000)
+	evs, err := e.s.Events(e.ctx, org, store.EventQuery{Types: types})
 	e.must(err)
 	return evs
 }

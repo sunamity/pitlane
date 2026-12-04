@@ -5,3 +5,4 @@ examples
 test
 *.md
 llms.txt
+web/node_modules

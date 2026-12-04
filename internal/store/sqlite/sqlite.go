@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	cancel_req INTEGER NOT NULL DEFAULT 0, -- v0.1; unused since stop, kept so v0.1 can still open the database
 	class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
-	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
+	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0,
+	title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
@@ -84,6 +85,10 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_org ON events (org, seq);
 CREATE TABLE IF NOT EXISTS fair_usage (
 	org TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (org, key));
+CREATE TABLE IF NOT EXISTS sessions (
+	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -154,6 +159,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Killed for memory below its declared limit and requeued: not counted against
 	// max_attempts, and from then on scheduled at its declared memory.
 	{"jobs", "oom_retries", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Job title and description (SubmitRequest).
+	{"jobs", "title", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "description", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

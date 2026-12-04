@@ -11,14 +11,30 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/store"
+	"github.com/sunamity/pitlane/web"
 )
+
+// securityHeaders applies to every response, API and web UI alike. The CSP allows only this
+// origin's scripts; inline styles are allowed because Radix (the UI's dialog and menu library)
+// sets them.
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("X-Frame-Options", "DENY")
+		hd.Set("Referrer-Policy", "same-origin")
+		h.ServeHTTP(w, r)
+	})
+}
 
 // call is one authenticated request to an operation.
 type call struct {
-	w  http.ResponseWriter
-	r  *http.Request
-	p  store.Principal
-	op api.Op
+	w    http.ResponseWriter
+	r    *http.Request
+	p    store.Principal
+	op   api.Op
+	auth string // "bearer" or "session": how p was authenticated
 }
 
 func (c *call) org() string { return c.p.Org }
@@ -40,7 +56,7 @@ const (
 
 // Handler returns the HTTP handler for every operation in api.Ops.
 func (s *Server) Handler() http.Handler {
-	handlers := s.handlers()
+	handlers := s.handlerMap
 	mux := http.NewServeMux()
 	for _, op := range api.Ops {
 		h, ok := handlers[op.Name]
@@ -49,10 +65,13 @@ func (s *Server) Handler() http.Handler {
 		}
 		mux.Handle(op.Method+" "+op.Path, s.endpoint(op, h))
 	}
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.E(api.CodeNotFound, "GET /v1/schema", "no operation %s %s", r.Method, r.URL.Path))
 	})
-	return mux
+	// Paths of the installer's downloads that name no file are not UI routes.
+	mux.Handle("/dl/", http.NotFoundHandler())
+	mux.Handle("/", web.Handler())
+	return securityHeaders(mux)
 }
 
 func (s *Server) endpoint(op api.Op, h handler) http.Handler {
@@ -68,12 +87,12 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 		}()
 		c := &call{w: w, r: r, op: op, p: store.Principal{Org: api.DefaultOrg}}
 		if op.Scope != api.ScopeNone {
-			p, err := s.authenticate(r, op)
+			p, auth, err := s.authenticate(w, r, op)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
-			c.p = p
+			c.p, c.auth = p, auth
 		}
 		out, err := h(c)
 		switch {
@@ -91,24 +110,46 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 	})
 }
 
-func (s *Server) authenticate(r *http.Request, op api.Op) (store.Principal, error) {
-	auth := r.Header.Get("Authorization")
-	secret, ok := strings.CutPrefix(auth, "Bearer ")
-	if !ok || strings.TrimSpace(secret) == "" {
-		return store.Principal{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
+// authenticate finds the caller: a bearer token, or else the web session cookie. A bearer token
+// always wins and needs nothing more. A cookie-authenticated state-changing request must also
+// come from this origin and carry the session's CSRF token (X-Pitlane-CSRF).
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op) (store.Principal, string, error) {
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		secret, ok := strings.CutPrefix(auth, "Bearer ")
+		if !ok || strings.TrimSpace(secret) == "" {
+			return store.Principal{}, "", api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "malformed Authorization header")
+		}
+		p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hashSecret(strings.TrimSpace(secret)))
+		if err != nil {
+			return p, "", err
+		}
+		return p, "bearer", authorize(p, op)
 	}
-	p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hashSecret(strings.TrimSpace(secret)))
+	sess, ok, err := s.cookieSession(w, r)
 	if err != nil {
-		return p, err
+		return store.Principal{}, "", err
 	}
+	if !ok {
+		return store.Principal{}, "", api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
+	}
+	if !safeMethod(r.Method) {
+		if err := s.checkCookieWrite(r, sess, true); err != nil {
+			return store.Principal{}, "", err
+		}
+	}
+	return sess.Principal, "session", authorize(sess.Principal, op)
+}
+
+// authorize is the scope check of every operation.
+func authorize(p store.Principal, op api.Op) error {
 	if !api.ScopeAllows(p.Scopes, op.Scope) {
-		return p, api.E(api.CodeForbidden, "use a token with "+op.Scope+" scope (tokens.create)",
+		return api.E(api.CodeForbidden, "use a token with "+op.Scope+" scope (tokens.create)",
 			"%s needs scope %s; token %s has %s", op.Name, op.Scope, p.Name, strings.Join(p.Scopes, ","))
 	}
 	if op.Scope == api.ScopeMachine && p.Machine == "" {
-		return p, api.E(api.CodeForbidden, "pitlane machine join", "%s is for machine tokens", op.Name)
+		return api.E(api.CodeForbidden, "pitlane machine join", "%s is for machine tokens", op.Name)
 	}
-	return p, nil
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

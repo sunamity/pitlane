@@ -34,8 +34,41 @@ const (
 	ScopeOperate = "operate"
 	ScopeAdmin   = "admin"
 	ScopeMachine = "machine"
-	ScopeNone    = "" // public endpoints (/healthz, machine join with a code)
+	ScopeNone    = ""    // public endpoints (/healthz, machine join with a code)
+	ScopeAny     = "any" // any valid token or web session (session.me)
 )
+
+// ---- sessions (web UI) ----
+
+// Web sessions: POST /v1/session exchanges a token for an HttpOnly cookie. The cookie then
+// authenticates /v1 like a bearer token; state-changing requests also send the session's CSRF
+// token in HeaderCSRF and must come from the same origin.
+const (
+	SessionCookie = "pitlane_session"
+	HeaderCSRF    = "X-Pitlane-CSRF"
+)
+
+// LoginRequest is what session.create takes.
+type LoginRequest struct {
+	Token string `json:"token"`
+}
+
+// SessionInfo is this browser's web session (session.get, session.create).
+type SessionInfo struct {
+	User      string    `json:"user"`   // the token's name
+	Scopes    []string  `json:"scopes"` // the token's scopes
+	CSRF      string    `json:"csrf"`   // send as X-Pitlane-CSRF on every state-changing request
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Me is who is calling (session.me).
+type Me struct {
+	Name    string   `json:"name"`              // token name
+	Scopes  []string `json:"scopes"`            // token scopes
+	Kind    string   `json:"kind"`              // "token" or "machine"
+	Machine string   `json:"machine,omitempty"` // the machine, for machine tokens
+	Auth    string   `json:"auth"`              // "bearer" or "session" (web UI cookie)
+}
 
 // ---- projects (configuration as data) ----
 
@@ -101,8 +134,11 @@ type Project struct {
 }
 
 type ApplyRequest struct {
-	Spec   ProjectSpec `json:"spec"`
-	DryRun bool        `json:"dry_run,omitempty"`
+	Spec ProjectSpec `json:"spec"`
+	// YAML is the spec as YAML (the form `pitlane projects apply` reads), parsed by the server the
+	// same way; give it instead of spec. A top-level `limits:` is ignored (see ApplyResult.Note).
+	YAML   string `json:"yaml,omitempty"`
+	DryRun bool   `json:"dry_run,omitempty"`
 }
 
 type ApplyResult struct {
@@ -110,6 +146,15 @@ type ApplyResult struct {
 	Changed bool    `json:"changed"`
 	Diff    string  `json:"diff"` // unified diff of the YAML form against the current version
 	DryRun  bool    `json:"dry_run"`
+	Note    string  `json:"note,omitempty"` // e.g. that `limits:` in the YAML was not applied
+}
+
+// ProjectVersion is one entry of projects.history: the version, its spec as YAML, and the
+// unified diff against the version before it (empty for the first).
+type ProjectVersion struct {
+	Project
+	YAML string `json:"yaml"`
+	Diff string `json:"diff"`
 }
 
 type RollbackRequest struct {
@@ -174,16 +219,21 @@ type Settings struct {
 
 // SubmitRequest queues a job. The commit must already be in the server's mirror (git.upload).
 type SubmitRequest struct {
-	Project   string            `json:"project"`
-	Scope     string            `json:"scope"`
-	Commit    string            `json:"commit"`            // full object name
-	Command   string            `json:"command,omitempty"` // only for allow_command scopes
-	Env       map[string]string `json:"env,omitempty"`     // extra env, on top of project and scope env
-	Labels    map[string]string `json:"labels,omitempty"`
-	Priority  int               `json:"priority,omitempty"`
-	DedupeKey *string           `json:"dedupe_key,omitempty"` // nil = default; "" = never join
-	Handoff   bool              `json:"handoff,omitempty"`    // may be withdrawn; implies no dedupe
-	IfIdle    bool              `json:"if_idle,omitempty"`    // refuse (code no_idle_machine) unless a matching machine waits now
+	Project string            `json:"project"`
+	Scope   string            `json:"scope"`
+	Commit  string            `json:"commit"`            // full object name
+	Command string            `json:"command,omitempty"` // only for allow_command scopes
+	Env     map[string]string `json:"env,omitempty"`     // extra env, on top of project and scope env
+	Labels  map[string]string `json:"labels,omitempty"`
+	// Title and Description say what the job is for, usually written by the agent that submits it:
+	// one line (at most TitleMax characters, trimmed) and markdown (at most DescriptionMax bytes).
+	// People see them in the UI and agents in jobs.get; neither is part of the dedupe key.
+	Title       string  `json:"title,omitempty"`
+	Description string  `json:"description,omitempty"`
+	Priority    int     `json:"priority,omitempty"`
+	DedupeKey   *string `json:"dedupe_key,omitempty"` // nil = default; "" = never join
+	Handoff     bool    `json:"handoff,omitempty"`    // may be withdrawn; implies no dedupe
+	IfIdle      bool    `json:"if_idle,omitempty"`    // refuse (code no_idle_machine) unless a matching machine waits now
 	// Preemptible lets the job be stopped and requeued for a higher-priority job (also set
 	// when its scope is preemptible).
 	Preemptible bool   `json:"preemptible,omitempty"`
@@ -235,6 +285,8 @@ type Job struct {
 	ProjectVer  int               `json:"project_version"`
 	Spec        JobSpec           `json:"spec"`
 	Labels      map[string]string `json:"labels,omitempty"`
+	Title       string            `json:"title,omitempty"`       // from the submitter (SubmitRequest.Title)
+	Description string            `json:"description,omitempty"` // markdown, from the submitter
 	Priority    int               `json:"priority"`
 	DedupeKey   string            `json:"dedupe_key,omitempty"`
 	Handoff     bool              `json:"handoff,omitempty"`
@@ -272,6 +324,12 @@ type Job struct {
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.
 	ProfileKey string `json:"-"`
 }
+
+// Limits of the job context fields.
+const (
+	TitleMax       = 120     // characters
+	DescriptionMax = 8 << 10 // bytes
+)
 
 // JobFilter selects jobs for list and bulk cancel. Labels match all given key=value pairs.
 type JobFilter struct {
@@ -499,4 +557,23 @@ type Check struct {
 
 type Doctor struct {
 	Checks []Check `json:"checks"`
+}
+
+// AllStates lists every job state, in lifecycle order.
+var AllStates = []string{StateQueued, StateRunning, StatePassed, StateFailed, StateCancelled, StateWithdrawn, StateLost, StateError}
+
+// JobStats is what jobs.stats returns: the queue now and what finished in a recent window.
+type JobStats struct {
+	Counts   map[string]int `json:"counts"`   // every job by state, all time (queued and running are the queue now)
+	Since    time.Time      `json:"since"`    // start of the window
+	Finished map[string]int `json:"finished"` // jobs that finished in the window, by state
+	Hourly   []HourStat     `json:"hourly"`   // the window in hours, oldest first
+}
+
+// HourStat counts the jobs that finished in one hour.
+type HourStat struct {
+	Hour   time.Time `json:"hour"`
+	Passed int       `json:"passed"`
+	Failed int       `json:"failed"`
+	Other  int       `json:"other"` // cancelled, withdrawn, lost, error
 }

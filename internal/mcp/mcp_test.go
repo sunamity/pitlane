@@ -302,7 +302,8 @@ func TestJobsRun(t *testing.T) {
 		f.Finish("j1", api.StateFailed, clienttest.Exit(1), "")
 	}()
 	s := start(t, fakeClient(f))
-	v, isErr := s.tool(1, "jobs_run", map[string]any{"project": "p", "command": "go test ./...", "repo_path": repo, "labels": map[string]any{"requester": "agent"}, "wait_seconds": 10})
+	v, isErr := s.tool(1, "jobs_run", map[string]any{"project": "p", "command": "go test ./...", "repo_path": repo, "labels": map[string]any{"requester": "agent"}, "wait_seconds": 10,
+		"title": "Fix rounding", "description": "Rounds half-even.\n\nSee #12."})
 	if isErr {
 		t.Fatalf("jobs_run: %v", v)
 	}
@@ -318,7 +319,8 @@ func TestJobsRun(t *testing.T) {
 	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
 	mu.Lock()
 	defer mu.Unlock()
-	if req.Scope != "run" || req.Command != "go test ./..." || req.Labels["requester"] != "agent" || req.Commit != commit || len(f.CallsOf("git.upload")) != 1 {
+	if req.Scope != "run" || req.Command != "go test ./..." || req.Labels["requester"] != "agent" || req.Commit != commit || len(f.CallsOf("git.upload")) != 1 ||
+		req.Title != "Fix rounding" || req.Description != "Rounds half-even.\n\nSee #12." {
 		t.Fatalf("submit %+v", req)
 	}
 

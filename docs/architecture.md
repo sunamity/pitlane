@@ -186,12 +186,12 @@ Every operation exists in three forms generated from one definition: an HTTP end
 
 | Area | Operations |
 | --- | --- |
-| Jobs | `jobs.run` (snapshot work tree, submit, wait), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
+| Jobs | `jobs.run` (snapshot work tree, submit, wait; a `title` and markdown `description` for people), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.stats` (counts per state, jobs finished per hour), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
 | Runs | `runs.submit`, `runs.get`, `runs.wait` |
 | Logs | `logs.tail`, `logs.get` (range, grep), `outputs.get` |
 | Machines | `machines.list`, `machines.invite` (one-time join code), `machines.drain`, `machines.pause`, `machines.resume`, `machines.remove` |
 | Projects | `projects.list`, `projects.get`, `projects.apply`, `projects.rollback`, `projects.history` |
-| Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke` |
+| Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke`, `session.me` (who am I), `session.get` / `session.create` / `session.delete` (the web UI's cookie session) |
 | Health | `doctor` (server and, on a machine, agent: runtime, tailnet, disk, image pulls, clock; warns about padded costs), `events.watch`, `audit.list` |
 | Scheduling | `profiles.list` (learned usage per scope against the declared cost) |
 
@@ -228,19 +228,20 @@ Recipes in the guide (generic, no product names):
 
 ## 9. Web UI
 
-`pitlane serve` also serves a web UI at `/` on the same address. The UI is rendered on the server from Go templates, with htmx for interactions and the event stream for live updates. Assets are embedded in the binary, so there is no separate deployment and no JavaScript build step.
+`pitlane serve` also serves a web UI at `/` on the same address. It is a single-page app (React, TypeScript, Tailwind CSS and shadcn/ui components, built with Vite) in `web/`. The built files (`web/dist`) are committed and embedded in the binary with `go:embed` (package `web`), so `go build` needs no Node and there is nothing else to deploy.
 
-- **Same contract.** The UI calls the same operations as the CLI and MCP, through the server's own handlers. It has no private endpoints, so anything it can do, an agent can do too.
-- **Login.** You paste a token once and get an httpOnly session cookie. Which actions the UI offers follows the token's scope.
+- **Same contract.** The UI calls the public `/v1` API from the browser, like any client. It has no private endpoints, so anything it can do, an agent can do too. The operations it needed are public and documented: `session.*` (log in and out, the CSRF token), `session.me` (who am I), `jobs.stats`, `newest` and `job` on `events.list`, `wait_reason` on queued jobs, YAML in `projects.apply`, and YAML and diffs in `projects.history`.
+- **Login.** The login page posts a token to `POST /v1/session`, which sets an HttpOnly, SameSite=Strict session cookie (Secure over TLS). Sessions are store data: a hash of the session id, bound to the hash of the token, expiring 30 days after the last visit; revoking the token deletes its sessions.
+- **Cookie auth on `/v1`.** A bearer token works as before and always wins. Without one, the session cookie authenticates `/v1` (the event stream included). A cookie-authenticated state-changing request must also pass Go's cross-origin protection and carry the session's CSRF token in `X-Pitlane-CSRF` (from `GET /v1/session`). The actions the UI offers follow the token's scope (`api.ScopeAllows`); the server enforces the same rule.
+- **Live.** One event stream per tab (`GET /v1/events`, started after the newest event) invalidates the browser's caches, and the pages re-read the API. The job log follows `logs.get` with byte offsets (a long-poll); the browser decodes and colours the ANSI itself.
 - **Views:**
-  - **Queue:** live, with filters by state, project and label; cancel and prioritize.
-  - **Job:** live log, attempts, machine, labels, exit code and outputs.
-  - **Machines:** capacity, labels and running jobs; drain, pause and resume; invite, which shows the one-line join command.
-  - **Projects:** current config, version history with diffs, and apply with a dry-run preview.
-  - **Settings and tokens.**
-  - **Events and usage.**
-
-It ships in its own PR, right after v0.1.
+  - **Queue:** running, queued (in serving order, with why each waits) and recent jobs; filters by state, project, label and text; cancel and prioritize; a jobs-per-hour sparkline.
+  - **Job:** the submitter's title and markdown description, the live log (search, follow, download), attempts, details, outputs and the frozen spec.
+  - **Machines:** capacity per machine and its running jobs; drain, pause, resume, remove; **Add machine** creates an invite and shows the install or join command.
+  - **Projects:** configuration, version history with diffs and rollback, and a YAML editor with a dry-run preview.
+  - **Events** (with a type filter), **Settings**, **Tokens** (the secret is shown once) and **Usage**.
+- **Serving.** Deep links (`/jobs/<id>`) get `index.html`; hashed files under `/assets/` are cached for a year, everything else is revalidated. Every response carries a Content-Security-Policy: scripts only from the server itself, `connect-src 'self'`, `frame-ancestors 'none'`; inline styles are allowed because the UI's component library (Radix) sets them.
+- **Build.** `make ui` (`npm ci && npm run typecheck && npm run build` in `web/`) rebuilds `web/dist`; CI fails when the committed copy differs. `web/e2e/run.sh` runs a real server and agent and drives the UI with Playwright.
 
 ## 10. Design constraints
 
