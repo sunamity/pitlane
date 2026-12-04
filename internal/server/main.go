@@ -55,9 +55,36 @@ type Build struct {
 	ReleaseRepo string
 }
 
+// DefaultConfig is serve.yaml with nothing set.
+func DefaultConfig() Config {
+	return Config{Listen: "tailscale", Port: 7420, DataDir: "/var/lib/pitlane"}
+}
+
+// AdminTokenFile is where serve writes the bootstrap admin token.
+func (c Config) AdminTokenFile() string { return adminTokenFile(c.DataDir) }
+
+func adminTokenFile(dataDir string) string { return filepath.Join(dataDir, "admin.token") }
+
+// LocalURL is how a CLI on the server host reaches this server over loopback: the listen
+// address if it is a loopback one, else 127.0.0.1 (serve also listens there next to a tailnet
+// address) at the configured port.
+func (c Config) LocalURL() string {
+	listen := strings.TrimSpace(c.Listen)
+	ap := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(c.Port))
+	if a, err := netip.ParseAddr(listen); err == nil && a.IsLoopback() {
+		ap = netip.AddrPortFrom(a, ap.Port())
+	} else if lp, err := netip.ParseAddrPort(listen); err == nil {
+		ap = netip.AddrPortFrom(ap.Addr(), lp.Port())
+		if lp.Addr().IsLoopback() {
+			ap = lp
+		}
+	}
+	return "http://" + ap.String()
+}
+
 // LoadConfig reads serve.yaml. A missing file at the default path means all defaults.
 func LoadConfig(path string, mustExist bool) (Config, error) {
-	cfg := Config{Listen: "tailscale", Port: 7420, DataDir: "/var/lib/pitlane"}
+	cfg := DefaultConfig()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) && !mustExist {
 		return cfg, nil
@@ -70,15 +97,10 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
-	if cfg.Port == 0 {
-		cfg.Port = 7420
-	}
-	if cfg.Listen == "" {
-		cfg.Listen = "tailscale"
-	}
-	if cfg.DataDir == "" {
-		cfg.DataDir = "/var/lib/pitlane"
-	}
+	def := DefaultConfig()
+	cfg.Port = cmp.Or(cfg.Port, def.Port)
+	cfg.Listen = cmp.Or(cfg.Listen, def.Listen)
+	cfg.DataDir = cmp.Or(cfg.DataDir, def.DataDir)
 	return cfg, nil
 }
 

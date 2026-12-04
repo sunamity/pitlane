@@ -200,7 +200,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 }
 
 // AdminTokenPath is where the bootstrap admin token is written.
-func (s *Server) AdminTokenPath() string { return filepath.Join(s.opts.DataDir, "admin.token") }
+func (s *Server) AdminTokenPath() string { return adminTokenFile(s.opts.DataDir) }
 
 // EnsureAdminToken creates an admin token if none exists and writes its secret to
 // AdminTokenPath (0600). It reports whether it created one.

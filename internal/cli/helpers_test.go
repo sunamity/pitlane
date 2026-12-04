@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -66,9 +68,14 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		t.Setenv("GIT_"+k+"_NAME", "tester")
 		t.Setenv("GIT_"+k+"_EMAIL", "tester@example.invalid")
 	}
+	// A serve.yaml whose data_dir holds no admin token: never the host's real server.
+	noServer := filepath.Join(ta.home, "serve.yaml")
+	if err := os.WriteFile(noServer, []byte("data_dir: "+filepath.Join(ta.home, "no-server")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	ta.App = &App{
 		Stdin: strings.NewReader(""), Stdout: ta.out, Stderr: ta.errb,
-		Env:        client.Env{Getenv: func(k string) string { return ta.env[k] }, Home: ta.home, AdminTokenPath: ta.home + "/no-admin.token"},
+		Env:        client.Env{Getenv: func(k string) string { return ta.env[k] }, Home: ta.home, ServeConfig: noServer},
 		Getwd:      func() (string, error) { return ta.home, nil },
 		Executable: func() (string, error) { return "/opt/pit lane/pitlane", nil },
 		GOOS:       "linux", UID: 1000,
