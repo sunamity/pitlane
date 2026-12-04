@@ -203,8 +203,10 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 
 	// Queue.
 	keyOf := map[string]string{}
+	atDeclared := map[string]bool{} // killed for memory below the declared limit: declared memory from now on
 	rows, err := t.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, queued_at, project, profile_key,
-		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0) FROM jobs WHERE org = ? AND state = 'queued' ORDER BY priority DESC, seq`, org)
+		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0), oom_retries > 0 FROM jobs WHERE org = ? AND state = 'queued'
+		ORDER BY priority DESC, seq`, org)
 	if err != nil {
 		return nil, err
 	}
@@ -212,14 +214,15 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 		var j sched.Job
 		var requires, key string
 		var queued, timeout int64
+		var oom bool
 		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &queued, &j.Project,
-			&key, &j.Fair, &timeout); err != nil {
+			&key, &j.Fair, &timeout, &oom); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		j.Queued, j.Requires, j.Timeout = fromMs(queued), fromJSON[[]string](requires), time.Duration(timeout)*time.Second
 		b.queue = append(b.queue, j)
-		b.declared[j.ID], keyOf[j.ID] = j.Need, key
+		b.declared[j.ID], keyOf[j.ID], atDeclared[j.ID] = j.Need, key, oom
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -241,6 +244,9 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 		if e := b.est[keyOf[j.ID]]; e != nil {
 			j.Need = sched.SchedCost(j.Need, e)
 			j.Est, j.EstP90 = e.Duration, e.DurationP90
+		}
+		if atDeclared[j.ID] {
+			j.Need.Mem = b.declared[j.ID].Mem
 		}
 	}
 	for _, v := range views {

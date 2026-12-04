@@ -131,6 +131,19 @@ func testSettings(t *testing.T, e *env) {
 	if len(e.events(api.EvSettingsChanged)) != 1 {
 		t.Fatal("settings.changed event")
 	}
+	// memory_limit_factor: absent is the default, 0 is a value (declared limits), else 1..10.
+	if f := got.MemoryLimitFactor; f == nil || *f != api.DefaultMemoryLimitFactor {
+		t.Fatalf("memory_limit_factor default: %v", f)
+	}
+	zero, half := 0.0, 0.5
+	if s, err = e.s.PutSettings(e.ctx, org, api.Settings{MemoryLimitFactor: &zero}, "admin"); err != nil || *s.MemoryLimitFactor != 0 {
+		t.Fatalf("memory_limit_factor 0: %v %v", s.MemoryLimitFactor, err)
+	}
+	if got, _ := e.s.Settings(e.ctx, org); *got.MemoryLimitFactor != 0 {
+		t.Fatalf("memory_limit_factor 0 stored: %v", *got.MemoryLimitFactor)
+	}
+	_, err = e.s.PutSettings(e.ctx, org, api.Settings{MemoryLimitFactor: &half}, "admin")
+	e.wantCode(err, api.CodeBadRequest)
 }
 
 func testMachines(t *testing.T, e *env) {

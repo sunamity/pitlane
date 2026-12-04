@@ -285,6 +285,12 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 		s.Backfill = "on"
 	}
 	var errs []string
+	if s.MemoryLimitFactor == nil { // absent takes the default; 0 is a value (declared limits)
+		f := api.DefaultMemoryLimitFactor
+		s.MemoryLimitFactor = &f
+	} else if f := *s.MemoryLimitFactor; f != 0 && (f < 1 || f > 10) {
+		errs = append(errs, fmt.Sprintf("memory_limit_factor %g must be 0 (declared limits) or between 1 and 10", f))
+	}
 	for _, d := range settingDurations(&s) {
 		if *d.v == "" {
 			*d.v = d.def
@@ -356,15 +362,18 @@ func LogMax(s api.Settings) int64 {
 // Retention returns how long finished jobs are kept; 0 means forever.
 func Retention(s api.Settings) time.Duration { return duration(valid(s).Retention) }
 
-// DefaultProfileWindow is how many recent successful runs a usage profile keeps by default.
+// DefaultProfileWindow is how many recent measured runs a usage profile keeps by default.
 const DefaultProfileWindow = 20
 
 // Sched is the scheduling part of the settings, parsed.
 type Sched struct {
 	sched.Policy
-	ProfileWindow  int // successful runs an estimate learns from; -1: learning off
+	ProfileWindow  int // runs an estimate learns from; -1: learning off
 	MemoryHeadroom float64
-	FairHalflife   time.Duration // 0: fair share off
+	// MemoryLimitFactor scales a container's share of the scheduling cost into its hard limit;
+	// 0: declared limits.
+	MemoryLimitFactor float64
+	FairHalflife      time.Duration // 0: fair share off
 }
 
 // Learning reports whether costs are learned from measured runs.
@@ -384,9 +393,10 @@ func SchedSettings(s api.Settings) Sched {
 			PreemptAfter:  duration(n.PreemptAfter),
 			Backfill:      n.Backfill == "on",
 		},
-		ProfileWindow:  n.ProfileWindow,
-		MemoryHeadroom: n.MemoryHeadroom,
-		FairHalflife:   duration(n.FairHalflife),
+		ProfileWindow:     n.ProfileWindow,
+		MemoryHeadroom:    n.MemoryHeadroom,
+		MemoryLimitFactor: *n.MemoryLimitFactor,
+		FairHalflife:      duration(n.FairHalflife),
 	}
 }
 

@@ -450,6 +450,21 @@ func (c *Client) ContainerWait(ctx context.Context, id string) (int, error) {
 	return out.StatusCode, nil
 }
 
+// ContainerState is the part of a container's inspect the agent reads after it exits.
+type ContainerState struct {
+	OOMKilled bool `json:"OOMKilled"` // the kernel killed a process of it for memory (its cgroup's limit)
+	ExitCode  int  `json:"ExitCode"`
+}
+
+// ContainerInspectState reads a container's state (GET /containers/{id}/json).
+func (c *Client) ContainerInspectState(ctx context.Context, id string) (ContainerState, error) {
+	var out struct {
+		State ContainerState `json:"State"`
+	}
+	err := c.call(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil, nil, &out)
+	return out.State, err
+}
+
 // ContainerKill sends a signal (e.g. "KILL", "TERM"). A container that is not running is not an error.
 func (c *Client) ContainerKill(ctx context.Context, id, signal string) error {
 	err := c.call(ctx, "POST", "/containers/"+id+"/kill", url.Values{"signal": {signal}}, nil, nil)

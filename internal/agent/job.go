@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ const (
 	pathOut       = "/pitlane/out"
 	stopGrace     = 10 * time.Second
 	timeoutExit   = 124
+	oomExit       = 137 // 128 + SIGKILL, as a shell reports a process the kernel killed for memory
 )
 
 // jobScript runs the setup lines (one shell, so exports carry over) and then the command.
@@ -48,6 +50,15 @@ type job struct {
 
 	persistent []string          // mirror and cache volumes this job uses
 	services   map[string]string // service name -> container id
+	limits     []memLimit        // each container's memory limits, the job container first
+}
+
+// memLimit is a container's hard memory limit and the declared one it may be below.
+type memLimit struct {
+	who      string // "" for the job container, else "service <name>"
+	id       string
+	hard     int64
+	declared int64
 }
 
 // logf writes an agent line into the job's log.
@@ -238,6 +249,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		return j.fail(ctx, fmt.Errorf("cost.memory: %w", err))
 	}
 	init := true
+	hard := j.hardMem(memory)
 	cfg := docker.ContainerConfig{
 		Image:      spec.Image,
 		Entrypoint: []string{}, // the image needs only a POSIX shell; its entrypoint is not used
@@ -248,7 +260,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		HostConfig: docker.HostConfig{
 			Mounts:            mounts,
 			NanoCPUs:          int64(spec.Cost.CPUs * 1e9),
-			Memory:            memory,
+			Memory:            hard,
 			MemoryReservation: j.softMem(memory),
 			NetworkMode:       network,
 			Init:              &init,
@@ -258,6 +270,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	if err != nil {
 		return j.fail(ctx, fmt.Errorf("create job container: %w", err))
 	}
+	j.limits = append([]memLimit{{id: id, hard: hard, declared: memory}}, j.limits...)
 	return j.runCommand(ctx, id, outDir)
 }
 
@@ -373,13 +386,27 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	default:
 		j.logf("exit code %d (%s)", code, dur)
 		rep.State = api.StateFailed
+		if k, ok := j.oomKilled(bg); ok {
+			who := ""
+			if k.who != "" {
+				who = k.who + ": "
+			}
+			if k.hard < k.declared {
+				// Limited below what it declared: the server runs it again at its declared memory.
+				j.logf("%sout of memory at %s; retrying with %s", who, api.FormatMem(k.hard), api.FormatMem(k.declared))
+				rep.State, rep.Reason = api.StateOOM, "out of memory"
+			} else {
+				j.logf("%sout of memory at %s, its declared limit", who, api.FormatMem(k.hard))
+				code, rep.Reason = oomExit, "out of memory"
+			}
+		}
 	}
 	rep.ExitCode = &code
 	rep.Usage = smp.result(elapsed)
 	if u := rep.Usage; u != nil {
 		j.logf("measured: peak memory %s, %.2f cpus on average (p95 %.2f), %d samples", api.FormatMem(u.PeakMemory), u.AvgCPUs, u.P95CPUs, u.Samples)
 	}
-	if rep.State == api.StatePreempted {
+	if rep.State == api.StatePreempted || rep.State == api.StateOOM {
 		rep.ExitCode = nil
 		return rep // no outputs: the job runs again
 	}
@@ -626,13 +653,14 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		if err != nil {
 			return fmt.Errorf("service %s: cost.memory: %w", name, err)
 		}
+		hard := j.hardMem(mem)
 		id, err := a.createContainer(ctx, "pitlane-"+sanitize(j.l.JobID)+"-"+sanitize(name), docker.ContainerConfig{
 			Image:  svc.Image,
 			Cmd:    svc.Command,
 			Env:    env,
 			Labels: j.labels,
 			HostConfig: docker.HostConfig{NetworkMode: network,
-				NanoCPUs: int64(cost.CPUs * 1e9), Memory: mem, MemoryReservation: j.softMem(mem)},
+				NanoCPUs: int64(cost.CPUs * 1e9), Memory: hard, MemoryReservation: j.softMem(mem)},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
 			}},
@@ -647,15 +675,16 @@ func (j *job) startServices(ctx context.Context, network string) error {
 			j.services = map[string]string{}
 		}
 		j.services[name] = id
+		j.limits = append(j.limits, memLimit{who: "service " + name, id: id, hard: hard, declared: mem})
 		j.logf("service %s up (%s)", name, svc.Image)
 	}
 	return nil
 }
 
-// softMem is the soft memory reservation of a container whose hard limit is limit: its share
-// of the job's scheduling cost (what the server counts the job as holding when it learned the
-// job needs less than declared), never above the limit. 0 (none) when the job is scheduled at
-// its declared cost. The hard limit stays the declared cost, so the job can still burst to it.
+// softMem is the soft memory reservation of a container whose declared limit is limit: its
+// share of the job's scheduling cost (what the server counts the job as holding when it learned
+// the job needs less than declared), never above the limit. 0 (none) when the job is scheduled
+// at its declared cost.
 func (j *job) softMem(limit int64) int64 {
 	sc := j.l.SchedCost
 	_, declared := j.l.Spec.Total()
@@ -663,6 +692,35 @@ func (j *job) softMem(limit int64) int64 {
 		return 0
 	}
 	return min(limit, int64(float64(limit)*float64(sc.Memory)/float64(declared)))
+}
+
+// hardMem is the hard memory limit of a container whose declared limit is declared: its share
+// of the scheduling cost (softMem) times the lease's memory_limit_factor, never above declared.
+// So several jobs scheduled by their estimates cannot all burst to their declared memory at
+// once; one that needs more is killed and runs again at its declared memory (see oomKilled).
+// The declared limit when the job is scheduled at its declared cost or the factor is 0.
+func (j *job) hardMem(declared int64) int64 {
+	soft, f := j.softMem(declared), j.l.MemoryLimitFactor
+	if soft <= 0 || f <= 0 {
+		return declared
+	}
+	return min(declared, int64(float64(soft)*max(f, 1)))
+}
+
+// oomKilled reports the first of the job's containers (the job container first) the kernel
+// killed a process of for memory, if any.
+func (j *job) oomKilled(ctx context.Context) (memLimit, bool) {
+	for _, k := range j.limits {
+		st, err := j.a.dk.ContainerInspectState(ctx, k.id)
+		if err != nil {
+			j.logf("inspect %s: %v", cmp.Or(k.who, "job container"), err)
+			continue
+		}
+		if st.OOMKilled {
+			return k, true
+		}
+	}
+	return memLimit{}, false
 }
 
 // cleanup removes everything labelled with this job (containers, network, workspace volume) and

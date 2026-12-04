@@ -58,7 +58,8 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		}
 		out.Lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
 			Commit: j.Commit, Spec: j.Spec, Labels: j.Labels, HeartbeatMs: sched.HeartbeatInterval(ttl).Milliseconds(),
-			LeaseTTLMs: ttl.Milliseconds(), SchedCost: apiResources(pick.Need), CPUOvercommit: b.set.CPUOvercommit}
+			LeaseTTLMs: ttl.Milliseconds(), SchedCost: apiResources(pick.Need), CPUOvercommit: b.set.CPUOvercommit,
+			MemoryLimitFactor: b.set.MemoryLimitFactor}
 		return nil
 	})
 	return out, err
@@ -80,6 +81,7 @@ type leased struct {
 	stop         sched.Stop
 	stopSent     bool  // a preempt was delivered: it can no longer be withdrawn
 	held         int64 // the memory it holds: max(scheduled, measured)
+	belowMem     bool  // it was scheduled below its declared memory
 }
 
 // fence loads the job and checks that lease is its current lease on machine.
@@ -91,8 +93,9 @@ func (t *txn) fence(ctx context.Context, org, machine, id, lease string) (leased
 	}
 	var leaseID string
 	if err := t.QueryRowContext(ctx, `SELECT lease_id, attempt_bytes, stop, stop_for, stop_sent,
-		MAX(CASE WHEN sched_cpus > 0 THEN sched_mem ELSE mem END, mem_now) FROM jobs WHERE id = ?`, id).
-		Scan(&leaseID, &l.attemptBytes, &l.stop.Reason, &l.stop.For, &l.stopSent, &l.held); err != nil {
+		MAX(CASE WHEN sched_cpus > 0 THEN sched_mem ELSE mem END, mem_now), sched_cpus > 0 AND sched_mem < mem
+		FROM jobs WHERE id = ?`, id).
+		Scan(&leaseID, &l.attemptBytes, &l.stop.Reason, &l.stop.For, &l.stopSent, &l.held, &l.belowMem); err != nil {
 		return l, err
 	}
 	if lease == "" || leaseID != lease || l.job.Machine != machine || l.job.State != api.StateRunning {
@@ -158,9 +161,9 @@ func (s *Store) LeasedJob(ctx context.Context, org, machine, id, lease string) (
 
 func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r api.Report) error {
 	switch r.State {
-	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError, api.StatePreempted:
+	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError, api.StatePreempted, api.StateOOM:
 	default:
-		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled, error or preempted (got %q)", r.State)
+		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled, error, preempted or oom (got %q)", r.State)
 	}
 	return s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
@@ -175,6 +178,17 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 				return api.E(api.CodeBadRequest, "report the job's own result", "job %s was not asked to stop for preemption", id)
 			}
 			return t.preempted(ctx, l.job, "stopped by "+machine, store.MachineTokenPrefix+machine)
+		}
+		if r.State == api.StateOOM {
+			if l.belowMem && l.job.OOMRetries == 0 {
+				if err := t.recordUsage(ctx, l.job, r.Usage); err != nil {
+					return err
+				}
+				return t.oomRequeue(ctx, l.job, store.MachineTokenPrefix+machine)
+			}
+			// Killed at its declared memory (or already retried there): an ordinary failure.
+			code := 137
+			r = api.Report{State: api.StateFailed, ExitCode: &code, Reason: "out of memory", Usage: r.Usage}
 		}
 		if err := t.recordUsage(ctx, l.job, r.Usage); err != nil {
 			return err
@@ -266,10 +280,10 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 				// The machine was told to stop it: the attempt ends for the preemption, not for
 				// the lost lease. A request never delivered did not stop it: it counts.
 				err = t.preempted(ctx, j, j.Machine+" lost the lease while stopping", "")
-			case j.Attempt-j.Preemptions < st.MaxAttempts:
+			case counted(j) < st.MaxAttempts:
 				err = t.requeue(ctx, j, j.Machine+" lost the lease", "")
 			default:
-				err = t.finish(ctx, j, api.StateLost, nil, j.Machine+" lost the lease; attempt "+itoa(j.Attempt-j.Preemptions)+" of "+itoa(st.MaxAttempts), "")
+				err = t.finish(ctx, j, api.StateLost, nil, j.Machine+" lost the lease; attempt "+itoa(counted(j))+" of "+itoa(st.MaxAttempts), "")
 			}
 			if err != nil {
 				return err
@@ -295,6 +309,29 @@ func (t *txn) requeue(ctx context.Context, j api.Job, why, actor string) error {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// counted is how many of a job's attempts count against max_attempts: preemptions and
+// requeues for memory below the declared limit do not.
+func counted(j api.Job) int { return j.Attempt - j.Preemptions - j.OOMRetries }
+
+// oomRequeue requeues a job killed for memory at a hard limit below its declared one. The next
+// attempt is scheduled (and limited) at its declared memory, and this one does not count against
+// max_attempts. A cancel wins.
+func (t *txn) oomRequeue(ctx context.Context, j api.Job, actor string) error {
+	if j.CancelReq {
+		return t.finish(ctx, j, api.StateCancelled, nil, j.Reason, actor)
+	}
+	if err := t.toQueue(ctx, j.ID); err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET oom_retries = oom_retries + 1 WHERE id = ?`, j.ID); err != nil {
+		return err
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "requeued at its declared memory; the attempt does not count"); err != nil {
+		return err
+	}
+	return t.emit(ctx, jobEvent(api.EvJobRequeued, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": "oom"}))
+}
 
 // toQueue puts a running job back in the queue.
 func (t *txn) toQueue(ctx context.Context, id string) error {

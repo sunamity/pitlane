@@ -138,11 +138,18 @@ type Settings struct {
 	// StarveAfter is how long a job may wait before it is served in order within its priority,
 	// ahead of fair share, packing and backfill. Default "10m"; "0" turns it off.
 	StarveAfter string `json:"starve_after"`
-	// ProfileWindow is how many recent successful runs of a scope its learned estimate uses.
+	// ProfileWindow is how many recent measured runs of a scope its learned estimate uses (memory
+	// from those that passed or failed, CPU and duration from those that passed).
 	// Default 20; -1 turns learning off (declared costs only).
 	ProfileWindow int `json:"profile_window"`
 	// MemoryHeadroom multiplies the p90 of measured peak memory. Default 1.2; at least 1.
 	MemoryHeadroom float64 `json:"memory_headroom"`
+	// MemoryLimitFactor sets each container's hard memory limit of a job scheduled below its
+	// declared memory: its share of the scheduling cost times this, never above its declared
+	// limit. A job killed for memory below its declared limit runs again at its declared cost,
+	// and that attempt does not count. Default (absent) 1.5; 0 keeps the declared limit; else
+	// between 1 and 10.
+	MemoryLimitFactor *float64 `json:"memory_limit_factor"`
 	// CPUOvercommit lets the CPU of scheduled jobs add up to this multiple of a machine's
 	// budget. Memory is never overcommitted. Default 1.25; 1 turns it off.
 	CPUOvercommit float64 `json:"cpu_overcommit"`
@@ -246,6 +253,10 @@ type Job struct {
 	Preemptible bool `json:"preemptible,omitempty"`
 	PreemptReq  bool `json:"preempt_requested,omitempty"` // the machine was asked to stop it for a higher-priority job
 	Preemptions int  `json:"preemptions,omitempty"`       // times it was preempted (not counted against max_attempts)
+	// OOMRetries is how many times it was killed for memory below its declared limit and
+	// requeued (not counted against max_attempts). From then on it is scheduled at its declared
+	// memory.
+	OOMRetries int `json:"oom_retries,omitempty"`
 	// WaitReason says why a queued job has not started, e.g. "needs 5 CPU", "held for #3".
 	WaitReason string `json:"wait_reason,omitempty"`
 	// EstimatedStart is when a queued job is predicted to start, if the running jobs' durations
@@ -389,6 +400,10 @@ type Lease struct {
 	// scheduled cost of its jobs leaves room. Zero (older servers): the declared total.
 	SchedCost     *Resources `json:"sched_cost,omitempty"`
 	CPUOvercommit float64    `json:"cpu_overcommit,omitempty"`
+	// MemoryLimitFactor is the memory_limit_factor setting: each container's hard memory limit
+	// is its share of SchedCost times this, never above its declared limit. 0 (older servers,
+	// or the setting off): the declared limit.
+	MemoryLimitFactor float64 `json:"memory_limit_factor,omitempty"`
 }
 
 // LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem= (raw body; empty = plain
@@ -404,7 +419,7 @@ type LogReply struct {
 }
 
 type Report struct {
-	State    string            `json:"state"` // passed | failed | cancelled | error | preempted
+	State    string            `json:"state"` // passed | failed | cancelled | error | preempted | oom
 	ExitCode *int              `json:"exit_code,omitempty"`
 	Reason   string            `json:"reason,omitempty"`
 	Outputs  map[string][]byte `json:"outputs,omitempty"`

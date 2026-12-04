@@ -9,6 +9,15 @@ const StatePreempted = "preempted"
 // EvJobPreempted is emitted when a preempted job is put back in the queue.
 const EvJobPreempted = "job.preempted"
 
+// StateOOM is a report state, never a job state: a container of the job was killed for memory
+// at a hard limit below its declared one (memory_limit_factor). The server requeues the job at
+// its declared memory (job.requeued, reason "oom"); the attempt does not count against
+// max_attempts. A kill at the declared limit is reported as failed (exit 137, "out of memory").
+const StateOOM = "oom"
+
+// DefaultMemoryLimitFactor is the memory_limit_factor setting's default.
+const DefaultMemoryLimitFactor = 1.5
+
 // Resources is an amount of CPU (cores) and memory (bytes).
 type Resources struct {
 	CPUs   float64 `json:"cpus"`

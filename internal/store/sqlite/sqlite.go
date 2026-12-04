@@ -151,6 +151,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "stop", "TEXT NOT NULL DEFAULT ''", "UPDATE jobs SET stop = 'cancel' WHERE cancel_req = 1"},
 	{"jobs", "stop_for", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "stop_sent", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Killed for memory below its declared limit and requeued: not counted against
+	// max_attempts, and from then on scheduled at its declared memory.
+	{"jobs", "oom_retries", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

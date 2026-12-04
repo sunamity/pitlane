@@ -269,6 +269,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	starveAfter := cf.String("starve-after", "", "serve a job queued this long in order, ahead of fair share and packing (0 = never)")
 	profileWindow := cf.Int("profile-window", 0, "learn costs from this many recent successful runs (-1 = declared costs only)")
 	headroom := cf.Float64("memory-headroom", 0, "multiply the p90 of measured peak memory by this (>= 1)")
+	limitFactor := cf.String("memory-limit-factor", "", "hard memory limit of a job scheduled below its declared memory: its scheduling cost times this (0 = the declared limit)")
 	overcommit := cf.Float64("cpu-overcommit", 0, "schedule CPU up to this multiple of a budget (1 = none)")
 	packWindow := cf.Int("pack-window", 0, "choose by fit among this many fitting jobs (1 = first fit)")
 	holdMax := cf.String("hold-max", "", "hold a job back for a better machine at most this long (0 = never)")
@@ -278,8 +279,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
-	schedFlags := *profileWindow != 0 || *headroom != 0 || *overcommit != 0 || *packWindow != 0 || *holdMax != "" || *starveAfter != "" ||
-		*fairHalflife != "" || *preemptAfter != "" || *backfill != ""
+	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
+		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != ""
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
@@ -330,6 +331,13 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		if *headroom != 0 {
 			s.MemoryHeadroom = *headroom
 		}
+		if *limitFactor != "" {
+			f, err := strconv.ParseFloat(*limitFactor, 64)
+			if err != nil {
+				return a.usageErr(cf, "--memory-limit-factor %s: want a number (0 = the declared limit)", *limitFactor)
+			}
+			s.MemoryLimitFactor = &f // the server validates
+		}
 		if *overcommit != 0 {
 			s.CPUOvercommit = *overcommit
 		}
@@ -352,8 +360,12 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, "limits:        %s\nlease_ttl:     %s\nmax_attempts:  %d\nlog_max:       %s\nretention:     %s\nreserve_after: %s\n",
 		dash(strings.Join(ls, " ")), dash(s.LeaseTTL), s.MaxAttempts, dash(s.LogMax), dash(s.Retention), dash(s.ReserveAfter))
-	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\n",
-		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill))
+	limit := "-"
+	if f := s.MemoryLimitFactor; f != nil {
+		limit = strconv.FormatFloat(*f, 'g', -1, 64)
+	}
+	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\nmemory_limit_factor: %s\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\n",
+		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill))
 	return 0
 }
 

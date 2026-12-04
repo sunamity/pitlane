@@ -546,6 +546,48 @@ echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commi
 		t.Errorf("heartbeats reported at most %d bytes in use while U held 50 MB", maxMem)
 	}
 
+	// O: scheduled at 64 MiB of its declared 256 MiB with memory_limit_factor 1.5, its container
+	// is limited to 96 MiB (and reserves 64 MiB). It allocates 160 MiB, past that limit but
+	// within the declared one: the kernel kills it, and the agent reports oom for a retry at the
+	// declared memory. The server then leases attempt 2 at 256 MiB, where it passes.
+	oomCmd := `echo "limit=$(cat /sys/fs/cgroup/memory.max) low=$(cat /sys/fs/cgroup/memory.low)"
+dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || exit $?
+echo survived`
+	oomSpec := api.JobSpec{Image: "alpine:3.20", Command: oomCmd, Cost: api.Cost{CPUs: 0.5, Memory: "256MiB"}, TimeoutSec: 120}
+	jobO1 := fs.add("job-o", oomSpec, commit, func(j *fakeJob) {
+		j.lease.SchedCost, j.lease.MemoryLimitFactor = &api.Resources{CPUs: 0.5, Memory: 64 << 20}, 1.5
+	})
+	repO1 := waitReport(jobO1)
+	logO1 := logOf(jobO1)
+	if repO1.State != api.StateOOM || repO1.ExitCode != nil || len(repO1.Outputs) != 0 {
+		t.Errorf("O1: report %+v\n%s", repO1, logO1)
+	}
+	for _, want := range []string{"limit=100663296 low=67108864", "[pitlane] out of memory at 96MiB; retrying with 256MiB"} {
+		if !strings.Contains(logO1, want) {
+			t.Errorf("O1: log lacks %q:\n%s", want, logO1)
+		}
+	}
+	if strings.Contains(logO1, "\nsurvived\n") {
+		t.Errorf("O1: not killed:\n%s", logO1)
+	}
+	jobO2 := fs.add("job-o", oomSpec, commit, func(j *fakeJob) {
+		j.lease.LeaseID, j.lease.Attempt = "lease-job-o-2", 2
+		j.lease.SchedCost, j.lease.MemoryLimitFactor = &api.Resources{CPUs: 0.5, Memory: 256 << 20}, 1.5
+	})
+	repO2 := waitReport(jobO2)
+	if logO2 := logOf(jobO2); repO2.State != api.StatePassed || !strings.Contains(logO2, "limit=268435456 low=0") ||
+		!strings.Contains(logO2, "\nsurvived\n") {
+		t.Errorf("O2: report %+v\n%s", repO2, logO2)
+	}
+	// Q: killed at its declared limit: an ordinary failure, exit 137, "out of memory".
+	jobQ := fs.add("job-q", api.JobSpec{Image: "alpine:3.20", Command: oomCmd, Cost: api.Cost{CPUs: 0.5, Memory: "64MiB"},
+		TimeoutSec: 120}, commit, func(j *fakeJob) { j.lease.MemoryLimitFactor = 1.5 })
+	repQ := waitReport(jobQ)
+	if logQ := logOf(jobQ); repQ.State != api.StateFailed || repQ.ExitCode == nil || *repQ.ExitCode != oomExit ||
+		repQ.Reason != "out of memory" || !strings.Contains(logQ, "[pitlane] out of memory at 64MiB, its declared limit") {
+		t.Errorf("Q: report %+v\n%s", repQ, logQ)
+	}
+
 	// P: preempted by the server while running: stopped, reported as preempted, no outputs.
 	jobP := fs.add("job-p", api.JobSpec{Image: "alpine:3.20", Command: `echo out > "$PITLANE_OUT/p.txt"; echo started-p; sleep 300`,
 		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.preemptWhen = "started-p" })

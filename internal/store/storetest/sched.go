@@ -488,6 +488,72 @@ func testReapUndeliveredPreempt(t *testing.T, e *env) {
 	}
 }
 
+// A job killed for memory below its declared limit is requeued at its declared memory; that
+// attempt does not count against max_attempts. Killed again at its declared memory, it fails.
+func testOOMRetry(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.ProfileWindow = 20; s.MaxAttempts = 1 })
+	m := e.join("m", 8, "32GiB")
+	for range 3 {
+		e.submit("unit")
+		e.run(m, api.StatePassed, usage(gib, 0.5, time.Minute))
+	}
+	j := e.submit("unit")
+	l := e.claim(m)
+	learned := int64(math.Ceil(1.2 * gib))
+	if l == nil || l.JobID != j.ID || l.SchedCost.Memory != learned || l.MemoryLimitFactor != api.DefaultMemoryLimitFactor {
+		t.Fatalf("lease below declared memory: %+v", l)
+	}
+	e.must(e.s.Report(e.ctx, org, m, l.JobID, l.LeaseID, api.Report{State: api.StateOOM, Usage: usage(2*gib, 0.5, time.Minute)}))
+	got := e.job(j.ID)
+	if got.State != api.StateQueued || got.OOMRetries != 1 || got.Attempt != 1 || got.Machine != "" {
+		t.Fatalf("requeued: %+v", got)
+	}
+	evs := e.events(api.EvJobRequeued)
+	if len(evs) != 1 || evs[0].Data["reason"] != "oom" || evs[0].JobID != j.ID {
+		t.Fatalf("job.requeued: %+v", evs)
+	}
+	if !strings.Contains(e.log(j.ID), "requeued at its declared memory; the attempt does not count") {
+		t.Fatalf("log:\n%s", e.log(j.ID))
+	}
+	if sc := e.shown(j.ID).SchedCost; sc == nil || sc.Memory != 4*gib || sc.CPUs != 0.5 {
+		t.Fatalf("queued at its declared memory (CPU stays learned): %+v", sc)
+	}
+	// Attempt 2 runs although max_attempts is 1, at its declared memory.
+	l = e.claim(m)
+	if l == nil || l.JobID != j.ID || l.Attempt != 2 || l.SchedCost.Memory != 4*gib {
+		t.Fatalf("second attempt: %+v", l)
+	}
+	// Killed at its declared memory: an ordinary failure, whatever the machine reports.
+	e.must(e.s.Report(e.ctx, org, m, l.JobID, l.LeaseID, api.Report{State: api.StateOOM}))
+	got = e.job(j.ID)
+	if got.State != api.StateFailed || got.ExitCode == nil || *got.ExitCode != 137 || got.Reason != "out of memory" || got.OOMRetries != 1 {
+		t.Fatalf("failed at declared: %+v", got)
+	}
+
+	// A lost lease after an OOM retry: the retried attempt still does not count.
+	e.settings(func(s *api.Settings) { s.MaxAttempts = 2 })
+	k := e.submit("unit")
+	l = e.claim(m)
+	e.must(e.s.Report(e.ctx, org, m, l.JobID, l.LeaseID, api.Report{State: api.StateOOM}))
+	l = e.claim(m)
+	if l == nil || l.JobID != k.ID {
+		t.Fatalf("retry: %+v", l)
+	}
+	e.clock.Advance(time.Minute)
+	_, err := e.s.Reap(e.ctx, org)
+	e.must(err)
+	if got := e.job(k.ID); got.State != api.StateQueued || got.Attempt != 2 {
+		t.Fatalf("attempt 2 counts as the first of 2: %+v", got)
+	}
+
+	// memory_limit_factor 0: the lease says so (the machine keeps declared limits).
+	e.settings(func(s *api.Settings) { f := 0.0; s.MemoryLimitFactor = &f })
+	if l := e.claim(m); l == nil || l.MemoryLimitFactor != 0 {
+		t.Fatalf("factor 0: %+v", l)
+	}
+}
+
 // The scheduler's inputs are cached between scheduling changes, and every change drops them.
 func testSnapshotCache(t *testing.T, e *env) {
 	e.project()

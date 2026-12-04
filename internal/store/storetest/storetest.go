@@ -75,6 +75,7 @@ func Run(t *testing.T, open Factory) {
 		{"SchedChanges", testSchedChanges},
 		{"StopRequest", testStopRequest},
 		{"ReapUndeliveredPreempt", testReapUndeliveredPreempt},
+		{"OOMRetry", testOOMRetry},
 		{"SnapshotCache", testSnapshotCache},
 		{"PreemptAfterOffline", testPreemptAfterOffline},
 	}
