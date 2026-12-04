@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -317,7 +318,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 			t.Skipf("%s CLI not installed", tool)
 		}
 	}
-	dk, err := docker.New("")
+	dk, err := docker.New(dockertest.Host(t))
 	if err != nil {
 		t.Skipf("no Docker: %v", err)
 	}
@@ -691,7 +692,7 @@ func TestMainStartsAndStops(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short: skipping a Docker test")
 	}
-	dk, err := docker.New("")
+	dk, err := docker.New(dockertest.Host(t))
 	if err != nil {
 		t.Skipf("no Docker: %v", err)
 	}

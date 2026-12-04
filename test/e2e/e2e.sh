@@ -10,12 +10,17 @@
 #   E2E_SKIP_IMAGE_BUILD=1  reuse an existing $E2E_IMAGE instead of building it
 #   E2E_IMAGE               base/helper image tag to build and use (default pitlane-base:e2e)
 #   E2E_STEP_TIMEOUT        seconds any single CLI call may take (default 300)
-#   DOCKER_HOST             the Docker daemon to use (the docker CLI and the agent both honour it)
+#   DOCKER_HOST             the Docker daemon to use (the docker CLI and the agent both honour it); required
+#   E2E_ALLOW_DEFAULT_DOCKER  1 to use the default daemon instead (CI runners only)
 #   TMPDIR                  where the temp dir goes. The agent bind-mounts job directories from it,
 #                           so with a daemon in a VM or container it must be a path the daemon sees
 #                           at the same location.
 set -euo pipefail
 
+if [[ -z ${DOCKER_HOST:-} && ${E2E_ALLOW_DEFAULT_DOCKER:-} != 1 ]]; then
+  echo "e2e: set DOCKER_HOST to a dedicated daemon, or E2E_ALLOW_DEFAULT_DOCKER=1 on a throwaway machine such as CI" >&2
+  exit 2
+fi
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FIXTURE=$ROOT/test/e2e/fixture
 IMAGE=${E2E_IMAGE:-pitlane-base:e2e}
