@@ -41,6 +41,7 @@ type testApp struct {
 	mu        sync.Mutex
 	system    [][]string
 	pulls     []string // EnsureImage refs
+	pullsAt   []int    // len(system) at each EnsureImage call, to check the order
 	pullErr   error    // what EnsureImage returns
 	// ImageAccess: the image is present unless imageMissing; then registryErr is the registry's
 	// answer. imageHosts records the hosts it was asked.
@@ -99,6 +100,7 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		EnsureImage: func(ctx context.Context, host, ref string) (bool, error) {
 			ta.mu.Lock()
 			ta.pulls = append(ta.pulls, ref)
+			ta.pullsAt = append(ta.pullsAt, len(ta.system))
 			err := ta.pullErr
 			ta.mu.Unlock()
 			return false, err

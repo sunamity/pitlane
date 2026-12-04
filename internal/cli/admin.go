@@ -596,12 +596,22 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	switch {
 	case errors.Is(err, client.ErrNoServer) && agentErr == nil:
 		// A machine with only the agent: its token cannot read the server's doctor, so check
-		// that the agent's server answers.
+		// that the agent's server answers and still accepts the agent's token.
 		if err := probeHealth(ctx, client.New(client.Config{Server: acfg.Server})); err != nil {
 			add(api.Check{Name: "server", Detail: acfg.Server + ": " + api.AsError(err).Message,
 				Next: "check that this machine reaches the server: tailscale status (in your own tailnet, accept the server's share link)"})
+			break
+		}
+		add(api.Check{Name: "server", OK: true, Detail: acfg.Server + " is reachable (the server's own checks need `pitlane login`)"})
+		if m, err := machineSelf(ctx, acfg.Server, acfg.Token); err != nil {
+			e := api.AsError(err)
+			next := e.Next
+			if e.Code == api.CodeUnauthorized || e.Code == api.CodeForbidden {
+				next = "re-run the installer with a new invite code"
+			}
+			add(api.Check{Name: "machine token", Detail: "the server does not accept the agent's token: " + e.Message, Next: next})
 		} else {
-			add(api.Check{Name: "server", OK: true, Detail: acfg.Server + " is reachable (the server's own checks need `pitlane login`)"})
+			add(api.Check{Name: "machine token", OK: true, Detail: fmt.Sprintf("accepted; the server knows this machine as %q", m.Name)})
 		}
 	case err != nil:
 		add(api.Check{Name: "config", Detail: err.Error(), Next: "pitlane login --server URL --token T"})

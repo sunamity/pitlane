@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -130,38 +131,66 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 	if code := ta.run("machine", "join", "--server", f.URL+"/", "--code", "c", "--memory", "4GiB", "--docker-host", sock, "--skip-if-joined"); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
 	}
-	cfg, err := agent.LoadConfig(ta.Env.AgentConfigPath())
-	if err != nil || cfg.DockerHost != sock {
-		t.Fatalf("config %+v %v", cfg, err)
+	cfgPath := ta.Env.AgentConfigPath()
+	first, err := agent.LoadConfig(cfgPath)
+	if err != nil || first.DockerHost != sock || first.Token != "t" || first.InstallID == "" {
+		t.Fatalf("config %+v %v", first, err)
 	}
-	unit := filepath.Join(ta.home, ".config", "systemd", "user", "pitlane-agent.service")
-	before := len(ta.commands())
+	// The service is installed (and restarted) first, then the helper image is pulled.
+	if n := len(ta.commands()); len(ta.pullsAt) != 1 || ta.pullsAt[0] != n || !strings.Contains(strings.Join(ta.commands(), "|"), "systemctl --user restart pitlane-agent.service") {
+		t.Fatalf("order: pulls at %v of %q", ta.pullsAt, ta.commands())
+	}
 
-	// Again with a fresh code: nothing joins, the unit is in place, so nothing is restarted.
+	// Again, with the server under another URL form: the token is accepted, so nothing joins,
+	// the given options are applied, and the service is installed and restarted again.
+	f.Token = "t"
+	other := strings.Replace(f.URL, "127.0.0.1", "localhost", 1)
+	before := len(ta.commands())
 	ta.out.b.Reset()
-	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c2", "--skip-if-joined"); code != 0 {
+	if code := ta.run("machine", "join", "--server", other, "--code", "c2", "--skip-if-joined", "--cpus", "3", "--label", "gpu", "--helper-image", "registry.example.com/base:v2"); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
 	}
-	if n := len(f.CallsOf("machines.join")); n != 1 {
+	if n := len(f.CallsOf("machines.join")); n != 1 || len(f.CallsOf("machine.self")) != 1 {
 		t.Fatalf("joined %d times", n)
 	}
-	if !strings.Contains(ta.out.String(), "Already joined") || len(ta.commands()) != before {
-		t.Fatalf("out %q commands %q", ta.out.String(), ta.commands()[before:])
+	cfg, _ := agent.ReadConfig(cfgPath)
+	if cfg.Server != other || cfg.Token != "t" || cfg.InstallID != first.InstallID || cfg.Budget.CPUs != 3 || cfg.Budget.Memory != "4GiB" ||
+		!slices.Equal(cfg.Labels, []string{"gpu"}) || cfg.DockerHost != sock || cfg.HelperImage != "registry.example.com/base:v2" || cfg.WorkDir != "" {
+		t.Fatalf("updated config %+v", cfg)
 	}
-	// A missing unit is installed again.
-	os.Remove(unit)
-	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c3", "--skip-if-joined", "--json"); code != 0 {
-		t.Fatal(code)
+	out := ta.out.String()
+	if !strings.Contains(out, "Already joined") || !strings.Contains(out, "Updated in the agent config: cpus, helper-image, label.") {
+		t.Fatalf("out %q", out)
 	}
-	if _, err := os.Stat(unit); err != nil || len(f.CallsOf("machines.join")) != 1 {
-		t.Fatalf("unit %v, joins %d", err, len(f.CallsOf("machines.join")))
+	if cmds := strings.Join(ta.commands()[before:], "|"); !strings.Contains(cmds, "systemctl --user restart pitlane-agent.service") {
+		t.Fatalf("not restarted: %q", cmds)
 	}
-	// Another server: a real join.
-	other := clienttest.New()
-	defer other.Close()
-	other.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t2"}
-	if code := ta.run("machine", "join", "--server", other.URL, "--code", "c4", "--memory", "4GiB", "--skip-if-joined"); code != 0 || len(other.CallsOf("machines.join")) != 1 {
-		t.Fatalf("join to another server: %d", code)
+	if ta.pulls[len(ta.pulls)-1] != "registry.example.com/base:v2" {
+		t.Fatalf("pulls %q", ta.pulls)
+	}
+
+	// The server cannot be reached: fail, config untouched.
+	down := clienttest.New()
+	downURL := down.URL
+	down.Close()
+	saved, _ := os.ReadFile(cfgPath)
+	if code := ta.run("machine", "join", "--server", downURL, "--code", "c3", "--skip-if-joined", "--cpus", "1"); code != ExitUsage {
+		t.Fatalf("server down: exit %d", code)
+	}
+	if now, _ := os.ReadFile(cfgPath); string(now) != string(saved) {
+		t.Fatal("the config changed although the token could not be checked")
+	}
+
+	// The server no longer accepts the token (removed machine, other server): a real join
+	// with the code, keeping the install id.
+	f.Token = "someone-else"
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t2"}
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c4", "--memory", "4GiB", "--skip-if-joined"); code != 0 {
+		t.Fatalf("rejoin: exit %d: %s", code, ta.errb.String())
+	}
+	cfg, _ = agent.ReadConfig(cfgPath)
+	if len(f.CallsOf("machines.join")) != 2 || cfg.Token != "t2" || cfg.InstallID != first.InstallID || cfg.Server != f.URL {
+		t.Fatalf("rejoin: %d joins, config %+v", len(f.CallsOf("machines.join")), cfg)
 	}
 
 	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--docker-host", "/var/run/docker.sock"); code != ExitUsage {
@@ -196,9 +225,15 @@ func TestDoctorOnAMachineOnly(t *testing.T) {
 	if len(ta.pulls) != 0 {
 		t.Fatalf("doctor pulled %q", ta.pulls)
 	}
-	f.Close()
+	// A dead token (machine removed on the server): re-run the installer with a new code.
 	ta.out.b.Reset()
 	ta.imageMissing = false
+	f.Token = "not-the-agent-token"
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL machine token") || !strings.Contains(ta.out.String(), "next: re-run the installer with a new invite code") {
+		t.Fatalf("doctor, dead token: %d\n%s", code, ta.out.String())
+	}
+	f.Close()
+	ta.out.b.Reset()
 	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "share link") {
 		t.Fatalf("doctor, server down: %d\n%s", code, ta.out.String())
 	}

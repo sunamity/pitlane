@@ -83,6 +83,16 @@ func expandHome(p string) string {
 // LoadConfig reads a config file and applies defaults. It does not validate (so `pitlane doctor`
 // can inspect a partial config); New and Main call Validate.
 func LoadConfig(path string) (*Config, error) {
+	c, err := ReadConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	c.applyDefaults()
+	return c, nil
+}
+
+// ReadConfig reads a config file as written, without defaults, for changing and saving it.
+func ReadConfig(path string) (*Config, error) {
 	b, err := os.ReadFile(expandHome(path))
 	if err != nil {
 		return nil, err
@@ -91,7 +101,6 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	c.applyDefaults()
 	return &c, nil
 }
 
@@ -115,14 +124,9 @@ func (c *Config) applyDefaults() {
 // EnsureInstallID gives the config file at path an install_id if it has none (configs written
 // before install ids existed), leaving every other field as written. It returns the id.
 func EnsureInstallID(path string) (string, error) {
-	path = expandHome(path)
-	b, err := os.ReadFile(path)
+	raw, err := ReadConfig(path)
 	if err != nil {
 		return "", err
-	}
-	var raw Config
-	if err := yaml.Unmarshal(b, &raw); err != nil {
-		return "", fmt.Errorf("%s: %w", path, err)
 	}
 	if raw.InstallID != "" {
 		return raw.InstallID, nil
