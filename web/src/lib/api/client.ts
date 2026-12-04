@@ -69,8 +69,11 @@ export const machinesPause = (name: string) => json<Machine>("POST", `/v1/machin
 export const machinesResume = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/resume`)
 export const machinesRemove = (name: string) => json<void>("DELETE", `/v1/machines/${enc(name)}`)
 export const machinesRequests = () => json<MachineRequest[] | null>("GET", "/v1/machines/requests").then((r) => r ?? [])
-export const machinesApprove = (ref: string, r: ApproveRequest) => json<MachineRequest>("POST", `/v1/machines/requests/${enc(ref)}/approve`, { body: r })
+/** Approve by the verification code only (the server refuses request ids). */
+export const machinesApprove = (code: string, r: ApproveRequest) => json<MachineRequest>("POST", `/v1/machines/requests/${enc(code)}/approve`, { body: r })
 export const machinesReject = (ref: string) => json<MachineRequest>("POST", `/v1/machines/requests/${enc(ref)}/reject`)
+export const machinesRejectSource = (source: string) =>
+  json<MachineRequest[] | null>("POST", "/v1/machines/requests/reject_source", { body: { source } }).then((r) => r ?? [])
 
 // ---- projects ----
 export const projectsList = () => json<Project[] | null>("GET", "/v1/projects").then((p) => p ?? [])

@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -349,17 +350,49 @@ test("a machine without a join code asks to join; the admin approves it under Pe
     await expect(row).toContainText(name)
     await expect(row).toContainText("127.0.0.1")
     await expect(row.getByLabel(`Verification code ${code()}`)).toBeVisible()
+    await expect(row.locator("[data-source]")).toContainText("127.0.0.1")
+
+    // A second request for the name of a machine that exists is flagged.
+    const clash = await page.request.post("/v1/machines/requests", {
+      data: {
+        name: env("PITLANE_E2E_MACHINE"),
+        budget: { cpus: 1, memory: "1GiB" },
+        platform: "linux/amd64",
+        version: "dev",
+        token_hash: createHash("sha256").update(`plm_${Math.random()}`).digest("hex"),
+      },
+    })
+    expect(clash.status(), await clash.text()).toBe(200)
+    const clashCode = (await clash.json()).verify as string
+    const clashRow = page.locator(`[data-join-request="${clashCode}"]`)
+    await expect(clashRow.locator("[data-name-clash]")).toHaveText("name already in use")
+
+    // Approving needs the digits the machine shows: wrong ones are refused by the server.
     await row.getByRole("button", { name: "Approve…" }).click()
     const dialog = page.getByRole("dialog")
-    await expect(dialog).toContainText(`Approve ${code()}`)
+    await expect(dialog).toContainText(`Approve ${name}`)
+    const approve = dialog.getByRole("button", { name: "Approve", exact: true })
+    await expect(approve).toBeDisabled()
+    const [word, digits] = [code().slice(0, code().lastIndexOf("-")), code().slice(code().lastIndexOf("-") + 1)]
+    await dialog.getByLabel(`Digits after ${word}-`).fill(digits === "0000" ? "0001" : "0000")
+    await approve.click()
+    await expect(dialog.getByRole("alert")).toContainText("Check the code on the machine")
+    await dialog.getByLabel(`Digits after ${word}-`).fill(digits)
     await dialog.getByLabel("Labels").fill("approved")
-    await dialog.getByRole("button", { name: "Approve", exact: true }).click()
+    await approve.click()
 
     // The machine picks up its token, writes its config, and appears in the list.
     expect(await Promise.race([exited, new Promise<number>((r) => setTimeout(() => r(-2), 90_000))]), out).toBe(0)
     await expect(row).toHaveCount(0)
     await expect(page.getByText(name, { exact: true })).toBeVisible()
     expect(readFileSync(`${home}/.config/pitlane/agent.yaml`, "utf8")).toContain("- approved")
+
+    // Reject all from the address: the undecided request goes; the joined machine stays.
+    await clashRow.getByRole("button", { name: `More for ${clashCode}` }).click()
+    await page.getByRole("menuitem", { name: /Reject all from 127\.0\.0\.1/ }).click()
+    await expect(clashRow).toHaveCount(0)
+    await expect(page.getByRole("heading", { name: /^Pending/ })).toHaveCount(0)
+    await expect(page.getByText(name, { exact: true })).toBeVisible()
   } finally {
     child.kill()
     try {

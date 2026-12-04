@@ -307,7 +307,7 @@ export function MachinesPage() {
             <PlusIcon /> Add machine
           </Button>}
         </div>
-        {can("admin") && <PendingRequests now={now} />}
+        {can("admin") && <PendingRequests now={now} machines={ms.map((m) => m.name)} />}
         <div className="grid gap-3">
           {machines.isError ? (
             <LoadError error={machines.error} what="machines" />
