@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +40,14 @@ type testApp struct {
 	env       map[string]string
 	mu        sync.Mutex
 	system    [][]string
+	pulls     []string // EnsureImage refs
+	pullsAt   []int    // len(system) at each EnsureImage call, to check the order
+	pullErr   error    // what EnsureImage returns
+	// ImageAccess: the image is present unless imageMissing; then registryErr is the registry's
+	// answer. imageHosts records the hosts it was asked.
+	imageMissing bool
+	registryErr  error
+	imageHosts   []string
 }
 
 func (ta *testApp) commands() []string {
@@ -64,9 +74,14 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		t.Setenv("GIT_"+k+"_NAME", "tester")
 		t.Setenv("GIT_"+k+"_EMAIL", "tester@example.invalid")
 	}
+	// A serve.yaml whose data_dir holds no admin token: never the host's real server.
+	noServer := filepath.Join(ta.home, "serve.yaml")
+	if err := os.WriteFile(noServer, []byte("data_dir: "+filepath.Join(ta.home, "no-server")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	ta.App = &App{
 		Stdin: strings.NewReader(""), Stdout: ta.out, Stderr: ta.errb,
-		Env:        client.Env{Getenv: func(k string) string { return ta.env[k] }, Home: ta.home, AdminTokenPath: ta.home + "/no-admin.token"},
+		Env:        client.Env{Getenv: func(k string) string { return ta.env[k] }, Home: ta.home, ServeConfig: noServer},
 		Getwd:      func() (string, error) { return ta.home, nil },
 		Executable: func() (string, error) { return "/opt/pit lane/pitlane", nil },
 		GOOS:       "linux", UID: 1000,
@@ -82,6 +97,23 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		},
 		LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
 		SystemUnitDir: t.TempDir(), DockerSockets: []string{"/nonexistent/docker.sock"},
+		EnsureImage: func(ctx context.Context, host, ref string) (bool, error) {
+			ta.mu.Lock()
+			ta.pulls = append(ta.pulls, ref)
+			ta.pullsAt = append(ta.pullsAt, len(ta.system))
+			err := ta.pullErr
+			ta.mu.Unlock()
+			return false, err
+		},
+		ImageAccess: func(ctx context.Context, host, ref string) (bool, error) {
+			ta.mu.Lock()
+			defer ta.mu.Unlock()
+			ta.imageHosts = append(ta.imageHosts, host)
+			if ta.imageMissing {
+				return false, ta.registryErr
+			}
+			return true, nil
+		},
 		RaceInterval: 20 * time.Millisecond, QueuedPoll: 20 * time.Millisecond, RunningPoll: 200 * time.Millisecond,
 		RetryDelay: 10 * time.Millisecond, RetryMax: 3,
 		ServerMain: func(context.Context, []string) error { return nil },

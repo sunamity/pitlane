@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,15 +28,63 @@ const DefaultConfigPath = "/etc/pitlane/serve.yaml"
 
 // Config is serve.yaml: the bootstrap settings. Everything else is data managed through the API.
 type Config struct {
-	Listen    string `yaml:"listen"` // "tailscale", "IP" or "IP:PORT"
-	Port      int    `yaml:"port"`
-	DataDir   string `yaml:"data_dir"`
-	PublicURL string `yaml:"public_url"`
+	Listen       string `yaml:"listen"` // "tailscale", "IP" or "IP:PORT"
+	Port         int    `yaml:"port"`
+	DataDir      string `yaml:"data_dir"`
+	PublicURL    string `yaml:"public_url"`
+	DownloadsDir string `yaml:"downloads_dir"` // installer binaries; default <data_dir>/downloads
+	ReleaseRepo  string `yaml:"release_repo"`  // owner/name of the GitHub releases; default: the build's
+}
+
+// Downloads is the directory GET /dl/{file} serves from.
+func (c Config) Downloads() string {
+	return cmp.Or(c.DownloadsDir, DefaultDownloadsDir(c.DataDir))
+}
+
+// DefaultDownloadsDir is the downloads dir when none is configured: <data_dir>/downloads.
+func DefaultDownloadsDir(dataDir string) string { return filepath.Join(dataDir, "downloads") }
+
+// ReleaseRepoOr is the GitHub repository (owner/name) of the releases: flag, then serve.yaml
+// release_repo, then the build's.
+func (c Config) ReleaseRepoOr(flag, build string) string { return cmp.Or(flag, c.ReleaseRepo, build) }
+
+// Build describes the running binary: its version and the repository its releases come from
+// (both set at build time with -ldflags -X in internal/cli).
+type Build struct {
+	Version     string
+	ReleaseRepo string
+}
+
+// DefaultConfig is serve.yaml with nothing set.
+func DefaultConfig() Config {
+	return Config{Listen: "tailscale", Port: 7420, DataDir: "/var/lib/pitlane"}
+}
+
+// AdminTokenFile is where serve writes the bootstrap admin token.
+func (c Config) AdminTokenFile() string { return adminTokenFile(c.DataDir) }
+
+func adminTokenFile(dataDir string) string { return filepath.Join(dataDir, "admin.token") }
+
+// LocalURL is how a CLI on the server host reaches this server over loopback: the listen
+// address if it is a loopback one, else 127.0.0.1 (serve also listens there next to a tailnet
+// address) at the configured port.
+func (c Config) LocalURL() string {
+	listen := strings.TrimSpace(c.Listen)
+	ap := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(c.Port))
+	if a, err := netip.ParseAddr(listen); err == nil && a.IsLoopback() {
+		ap = netip.AddrPortFrom(a, ap.Port())
+	} else if lp, err := netip.ParseAddrPort(listen); err == nil {
+		ap = netip.AddrPortFrom(ap.Addr(), lp.Port())
+		if lp.Addr().IsLoopback() {
+			ap = lp
+		}
+	}
+	return "http://" + ap.String()
 }
 
 // LoadConfig reads serve.yaml. A missing file at the default path means all defaults.
 func LoadConfig(path string, mustExist bool) (Config, error) {
-	cfg := Config{Listen: "tailscale", Port: 7420, DataDir: "/var/lib/pitlane"}
+	cfg := DefaultConfig()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) && !mustExist {
 		return cfg, nil
@@ -47,15 +97,10 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
-	if cfg.Port == 0 {
-		cfg.Port = 7420
-	}
-	if cfg.Listen == "" {
-		cfg.Listen = "tailscale"
-	}
-	if cfg.DataDir == "" {
-		cfg.DataDir = "/var/lib/pitlane"
-	}
+	def := DefaultConfig()
+	cfg.Port = cmp.Or(cfg.Port, def.Port)
+	cfg.Listen = cmp.Or(cfg.Listen, def.Listen)
+	cfg.DataDir = cmp.Or(cfg.DataDir, def.DataDir)
 	return cfg, nil
 }
 
@@ -91,7 +136,12 @@ func allowedListen(a netip.Addr) bool {
 	if !a.IsValid() || a.IsUnspecified() {
 		return false
 	}
-	return a.IsLoopback() || tailnetV4.Contains(a) || tailnetV6.Contains(a)
+	return a.IsLoopback() || tailnetAddr(a)
+}
+
+func tailnetAddr(a netip.Addr) bool {
+	a = a.Unmap()
+	return tailnetV4.Contains(a) || tailnetV6.Contains(a)
 }
 
 func tailscaleIP(ctx context.Context) (string, error) {
@@ -106,8 +156,21 @@ func tailscaleIP(ctx context.Context) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
+// loopbackAlso returns 127.0.0.1:<port> when the server should also listen there: the main address is
+// a checked, non-loopback (tailnet) one. Never for --listen-unsafe.
+func loopbackAlso(addr string, unsafe bool) string {
+	if unsafe {
+		return ""
+	}
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || ap.Addr().IsLoopback() {
+		return ""
+	}
+	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), ap.Port()).String()
+}
+
 // Main runs `pitlane serve` until ctx is done. Flags: --config PATH, --listen-unsafe ADDR.
-func Main(ctx context.Context, args []string) error {
+func Main(ctx context.Context, args []string, build Build) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := flags.String("config", DefaultConfigPath, "path to serve.yaml")
 	unsafeAddr := flags.String("listen-unsafe", "", "listen on this address without the tailnet/loopback check (tests only)")
@@ -131,7 +194,12 @@ func Main(ctx context.Context, args []string) error {
 		log.Warn("listening without the tailnet/loopback check", "addr", addr)
 	}
 
-	srv, err := New(ctx, Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log})
+	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
+		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo)}
+	if *unsafeAddr == "" {
+		opts.ListenAddr = addr
+	}
+	srv, err := New(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -163,9 +231,19 @@ func Main(ctx context.Context, args []string) error {
 		defer wg.Done()
 		srv.Run(runCtx)
 	}()
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 2)
 	go func() { serveErr <- hs.Serve(ln) }()
-	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir)
+	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir, "version", build.Version)
+	// Also answer on loopback, so the CLI on the server host (which defaults to 127.0.0.1 with the
+	// admin token file) works when the main address is the tailnet one.
+	if local := loopbackAlso(addr, *unsafeAddr != ""); local != "" {
+		if lln, err := net.Listen("tcp", local); err != nil {
+			log.Warn("not listening on loopback", "addr", local, "err", err)
+		} else {
+			go func() { serveErr <- hs.Serve(lln) }()
+			log.Info("pitlane serve listening", "addr", lln.Addr().String())
+		}
+	}
 
 	select {
 	case <-ctx.Done():

@@ -262,6 +262,31 @@ func TestJobLifecycle(t *testing.T) {
 	}
 	h.call("DELETE", "/v1/machines/"+machine, h.admin, nil, nil)
 	h.fail("POST", "/v1/machine/lease", mtok, api.LeaseRequest{}, api.CodeUnauthorized)
+	h.fail("GET", "/v1/machine", mtok, nil, api.CodeUnauthorized)
+}
+
+func TestMachineSelf(t *testing.T) {
+	h := newHarness(t)
+	name, mtok := h.joinMachine("box")
+	var before []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &before)
+	time.Sleep(5 * time.Millisecond) // a touch would move last_seen
+
+	var m api.Machine
+	h.call("GET", "/v1/machine", mtok, nil, &m)
+	if m.Name != name || m.Budget.CPUs != 4 || !slices.Equal(m.Labels, []string{"linux"}) {
+		t.Fatalf("machine.self: %+v", m)
+	}
+	// Side-effect free: last_seen is unchanged.
+	var after []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &after)
+	if !after[0].LastSeen.Equal(before[0].LastSeen) {
+		t.Fatalf("last_seen moved: %v -> %v", before[0].LastSeen, after[0].LastSeen)
+	}
+	// Machine tokens only.
+	h.fail("GET", "/v1/machine", h.admin, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/machine", "", nil, api.CodeUnauthorized)
+	h.fail("GET", "/v1/machine", "plm_unknown", nil, api.CodeUnauthorized)
 }
 
 func TestProjectsAndSettings(t *testing.T) {

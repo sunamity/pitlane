@@ -1,14 +1,16 @@
 # Operating Pitlane
 
-One `pitlane serve` per team, on a Linux host in your tailnet. Any number of machines (laptops, workstations, Linux boxes) run `pitlane agent` and pull jobs from it. Placeholders: server `pitlane.example.ts.net`, machine `my-macbook`.
+One `pitlane serve` per team, on a Linux host in your tailnet. Any number of machines (laptops, workstations, Linux boxes) run `pitlane agent` and pull jobs from it. Placeholders: server `pitlane.example.ts.net`, machine `mbp-alice`.
 
 ## 1. Install the server
 
-Requirements: Linux (amd64 or arm64), `git`, Tailscale signed in to your tailnet. The server listens only on its tailnet address and on loopback.
+Requirements: Linux (amd64 or arm64), `git`, Tailscale signed in to your tailnet, and `gh` signed in to GitHub for the release files (or copy them by hand). The server listens only on its tailnet address and on loopback.
 
 ```sh
 # binary (or build it: go build -o pitlane ./cmd/pitlane)
-gh release download --repo sunamity/pitlane --pattern 'pitlane-linux-amd64' --pattern SHA256SUMS
+gh release download --repo sunamity/pitlane --pattern 'pitlane-linux-amd64' --pattern 'SHA256SUMS*'
+# the release signature first (allowed_signers: see "Trust" below), then the checksum
+ssh-keygen -Y verify -f allowed_signers -I pitlane-release -n pitlane-release -s SHA256SUMS.sig <SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
 sudo install -m 0755 pitlane-linux-amd64 /usr/local/bin/pitlane
 sudo apt-get install -y git
@@ -19,7 +21,9 @@ sudo tee /etc/pitlane/serve.yaml >/dev/null <<'EOF'
 listen: tailscale            # this host's tailnet IPv4; or an explicit tailnet IP, or 127.0.0.1 for a trial
 port: 7420
 data_dir: /var/lib/pitlane
-public_url: http://pitlane.example.ts.net:7420   # optional; shown in invites
+public_url: http://pitlane.example.ts.net:7420   # the URL machines use in invites and install commands; default http://<tailnet IP>:<port>
+# downloads_dir: /var/lib/pitlane/downloads      # default <data_dir>/downloads: binaries for the installer
+# release_repo: owner/name                       # default: the repository the binary was released from
 EOF
 ```
 
@@ -55,11 +59,37 @@ sudo systemctl enable --now pitlane
 journalctl -u pitlane -f            # first start logs where the admin token was written
 ```
 
+Invites and install commands carry `public_url`. Without it, they carry `http://<tailnet address>:<port>` when the server listens on a tailnet address (`listen: tailscale` or a tailnet IP). Only a loopback-only server (`listen: 127.0.0.1`) falls back to the address the invite request came in on, and the invite warns that other machines cannot reach it. Set `public_url` for a MagicDNS name.
+
+**Binaries for the machine installer.** The server hands out the installer (`GET /install.sh`) and the pitlane binaries (`GET /dl/pitlane-<os>-<arch>`, `GET /dl/SHA256SUMS`, `GET /dl/SHA256SUMS.sig`) to anything that reaches it, so a machine needs no GitHub access. Fetch the release files once per server version, with your own `gh` login:
+
+```sh
+sudo GH_TOKEN="$(gh auth token)" pitlane release fetch      # this binary's version; --version vX.Y.Z for another
+sudo pitlane doctor                                         # "downloads: installer binaries in …"
+```
+
+`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `install.sh`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature of `SHA256SUMS` with the release key built into the binary and each file against `SHA256SUMS`, and only then moves them into `downloads_dir` (readable by the `pitlane` user). An unsigned or badly signed release is refused. `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those seven release files into `downloads_dir` yourself. Only these seven names are served: no listing, no other file of the data directory.
+
+### Trust
+
+Release files are signed. The release workflow signs `SHA256SUMS` with the release key (an OpenSSH ed25519 key, namespace `pitlane-release`) and attaches the signature as `SHA256SUMS.sig`. Its private half exists only as a GitHub Actions secret.
+
+- **Trust root:** the public key, built into the pitlane binary (`internal/build.ReleaseSigningKey`) and into the installer (`RELEASE_KEY` in `install.sh`). A test keeps the two, and the copy below, equal.
+
+  ```
+  pitlane-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIjgmaXJsizk8HaCJYmZTwVkPW4t1928DCGf3a6dKXKv pitlane-release
+  ```
+
+  Saved as `allowed_signers`, this line checks any release by hand: `ssh-keygen -Y verify -f allowed_signers -I pitlane-release -n pitlane-release -s SHA256SUMS.sig <SHA256SUMS`, then `sha256sum --ignore-missing -c SHA256SUMS`.
+- **What checks it:** `pitlane release fetch` (in Go, no `ssh-keygen` needed) before it moves any file, and the installer (with `ssh-keygen -Y verify`, part of OpenSSH on macOS and Linux) before it compares the binary's checksum. Both refuse a missing or invalid signature. `install.sh --insecure-skip-signature` exists for development builds only and warns loudly; the binary is then only as trustworthy as the server.
+- **The installer script itself** comes from where you fetch it. `curl … <server>/install.sh | sh` trusts the server for the script (it then checks the binaries against the release key it carries). `gh release download … -p install.sh` gets the script from the GitHub release. To check a downloaded copy against the signed release before running it: `curl -fsSL -o install.sh <server>/install.sh && sh install.sh --verify-only --server <server>`. That check runs inside the script it checks, so for an independent check verify `SHA256SUMS` by hand as above and compare `sha256sum install.sh`.
+- **Key rotation:** make a new key (`ssh-keygen -t ed25519 -C pitlane-release`), put its private half into the `PITLANE_RELEASE_SIGNING_KEY` secret, and replace the public key in `internal/build`, `install.sh` and this page in one commit. The next release is signed with the new key and carries it. Installers and binaries from before keep trusting the old key, so they refuse the new release's files: upgrade the server binary first (`release fetch` of the new version with the new binary), then machines get the new installer from the server.
+
 Everything else (projects, settings, tokens, machines) is data managed through the API. Only `serve.yaml` and the data directory live on disk.
 
 ## 2. Bootstrap and log in
 
-The first start creates `/var/lib/pitlane/admin.token` (mode 0600). On the server host itself, the CLI uses it automatically when no other server is configured: `sudo pitlane doctor`.
+The first start creates `<data_dir>/admin.token` (mode 0600). On the server host itself, the CLI uses it automatically when no other server is configured (no `--server`, `PITLANE_SERVER` or `login`): it reads `/etc/pitlane/serve.yaml` for `data_dir` and the port, and talks to `http://127.0.0.1:<port>`. A server on a tailnet address also listens there, on loopback. So `sudo pitlane doctor` works on the server host.
 
 From your own computer:
 
@@ -87,62 +117,99 @@ pitlane settings set --limit full=1                           # at most one `cla
 
 Queued jobs keep the spec they were submitted with; a new version affects only new jobs. A repository can carry `.pitlane.yml` with `project: <name>` so that `pitlane run` there needs no `--project`.
 
-## 4. Add a machine (macOS laptop)
+## 4. Network: one tailnet or a shared node
 
-Prerequisites on the laptop:
+The server listens only on its tailnet address. A machine reaches it in one of two ways:
 
-- Tailscale, signed in to the same tailnet: `tailscale status` lists the server.
-- OrbStack or Docker Desktop, running and set to start at login. Give its VM at least the memory you will budget for Pitlane.
-- Registry access for private images: `docker login ghcr.io` with a token that can read packages. The agent pulls through the Docker engine and falls back to the `docker` CLI, so credential helpers work. The helper image `ghcr.io/sunamity/pitlane-base` needs this too if the package is private.
+- **Shared node** (recommended when people use their own Tailscale accounts). Each person keeps their own tailnet. In the Tailscale admin console of the server's tailnet, share the server machine with each person (Machines, the server, Share); they accept the share link in their own account. A shared node keeps its `100.x` address, so the tailnet-only listen check still holds. Restrict shared users to the Pitlane port with an ACL rule from `autogroup:shared` to `<server>:7420`, e.g. `{"action": "accept", "src": ["autogroup:shared"], "dst": ["<server>:7420"]}`. Agents only connect out to the server, so the server's tailnet never needs to reach people's machines.
+- **One tailnet.** Every machine signs in to the server's tailnet. For unattended sign-in, create a **reusable, non-ephemeral** auth key, optionally tagged (e.g. `tag:pitlane-machine`, with an ACL that only lets that tag reach `<server>:7420`), and pass it to the installer in the environment: `TS_AUTHKEY=<key>` before `sh`. Why not ephemeral: an ephemeral node is removed whenever it goes offline, so a laptop that sleeps would rejoin under a new name every time, and ephemeral nodes count against Tailscale's ephemeral-node quota. An auth key only works in its own tailnet.
+
+Only the machine joins a tailnet. Job containers never do; they reach the network through the machine (see **Network** in §5).
+
+## 5. Add a machine
+
+**On your computer** (admin token):
 
 ```sh
-# on your computer (admin token)
-pitlane machine invite --ttl 1h --label mac          # prints a one-time code
-
-# on the laptop
-gh release download --repo sunamity/pitlane --pattern 'pitlane-darwin-arm64' --pattern SHA256SUMS
-shasum -a 256 --ignore-missing -c SHA256SUMS
-sudo install -m 0755 pitlane-darwin-arm64 /usr/local/bin/pitlane   # browser download? xattr -d com.apple.quarantine first
-pitlane machine join --server http://pitlane.example.ts.net:7420 --code <code> \
-  --name my-macbook --cpus 6 --memory 16GiB --label mac
-pitlane doctor
+pitlane machine invite --label mac            # a one-time code (valid 24h; --ttl), and the commands below
 ```
 
-`machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. It then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits. Logs: `~/Library/Logs/pitlane-agent.log`. Pass `--no-service` to skip the LaunchAgent and run `pitlane agent` yourself.
+It prints a one-line install command for the new machine:
+
+```sh
+curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- \
+  --server http://pitlane.example.ts.net:7420
+```
+
+Secrets go in the environment, not on the command line, where other processes on the machine could read them (`ps`): the join code as `PITLANE_JOIN_CODE`, a Tailscale auth key as `TS_AUTHKEY` (`… | PITLANE_JOIN_CODE=<code> TS_AUTHKEY=<key> sh -s -- …`). The installer unsets both before it runs anything else and hands the code to `pitlane machine join` in its environment. `--code` and `--ts-authkey` still work; `--code -` reads the code from stdin when the script is a file (piped to `sh`, stdin is the script).
+
+A brand-new machine cannot fetch `install.sh` before it reaches the server, so the invite also prints the ways onto the server's network:
+
+- **(a) Tailscale first.** Install Tailscale and sign in (macOS: `brew install --cask tailscale-app`), then run the install command.
+- **(b) With `gh`.** If `gh` is signed in on the machine, it fetches the installer from the release instead, and the installer sets up Tailscale itself: `gh release download vX.Y.Z -R <owner/name> -p install.sh -O - | PITLANE_JOIN_CODE=… [TS_AUTHKEY=…] sh -s -- --server … [--share-link URL]`. The invite prints this line when the server knows its release repository (`release_repo`, or the build's).
+- **(c) Shared node.** In your own tailnet: accept the share link from the server's admin, then run the install command. `pitlane machine invite --share-link URL` puts the link into the `gh` line (b); the installer opens it and waits for the server.
+
+**On the machine**, the installer:
+
+1. detects the OS and CPU, and checks for Tailscale, a container runtime (OrbStack or Docker Desktop on macOS; Docker Engine or Podman's Docker socket on Linux) and, on macOS, Homebrew;
+2. lists what is missing and asks before installing it (`--yes` skips the question). On macOS it runs `brew install --cask tailscale-app` and `brew install --cask orbstack`. It never installs Homebrew; without Homebrew it stops with manual instructions. On Linux it prints the official installers (`curl -fsSL https://tailscale.com/install.sh | sh`, `curl -fsSL https://get.docker.com | sh`) and runs them only with `--yes`;
+3. signs in to Tailscale, with `TS_AUTHKEY` (one try; the key is never shown, a refused key stops the installer with Tailscale's answer) or interactively, waiting up to 5 minutes. It warns if the node is ephemeral, and opens `--share-link` in the browser;
+4. starts OrbStack (or Docker Desktop, Docker, or Podman's socket) and waits until it answers;
+5. waits for `<server>/healthz`, and says what to check if the server does not answer (share link, tailnet, address);
+6. downloads `SHA256SUMS` and `SHA256SUMS.sig` from the server and verifies the signature with the release key it carries (see Trust); it refuses unsigned or badly signed files. If the installed pitlane matches `SHA256SUMS`, it is kept; otherwise it downloads `pitlane-<os>-<arch>` and verifies the checksum. It installs to `/usr/local/bin/pitlane` (with `sudo` if needed), or to `~/.local/bin` without write access or sudo, and says which;
+7. runs `pitlane machine join --skip-if-joined` with `--name`, `--cpus`, `--memory`, `--label` and `--no-service` passed through, and the container runtime it checked as `--docker-host`, then `pitlane doctor`, and prints a summary.
+
+Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not downloaded again. `machine join --skip-if-joined` asks the server whether it still accepts the machine's agent token (`GET /v1/machine`, which changes nothing):
+
+- **Accepted:** the join is kept and the code is not used. The agent config takes the server URL as given and the options passed (`--cpus`, `--memory`, `--label`, `--docker-host`, `--helper-image`). The machine keeps its joined name: a different `--name` is ignored with a warning (to rename, `pitlane machine leave` and join again).
+- **Rejected** (the machine was removed, or this is another server), or **unknown** (the token is valid but the server has no record of its machine any more): the machine joins again with the code and keeps its `install_id`.
+- **The server does not answer:** join fails and changes nothing.
+
+Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and pulls the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them. The server keeps listing the machine (offline, its token still valid) until an admin runs `pitlane machine remove <name>`; `uninstall.sh` says so, and when an admin token for the machine's own server is at hand it offers to run it (`--yes` runs it without asking). It only uses a token with the server it belongs to: `PITLANE_TOKEN` when `PITLANE_SERVER` is the machine's server, the `pitlane login` config when its server is, or, on the server host, `admin.token` over loopback when `public_url` is the machine's server.
+
+`machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
+
+**Private images.** The helper image `ghcr.io/sunamity/pitlane-base` and project images may be private. Right after joining, `machine join` pulls the helper image the way the agent does. If the registry refuses, it prints the fix and still completes the join:
+
+```sh
+docker login ghcr.io -u <your GitHub user>
+# password: a classic personal access token with the read:packages scope
+#   https://github.com/settings/tokens/new?scopes=read:packages
+```
+
+`pitlane doctor` checks the same thing (`helper image`) without pulling: the image is present, or the registry serves it. The registry check is anonymous, so after `docker login`, run `docker pull <image>` once for doctor to see it. The agent pulls through the Docker engine and falls back to the `docker` CLI, so stored credentials and credential helpers work. Give OrbStack's or Docker Desktop's VM at least the memory you budget for Pitlane.
 
 - **Budget** (`--cpus`, `--memory`) is what Pitlane may use at once, not what the laptop has. Leave room for yourself. Jobs only start when their cost fits the free budget.
 - **Labels.** The agent adds `linux` and the container architecture (`arm64` or `amd64`), because jobs run in Linux containers. Add your own (`--label mac`, `--label gpu`) for scopes with `requires`.
 - **Sleep and network loss** stop the heartbeat. After the lease TTL (default 30 s), the job is requeued on another machine; after `max_attempts` (default 2) it is `lost`. The cut-off machine kills the job itself once it has gone a full TTL without a successful heartbeat, and a removed machine kills its jobs at its next heartbeat, so the same job does not keep running in two places.
-- **`agent.yaml`** also holds `helper_image` (default `ghcr.io/sunamity/pitlane-base:latest`; pin a version tag for reproducible fleets), `docker_host`, `work_dir`, `pids_limit` (processes per container, default 4096), `volume_retention` (default `14d`) and `install_id`. Restart the agent after editing it.
+- **`agent.yaml`** also holds `helper_image` (default `ghcr.io/sunamity/pitlane-base:latest`; `machine join --helper-image`; pin a version tag for reproducible fleets), `docker_host` (`machine join --docker-host`, e.g. Podman's socket; the installer sets it to the runtime it checked), `work_dir`, `pids_limit` (processes per container, default 4096), `volume_retention` (default `14d`) and `install_id`. Restart the agent after editing it.
 - **`install_id`** is generated by `machine join` (kept when you join again on the same machine) and labels everything the agent creates (`dev.pitlane.install`). The agent only lists and removes containers, networks and volumes carrying both its name and this id. Containers or volumes from an agent version before install ids have no such label: Pitlane leaves them alone; remove them yourself once (`docker volume ls --filter label=dev.pitlane.agent=<name>`).
 - **Containers are hardened**: no `mount`, no device nodes, no raw sockets, `no-new-privileges` (so `sudo` in a job does not work) and at most `pids_limit` processes. Images that need more than `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE` will fail; run such steps at image build time.
 - **Network.** Jobs run on a Docker bridge network and can reach the LAN, the tailnet and the Pitlane server, like any process on the machine. If jobs must not reach those, firewall the machine or the runtime's bridge network (e.g. drop traffic from the Docker bridge subnet to the tailnet and LAN ranges, allowing only what tests need). An isolated job network with egress control is not built yet.
 
-A Linux machine joins the same way. `machine join` installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise. For a user unit, run `loginctl enable-linger $USER` so it runs without a login session.
-
-## 5. Drain, pause, remove
+## 6. Drain, pause, remove
 
 ```sh
 pitlane machines                    # state, free capacity, running jobs
-pitlane machine drain my-macbook    # finish running jobs, take no new ones
-pitlane machine pause my-macbook    # the same effect, for a short break
-pitlane machine resume my-macbook
-pitlane machine remove my-macbook   # forget it and revoke its token; its running jobs are requeued
+pitlane machine drain mbp-alice    # finish running jobs, take no new ones
+pitlane machine pause mbp-alice    # the same effect, for a short break
+pitlane machine resume mbp-alice
+pitlane machine remove mbp-alice   # forget it and revoke its token; its running jobs are requeued
 ```
 
-To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it, `remove` it, then on the machine run `pitlane machine leave`. This stops and removes the LaunchAgent or systemd unit and the agent config. Docker volumes (git mirrors and caches) stay; remove them with `docker volume ls -q --filter label=dev.pitlane.agent=my-macbook | xargs docker volume rm`.
+To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it, `remove` it, then on the machine run `pitlane machine leave`. This stops and removes the LaunchAgent or systemd unit and the agent config. Docker volumes (git mirrors and caches) stay; remove them with `docker volume ls -q --filter label=dev.pitlane.agent=mbp-alice | xargs docker volume rm`.
 
-## 6. Upgrade
+## 7. Upgrade
 
-- **Server:** install the new binary and `sudo systemctl restart pitlane`. Agents retry with backoff. A restart shorter than the lease TTL goes unnoticed by running jobs; a longer one requeues them.
-- **Machines:** drain, replace the binary, restart the agent, resume:
+- **Server:** install the new binary and `sudo systemctl restart pitlane`, then `sudo GH_TOKEN="$(gh auth token)" pitlane release fetch` so the installer hands out the same version. Agents retry with backoff. A restart shorter than the lease TTL goes unnoticed by running jobs; a longer one requeues them.
+- **Machines:** drain, re-run the install command, resume. On a machine that already joined, the installer replaces the binary and `machine join` restarts the agent; the join code is not used, so an expired one works. By hand: replace the binary, restart the agent, resume:
   - macOS: `launchctl kickstart -k gui/$(id -u)/dev.pitlane.agent`
   - Linux: `sudo systemctl restart pitlane-agent` (or `systemctl --user restart pitlane-agent`)
 
   On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. If you pin `helper_image`, move it to the matching `ghcr.io/sunamity/pitlane-base:<version>`.
 - Check with `pitlane version` and `pitlane machines` (each machine's `version`).
 
-## 7. Backup and restore
+## 8. Backup and restore
 
 All state lives in `data_dir` (`/var/lib/pitlane`):
 
@@ -165,7 +232,7 @@ Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl 
 
 Restore: stop the server, put the files back in `data_dir` (owned by `pitlane`), and start it. Machines keep working: their tokens are in the database.
 
-## 8. Disk use
+## 9. Disk use
 
 What grows, and what bounds it (settings via `pitlane settings`, agent fields in `agent.yaml`):
 
@@ -174,7 +241,7 @@ What grows, and what bounds it (settings via `pitlane settings`, agent fields in
 - **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
 - **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<project>`) and the project's cache volumes. It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; images and anything else are left to you.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 Start with `pitlane doctor`: on the server it checks the database, disk space, git, projects, online machines and the clock. On a machine it also checks the agent config, the Docker socket and Tailscale. Every failing check prints a `next` step.
 
@@ -182,6 +249,10 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 | --- | --- | --- |
 | Job stays `queued` | `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory` and the labels in the scope's `requires`? `pitlane settings`: is a class limit reached? | Resume or add a machine, lower the scope's cost, raise the budget, add the label |
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
+| Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |
+| Installer: no `pitlane-<os>-<arch>` to download | `pitlane doctor` on the server (`downloads`) | `pitlane release fetch` on the server |
+| `machine token` fails in `pitlane doctor` | `pitlane machines` on your computer: was the machine removed? | Re-run the installer with a new invite code; it joins again |
+| `helper image` fails in `pitlane doctor` | `docker pull ghcr.io/sunamity/pitlane-base:latest` | `docker login ghcr.io` with a read:packages token |
 | Job `error` with a pull reason | `docker pull <image>` on that machine | `docker login`; publish the image for the machine's architecture (`linux/arm64` on Apple silicon) |
 | Job requeued or `lost` | The job log has `[pitlane] … lost the lease; requeued` | The machine slept or lost the network; raise `max_attempts` or keep it awake |
 | Log ends in `[pitlane] log truncated` | The job printed more than `log_max` | Print less, write reports to `$PITLANE_OUT`, or raise `log_max` |

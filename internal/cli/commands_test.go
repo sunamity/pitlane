@@ -108,6 +108,10 @@ func TestLaunchdPlist(t *testing.T) {
 			Keys    []string `xml:"key"`
 			Strings []string `xml:"string"`
 			Array   []string `xml:"array>string"`
+			Env     struct {
+				Keys    []string `xml:"key"`
+				Strings []string `xml:"string"`
+			} `xml:"dict"`
 		} `xml:"dict"`
 	}
 	if err := xml.Unmarshal([]byte(p), &v); err != nil {
@@ -121,6 +125,20 @@ func TestLaunchdPlist(t *testing.T) {
 		if !strings.Contains(p, want) {
 			t.Errorf("plist lacks %q:\n%s", want, p)
 		}
+	}
+	// launchd's own PATH lacks Homebrew and /usr/local/bin (docker, credential helpers): the
+	// agent gets them, and the binary's directory, XML-escaped.
+	wantPath := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/A & B"
+	if len(v.Dict.Env.Keys) != 1 || v.Dict.Env.Keys[0] != "PATH" || v.Dict.Env.Strings[0] != wantPath {
+		t.Fatalf("EnvironmentVariables %+v, want PATH=%s", v.Dict.Env, wantPath)
+	}
+	// A binary in one of those directories is not listed twice.
+	v.Dict.Env.Keys, v.Dict.Env.Strings = nil, nil
+	if err := xml.Unmarshal([]byte(LaunchdPlist("/opt/homebrew/bin/pitlane", "/Users/dev")), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Dict.Env.Strings[0] != "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" {
+		t.Fatalf("PATH %q", v.Dict.Env.Strings[0])
 	}
 }
 
@@ -382,7 +400,7 @@ func TestLoginDoctorSchema(t *testing.T) {
 		Checks []api.Check
 	}
 	json.Unmarshal([]byte(ta.out.String()), &d)
-	if !d.OK || len(d.Checks) != 3 || d.Checks[2].Name != "server: store" {
+	if !d.OK || len(d.Checks) != 4 || d.Checks[0].Name != "version" || d.Checks[3].Name != "server: store" {
 		t.Fatalf("%+v", d)
 	}
 	// with an agent config, local runtime checks run too

@@ -1,0 +1,480 @@
+package cli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/sunamity/pitlane/internal/agent"
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/build"
+	"github.com/sunamity/pitlane/internal/client/clienttest"
+	"github.com/sunamity/pitlane/internal/docker"
+	"github.com/sunamity/pitlane/internal/server"
+)
+
+func TestMachineInviteOutput(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Token = "test-token"
+	f.Canned["machines.invite"] = api.InviteResult{
+		Invite:           api.Invite{Code: "plj_x"},
+		Server:           "http://pitlane.example.ts.net:7420",
+		InstallCommand:   "curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=plj_x sh -s -- --server http://pitlane.example.ts.net:7420",
+		GHInstallCommand: "gh release download -R example-org/pitlane -p install.sh -O - | PITLANE_JOIN_CODE=plj_x sh -s -- --server http://pitlane.example.ts.net:7420",
+		JoinCommand:      "PITLANE_JOIN_CODE=plj_x pitlane machine join --server http://pitlane.example.ts.net:7420",
+		Steps:            []string{"(a) one", "(b) two", "(c) three"},
+		Warning:          "loopback",
+	}
+	ta := newTestApp(t, f)
+	if code := ta.run("machine", "invite", "--share-link", "https://login.tailscale.com/admin/invite/abc"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	var req api.InviteRequest
+	json.Unmarshal(f.CallsOf("machines.invite")[0].Body, &req)
+	if req.ShareLink != "https://login.tailscale.com/admin/invite/abc" {
+		t.Fatalf("request %+v", req)
+	}
+	out := ta.out.String()
+	for _, want := range []string{"curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=plj_x sh -s --", "(a) one", "(b) two", "(c) three", "pitlane machine join --server"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(ta.errb.String(), "warning: loopback") {
+		t.Errorf("stderr %q", ta.errb.String())
+	}
+
+	ta.out.b.Reset()
+	if code := ta.run("machine", "invite", "--json"); code != 0 {
+		t.Fatal(code)
+	}
+	var j struct {
+		Invite         api.InviteResult `json:"invite"`
+		Command        string           `json:"command"`
+		InstallCommand string           `json:"install_command"`
+	}
+	if err := json.Unmarshal([]byte(ta.out.String()), &j); err != nil || j.Invite.Code != "plj_x" || j.InstallCommand == "" || !strings.HasPrefix(j.Command, "PITLANE_JOIN_CODE=plj_x pitlane machine join") {
+		t.Fatalf("json %v %+v", err, j)
+	}
+}
+
+func TestMachineJoinPullsHelperImage(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+
+	ta := newTestApp(t, nil)
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	if len(ta.pulls) != 1 || ta.pulls[0] != agent.DefaultHelperImage || ta.errb.String() != "" {
+		t.Fatalf("pulls %q stderr %q", ta.pulls, ta.errb.String())
+	}
+	pinned := newTestApp(t, nil)
+	if code := pinned.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service", "--helper-image", "registry.example.com/base:v1"); code != 0 {
+		t.Fatal(code)
+	}
+	if cfg, _ := agent.LoadConfig(pinned.Env.AgentConfigPath()); cfg.HelperImage != "registry.example.com/base:v1" || pinned.pulls[0] != "registry.example.com/base:v1" {
+		t.Fatalf("--helper-image: %+v %q", cfg, pinned.pulls)
+	}
+
+	// A private image: the join still succeeds, with the exact fix.
+	denied := newTestApp(t, nil)
+	denied.pullErr = &docker.Error{Status: 500, Message: "Head \"https://ghcr.io/v2/x/manifests/latest\": denied"}
+	if code := denied.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB"); code != 0 {
+		t.Fatalf("exit %d: %s", code, denied.errb.String())
+	}
+	errs := denied.errb.String()
+	for _, want := range []string{"warning: cannot pull " + agent.DefaultHelperImage, "docker login ghcr.io -u <your GitHub user>", "read:packages", "https://github.com/settings/tokens/new"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errs)
+		}
+	}
+	if !strings.Contains(denied.out.String(), "Installed systemd user unit") {
+		t.Fatalf("the service must still be installed: %s", denied.out.String())
+	}
+
+	// --json stays valid JSON on stdout and reports the failure.
+	js := newTestApp(t, nil)
+	js.pullErr = errors.New("cannot connect to the Docker daemon")
+	if code := js.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service", "--json"); code != 0 {
+		t.Fatal(code)
+	}
+	var res struct {
+		HelperImage struct {
+			OK   bool
+			Next string
+		} `json:"helper_image"`
+	}
+	if err := json.Unmarshal([]byte(js.out.String()), &res); err != nil || res.HelperImage.OK || !strings.Contains(res.HelperImage.Next, "start the container runtime") {
+		t.Fatalf("json %v %s", err, js.out.String())
+	}
+}
+
+// The join code can come from PITLANE_JOIN_CODE or stdin (--code -), off the command line.
+func TestMachineJoinCodeSources(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+	sent := func() string {
+		calls := f.CallsOf("machines.join")
+		var req api.JoinRequest
+		json.Unmarshal(calls[len(calls)-1].Body, &req)
+		return req.Code
+	}
+
+	env := newTestApp(t, nil)
+	env.env["PITLANE_JOIN_CODE"] = "plj_env"
+	if code := env.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--no-service"); code != 0 || sent() != "plj_env" {
+		t.Fatalf("env: exit %d, code %q: %s", code, sent(), env.errb.String())
+	}
+	// An explicit --code wins over the environment.
+	if code := env.run("machine", "join", "--server", f.URL, "--code", "plj_flag", "--memory", "4GiB", "--no-service"); code != 0 || sent() != "plj_flag" {
+		t.Fatalf("flag: exit %d, code %q", code, sent())
+	}
+
+	stdin := newTestApp(t, nil)
+	stdin.Stdin = strings.NewReader("plj_stdin\n")
+	if code := stdin.run("machine", "join", "--server", f.URL, "--code", "-", "--memory", "4GiB", "--no-service"); code != 0 || sent() != "plj_stdin" {
+		t.Fatalf("stdin: exit %d, code %q: %s", code, sent(), stdin.errb.String())
+	}
+	empty := newTestApp(t, nil)
+	if code := empty.run("machine", "join", "--server", f.URL, "--code", "-", "--memory", "4GiB", "--no-service"); code != ExitUsage || !strings.Contains(empty.errb.String(), "no join code on stdin") {
+		t.Fatalf("empty stdin: exit %d: %s", code, empty.errb.String())
+	}
+	none := newTestApp(t, nil)
+	if code := none.run("machine", "join", "--server", f.URL, "--memory", "4GiB"); code != ExitUsage || !strings.Contains(none.errb.String(), "PITLANE_JOIN_CODE") {
+		t.Fatalf("no code: exit %d: %s", code, none.errb.String())
+	}
+}
+
+func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+	ta := newTestApp(t, nil)
+	sock := "unix:///run/user/1000/podman/podman.sock"
+	if code := ta.run("machine", "join", "--server", f.URL+"/", "--code", "c", "--memory", "4GiB", "--docker-host", sock, "--skip-if-joined"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	cfgPath := ta.Env.AgentConfigPath()
+	first, err := agent.LoadConfig(cfgPath)
+	if err != nil || first.DockerHost != sock || first.Token != "t" || first.InstallID == "" {
+		t.Fatalf("config %+v %v", first, err)
+	}
+	// The service is installed (and restarted) first, then the helper image is pulled.
+	if n := len(ta.commands()); len(ta.pullsAt) != 1 || ta.pullsAt[0] != n || !strings.Contains(strings.Join(ta.commands(), "|"), "systemctl --user restart pitlane-agent.service") {
+		t.Fatalf("order: pulls at %v of %q", ta.pullsAt, ta.commands())
+	}
+
+	// Again, with the server under another URL form: the token is accepted, so nothing joins,
+	// the given options are applied, and the service is installed and restarted again.
+	f.Token = "t"
+	other := strings.Replace(f.URL, "127.0.0.1", "localhost", 1)
+	before := len(ta.commands())
+	ta.out.b.Reset()
+	if code := ta.run("machine", "join", "--server", other, "--code", "c2", "--skip-if-joined", "--cpus", "3", "--label", "gpu", "--helper-image", "registry.example.com/base:v2"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	if n := len(f.CallsOf("machines.join")); n != 1 || len(f.CallsOf("machine.self")) != 1 {
+		t.Fatalf("joined %d times", n)
+	}
+	cfg, _ := agent.ReadConfig(cfgPath)
+	if cfg.Server != other || cfg.Token != "t" || cfg.InstallID != first.InstallID || cfg.Budget.CPUs != 3 || cfg.Budget.Memory != "4GiB" ||
+		!slices.Equal(cfg.Labels, []string{"gpu"}) || cfg.DockerHost != sock || cfg.HelperImage != "registry.example.com/base:v2" || cfg.WorkDir != "" {
+		t.Fatalf("updated config %+v", cfg)
+	}
+	out := ta.out.String()
+	if !strings.Contains(out, "Already joined") || !strings.Contains(out, "Updated in the agent config: cpus, helper-image, label.") {
+		t.Fatalf("out %q", out)
+	}
+	if cmds := strings.Join(ta.commands()[before:], "|"); !strings.Contains(cmds, "systemctl --user restart pitlane-agent.service") {
+		t.Fatalf("not restarted: %q", cmds)
+	}
+	if ta.pulls[len(ta.pulls)-1] != "registry.example.com/base:v2" {
+		t.Fatalf("pulls %q", ta.pulls)
+	}
+
+	// An option the agent cannot run with is refused before anything is written.
+	saved, _ := os.ReadFile(cfgPath)
+	if code := ta.run("machine", "join", "--server", other, "--code", "c2", "--skip-if-joined", "--cpus", "0"); code != ExitUsage {
+		t.Fatalf("--cpus 0: exit %d", code)
+	}
+	if now, _ := os.ReadFile(cfgPath); string(now) != string(saved) {
+		t.Fatal("an invalid option was written")
+	}
+
+	// The server cannot be reached: fail, config untouched.
+	down := clienttest.New()
+	downURL := down.URL
+	down.Close()
+	if code := ta.run("machine", "join", "--server", downURL, "--code", "c3", "--skip-if-joined", "--cpus", "1"); code != ExitUsage {
+		t.Fatalf("server down: exit %d", code)
+	}
+	if now, _ := os.ReadFile(cfgPath); string(now) != string(saved) {
+		t.Fatal("the config changed although the token could not be checked")
+	}
+
+	// The server no longer accepts the token (removed machine, other server): a real join
+	// with the code, keeping the install id.
+	f.Token = "someone-else"
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t2"}
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c4", "--memory", "4GiB", "--skip-if-joined"); code != 0 {
+		t.Fatalf("rejoin: exit %d: %s", code, ta.errb.String())
+	}
+	cfg, _ = agent.ReadConfig(cfgPath)
+	if len(f.CallsOf("machines.join")) != 2 || cfg.Token != "t2" || cfg.InstallID != first.InstallID || cfg.Server != f.URL {
+		t.Fatalf("rejoin: %d joins, config %+v", len(f.CallsOf("machines.join")), cfg)
+	}
+
+	// The token is still accepted, but the server no longer has its machine (machine.self:
+	// not_found): join again with the code instead of failing on every re-run.
+	f.Token = "t2"
+	f.Errors["machine.self"] = &api.Error{Code: api.CodeNotFound, Message: "machine box is not on the server"}
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t3"}
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c5", "--memory", "4GiB", "--skip-if-joined"); code != 0 {
+		t.Fatalf("rejoin after not_found: exit %d: %s", code, ta.errb.String())
+	}
+	cfg, _ = agent.ReadConfig(cfgPath)
+	if len(f.CallsOf("machines.join")) != 3 || cfg.Token != "t3" || cfg.InstallID != first.InstallID {
+		t.Fatalf("rejoin after not_found: %d joins, config %+v", len(f.CallsOf("machines.join")), cfg)
+	}
+	delete(f.Errors, "machine.self")
+
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--docker-host", "/var/run/docker.sock"); code != ExitUsage {
+		t.Fatalf("a docker host without scheme: %d", code)
+	}
+}
+
+func TestDoctorOnAMachineOnly(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	ta := newTestApp(t, nil)
+	// A tcp docker_host is not probed, so the runtime check passes and the helper check runs.
+	(&agent.Config{Name: "box", Server: f.URL, DockerHost: "tcp://127.0.0.1:1"}).Save(ta.Env.AgentConfigPath())
+	if code := ta.run("doctor"); code != 0 {
+		t.Fatalf("doctor on a machine without a login: %d\n%s", code, ta.out.String())
+	}
+	out := ta.out.String()
+	if !strings.Contains(out, "ok   server: "+f.URL+" is reachable") || !strings.Contains(out, "ok   helper image: "+agent.DefaultHelperImage+" present") || strings.Contains(out, "FAIL config") {
+		t.Fatalf("doctor:\n%s", out)
+	}
+	// Doctor never pulls: a missing image is checked against the registry.
+	ta.out.b.Reset()
+	ta.imageMissing = true
+	if code := ta.run("doctor"); code != 0 || !strings.Contains(ta.out.String(), "ok   helper image: "+agent.DefaultHelperImage+" not pulled yet; the registry serves it") {
+		t.Fatalf("doctor, image not pulled: %d\n%s", code, ta.out.String())
+	}
+	ta.out.b.Reset()
+	ta.registryErr = &docker.Error{Status: 401, Message: "unauthorized: authentication required"}
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL helper image") || !strings.Contains(ta.out.String(), "docker login ghcr.io") {
+		t.Fatalf("doctor with a private image: %d\n%s", code, ta.out.String())
+	}
+	if len(ta.pulls) != 0 {
+		t.Fatalf("doctor pulled %q", ta.pulls)
+	}
+	// A dead token (machine removed on the server): re-run the installer with a new code.
+	ta.out.b.Reset()
+	ta.imageMissing = false
+	f.Token = "not-the-agent-token"
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL machine token") || !strings.Contains(ta.out.String(), "next: re-run the installer with a new invite code") {
+		t.Fatalf("doctor, dead token: %d\n%s", code, ta.out.String())
+	}
+	f.Close()
+	ta.out.b.Reset()
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "share link") {
+		t.Fatalf("doctor, server down: %d\n%s", code, ta.out.String())
+	}
+}
+
+// The helper image check asks the runtime whose socket answered the runtime check.
+func TestDoctorHelperCheckUsesFoundSocket(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skip(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "OK") })}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	ta := newTestApp(t, nil)
+	ta.DockerSockets = []string{"/nonexistent/docker.sock", sock}
+	(&agent.Config{Name: "box", Server: "http://127.0.0.1:1"}).Save(ta.Env.AgentConfigPath())
+	ta.run("doctor")
+	if !strings.Contains(ta.out.String(), "ok   container runtime: socket "+sock+" answers") || len(ta.imageHosts) != 1 || ta.imageHosts[0] != "unix://"+sock {
+		t.Fatalf("hosts %q\n%s", ta.imageHosts, ta.out.String())
+	}
+}
+
+// fakeRelease returns a System func that plays `gh release download` by writing the given files
+// into its --dir.
+func fakeRelease(t *testing.T, ta *testApp, files map[string]string) {
+	t.Helper()
+	ta.LookPath = func(name string) (string, error) {
+		if name == "gh" {
+			return "/usr/bin/gh", nil
+		}
+		return "", errors.New("not found")
+	}
+	ta.System = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		ta.mu.Lock()
+		ta.system = append(ta.system, append([]string{name}, args...))
+		ta.mu.Unlock()
+		if name != "gh" {
+			return nil, errors.New("unexpected " + name)
+		}
+		dir := ""
+		for i, a := range args {
+			if a == "--dir" {
+				dir = args[i+1]
+			}
+		}
+		for n, content := range files {
+			if err := os.WriteFile(filepath.Join(dir, n), []byte(content), 0o600); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+}
+
+// releaseKey is a throwaway ed25519 key made with the real ssh-keygen, standing in for the
+// release signing key.
+type releaseKey struct {
+	t        *testing.T
+	key, pub string
+}
+
+func newReleaseKey(t *testing.T) releaseKey {
+	t.Helper()
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not found")
+	}
+	key := filepath.Join(t.TempDir(), "key")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v: %s", err, out)
+	}
+	pub, _ := os.ReadFile(key + ".pub")
+	return releaseKey{t: t, key: key, pub: strings.TrimSpace(string(pub))}
+}
+
+func (k releaseKey) sign(content string) string {
+	k.t.Helper()
+	f := filepath.Join(k.t.TempDir(), "SHA256SUMS")
+	os.WriteFile(f, []byte(content), 0o644)
+	if out, err := exec.Command("ssh-keygen", "-Y", "sign", "-q", "-f", k.key, "-n", build.ReleaseNamespace, f).CombinedOutput(); err != nil {
+		k.t.Fatalf("ssh-keygen -Y sign: %v: %s", err, out)
+	}
+	sig, _ := os.ReadFile(f + ".sig")
+	return string(sig)
+}
+
+// releaseFiles are the files of a release signed with k; corrupt names a file that is changed
+// after signing.
+func releaseFiles(k releaseKey, corrupt string) map[string]string {
+	files := map[string]string{}
+	var sums strings.Builder
+	for _, n := range api.DownloadFiles {
+		if n == "SHA256SUMS" || n == "SHA256SUMS.sig" {
+			continue
+		}
+		files[n] = "binary " + n
+		sum := sha256.Sum256([]byte(files[n]))
+		fmt.Fprintf(&sums, "%s  %s\n", hex.EncodeToString(sum[:]), n)
+		if n == corrupt {
+			files[n] = "tampered"
+		}
+	}
+	files["SHA256SUMS"] = sums.String()
+	files["SHA256SUMS.sig"] = k.sign(sums.String())
+	if corrupt == "SHA256SUMS" {
+		files["SHA256SUMS"] = strings.Replace(sums.String(), "install.sh", "install.sh.evil", 1)
+	}
+	return files
+}
+
+func TestReleaseFetch(t *testing.T) {
+	ta := newTestApp(t, nil)
+	dir := filepath.Join(t.TempDir(), "data")
+	cfgPath := filepath.Join(t.TempDir(), "serve.yaml")
+	os.WriteFile(cfgPath, []byte("data_dir: "+dir+"\nrelease_repo: example-org/pitlane\n"), 0o644)
+
+	if code := ta.run("release", "fetch", "--config", cfgPath); code != ExitUsage || !strings.Contains(ta.errb.String(), "gh") {
+		t.Fatalf("without gh: %d %s", code, ta.errb.String())
+	}
+
+	k := newReleaseKey(t)
+	ta.ReleaseKey = k.pub
+	fakeRelease(t, ta, releaseFiles(k, ""))
+	if code := ta.run("release", "fetch", "--config", cfgPath, "--version", "v1.2.3"); code != 0 {
+		t.Fatalf("fetch: %s", ta.errb.String())
+	}
+	gh := ta.commands()[0]
+	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern install.sh") || !strings.HasSuffix(gh, "--pattern SHA256SUMS") || !strings.Contains(gh, "--pattern SHA256SUMS.sig") {
+		t.Fatalf("gh call %q", gh)
+	}
+	dl := server.DefaultDownloadsDir(dir)
+	ents, _ := os.ReadDir(dl)
+	if len(ents) != len(api.DownloadFiles) {
+		t.Fatalf("downloads dir: %v", ents)
+	}
+	for _, n := range api.DownloadFiles {
+		st, err := os.Stat(filepath.Join(dl, n))
+		if err != nil || st.Mode().Perm() != 0o644 {
+			t.Fatalf("%s: %v %v", n, err, st)
+		}
+	}
+
+	// A tampered file, a tampered or unsigned SHA256SUMS, or a signature by another key is
+	// refused, and nothing is moved.
+	other := t.TempDir()
+	unsigned := releaseFiles(k, "")
+	delete(unsigned, "SHA256SUMS.sig")
+	shortSums := releaseFiles(k, "")
+	shortSums["SHA256SUMS"] = strings.Join(strings.Split(shortSums["SHA256SUMS"], "\n")[1:], "\n")
+	shortSums["SHA256SUMS.sig"] = k.sign(shortSums["SHA256SUMS"])
+	for name, tc := range map[string]struct {
+		files map[string]string
+		key   string
+		want  string
+	}{
+		"binary":          {releaseFiles(k, "pitlane-darwin-arm64"), k.pub, "checksum mismatch for pitlane-darwin-arm64"},
+		"installer":       {releaseFiles(k, "install.sh"), k.pub, "checksum mismatch for install.sh"},
+		"sums":            {releaseFiles(k, "SHA256SUMS"), k.pub, "does not match the signed file"},
+		"unsigned":        {unsigned, k.pub, "no SHA256SUMS.sig"},
+		"other key":       {releaseFiles(newReleaseKey(t), ""), k.pub, "made with another key"},
+		"built-in key":    {releaseFiles(k, ""), "", "made with another key"},
+		"signed, no line": {shortSums, k.pub, "no line for"},
+	} {
+		bad := newTestApp(t, nil)
+		bad.ReleaseKey = tc.key
+		fakeRelease(t, bad, tc.files)
+		if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), tc.want) {
+			t.Fatalf("%s: %d %s", name, code, bad.errb.String())
+		}
+		if ents, _ := os.ReadDir(other); len(ents) != 0 {
+			t.Fatalf("%s: a failed fetch left %v", name, ents)
+		}
+	}
+	// No repository known anywhere.
+	none := newTestApp(t, nil)
+	plain := filepath.Join(t.TempDir(), "serve.yaml")
+	os.WriteFile(plain, []byte("data_dir: "+dir+"\n"), 0o644)
+	if code := none.run("release", "fetch", "--config", plain); code != ExitUsage || !strings.Contains(none.errb.String(), "--repo") {
+		t.Fatalf("no repo: %d %s", code, none.errb.String())
+	}
+}

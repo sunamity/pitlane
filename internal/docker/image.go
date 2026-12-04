@@ -69,8 +69,15 @@ func (c *Client) ImagePull(ctx context.Context, ref string, progress io.Writer) 
 	}
 }
 
-// isAuthError reports whether a pull failed for lack of credentials.
-func isAuthError(err error) bool {
+// DistributionInspect asks the registry, through the daemon, for the image's manifest without
+// pulling anything (GET /distribution/{ref}/json). No credentials are sent, so it checks
+// anonymous access.
+func (c *Client) DistributionInspect(ctx context.Context, ref string) error {
+	return c.call(ctx, "GET", "/distribution/"+ref+"/json", nil, nil, nil)
+}
+
+// IsAuthError reports whether a pull failed for lack of credentials (or access to a private image).
+func IsAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -95,7 +102,7 @@ func (c *Client) EnsureImage(ctx context.Context, ref string, progress io.Writer
 		return false, nil
 	}
 	err = c.ImagePull(ctx, ref, progress)
-	if err == nil || !isAuthError(err) {
+	if err == nil || !IsAuthError(err) {
 		return err == nil, err
 	}
 	cli := dockerCLI()

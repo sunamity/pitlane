@@ -265,6 +265,9 @@ type Invite struct {
 type InviteRequest struct {
 	TTL    string   `json:"ttl,omitempty"` // default "24h"
 	Labels []string `json:"labels,omitempty"`
+	// ShareLink is a Tailscale share link to the server machine, for a person whose machine is in
+	// their own tailnet. It is not stored; it only goes into the gh install command.
+	ShareLink string `json:"share_link,omitempty"`
 }
 
 // JoinRequest exchanges a one-time invite code for a machine token (no auth header).

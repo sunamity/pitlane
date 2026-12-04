@@ -7,14 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/sunamity/pitlane/internal/server"
 	"gopkg.in/yaml.v3"
-)
-
-// Defaults for the server-host convenience: a CLI on the server's own host with a readable
-// bootstrap token talks to the local server without any config.
-const (
-	LocalServer    = "http://127.0.0.1:7420"
-	AdminTokenPath = "/var/lib/pitlane/admin.token"
 )
 
 // FileConfig is ~/.config/pitlane/config.yaml.
@@ -31,15 +25,17 @@ type Config struct {
 
 // Env is everything config resolution reads from the outside world; tests replace it.
 type Env struct {
-	Getenv         func(string) string
-	Home           string // user home; config lives in Home/.config/pitlane
-	AdminTokenPath string
+	Getenv func(string) string
+	Home   string // user home; config lives in Home/.config/pitlane
+	// ServeConfig is the serve.yaml of a server on this host, for its admin token (data_dir) and
+	// loopback address (port). Empty: no local server fallback.
+	ServeConfig string
 }
 
 // OSEnv is the real environment.
 func OSEnv() Env {
 	home, _ := os.UserHomeDir()
-	return Env{Getenv: os.Getenv, Home: home, AdminTokenPath: AdminTokenPath}
+	return Env{Getenv: os.Getenv, Home: home, ServeConfig: server.DefaultConfigPath}
 }
 
 // ConfigDir is ~/.config/pitlane on every OS (not os.UserConfigDir, which differs on macOS).
@@ -55,7 +51,8 @@ func (e Env) AgentConfigPath() string { return filepath.Join(e.ConfigDir(), "age
 var ErrNoServer = errors.New("no server configured: run `pitlane login --server URL --token T`, or set PITLANE_SERVER and PITLANE_TOKEN")
 
 // Resolve applies: flags > env PITLANE_SERVER/PITLANE_TOKEN > config file > (no server and a readable
-// admin token) the local server with that token.
+// admin token) the local server with that token. The local server's admin token and loopback
+// address come from its serve.yaml (data_dir, listen, port), or the serve defaults without one.
 func (e Env) Resolve(flagServer, flagToken string) (Config, error) {
 	var c Config
 	pick := func(dst, src *string, val, from string) {
@@ -75,9 +72,13 @@ func (e Env) Resolve(flagServer, flagToken string) (Config, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return c, err
 	}
-	if c.Server == "" && e.AdminTokenPath != "" {
-		if b, err := os.ReadFile(e.AdminTokenPath); err == nil {
-			c.Server, c.ServerSource = LocalServer, "admin-token"
+	if c.Server == "" && e.ServeConfig != "" {
+		sc, err := server.LoadConfig(e.ServeConfig, false)
+		if err != nil { // unreadable or invalid: the server's own defaults
+			sc = server.DefaultConfig()
+		}
+		if b, err := os.ReadFile(sc.AdminTokenFile()); err == nil {
+			c.Server, c.ServerSource = sc.LocalURL(), "admin-token"
 			pick(&c.Token, &c.TokenSource, strings.TrimSpace(string(b)), "admin-token")
 		}
 	}

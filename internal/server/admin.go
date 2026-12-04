@@ -10,6 +10,8 @@ import (
 func (s *Server) handlers() map[string]handler {
 	h := map[string]handler{
 		"health":               s.health,
+		"install.script":       s.installScript,
+		"downloads.get":        s.downloadsGet,
 		"schema":               s.schema,
 		"doctor":               s.doctor,
 		"jobs.submit":          s.submit,
@@ -28,6 +30,7 @@ func (s *Server) handlers() map[string]handler {
 		"machines.invite":      s.machinesInvite,
 		"machines.join":        s.machinesJoin,
 		"machines.remove":      s.machinesRemove,
+		"machine.self":         s.machineSelf,
 		"machine.lease":        s.lease,
 		"machine.log":          s.machineLog,
 		"machine.bundle":       s.machineBundle,

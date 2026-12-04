@@ -201,11 +201,11 @@ CODE=$(python3 -c 'import json, sys
 d = json.load(open(sys.argv[1]))
 print(d.get("invite", d)["code"])' "$LOGS/invite.out") || die "machine invite: no code in output"
 ok "invite code issued"
-expect 0 join pl machine join --server "$URL" --code "$CODE" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service
+# The image built above, not the published one: join pulls nothing, the agent uses it.
+# The code in the environment, as `pitlane machine invite` prints it (never on argv).
+PITLANE_JOIN_CODE="$CODE" expect 0 join pl machine join --server "$URL" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service --helper-image "$IMAGE"
 [[ -s $AGENT_CFG ]] || die "machine join did not write $AGENT_CFG"
-# join has no helper-image flag; use the image built above instead of the published one.
-sed -i.bak '/^helper_image:/d' "$AGENT_CFG"
-echo "helper_image: $IMAGE" >>"$AGENT_CFG"
+grep -qF "helper_image: $IMAGE" "$AGENT_CFG" || die "machine join did not keep --helper-image"
 "${PLENV[@]}" "$PL" agent --config "$AGENT_CFG" >"$LOGS/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_for "machine $MACHINE online" 60 machine_online

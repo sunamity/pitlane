@@ -142,17 +142,27 @@ func TestReadSSEMultiline(t *testing.T) {
 func TestResolve(t *testing.T) {
 	dir := t.TempDir()
 	envs := map[string]string{}
-	e := client.Env{Getenv: func(k string) string { return envs[k] }, Home: dir, AdminTokenPath: filepath.Join(dir, "admin.token")}
+	serveYAML := filepath.Join(dir, "serve.yaml")
+	e := client.Env{Getenv: func(k string) string { return envs[k] }, Home: dir, ServeConfig: serveYAML}
+	os.WriteFile(serveYAML, []byte("data_dir: "+dir+"\nport: 7421\n"), 0o644)
 
 	if _, err := e.Resolve("", ""); err != client.ErrNoServer {
 		t.Fatalf("want ErrNoServer, got %v", err)
 	}
-	// admin token fallback
-	os.WriteFile(e.AdminTokenPath, []byte("adm\n"), 0o600)
+	// admin token fallback: data_dir and port from serve.yaml
+	os.WriteFile(filepath.Join(dir, "admin.token"), []byte("adm\n"), 0o600)
 	c, err := e.Resolve("", "")
-	if err != nil || c.Server != client.LocalServer || c.Token != "adm" {
+	if err != nil || c.Server != "http://127.0.0.1:7421" || c.Token != "adm" || c.ServerSource != "admin-token" {
 		t.Fatalf("%+v %v", c, err)
 	}
+	// a loopback listen address is used as is; listen IP:PORT overrides port
+	for listen, want := range map[string]string{"127.0.0.2": "http://127.0.0.2:7421", "100.101.102.103:7500": "http://127.0.0.1:7500", "tailscale": "http://127.0.0.1:7421"} {
+		os.WriteFile(serveYAML, []byte("data_dir: "+dir+"\nport: 7421\nlisten: "+listen+"\n"), 0o644)
+		if c, _ := e.Resolve("", ""); c.Server != want {
+			t.Errorf("listen %s: %s, want %s", listen, c.Server, want)
+		}
+	}
+	os.WriteFile(serveYAML, []byte("data_dir: "+dir+"\n"), 0o644)
 	// file beats admin token
 	if err := client.SaveFile(e.ConfigPath(), client.FileConfig{Server: "file.example:7420", Token: "ftok"}); err != nil {
 		t.Fatal(err)

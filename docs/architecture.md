@@ -24,7 +24,7 @@ Pitlane is a self-hosted control plane for test runs. It knows **jobs** (a commi
  └────────────────────────────────────────────┘   └───────────────────────────────────────────┘
 ```
 
-- **`pitlane serve`**: the only stateful part. It listens only on its tailnet address and on loopback, never on a public interface.
+- **`pitlane serve`**: the only stateful part. It listens only on its tailnet address and on loopback, never on a public interface. Bound to a tailnet address, it also listens on `127.0.0.1` at the same port, where the CLI on the server host finds it: with no other server configured, the CLI reads `serve.yaml` for the port and for `admin.token` in `data_dir`. Invites carry `public_url`, or else the tailnet address the server listens on.
 - **`pitlane agent`**: one per machine, running natively on the host (launchd on macOS, systemd on Linux). It drives the local container runtime (OrbStack, Docker Desktop, Docker Engine or Podman) through its socket. The agent itself has no language toolchain.
 - **`pitlane` CLI** and **`pitlane mcp`**: thin clients of the same API, built into the same binary.
 
@@ -145,6 +145,8 @@ Recipes in the guide (generic, no product names):
 - The server binds only to tailnet or loopback addresses (`--listen-unsafe` exists for tests).
 - Tokens are random, stored as SHA-256 hashes, scoped and revocable. Machine tokens come from one-time join codes.
 - The network layer (WireGuard via Tailscale) provides encryption and machine identity; Pitlane adds per-client authorization on top.
+- **Reaching the server.** A machine is either in the server's tailnet or, when people use their own Tailscale accounts, has the server machine shared into its tailnet (it keeps its `100.x` address). An ACL limits shared users to the Pitlane port. Job containers never join a tailnet.
+- **Installer endpoints.** `GET /install.sh` and `GET /dl/{file}` need no token: they serve only the installer and the release binaries with `SHA256SUMS` and its signature `SHA256SUMS.sig`, by exact name. The installer verifies the signature with the release key it carries before it trusts a checksum, so a server cannot hand out a binary the release did not sign; the script piped from the server is still the server's (operations.md, Trust).
 - Job containers run the project's code with the project's privileges. A machine should only join a server whose projects it trusts. Containers get no host socket, and service containers are reachable only from the job's network.
 - **The agent only touches its own resources.** Every container, network and volume it creates carries `dev.pitlane.agent` and `dev.pitlane.install` labels. Its Docker client cannot list or delete without a selector holding both labels, and every delete first inspects the object and refuses one that lacks them. It never prunes. Tests fail if a list or delete request leaves without both labels, if a delete path skips the ownership check, or if agent code creates a container or a selector outside the two guarded functions.
 - **Job network access.** Job and service containers run on a Docker bridge network, so they can reach whatever the machine can: the LAN, the tailnet, and the Pitlane server itself. They hold no Pitlane token, but a job can probe or call anything else on those networks. Firewall the machine (or the container runtime's bridge) if jobs must not reach them. An isolated network with egress control is future work.
@@ -179,13 +181,13 @@ It ships in its own PR, right after v0.1.
 **v0.1 (first PR):**
 - `serve`, `agent`, CLI and `mcp`, with jobs, labels, dedupe, priority, cost/labels/class-limit scheduling, fenced leases, git bundles, fresh container per job, services, caches and outputs.
 - Projects as versioned resources, scoped tokens, join codes, `doctor`, the event stream.
-- `go test` for the scheduler and leases, an end-to-end test (server + agent + Docker + fixture repo) in CI, the multi-arch base image, and a macOS installer through `pitlane machine join`.
+- `go test` for the scheduler and leases, an end-to-end test (server + agent + Docker + fixture repo) in CI, the multi-arch base image, and a one-line machine installer served by the server (`curl <server>/install.sh | sh`), which installs missing prerequisites with consent and runs `pitlane machine join`.
 
 **v0.2:** an isolated runtime per machine (`--isolated`, the default on shared machines); supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
 
 **Right after v0.1:** the web UI (§9), in its own PR.
 
-**Later:** a shared build cache over the tailnet, and a cleaned-up history for the open-source release.
+**Later:** a shared build cache over the tailnet, and a cleaned-up history for the open-source release. A Homebrew tap when the repository is public: while it is private, a tap would need extra authentication plumbing, so machines install through the server (`GET /install.sh`, binaries fetched once with `pitlane release fetch`).
 
 ## 12. Open questions
 

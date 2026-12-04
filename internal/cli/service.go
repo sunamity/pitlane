@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -33,6 +34,11 @@ var plistTmpl = template.Must(template.New("plist").Funcs(template.FuncMap{"xml"
 	<true/>
 	<key>ProcessType</key>
 	<string>Background</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>{{xml .Path}}</string>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>{{xml .Log}}</string>
 	<key>StandardErrorPath</key>
@@ -79,13 +85,22 @@ func systemdQuote(s string) string {
 }
 
 type serviceSpec struct {
-	Label, Binary, Log, Home, User, WantedBy string
+	Label, Binary, Log, Home, User, WantedBy, Path string
 }
+
+// launchdPath is the agent's PATH under launchd, which otherwise gives a LaunchAgent only
+// /usr/bin:/bin:/usr/sbin:/sbin: Homebrew's (Apple silicon, then Intel) and the system's
+// directories, where the docker CLI and its credential helpers are, then pitlane's own.
+const launchdPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 // LaunchdPlist renders the LaunchAgent for binary.
 func LaunchdPlist(binary, home string) string {
+	path := launchdPath
+	if dir := filepath.Dir(binary); !slices.Contains(strings.Split(path, ":"), dir) {
+		path += ":" + dir
+	}
 	var b bytes.Buffer
-	_ = plistTmpl.Execute(&b, serviceSpec{Label: launchdLabel, Binary: binary,
+	_ = plistTmpl.Execute(&b, serviceSpec{Label: launchdLabel, Binary: binary, Path: path,
 		Log: filepath.Join(home, "Library", "Logs", "pitlane-agent.log")})
 	return b.String()
 }

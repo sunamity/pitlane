@@ -52,6 +52,13 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil || cfg.Listen != "127.0.0.1" || cfg.Port != 7420 || cfg.PublicURL != "http://pitlane.example.com:7420" {
 		t.Fatalf("config: %+v %v", cfg, err)
 	}
+	if cfg.Downloads() != "/tmp/x/downloads" {
+		t.Fatalf("default downloads dir %q", cfg.Downloads())
+	}
+	os.WriteFile(path, []byte("downloads_dir: /srv/dl\nrelease_repo: example-org/pitlane\n"), 0o644)
+	if cfg, err = LoadConfig(path, true); err != nil || cfg.Downloads() != "/srv/dl" || cfg.ReleaseRepo != "example-org/pitlane" {
+		t.Fatalf("downloads_dir, release_repo: %+v %v", cfg, err)
+	}
 	os.WriteFile(path, []byte("listen: 127.0.0.1\nlease_ttl: 30s\n"), 0o644)
 	if _, err := LoadConfig(path, true); err == nil {
 		t.Fatal("unknown keys must be refused")
@@ -73,7 +80,7 @@ func TestServeMain(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Main(ctx, []string{"--config", cfgPath}) }()
+	go func() { done <- Main(ctx, []string{"--config", cfgPath}, Build{Version: "v9.9.9"}) }()
 
 	// No keep-alives: a pooled connection that never sends a request would count as new, and
 	// http.Server.Shutdown waits up to 5s for those.
@@ -110,7 +117,23 @@ func TestServeMain(t *testing.T) {
 		t.Fatal("Main did not return after ctx was cancelled")
 	}
 
-	if err := Main(context.Background(), []string{"--config", filepath.Join(dir, "nope.yaml")}); err == nil {
+	if err := Main(context.Background(), []string{"--config", filepath.Join(dir, "nope.yaml")}, Build{}); err == nil {
 		t.Fatal("a missing explicit config must fail")
+	}
+}
+
+func TestLoopbackAlso(t *testing.T) {
+	for addr, want := range map[string]string{
+		"100.101.102.103:7420":     "127.0.0.1:7420",
+		"[fd7a:115c:a1e0::1]:7420": "127.0.0.1:7420",
+		"127.0.0.1:7420":           "",
+		"[::1]:7420":               "",
+	} {
+		if got := loopbackAlso(addr, false); got != want {
+			t.Errorf("loopbackAlso(%s) = %q, want %q", addr, got, want)
+		}
+	}
+	if got := loopbackAlso("100.101.102.103:7420", true); got != "" {
+		t.Errorf("unsafe: got %q", got)
 	}
 }

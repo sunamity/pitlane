@@ -39,6 +39,8 @@ var Ops = []Op{
 	// health and self-description
 	{Name: "health", Method: "GET", Path: "/healthz", Scope: ScopeNone, Summary: "Liveness probe; returns ok.", Body: "raw"},
 	{Name: "schema", Method: "GET", Path: "/v1/schema", Scope: ScopeNone, Summary: "The operation table, event types and error codes as JSON.", Out: map[string]any{}, MCP: true},
+	{Name: "install.script", Method: "GET", Path: "/install.sh", Scope: ScopeNone, Summary: "The machine installer (POSIX sh), the release's copy in downloads_dir if present: curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>.", Body: "raw"},
+	{Name: "downloads.get", Method: "GET", Path: "/dl/{file}", Scope: ScopeNone, Summary: "A release binary (pitlane-<os>-<arch>), install.sh, SHA256SUMS or its signature SHA256SUMS.sig from the server's downloads_dir, for the installer.", Query: []Param{{"file", "string", "pitlane-{darwin,linux}-{arm64,amd64}, install.sh, SHA256SUMS or SHA256SUMS.sig"}}, Body: "raw"},
 	{Name: "doctor", Method: "GET", Path: "/v1/doctor", Scope: ScopeSubmit, Summary: "Server health checks with a next step for each failure.", Out: Doctor{}, MCP: true},
 
 	// jobs
@@ -59,7 +61,7 @@ var Ops = []Op{
 
 	// machines
 	{Name: "machines.list", Method: "GET", Path: "/v1/machines", Scope: ScopeSubmit, Summary: "Machines with budget, free capacity, labels, state and running jobs.", Out: []Machine{}, MCP: true},
-	{Name: "machines.invite", Method: "POST", Path: "/v1/machines/invites", Scope: ScopeAdmin, Summary: "Create a one-time join code for a new machine (`pitlane machine join --code`).", In: InviteRequest{}, Out: Invite{}, MCP: true},
+	{Name: "machines.invite", Method: "POST", Path: "/v1/machines/invites", Scope: ScopeAdmin, Summary: "Create a one-time join code for a new machine; returns the one-line install command and the ways onto the server's tailnet.", In: InviteRequest{}, Out: InviteResult{}, MCP: true},
 	{Name: "machines.join", Method: "POST", Path: "/v1/machines/join", Scope: ScopeNone, Summary: "Exchange a join code for a machine token.", In: JoinRequest{}, Out: JoinResult{}},
 	{Name: "machines.drain", Method: "POST", Path: "/v1/machines/{name}/drain", Scope: ScopeOperate, Summary: "Finish running jobs, take no new ones.", Query: []Param{{"name", "string", "machine name"}}, Out: Machine{}, MCP: true},
 	{Name: "machines.pause", Method: "POST", Path: "/v1/machines/{name}/pause", Scope: ScopeOperate, Summary: "Take no new jobs (running ones continue); same as drain, kept separate for intent.", Query: []Param{{"name", "string", "machine name"}}, Out: Machine{}, MCP: true},
@@ -67,6 +69,7 @@ var Ops = []Op{
 	{Name: "machines.remove", Method: "DELETE", Path: "/v1/machines/{name}", Scope: ScopeAdmin, Summary: "Forget a machine and revoke its token; its running jobs are requeued.", Query: []Param{{"name", "string", "machine name"}}, MCP: true},
 
 	// machine protocol
+	{Name: "machine.self", Method: "GET", Path: "/v1/machine", Scope: ScopeMachine, Summary: "The calling machine; side-effect free, so it checks a machine token without counting as a heartbeat.", Out: Machine{}},
 	{Name: "machine.lease", Method: "POST", Path: "/v1/machine/lease", Scope: ScopeMachine, Summary: "Long-poll for a job that fits this machine's free capacity.", In: LeaseRequest{}, Out: Lease{}},
 	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat.", Query: []Param{pathID, qLease, qOffset}, Body: "raw", Out: LogReply{}},
 	{Name: "machine.bundle", Method: "GET", Path: "/v1/jobs/{id}/attempt/bundle", Scope: ScopeMachine, Summary: "Git bundle of the job's commit without the given haves; 204 if nothing is missing. Single ref refs/pitlane/job/<lease>.", Query: []Param{pathID, qLease, qHave}, Body: "raw"},

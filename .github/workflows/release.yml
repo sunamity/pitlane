@@ -1,33 +1,87 @@
 name: release
 
+# On a v* tag: the four pitlane binaries, the machine installer and uninstaller, SHA256SUMS and
+# its signature SHA256SUMS.sig on the GitHub release, and the multi-arch base image tagged with
+# the version and `latest`. SHA256SUMS is signed with the release key (OpenSSH signature,
+# namespace pitlane-release) from the PITLANE_RELEASE_SIGNING_KEY secret; its public half is
+# internal/build.ReleaseSigningKey and the RELEASE_KEY line of scripts/install.sh.
+# A server puts the release files into its downloads_dir with `pitlane release fetch`.
+
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# Nothing by default; each job asks for what it needs.
+permissions: {}
 
 jobs:
-  binaries:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: shellcheck the installer
+        run: for s in sh bash dash; do shellcheck -s "$s" scripts/install.sh scripts/uninstall.sh; done
+
+  binaries:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
           cache: true
       - name: build
         env:
           VERSION: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           mkdir -p dist
+          pkg=github.com/sunamity/pitlane/internal/cli
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
             os=${target%/*} arch=${target#*/}
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
-              -ldflags "-s -w -X main.version=$VERSION -X github.com/sunamity/pitlane/internal/cli.Version=$VERSION" -o "dist/pitlane-$os-$arch" ./cmd/pitlane
+              -ldflags "-s -w -X $pkg.Version=$VERSION -X $pkg.ReleaseRepo=$REPO" \
+              -o "dist/pitlane-$os-$arch" ./cmd/pitlane
           done
-          (cd dist && sha256sum pitlane-* > SHA256SUMS)
+          ./dist/pitlane-linux-amd64 version | grep -qF "pitlane $VERSION "
+          cp scripts/install.sh scripts/uninstall.sh dist/
+          (cd dist && sha256sum pitlane-* install.sh uninstall.sh > SHA256SUMS)
           cat dist/SHA256SUMS
+      - name: sign SHA256SUMS
+        env:
+          SIGNING_KEY: ${{ secrets.PITLANE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          [ -n "$SIGNING_KEY" ] || { echo "::error::the PITLANE_RELEASE_SIGNING_KEY secret is not set"; exit 1; }
+          # Outside dist/ (everything in dist/ is published), 0600, removed on any exit.
+          key=$RUNNER_TEMP/release-signing-key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" >"$key")
+          chmod 0600 "$key"
+          ssh-keygen -Y sign -q -f "$key" -n pitlane-release dist/SHA256SUMS
+          rm -f "$key"
+          # The signature must verify with the public key in the repository, as the installer
+          # and `pitlane release fetch` check it.
+          pub=$(sed -n "s/^RELEASE_KEY='\(.*\)'\$/\1/p" scripts/install.sh)
+          [ -n "$pub" ] || { echo "::error::no RELEASE_KEY line in scripts/install.sh"; exit 1; }
+          printf 'pitlane-release %s\n' "$pub" >"$RUNNER_TEMP/allowed_signers"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I pitlane-release -n pitlane-release \
+            -s dist/SHA256SUMS.sig <dist/SHA256SUMS
       - name: publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -36,5 +90,47 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --verify-tag --generate-notes --title "$TAG"
+            pre=""
+            case $TAG in *-*) pre=--prerelease ;; esac
+            gh release create "$TAG" dist/* --verify-tag --generate-notes --title "$TAG" $pre
           fi
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          # lowercase on purpose: registry names must be, the org name is not
+          images: ghcr.io/sunamity/pitlane-base
+          # `latest` is the latest release (not a pre-release such as v1.2.0-rc.1); main builds
+          # push `main` and sha-<commit> (ci.yml).
+          flavor: latest=false
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
