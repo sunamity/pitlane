@@ -12,7 +12,21 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: shellcheck the installer
+        run: shellcheck -s sh scripts/install.sh scripts/uninstall.sh
+
   binaries:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,8 +36,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: shellcheck the installer
-        run: shellcheck -s sh scripts/install.sh scripts/uninstall.sh
       - name: build
         env:
           VERSION: ${{ github.ref_name }}
@@ -55,6 +67,7 @@ jobs:
           fi
 
   image:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

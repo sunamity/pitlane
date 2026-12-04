@@ -57,6 +57,7 @@ case $1 in info) [ -f "$STUB_STATE/docker-up" ] ;; *) exit 1 ;; esac`,
 	"open": `#!/bin/sh
 echo "open $*" >>"$STUB_LOG"
 [ "$2" = OrbStack ] && : >"$STUB_STATE/docker-up"
+[ "$2" = Tailscale ] && : >"$STUB_STATE/ts-daemon"
 exit 0`,
 	"brew": `#!/bin/sh
 echo "brew $*" >>"$STUB_LOG"
@@ -69,8 +70,11 @@ echo "launchctl $*" >>"$STUB_LOG"`,
 	"systemctl": `#!/bin/sh
 echo "systemctl $*" >>"$STUB_LOG"`,
 	// Not on PATH by default: tests that have Tailscale installed link it in; brew copies it.
+	// The backend answers only once state/ts-daemon exists (the macOS app is started). The
+	// "Ephemeral" field is synthetic: real Tailscale versions checked so far show no such marker.
 	"tailscale": `#!/bin/sh
 echo "tailscale $*" >>"$STUB_LOG"
+[ -f "$STUB_STATE/ts-daemon" ] || { echo "failed to connect to local tailscaled" >&2; exit 1; }
 case $1 in
 status)
 	state=NeedsLogin
@@ -90,7 +94,7 @@ esac`,
 
 // Real tools the installer needs besides the stubs.
 var basics = []string{"sh", "curl", "sed", "awk", "grep", "head", "id", "mktemp", "rm", "chmod", "cp", "mv", "mkdir",
-	"dirname", "sleep", "cat", "tee", "sha256sum", "printf", "env"}
+	"dirname", "sleep", "cat", "tee", "sha256sum", "shasum", "perl", "printf", "env"}
 
 type env struct {
 	t                                 *testing.T
@@ -121,7 +125,7 @@ func newEnv(t *testing.T, osName, arch string) *env {
 	for _, b := range basics {
 		p, err := exec.LookPath(b)
 		if err != nil {
-			if b == "sha256sum" || b == "printf" || b == "env" {
+			if b == "sha256sum" || b == "shasum" || b == "perl" || b == "printf" || b == "env" {
 				continue
 			}
 			t.Skipf("%s not found", b)
@@ -189,6 +193,7 @@ func (e *env) touch(name string) { os.WriteFile(filepath.Join(e.state, name), ni
 
 // tailscaleOnPath installs the Tailscale stub as an existing CLI.
 func (e *env) tailscaleOnPath() {
+	e.touch("ts-daemon")
 	os.Symlink(filepath.Join(e.stubs, "tailscale"), filepath.Join(e.vars["PATH"], "tailscale"))
 }
 

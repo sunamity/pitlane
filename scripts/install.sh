@@ -243,6 +243,15 @@ ts_state() {
 
 ts_running() { [ "$(ts_state)" = Running ]; }
 
+# ts_ready: the Tailscale backend answers (in any state); the macOS app takes a moment to start.
+ts_ready() { [ -n "$(ts_state)" ]; }
+
+# ts_up_key tries one sign-in with the auth key file; the backend may still be starting.
+ts_up_key() {
+	ts up --auth-key="file:$keyfile" --timeout=30s >"$TMPD/tsup.out" 2>&1
+	ts_running
+}
+
 # ts runs the Tailscale CLI; on Linux it needs root to change settings.
 ts() {
 	if [ "$OS" = linux ] && [ "$(id -u)" != 0 ]; then
@@ -265,6 +274,9 @@ setup_tailscale() {
 	if [ "$OS" = darwin ] && [ -d "$APPS/Tailscale.app" ]; then
 		run open -a Tailscale
 		find_tailscale
+		if [ -n "$TS" ] && ! dry; then
+			wait_for "the Tailscale app to start" 60 ts_ready || true
+		fi
 	fi
 	if [ -z "$TS" ]; then
 		dry && {
@@ -285,7 +297,10 @@ setup_tailscale() {
 		else
 			keyfile=$TMPD/tskey
 			(umask 077 && printf '%s\n' "$TS_AUTHKEY" >"$keyfile")
-			ts up --auth-key="file:$keyfile" --timeout=120s || warn "tailscale up failed; is the key valid, reusable and from your own tailnet?"
+			if ! wait_for "Tailscale to sign in with the key" 180 ts_up_key; then
+				sed 's/^/    /' "$TMPD/tsup.out" >&2
+				warn "tailscale up with the auth key failed; is the key valid, reusable and from your own tailnet?"
+			fi
 			rm -f "$keyfile"
 		fi
 	else
