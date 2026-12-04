@@ -142,7 +142,7 @@ git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid add -A
 git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm fixture
 
 export PITLANE_E2E_URL=$URL PITLANE_E2E_ADMIN=$ADMIN PITLANE_E2E_BIN=$PL PITLANE_E2E_REPO=$REPO
-export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE
+export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE PITLANE_E2E_IMAGE=$IMAGE
 export PITLANE_E2E_UI_URL=http://127.0.0.1:$UI_PORT PITLANE_E2E_JWKS_PORT=$JWKS_PORT PITLANE_E2E_ACCESS_AUD=$ACCESS_AUD
 export PITLANE_E2E_ACCESS_KEY=$TMP/access-key.pem # the stand-in Access team's key, for the whole run
 if [[ ${WEB_E2E_HOLD:-} == 1 ]]; then

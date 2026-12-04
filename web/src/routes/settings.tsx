@@ -26,6 +26,7 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "max_attempts", help: "Lease expiries after which a job ends as lost.", placeholder: "2", number: true },
       { key: "log_max", help: "Largest stored log per job, all attempts.", placeholder: "32MiB" },
       { key: "retention", help: "Finished jobs, logs and outputs are deleted after this.", placeholder: "30d", off: "0 keeps them" },
+      { key: "join_requests", help: "Machines without a join code may ask to join; an admin approves them on the Machines page.", placeholder: "on", off: "off: invites only" },
     ],
   },
   {

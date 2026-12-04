@@ -194,6 +194,8 @@ pitlane machine approve KITE-4821              # or the request id; --name, --cp
 pitlane machine reject KITE-4821
 ```
 
+In the web UI, admins see the same requests on the Machines page under **Pending**: the verification code in large type, the requested name, platform, budget, labels, source address and age, with **Approve** (optionally overriding name, CPUs, memory and labels) and **Reject**. The list updates live.
+
 The machine long-polls its request (up to `--wait`, default 30 minutes) with a secret only it holds. On approval its next poll creates the machine record and its token exactly as an invite join does (same name rules: a taken name gets `-2`; same `machine.joined` event) and delivers the token once. The machine then writes `agent.yaml` with the name, budget and labels the server approved, installs the service and pulls the helper image, as after an invite. A rejected or expired request fails the join, and nothing is written. Re-running the installer on a machine that has joined makes no request (`--skip-if-joined`); a new request from the same address with the same name (or install id) replaces its pending one, so stopping and re-running the installer leaves one request.
 
 Limits: requests expire after 24 hours and are then deleted; at most 20 wait at once, and one source address may make 5 per hour. Past that the server answers `busy`. Every step is an event with its actor: `machine.requested`, `machine.approved`, `machine.rejected`, then `machine.joined`. To accept only invites, turn requests off: `pitlane settings set --join-requests off` (they are then refused with `join_requests_disabled`). Anyone who reaches the server can ask to join, so approve only codes you can match with the machine in front of you or its owner.

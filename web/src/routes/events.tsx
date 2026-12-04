@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils"
 const GROUPS: { key: string; label: string; types: string[] }[] = [
   { key: "jobs", label: "Jobs", types: ["job.queued", "job.started", "job.requeued", "job.finished", "job.cancel_requested", "job.prioritized", "job.preempted"] },
   { key: "finished", label: "Finished", types: ["job.finished"] },
-  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.state", "machine.removed"] },
+  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.removed"] },
   { key: "config", label: "Projects & settings", types: ["project.applied", "settings.changed"] },
   { key: "tokens", label: "Tokens", types: ["token.created", "token.revoked"] },
 ]
@@ -56,6 +56,13 @@ function describe(e: PitlaneEvent) {
       return <><b className="font-medium">{e.machine}</b> joined{d.platform ? ` (${String(d.platform)})` : ""}</>
     case "machine.invited":
       return <>created a join code</>
+    // A join request's code and address are •••• below admin.
+    case "machine.requested":
+      return <><b className="font-medium">{String(d.name ?? "")}</b> asked to join{d.platform ? ` (${String(d.platform)})` : ""}{d.verify ? <span className="text-muted-foreground"> · {String(d.verify)}</span> : null}</>
+    case "machine.approved":
+      return <>approved <b className="font-medium">{String(d.name ?? "")}</b> to join{d.verify ? <span className="text-muted-foreground"> · {String(d.verify)}</span> : null}</>
+    case "machine.rejected":
+      return <>rejected <b className="font-medium">{String(d.name ?? "")}</b>{d.verify ? <span className="text-muted-foreground"> · {String(d.verify)}</span> : null}</>
     case "machine.removed":
       return <>removed <b className="font-medium">{e.machine}</b></>
     case "project.applied":

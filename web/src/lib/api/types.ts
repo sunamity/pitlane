@@ -92,6 +92,8 @@ export interface Settings {
   fair_halflife: string
   preempt_after: string
   backfill: string
+  /** on: machines without a join code may ask to join, for an admin to approve. */
+  join_requests: string
 }
 
 export interface JobSpec {
@@ -257,6 +259,30 @@ export interface Machine {
   last_seen: string
 }
 
+/** A pending join request (machines.requests, admin): a machine without a code asked to join. */
+export interface MachineRequest {
+  id: string
+  verify: string // e.g. KITE-4821, shown on the machine too
+  state: string
+  name: string
+  budget: Budget
+  labels: string[] | null
+  platform: string
+  version: string
+  install_id?: string
+  source: string // the address it came from
+  created_at: string
+  expires_at: string
+  decided_by?: string
+}
+
+/** machines.approve overrides; empty fields keep what the machine asked for. */
+export interface ApproveRequest {
+  name?: string
+  budget?: { cpus?: number; memory?: string }
+  labels?: string[]
+}
+
 /** machines.invite result. install_command and friends come from newer servers only. */
 export interface InviteResult {
   code: string
@@ -287,6 +313,9 @@ export const EVENT_TYPES = [
   "job.prioritized",
   "job.preempted",
   "machine.joined",
+  "machine.requested",
+  "machine.approved",
+  "machine.rejected",
   "machine.invited",
   "machine.state",
   "machine.removed",
