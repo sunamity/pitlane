@@ -1,0 +1,31 @@
+# Fixture project for test/e2e/e2e.sh. __IMAGE__ is replaced with the locally built base image.
+# Every scope must fit the e2e machine's budget (2 cpus, 2GiB), or its job would queue forever.
+project: e2e
+image: __IMAGE__
+caches:
+  e2e: /cache/e2e
+env:
+  E2E_FROM_PROJECT: "yes"
+setup:
+  - echo "[setup] ran" && touch .setup-ran
+timeout: 5m
+outputs_max: 64KiB
+scopes:
+  light:
+    command: ./check.sh
+    cost: { cpus: 1, memory: 256MiB }
+    env: { E2E_FROM_SCOPE: light }
+  fail:
+    command: ./check.sh 7
+    cost: { cpus: 1, memory: 256MiB }
+  svc:
+    command: ./svc-check.sh
+    cost: { cpus: 1, memory: 256MiB }
+    services:
+      redis: { image: "redis:7-alpine" }
+  slow:
+    command: sleep 300
+    cost: { cpus: 0.5, memory: 64MiB }
+  run:
+    allow_command: true
+    cost: { cpus: 1, memory: 256MiB }

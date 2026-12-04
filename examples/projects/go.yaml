@@ -1,0 +1,31 @@
+# A Go project using the official image (it already has git). Apply with:
+#   pitlane project apply examples/projects/go.yaml
+project: go-service
+image: golang:1.27
+caches:
+  gomod: /go/pkg/mod
+  gobuild: /root/.cache/go-build
+env:
+  GOFLAGS: -mod=readonly
+  CGO_ENABLED: "1"
+setup:
+  - go mod download
+timeout: 20m
+scopes:
+  vet:
+    command: go vet ./...
+    cost: { cpus: 2, memory: 2GiB }
+  test:
+    # keep the exit code of `go test` (sh has no pipefail) and also return the report as a file
+    command: go test -race -count=1 ./... > "$PITLANE_OUT/test.txt" 2>&1; rc=$?; cat "$PITLANE_OUT/test.txt"; exit $rc
+    cost: { cpus: 4, memory: 4GiB }
+  integration:
+    command: go test -tags integration -count=1 ./...
+    cost: { cpus: 4, memory: 6GiB }
+    env:
+      REDIS_ADDR: redis:6379
+    services:
+      redis: { image: "redis:7-alpine" }
+  run:
+    allow_command: true
+    cost: { cpus: 2, memory: 2GiB }

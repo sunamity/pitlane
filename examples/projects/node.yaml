@@ -1,0 +1,38 @@
+# A Node.js project. Apply with:  pitlane project apply examples/projects/node.yaml [--dry-run]
+#
+# The image is built from examples/images/node/Dockerfile and pushed to a registry your machines
+# can pull from. Any image with a POSIX shell works; Pitlane installs nothing into it.
+project: web-app
+image: ghcr.io/example/web-app-test:2026-12
+caches:                         # named volumes per machine, kept across jobs
+  npm: /root/.npm
+env:
+  CI: "true"
+  TZ: UTC
+  NODE_ENV: test
+setup:                          # runs before every scope's command, in the job container
+  - npm ci --prefer-offline --no-audit --no-fund
+timeout: 30m
+outputs_max: 2MiB               # files a job writes to $PITLANE_OUT come back with the result
+scopes:
+  lint:
+    command: npm run lint
+    cost: { cpus: 1, memory: 2GiB }
+  unit:
+    command: npm test -- --reporter=junit --outputFile="$PITLANE_OUT/junit.xml"
+    cost: { cpus: 2, memory: 4GiB }
+  integration:
+    command: npm run test:integration
+    cost: { cpus: 4, memory: 8GiB }
+    env:
+      REDIS_URL: redis://redis:6379   # services are reachable by their name
+    services:
+      redis: { image: "redis:7-alpine" }
+    timeout: 45m
+  e2e:
+    command: npm run test:e2e
+    cost: { cpus: 6, memory: 12GiB, class: full }   # cap with: pitlane settings set --limit full=1
+    requires: [amd64]                                # only machines with this label
+  run:                          # `pitlane run --project web-app -- <any command>`
+    allow_command: true
+    cost: { cpus: 2, memory: 4GiB }
