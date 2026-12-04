@@ -33,9 +33,9 @@ function pl(args: string[], extra: Record<string, string> = {}): string {
 
 /** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
  * work tree changed just before, so it is a new job rather than joining an identical active one. */
-function submit(title: string, description: string, extraEnv: Record<string, string> = {}): string {
+function submit(title: string, description: string, extraEnv: Record<string, string> = {}, scope = "stream"): string {
   writeFileSync(`${env("PITLANE_E2E_REPO")}/submission.txt`, `${title} ${Date.now()} ${Math.random()}\n`)
-  const out = pl(["run", "--project", "web-e2e", "--scope", "stream", "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
+  const out = pl(["run", "--project", env("PITLANE_E2E_PROJECT"), "--scope", scope, "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
   const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
   if (!id) throw new Error(`no job id in: ${out}`)
   return id
@@ -222,13 +222,13 @@ test("Cloudflare Access logs people in on ui_listen; the API needs a login there
     await expect(page.getByRole("button", { name: "Add machine" })).toHaveCount(0)
 
     // Read sees env keys, never their values: in the API and on the project page.
-    const project = await (await page.request.get("/v1/projects/web-e2e")).json()
+    const project = await (await page.request.get(`/v1/projects/${env("PITLANE_E2E_PROJECT")}`)).json()
     expect(project.spec.env).toEqual({ E2E_SECRET: "••••" })
-    await page.goto("/projects/web-e2e")
+    await page.goto(`/projects/${env("PITLANE_E2E_PROJECT")}`)
     await expect(page.getByText("E2E_SECRET").first()).toBeVisible()
     await expect(page.locator("body")).not.toContainText("e2e-secret-value")
     // An admin token sees the value.
-    const adminView = await (await page.request.get("/v1/projects/web-e2e", { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
+    const adminView = await (await page.request.get(`/v1/projects/${env("PITLANE_E2E_PROJECT")}`, { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
     expect(adminView.spec.env).toEqual({ E2E_SECRET: "e2e-secret-value" })
     await ctx.close()
 

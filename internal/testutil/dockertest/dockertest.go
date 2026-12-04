@@ -4,6 +4,8 @@
 package dockertest
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"testing"
 )
@@ -24,4 +26,12 @@ func Host(t testing.TB) string {
 	}
 	t.Setenv("DOCKER_HOST", host)
 	return host
+}
+
+// Suffix is a random hex string for the names and labels a test gives Docker objects, so test
+// runs that share a daemon never use the same ones.
+func Suffix() string {
+	b := make([]byte, 6)
+	rand.Read(b)
+	return hex.EncodeToString(b)
 }

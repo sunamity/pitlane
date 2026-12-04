@@ -136,7 +136,7 @@ func TestPullFallback(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	ref := "pitlane-test-no-such-repo-" + time.Now().Format("150405000000") + "/none:never"
+	ref := "pitlane-test-no-such-repo-" + dockertest.Suffix() + "/none:never"
 	var progress bytes.Buffer
 	_, err := c.EnsureImage(ctx, ref, &progress)
 	if err == nil {
@@ -158,7 +158,7 @@ func TestDistributionInspect(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	ref := "pitlane-test-no-such-repo-" + time.Now().Format("150405000000") + "/none:never"
+	ref := "pitlane-test-no-such-repo-" + dockertest.Suffix() + "/none:never"
 	err := c.DistributionInspect(ctx, ref)
 	if err == nil {
 		t.Fatal("the registry served a repository that does not exist")
@@ -173,7 +173,7 @@ func TestDockerLifecycle(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-test-" + time.Now().Format("150405.000000"),
+	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-test-" + dockertest.Suffix(),
 		LabelInstall: "test"}
 	sel, err := Select(labels)
 	if err != nil {
@@ -299,7 +299,7 @@ func TestDockerExecAndLogTail(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-exec-" + time.Now().Format("150405.000000"),
+	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-exec-" + dockertest.Suffix(),
 		LabelInstall: "test"}
 	sel, err := Select(labels)
 	if err != nil {

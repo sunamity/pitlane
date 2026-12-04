@@ -50,6 +50,7 @@ type fakeServer struct {
 	t       *testing.T
 	repo    string
 	project string
+	suffix  string // appended to every job id, so parallel runs on one daemon never share a name
 	queue   chan *api.Lease
 
 	mu       sync.Mutex
@@ -66,7 +67,10 @@ func (f *fakeServer) job(id string) *fakeJob {
 	return f.jobs[id]
 }
 
+// add queues a lease for job id (the run's suffix appended: read it back from lease.JobID). Adding
+// the same id again replaces the job, for a later attempt.
 func (f *fakeServer) add(id string, spec api.JobSpec, commit string, mod func(*fakeJob)) *fakeJob {
+	id += "-" + f.suffix
 	j := &fakeJob{
 		lease: api.Lease{JobID: id, LeaseID: "lease-" + id, Attempt: 1, Project: f.project, Scope: "test",
 			Commit: commit, Spec: spec, HeartbeatMs: 200},
@@ -389,7 +393,7 @@ func newDockerHarness(t *testing.T, ctx context.Context, prefix string, beforeSt
 		beforeStart(h)
 	}
 
-	h.fs = &fakeServer{t: t, repo: repo, project: "proj-" + h.suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{}}
+	h.fs = &fakeServer{t: t, repo: repo, project: "proj-" + h.suffix, suffix: h.suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{}}
 	srv := httptest.NewServer(h.fs.handler())
 	t.Cleanup(srv.Close)
 
@@ -501,7 +505,7 @@ if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refuse
 	if repA.State != api.StateFailed || repA.ExitCode == nil || *repA.ExitCode != 3 {
 		t.Errorf("A: report %+v\n%s", repA, logA)
 	}
-	for _, want := range []string{"hello from repo", "setup ran", "FOO=bar GREETING=hi CI=true job=job-a",
+	for _, want := range []string{"hello from repo", "setup ran", "FOO=bar GREETING=hi CI=true job=" + jobA.lease.JobID,
 		"service said: pong 536870912", "to-stderr", "[pitlane] service echo up", "[pitlane] exit code 3",
 		"zz-too-big.bin skipped: outputs_max"} {
 		if !strings.Contains(logA, want) {
@@ -608,7 +612,7 @@ echo survived`
 		t.Errorf("O1: not killed:\n%s", logO1)
 	}
 	jobO2 := fs.add("job-o", oomSpec, commit, func(j *fakeJob) {
-		j.lease.LeaseID, j.lease.Attempt = "lease-job-o-2", 2
+		j.lease.LeaseID, j.lease.Attempt = j.lease.LeaseID+"-2", 2
 		j.lease.SchedCost, j.lease.MemoryLimitFactor = &api.Resources{CPUs: 0.5, Memory: 256 << 20}, 1.5
 	})
 	repO2 := waitReport(jobO2)
@@ -635,7 +639,7 @@ echo survived`
 	}
 
 	// C: its containers disappear without a report.
-	cLabels := mine.With(LabelJob, "job-c")
+	cLabels := mine.With(LabelJob, jobC.lease.JobID)
 	deadline := time.Now().Add(time.Minute)
 	for {
 		fs.mu.Lock()
@@ -662,7 +666,7 @@ echo survived`
 		time.Sleep(100 * time.Millisecond)
 	}
 	jobG2 := fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo g2-ran",
-		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.lease.LeaseID, j.lease.Attempt = "lease-job-g-2", 2 })
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.lease.LeaseID, j.lease.Attempt = j.lease.LeaseID+"-2", 2 })
 	repG := waitReport(jobG2)
 	if repG.State != api.StatePassed || !strings.Contains(logOf(jobG2), "g2-ran") {
 		t.Errorf("G2: report %+v\n%s", repG, logOf(jobG2))
@@ -982,7 +986,7 @@ func TestCheckHelperImageWarnsOnce(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	dk, err := docker.New("")
+	dk, err := docker.New(dockertest.Host(t))
 	if err != nil || dk.Ping(ctx) != nil {
 		t.Skipf("no Docker: %v", err)
 	}

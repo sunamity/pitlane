@@ -1,4 +1,5 @@
-# Fixture project for web/e2e. __IMAGE__ is replaced with the base image the run uses.
+# Fixture project for web/e2e. __IMAGE__ is replaced with the base image the run uses, and the
+# project name with one unique to the run.
 project: web-e2e
 image: __IMAGE__
 timeout: 10m
