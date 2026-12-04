@@ -31,7 +31,7 @@ PROJECT=web-e2e-$$-$RANDOM
 # The binaries run version $VERSION, whose default base image is pitlane-base:$VERSION: the image
 # under that exact tag (only a machine on its release's default base builds images). The fixture
 # project pulls the same image under a name of its own (pitlane-base is reserved).
-VERSION=web-e2e-$$-$RANDOM
+VERSION=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n') # like a commit: machines report a release, dev or a commit
 HELPER=pitlane-base:$VERSION
 PROJECT_IMAGE=pitlane-web-e2e-project:$VERSION
 

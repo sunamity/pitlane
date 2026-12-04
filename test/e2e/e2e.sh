@@ -31,9 +31,9 @@ STEP_TIMEOUT=${E2E_STEP_TIMEOUT:-300}
 RUN_ID=${E2E_RUN_ID:-$$-$RANDOM}
 MACHINE=e2e-$RUN_ID
 PROJECT=e2e-$RUN_ID
-# The binaries run version e2e-$RUN_ID, whose default base image is pitlane-base:$VERSION: the
+# The binaries run a version of their own, whose default base image is pitlane-base:$VERSION: the
 # image above under that exact tag (only a machine on its release's default base builds images).
-VERSION=e2e-$RUN_ID
+VERSION=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n') # like a commit: machines report a release, dev or a commit
 HELPER=pitlane-base:$VERSION
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-e2e.XXXXXX")
