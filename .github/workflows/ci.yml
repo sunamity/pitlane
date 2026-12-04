@@ -3,7 +3,6 @@ name: ci
 on:
   push:
     branches: [main, "feat/**"]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -30,7 +29,7 @@ jobs:
         run: go test -race ./...
       - name: cross-build
         env:
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          VERSION: ${{ github.sha }}
           REPO: ${{ github.repository }}
         run: |
           mkdir -p dist
@@ -95,6 +94,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+            VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
