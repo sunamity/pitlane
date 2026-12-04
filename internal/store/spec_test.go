@@ -27,14 +27,16 @@ func TestValidateSpec(t *testing.T) {
 		Project: "Bad Name",
 		Timeout: "soon",
 		Scopes: map[string]api.ScopeSpec{
-			"x": {Cost: api.Cost{CPUs: 0, Memory: "lots"}, Services: map[string]api.Service{"db": {}}},
+			"x": {Cost: api.Cost{CPUs: 0, Memory: "lots"}, Services: map[string]api.Service{"db": {},
+				"web": {Image: "web:1", Cost: &api.Cost{CPUs: 0, Memory: "big", Class: "full"}}}},
 		},
 	}
 	err := ValidateSpec(bad)
 	if !api.IsCode(err, api.CodeInvalidSpec) {
 		t.Fatalf("want invalid_spec, got %v", err)
 	}
-	for _, want := range []string{"project name", "image is required", "timeout", "command or allow_command", "cpus", "memory", "service db"} {
+	for _, want := range []string{"project name", "image is required", "timeout", "command or allow_command", "cpus", "memory", "service db",
+		"service web: cost.cpus", "service web: cost.memory", "service web: cost.class"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should mention %q: %v", want, err)
 		}

@@ -186,7 +186,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		}
 	}
 
-	mem, _ := api.ParseSize(spec.Cost.Memory)
+	cpus, mem := spec.Total() // the job plus its services: what the scheduler fits
 	labels := req.Labels
 	if labels == nil {
 		labels = map[string]string{}
@@ -196,7 +196,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
-		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, spec.Cost.CPUs, mem, toJSON(spec.Requires))
+		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires))
 	if err != nil {
 		return res, err
 	}
@@ -250,8 +250,8 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, waiting []string,
 	if err != nil {
 		return false, err
 	}
-	mem, _ := api.ParseSize(spec.Cost.Memory)
-	j := sched.Job{Need: sched.Resources{CPUs: spec.Cost.CPUs, Mem: mem}, Class: spec.Cost.Class, Requires: spec.Requires}
+	cpus, mem := spec.Total()
+	j := sched.Job{Need: sched.Resources{CPUs: cpus, Mem: mem}, Class: spec.Cost.Class, Requires: spec.Requires}
 	for _, name := range waiting {
 		if v, ok := views[name]; ok && sched.Eligible(v.sched, j, running.classes, st.Limits) {
 			return true, nil

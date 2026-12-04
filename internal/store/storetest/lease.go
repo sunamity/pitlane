@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 func testClaimConcurrent(t *testing.T, e *env) {
@@ -264,4 +265,47 @@ func testReportOutputs(t *testing.T, e *env) {
 	if out, _ := e.s.Outputs(e.ctx, org, empty.ID); out == nil || len(out) != 0 {
 		t.Fatalf("no outputs is an empty map: %v", out)
 	}
+}
+
+// A job's services count toward its cost: the scheduler fits job + services, and the frozen spec
+// carries each service's effective cost (the default when the project declares none).
+func testServiceCost(t *testing.T, e *env) {
+	spec := api.ProjectSpec{Project: "svc", Image: "registry.example.com/svc:1", Scopes: map[string]api.ScopeSpec{
+		"it": {Command: "make it", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}, Services: map[string]api.Service{
+			"db":    {Image: "db:1", Cost: &api.Cost{CPUs: 1, Memory: "1GiB"}},
+			"cache": {Image: "cache:1"},
+		}},
+	}}
+	res, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	e.must(err)
+	if res.Project.Spec.Scopes["it"].Services["cache"].Cost != nil {
+		t.Fatal("the stored project must keep the service as written (no default filled in)")
+	}
+	tight := e.join("tight", 2, "3GiB") // fits the job container alone, not with its services
+	roomy := e.join("roomy", 3, "4GiB") // fits 1 + 1 + 0.5 cpus, 1 + 1 + 0.5 GiB
+	j, err := e.s.Submit(e.ctx, org, store.Submission{Request: api.SubmitRequest{Project: "svc", Scope: "it", Commit: e.commit()}, Actor: "alice"})
+	e.must(err)
+	if c := j.Job.Spec.Services["cache"].Cost; c == nil || c.CPUs != 0.5 || c.Memory != "512MiB" {
+		t.Fatalf("frozen service cost: %+v", j.Job.Spec.Services)
+	}
+	if cpus, mem := j.Job.Spec.Total(); cpus != 2.5 || mem != 5<<29 {
+		t.Fatalf("total %v cpus %d bytes", cpus, mem)
+	}
+	if l := e.claim(tight); l != nil {
+		t.Fatalf("a machine that only fits the job container took it: %+v", l)
+	}
+	if l := e.claim(roomy); l == nil || l.JobID != j.Job.ID {
+		t.Fatalf("roomy machine: %+v", l)
+	}
+	ms, err := e.s.Machines(e.ctx, org)
+	e.must(err)
+	for _, m := range ms {
+		if m.Name == roomy && (m.FreeCPUs != 0.5 || m.FreeMem != 3<<29) {
+			t.Fatalf("free capacity must count the services: %+v", m)
+		}
+	}
+	// if_idle applies the same test.
+	_, err = e.s.Submit(e.ctx, org, store.Submission{Request: api.SubmitRequest{Project: "svc", Scope: "it", Commit: e.commit(), IfIdle: true},
+		Actor: "alice", Waiting: []string{tight}})
+	e.wantCode(err, api.CodeNoIdleMachine)
 }
