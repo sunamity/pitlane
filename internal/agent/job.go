@@ -46,6 +46,13 @@ const (
 // cgroup's OOM-kill count with the count before the command and leaves a marker in
 // pathState when the kernel killed a process for memory: the runtime's own OOM flag can be lost
 // when the container exits right after the kill. Only shell builtins are used.
+//
+// The counter is the container's (cgroup v2 memory.events), so a kill anywhere in the command's
+// process tree counts, including one forced by a parent slice's cap. If the kernel picks this
+// script itself, no marker is written and Docker's OOMKilled flag is the only source. Signals
+// reach the direct child only, as with the earlier exec: putting the command in its own process
+// group would need `set -m`, which dash refuses without a terminal. The command's stdin is
+// /dev/null (an asynchronous list without job control), which it was in practice before too.
 const jobScript = `set -e
 eval "$PITLANE_SETUP"
 set +e
