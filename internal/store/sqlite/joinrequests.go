@@ -123,17 +123,17 @@ func (s *Store) RequestJoin(ctx context.Context, org string, req api.JoinAsk, so
 			return api.E(api.CodeBusy, "retry within the hour, or ask an admin for an invite (pitlane machine invite)",
 				"%s made %d join requests within the last hour", source, fromSource)
 		}
-		// A new request from the same install and address replaces its pending one (an installer
-		// run again), so the admin sees one request per machine.
-		if req.InstallID != "" {
-			res, err := t.ExecContext(ctx, `UPDATE join_requests SET state = 'replaced'
-				WHERE org = ? AND state = 'pending' AND install_id = ? AND source = ?`, org, req.InstallID, source)
-			if err != nil {
-				return err
-			}
-			n, _ := res.RowsAffected()
-			pending -= int(n)
+		// A machine asking again (an installer run again) replaces its pending request, so the
+		// admin sees one request per machine: same address, and the same name or install id. A
+		// machine that never joined has no saved install id, so the name is what stays the same.
+		res, err := t.ExecContext(ctx, `UPDATE join_requests SET state = 'replaced'
+			WHERE org = ? AND state = 'pending' AND source = ? AND (name = ? OR (install_id != '' AND install_id = ?))`,
+			org, source, req.Name, req.InstallID)
+		if err != nil {
+			return err
 		}
+		n, _ := res.RowsAffected()
+		pending -= int(n)
 		if pending >= store.MaxPendingJoinRequests {
 			return api.E(api.CodeBusy, "ask an admin to approve or reject the pending requests (machines.requests)",
 				"%d join requests are pending already", pending)

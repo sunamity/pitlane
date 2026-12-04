@@ -37,7 +37,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
 | `agents.list` | `GET /v1/agents?hours=24` | read |
-| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
+| `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` / `machines.reject` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
 

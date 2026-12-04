@@ -62,7 +62,7 @@ const (
 )
 
 // Join request states. A pending request past its expiry reads as expired; a request whose
-// machine took its token is joined; replaced is a pending request the same install asked again for.
+// machine took its token is joined; replaced is a pending request the same machine asked again for.
 const (
 	RequestPending  = "pending"
 	RequestApproved = "approved"
@@ -80,7 +80,7 @@ type JoinAsk struct {
 	Platform string   `json:"platform"`
 	Version  string   `json:"version"`
 	// InstallID is the agent install's id (agent.yaml install_id). A new request from the same
-	// install and address replaces its pending one.
+	// address with the same name or install id replaces its pending one.
 	InstallID string `json:"install_id,omitempty"`
 }
 

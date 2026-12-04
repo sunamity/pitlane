@@ -120,11 +120,20 @@ func testJoinRequests(t *testing.T, e *env) {
 	_, err = e.s.RequestJoin(e.ctx, org, api.JoinAsk{Name: "x", Budget: api.Budget{CPUs: 1, Memory: "1GiB"}, Version: strings.Repeat("v", store.MaxJoinAskField+1)}, "a", "s")
 	e.wantCode(err, api.CodeBadRequest)
 
-	// The same install from the same address replaces its pending request.
+	// The same machine from the same address replaces its pending request: same name (a machine
+	// that never joined gets a new install id each time), or same install id under a new name.
 	r3 := e.request(ask("mini"), "100.64.0.9")
-	r4 := e.request(ask("mini"), "100.64.0.9")
+	again := ask("mini")
+	again.InstallID = "inst-new"
+	r4 := e.request(again, "100.64.0.9")
 	if ps := e.pending(); len(ps) != 1 || ps[0].ID != r4.ID {
 		t.Fatalf("pending after a repeat: %+v", ps)
+	}
+	renamed := again
+	renamed.Name = "mini2"
+	r4 = e.request(renamed, "100.64.0.9")
+	if ps := e.pending(); len(ps) != 1 || ps[0].ID != r4.ID {
+		t.Fatalf("pending after a rename: %+v", ps)
 	}
 	_, err = e.s.CollectJoin(e.ctx, org, r3.ID, "secret-mini100.64.0.9", "t")
 	e.wantCode(err, api.CodeJoinExpired)
@@ -133,7 +142,7 @@ func testJoinRequests(t *testing.T, e *env) {
 		t.Fatal("a request from another address replaced one")
 	}
 
-	for typ, n := range map[string]int{api.EvMachineRequested: 5, api.EvMachineApproved: 2, api.EvMachineRejected: 1, api.EvMachineJoined: 2} {
+	for typ, n := range map[string]int{api.EvMachineRequested: 6, api.EvMachineApproved: 2, api.EvMachineRejected: 1, api.EvMachineJoined: 2} {
 		evs := e.events(typ)
 		if len(evs) != n {
 			t.Fatalf("%s: %d events, want %d", typ, len(evs), n)
