@@ -124,7 +124,7 @@ func testMemoryPressure(t *testing.T, e *env) {
 	if l := e.claim(m); l != nil {
 		t.Fatalf("13 GiB in use + 4 GiB exceeds 16 GiB: %+v", l)
 	}
-	if w := e.job(e.events(api.EvJobQueued)[1].JobID).WaitReason; w != "needs 4GiB memory" {
+	if w := e.job(e.events(api.EvJobQueued)[1].JobID).WaitReason; w != "starts ~1h on m" { // a's timeout
 		t.Fatalf("wait reason: %q", w)
 	}
 	e.must(e.s.Report(e.ctx, org, m, a.JobID, a.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
@@ -166,7 +166,7 @@ func testPreemption(t *testing.T, e *env) {
 	if n, err := e.s.Preempt(e.ctx, org); err != nil || n != 0 {
 		t.Fatalf("before preempt_after: %d %v", n, err)
 	}
-	if w := e.job(urgent.ID).WaitReason; w != "needs 2 CPU" {
+	if w := e.job(urgent.ID).WaitReason; w != "starts ~59m on m" { // the younger job's timeout
 		t.Fatalf("wait reason: %q", w)
 	}
 	for range 5 { // heartbeats keep both leases
@@ -278,7 +278,7 @@ func testWaitReasons(t *testing.T, e *env) {
 	for _, j := range jobs {
 		got[j.ID] = j.WaitReason
 	}
-	if got[arm.ID] != "needs label arm64" || got[unit.ID] != "needs 2 CPU" {
+	if got[arm.ID] != "needs label arm64" || got[unit.ID] != "starts ~1h on m" { // the running job's timeout
 		t.Fatalf("reasons: %+v", got)
 	}
 	if j := e.job(arm.ID); j.EstimatedStart != nil {

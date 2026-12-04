@@ -21,7 +21,7 @@ func mach(name string, cpus, memGiB float64, labels ...string) Machine {
 
 // busy adds a running job to m.
 func busy(m Machine, id string, need Resources, started time.Time, est time.Duration) Machine {
-	m.Running = append(m.Running, Running{ID: id, Project: "p", Need: need, Started: started, Est: est, EstP90: est})
+	m.Running = append(m.Running, Running{ID: id, Project: "p", Need: need, Mem: need.Mem, Started: started, Est: est, EstP90: est})
 	m.Used = m.Used.add(need)
 	return m
 }
@@ -120,16 +120,28 @@ func TestOvercommit(t *testing.T) {
 	}
 }
 
-// Free memory counts the larger of the scheduled and the actually used memory.
-func TestActualMemory(t *testing.T) {
-	m := busy(mach("m", 8, 16), "r", res(1, 4), t0, 0)
-	m.ActualMem = 13 * gib // the running job outgrew its estimate
-	if pickID(t, state(plain, []Machine{m}, qj("a", 0, 1, res(1, 4))), "m") != "" {
-		t.Fatal("13 GiB in use + 4 GiB exceeds 16 GiB")
+// A running job holds the larger of its scheduled and its measured memory, and frees that when
+// it ends.
+func TestHeldMemory(t *testing.T) {
+	outgrown := func() Machine { // the running job outgrew its estimate: 13 GiB in use
+		m := mach("m", 8, 16)
+		m.Running = []Running{{ID: "r", Need: res(1, 4), Mem: 13 * gib, Started: t0, Est: 10 * time.Minute, EstP90: 10 * time.Minute}}
+		m.Used = Resources{CPUs: 1, Mem: 13 * gib}
+		return m
 	}
-	m.ActualMem = 2 * gib // below the scheduled memory: the schedule counts
+	if pickID(t, state(plain, []Machine{outgrown()}, qj("a", 0, 1, res(1, 4))), "m") != "" {
+		t.Fatal("13 GiB held + 4 GiB exceeds 16 GiB")
+	}
+	m := busy(mach("m", 8, 16), "r", res(1, 4), t0, 0) // measured below its schedule: the schedule counts
 	if pickID(t, state(plain, []Machine{m}, qj("a", 0, 1, res(1, 12))), "m") != "a" {
 		t.Fatal("4 GiB scheduled + 12 GiB fits 16 GiB")
+	}
+	// When it ends it frees what it holds, so a 14 GiB job has room then.
+	p := plain
+	p.Backfill = true
+	s := state(p, []Machine{outgrown()}, qj("big", 0, 1, res(1, 14)))
+	if sh, ok := s.Shadow(); !ok || !sh.At.Equal(t0.Add(10*time.Minute)) {
+		t.Fatalf("shadow: %+v %v", sh, ok)
 	}
 }
 
@@ -259,7 +271,7 @@ func TestPackWarmAndAge(t *testing.T) {
 	}
 }
 
-// After reserve_after a job is served in order, whatever the score.
+// After starve_after a job is served in order, whatever the score.
 func TestStarvationGuard(t *testing.T) {
 	m := mach("m", 8, 32)
 	small, big := qj("small", 0, 1, res(1, 1)), qj("big", 0, 2, res(8, 32))
@@ -269,9 +281,16 @@ func TestStarvationGuard(t *testing.T) {
 	if got := pickID(t, state(p, []Machine{m}, small, big), "m"); got != "big" {
 		t.Fatalf("without the guard the big job fills the machine: %s", got)
 	}
-	p.ReserveAfter = 10 * time.Minute
+	p.StarveAfter = 10 * time.Minute
 	if got := pickID(t, state(p, []Machine{m}, small, big), "m"); got != "small" {
 		t.Fatalf("starving job first: %s", got)
+	}
+	// It goes ahead of fair share too.
+	small.Fair, big.Fair = "heavy", "light"
+	s := state(p, []Machine{m}, small, big)
+	s.Fair = map[string]float64{"heavy": 1e6}
+	if o := s.Order(); o[0].ID != "small" {
+		t.Fatalf("starving job first in order: %v", o)
 	}
 }
 
@@ -313,7 +332,7 @@ func TestBackfillShadow(t *testing.T) {
 	// A job that outran its p90 is predicted to end shortly (a quarter of its estimate), not at
 	// its timeout: the head's machine keeps long jobs off.
 	late := mach("m1", 8, 32)
-	late.Running = []Running{{ID: "r", Need: res(6, 8), Started: t0.Add(-time.Hour), Est: 10 * time.Minute, EstP90: 20 * time.Minute, Timeout: 2 * time.Hour}}
+	late.Running = []Running{{ID: "r", Need: res(6, 8), Mem: 8 * gib, Started: t0.Add(-time.Hour), Est: 10 * time.Minute, EstP90: 20 * time.Minute, Timeout: 2 * time.Hour}}
 	late.Used = res(6, 8)
 	s = state(p, []Machine{late}, head, long)
 	if sh, _ := s.Shadow(); !sh.At.Equal(t0.Add(150 * time.Second)) {
@@ -390,8 +409,8 @@ func TestHoldForBetterMachine(t *testing.T) {
 	p.Limits = map[string]int{"full": 0} // the big job waits for its class
 	s := state(p, []Machine{bigM, smallM}, bigJob, small)
 	d := s.Pick("big")
-	if d.OK || !d.Recheck.Equal(t0.Add(15*time.Second)) {
-		t.Fatalf("big machine holds the small job for the small machine: %+v", d)
+	if d.OK || !s.NextChange().Equal(t0.Add(15*time.Second)) {
+		t.Fatalf("big machine holds the small job for the small machine: %+v, next change %v", d, s.NextChange())
 	}
 	if got := pickID(t, s, "small"); got != "small" {
 		t.Fatalf("small machine takes it: %s", got)
@@ -451,8 +470,8 @@ func TestHoldWarmNoPingPong(t *testing.T) {
 func TestPreempt(t *testing.T) {
 	m := mach("m", 8, 32)
 	m.Running = []Running{
-		{ID: "old", Priority: 0, Need: res(4, 8), Started: t0.Add(-30 * time.Minute), Preemptible: true},
-		{ID: "new", Priority: 0, Need: res(4, 8), Started: t0.Add(-1 * time.Minute), Preemptible: true},
+		{ID: "old", Priority: 0, Need: res(4, 8), Mem: 8 * gib, Started: t0.Add(-30 * time.Minute), Preemptible: true},
+		{ID: "new", Priority: 0, Need: res(4, 8), Mem: 8 * gib, Started: t0.Add(-1 * time.Minute), Preemptible: true},
 	}
 	m.Used = res(8, 16)
 	urgent := qj("urgent", 5, 1, res(4, 4))
@@ -481,7 +500,7 @@ func TestPreempt(t *testing.T) {
 	// Once a victim is being stopped for it, nothing more is preempted, and the room it frees
 	// goes to the urgent job, not to a backfill.
 	m.Running[1].Preemptible = true
-	m.Running[1].PreemptFor = "urgent"
+	m.Running[1].Stop = Stop{Reason: StopPreempt, For: "urgent"}
 	filler := qj("filler", 0, 2, res(1, 1))
 	s := state(p, []Machine{m}, urgent, filler)
 	if vs := s.Preempt(); len(vs) != 0 {
@@ -489,7 +508,7 @@ func TestPreempt(t *testing.T) {
 	}
 	m.Running = m.Running[:1]
 	m.Used = res(4, 8)
-	m.Running = append(m.Running, Running{ID: "x", Need: res(3, 1), PreemptFor: "urgent", Started: t0})
+	m.Running = append(m.Running, Running{ID: "x", Need: res(3, 1), Mem: gib, Stop: Stop{Reason: StopPreempt, For: "urgent"}, Started: t0})
 	m.Used = m.Used.add(res(3, 1))
 	s = state(p, []Machine{m}, urgent, filler)
 	if got := pickID(t, s, "m"); got != "" {
@@ -540,15 +559,15 @@ func TestExplain(t *testing.T) {
 }
 
 func TestLearn(t *testing.T) {
-	if _, ok := Learn([]Sample{{}, {}}, 1.2); ok {
+	if Learn([]Sample{{}, {}}, 1.2).Usable() {
 		t.Fatal("two samples are not enough")
 	}
 	var ss []Sample
 	for i := 1; i <= 10; i++ {
 		ss = append(ss, Sample{PeakMem: int64(i) * gib, AvgCPUs: float64(i) / 10, Duration: time.Duration(i) * time.Minute})
 	}
-	e, ok := Learn(ss, 1.2)
-	if !ok || e.Samples != 10 {
+	e := Learn(ss, 1.2)
+	if !e.Usable() || e.Samples != 10 {
 		t.Fatal(e)
 	}
 	if want := int64(math.Ceil(9.1 * gib * 1.2)); e.Mem != want {
@@ -596,5 +615,139 @@ func TestHeartbeatInterval(t *testing.T) {
 	}
 	if got := HeartbeatInterval(6 * time.Second); got != time.Second {
 		t.Errorf("6s ttl: %v", got)
+	}
+}
+
+// A running job without an estimate is bounded by its timeout, so the head job still gets a
+// shadow time and the backfill fallback is not needed.
+func TestTimeoutBoundsUnknownDurations(t *testing.T) {
+	m := mach("m", 8, 32)
+	m.Running = []Running{{ID: "r", Need: res(6, 8), Mem: 8 * gib, Started: t0.Add(-10 * time.Minute), Timeout: 30 * time.Minute}}
+	m.Used = res(6, 8)
+	p := plain
+	p.Backfill = true
+	head := qj("head", 0, 1, res(8, 8))
+	quick := qj("quick", 0, 2, res(2, 2))
+	quick.Timeout = 5 * time.Minute // no estimate, but it ends within its timeout
+	slow := qj("slow", 0, 3, res(2, 2))
+	slow.Timeout = time.Hour
+	s := state(p, []Machine{m}, head, slow, quick)
+	sh, ok := s.Shadow()
+	if !ok || sh.Fallback || !sh.At.Equal(t0.Add(20*time.Minute)) {
+		t.Fatalf("shadow at the running job's timeout: %+v %v", sh, ok)
+	}
+	if got := pickID(t, s, "m"); got != "quick" {
+		t.Fatalf("only the job bounded to end before the shadow backfills: %s", got)
+	}
+	if w := s.Explain()["slow"]; w.Reason != "held for #1" {
+		t.Fatalf("explain names the head: %+v", w)
+	}
+}
+
+// Explain says "starting" only for the job a machine would pick, and says what it picks
+// instead for the others.
+func TestExplainAgreesWithPick(t *testing.T) {
+	m := mach("m", 8, 32)
+	p := plain
+	p.PackWindow = 2
+	a, b, c := qj("a", 0, 1, res(1, 1)), qj("b", 0, 2, res(8, 32)), qj("c", 0, 3, res(1, 1))
+	s := state(p, []Machine{m}, a, b, c)
+	picked := pickID(t, s, "m")
+	ex := s.Explain()
+	for _, id := range []string{"a", "b", "c"} {
+		if (ex[id].Reason == "starting") != (id == picked) {
+			t.Errorf("%s: %q, but pick takes %s", id, ex[id].Reason, picked)
+		}
+	}
+	if picked != "b" || ex["a"].Reason != "behind #2" || ex["c"].Reason != "behind #2" {
+		t.Fatalf("packing picks the job that fills the machine; the others wait behind it: %s %+v", picked, ex)
+	}
+	if w := ex["b"]; !w.Start.Equal(t0) || w.Machine != "m" {
+		t.Fatalf("starting now on m: %+v", w)
+	}
+	// A higher tier is picked first.
+	urgent := qj("u", 5, 4, res(1, 1))
+	s = state(p, []Machine{m}, a, urgent)
+	if ex := s.Explain(); ex["u"].Reason != "starting" || ex["a"].Reason != "behind #4" {
+		t.Fatalf("tier: %+v", ex)
+	}
+	// A starving job is taken in order, whatever the score.
+	p.StarveAfter = 10 * time.Minute
+	a.Queued = t0.Add(-time.Hour)
+	s = state(p, []Machine{m}, a, b)
+	if got, ex := pickID(t, s, "m"), s.Explain(); got != "a" || ex["a"].Reason != "starting" || ex["b"].Reason != "behind #1" {
+		t.Fatalf("starving: %s %+v", got, ex)
+	}
+}
+
+// Predicted starts follow the queue: the second job waiting for the same room starts after the
+// first one's predicted end.
+func TestExplainPlan(t *testing.T) {
+	m := busy(mach("m", 8, 32), "r", res(8, 8), t0, 10*time.Minute)
+	first, second := qj("first", 0, 1, res(8, 8)), qj("second", 0, 2, res(8, 8))
+	first.Est, first.EstP90 = 5*time.Minute, 6*time.Minute
+	ex := state(plain, []Machine{m}, first, second).Explain()
+	if w := ex["first"]; !w.Start.Equal(t0.Add(10*time.Minute)) || w.Reason != "starts ~10m on m" {
+		t.Fatalf("first: %+v", w)
+	}
+	if w := ex["second"]; !w.Start.Equal(t0.Add(16 * time.Minute)) {
+		t.Fatalf("second starts after the first one's p90: %+v", w)
+	}
+}
+
+// NextChange is strictly after Now, and the earliest threshold of any rule.
+func TestNextChange(t *testing.T) {
+	m := busy(mach("m", 8, 32), "r", res(8, 8), t0.Add(-time.Minute), 10*time.Minute)
+	j := qj("a", 0, 1, res(1, 1))
+	j.Queued = t0.Add(-20 * time.Minute) // every queue threshold already crossed
+	p := plain
+	p.HoldMax, p.StarveAfter, p.ReserveAfter, p.PreemptAfter = 15*time.Second, 10*time.Minute, 10*time.Minute, 2*time.Minute
+	s := state(p, []Machine{m}, j)
+	if got := s.NextChange(); !got.Equal(t0.Add(9 * time.Minute)) {
+		t.Fatalf("the running job passes its p75 at +9m: %v", got.Sub(t0))
+	}
+	j.Queued = t0.Add(-time.Minute)
+	if got := state(p, []Machine{m}, j).NextChange(); !got.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("preempt_after at +1m: %v", got.Sub(t0))
+	}
+	if got := state(p, []Machine{m}).NextChange(); !got.IsZero() {
+		t.Fatalf("an empty queue never changes by itself: %v", got)
+	}
+}
+
+// Preemption waits when the job will have room within preempt_after anyway, and NeedsRoom
+// says whether a requested preemption still serves its job.
+func TestPreemptUsesShadow(t *testing.T) {
+	m := mach("m", 8, 32)
+	m.Running = []Running{{ID: "v", Need: res(8, 8), Mem: 8 * gib, Started: t0.Add(-9 * time.Minute), Est: 10 * time.Minute,
+		EstP90: 10 * time.Minute, Preemptible: true}}
+	m.Used = res(8, 8)
+	urgent := qj("urgent", 5, 1, res(4, 4))
+	urgent.Queued = t0.Add(-3 * time.Minute)
+	p := plain
+	p.PreemptAfter = 2 * time.Minute
+	s := state(p, []Machine{m}, urgent)
+	if vs := s.Preempt(); len(vs) != 0 {
+		t.Fatalf("the victim ends in a minute: %+v", vs)
+	}
+	if !s.NeedsRoom("urgent") || s.NeedsRoom("nope") {
+		t.Fatal("NeedsRoom")
+	}
+	m.Running[0].Started = t0.Add(-time.Minute)
+	if vs := state(p, []Machine{m}, urgent).Preempt(); len(vs) != 1 {
+		t.Fatalf("nine minutes to go: preempt: %+v", vs)
+	}
+	idle := mach("idle", 8, 32)
+	if state(p, []Machine{m, idle}, urgent).NeedsRoom("urgent") {
+		t.Fatal("it fits the idle machine: no room needed")
+	}
+}
+
+// Eligible needs only machines, class counts and the policy.
+func TestEligibleWithoutQueue(t *testing.T) {
+	s := &State{Machines: []Machine{busy(mach("m", 4, 8), "r", res(3, 1), t0, 0)}, Classes: map[string]int{"full": 1},
+		Policy: Policy{Limits: map[string]int{"full": 1}}}
+	if !s.Eligible("m", Job{Need: res(1, 1)}) || s.Eligible("m", Job{Need: res(2, 1)}) || s.Eligible("m", Job{Need: res(1, 1), Class: "full"}) {
+		t.Fatal("eligible")
 	}
 }

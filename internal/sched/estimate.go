@@ -29,14 +29,9 @@ const MinSamples = 3
 // Floor is the least a job is ever counted as taking, however little it was measured to use.
 var Floor = Resources{CPUs: 0.25, Mem: 128 << 20}
 
-// Learn computes an estimate from samples (any order). ok is false with fewer than MinSamples.
-func Learn(samples []Sample, headroom float64) (Estimate, bool) {
-	e := Summarize(samples, headroom)
-	return e, len(samples) >= MinSamples
-}
-
-// Summarize computes the estimate's numbers from any number of samples (zero for none).
-func Summarize(samples []Sample, headroom float64) Estimate {
+// Learn computes an estimate from samples (any order). It is used for scheduling only with at
+// least MinSamples samples (see SchedCost).
+func Learn(samples []Sample, headroom float64) Estimate {
 	if len(samples) == 0 {
 		return Estimate{}
 	}
@@ -55,6 +50,9 @@ func Summarize(samples []Sample, headroom float64) Estimate {
 		Samples:     len(samples),
 	}
 }
+
+// Usable reports whether the estimate has enough samples to schedule by.
+func (e Estimate) Usable() bool { return e.Samples >= MinSamples }
 
 // Percentile is the p-th percentile (0..100) of xs with linear interpolation between ranks.
 // xs is not modified; an empty slice gives 0.
@@ -77,7 +75,7 @@ func Percentile(xs []float64, p float64) float64 {
 // declared cost and the estimate, but at least Floor (and never more than declared). Without an
 // estimate it is the declared cost.
 func SchedCost(declared Resources, est *Estimate) Resources {
-	if est == nil || est.Samples < MinSamples {
+	if est == nil || !est.Usable() {
 		return declared
 	}
 	return Resources{
@@ -97,30 +95,22 @@ func Decay(cpuSeconds float64, age, halflife time.Duration) float64 {
 	return cpuSeconds * math.Exp2(-float64(age)/float64(halflife))
 }
 
-// Use is one job's CPU use for fair share.
+// Use is a running job's CPU use for fair share.
 type Use struct {
 	Key   string  // fairness key
 	CPUs  float64 // scheduling cost
 	Start time.Time
-	End   time.Time     // zero while running
-	Est   time.Duration // predicted duration of a running job; 0 = unknown
+	Est   time.Duration // predicted duration; 0 = unknown
 }
 
-// FairUsage is each key's recent usage in CPU-seconds: finished jobs decayed by the half-life
-// since they ended; running jobs charged in full for the larger of their run so far and their
-// predicted duration (defaultCharge if unknown), so a burst that just started already counts.
-func FairUsage(uses []Use, now time.Time, halflife time.Duration) map[string]float64 {
+// FairUsage is each key's charge for its running jobs in CPU-seconds: each in full for the larger
+// of its run so far and its predicted duration (defaultCharge if unknown), so a burst that just
+// started already counts. Ended attempts are charged by the caller, decayed by the half-life
+// since they ended (Decay).
+func FairUsage(running []Use, now time.Time) map[string]float64 {
 	out := map[string]float64{}
-	for _, u := range uses {
-		if u.End.IsZero() {
-			d := u.Est
-			if d <= 0 {
-				d = defaultCharge
-			}
-			out[u.Key] += u.CPUs * max(now.Sub(u.Start), d).Seconds()
-			continue
-		}
-		out[u.Key] += Decay(u.CPUs*u.End.Sub(u.Start).Seconds(), now.Sub(u.End), halflife)
+	for _, u := range running {
+		out[u.Key] += u.CPUs * max(now.Sub(u.Start), chargeDur(u.Est)).Seconds()
 	}
 	return out
 }

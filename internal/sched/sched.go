@@ -1,28 +1,30 @@
 // Package sched is the pure decision logic of the scheduler. The store gathers a snapshot
 // (machines with their running jobs, the queue, settings, the machines waiting right now, each
-// requester's recent usage) inside its claim transaction; sched decides from it alone: which job
-// a polling machine takes, which jobs are held back and why, when queued jobs will start, and
-// which preemptible jobs to stop. It reads no clock and keeps no state, so the same snapshot
-// always gives the same answer, and tests (and the simulator in sim_test.go) drive it directly.
+// requester's recent usage) and sched decides from it alone: which job a polling machine takes,
+// which jobs are held back and why, when queued jobs will start, which preemptible jobs to stop,
+// and when the answer may change with nothing else changing. It reads no clock and keeps no
+// state, so the same snapshot always gives the same answer, and tests (and the simulator in
+// sim_test.go) drive it directly.
 //
 // The rules, in the order they apply (architecture §3):
 //
-//  1. Serving order: priority first; within a priority, jobs that have waited reserve_after in
-//     order, then the rest by the requester with the least recent usage (fair share), then age.
+//  1. Serving order: priority first; within a priority, starving jobs (queued starve_after or
+//     longer) in order, then the rest by the requester with the least recent usage (fair share),
+//     then age.
 //  2. Fit: a job fits a machine if its scheduling cost fits the free budget (CPU may be
-//     overcommitted, memory never; free memory also counts the memory actually in use) and the
-//     machine has its labels; its class limit must be open.
+//     overcommitted, memory never; a running job holds the larger of its scheduled and its
+//     measured memory) and the machine has its labels; its class limit must be open.
 //  3. Backfill: the head job (the first in serving order that fits no machine right now) gets a
 //     shadow time on the machine that will have room for it first. That machine takes jobs
 //     behind the head only if they are predicted to end by then or fit in the room the head
-//     leaves; other machines backfill freely. With no duration estimates, the older
-//     reserve_after rule applies instead.
+//     leaves; other machines backfill freely. A running job of unknown duration is bounded by
+//     its timeout; only without that does the reserve_after reservation apply instead.
 //  4. Packing: among the first pack_window fitting jobs of the top priority, the machine takes
-//     the best by score: fit, age and cache warmth.
+//     the best by score: fit, age and cache warmth. A starving job is taken in order.
 //  5. Machine choice: a job may be held back, for at most hold_max, for a clearly better
 //     machine that is waiting now or frees up soon.
-//  6. Preemption: a higher-priority job that has waited preempt_after may stop preemptible
-//     lower-priority jobs to make room.
+//  6. Preemption: a higher-priority job that has waited preempt_after, and will not have room
+//     within preempt_after, may stop preemptible lower-priority jobs to make room.
 package sched
 
 import (
@@ -36,6 +38,12 @@ const (
 	Active   = "active"
 	Draining = "draining"
 	Paused   = "paused"
+)
+
+// Stop reasons: why a running job was asked to stop.
+const (
+	StopCancel  = "cancel"
+	StopPreempt = "preempt"
 )
 
 // Resources is an amount of CPU (cores) and memory (bytes).
@@ -61,37 +69,44 @@ type Running struct {
 	Project  string
 	Priority int
 	Need     Resources // scheduling cost, frozen when it was leased
-	Class    string
-	Started  time.Time
-	Est      time.Duration // predicted duration (p75); 0 = unknown
-	EstP90   time.Duration
-	Timeout  time.Duration
-	// Preemptible jobs may be stopped for a higher-priority job; PreemptFor is set once that was
-	// requested and names the job it makes room for.
+	// Mem is the memory it holds: the larger of Need.Mem and what its containers were last
+	// measured to use. The caller sets it.
+	Mem     int64
+	Class   string
+	Started time.Time
+	Est     time.Duration // predicted duration (p75); 0 = unknown
+	EstP90  time.Duration
+	Timeout time.Duration
+	// Preemptible jobs may be stopped for a higher-priority job.
 	Preemptible bool
-	PreemptFor  string
-	Cancelling  bool // a cancel was requested: it ends soon
+	Stop        Stop // a pending stop request
 }
+
+// Stop is a stop request on a running job: a cancel, or a preemption for the queued job For.
+type Stop struct {
+	Reason string // StopCancel, StopPreempt; "" = none
+	For    string
+}
+
+// holds is what r takes from its machine until it ends.
+func (r Running) holds() Resources { return Resources{r.Need.CPUs, r.Mem} }
 
 // Machine is a machine's view at decision time.
 type Machine struct {
 	Name   string
 	State  string
 	Budget Resources
-	Used   Resources // the scheduling cost of its running jobs
+	Used   Resources // what its running jobs hold: the sum of their Need.CPUs and Mem
 	Labels []string
 	Online bool // called in recently: only online machines hold reservations or are waited for
 	// Waiting is set while the machine has an open lease poll.
 	Waiting bool
-	// ActualMem is the memory its job containers use right now (0 = unknown). Free memory is the
-	// budget minus the larger of this and Used.Mem.
-	ActualMem int64
-	Warm      map[string]bool // projects it ran recently (cache warmth)
-	Running   []Running
+	Warm    map[string]bool // projects it ran recently (cache warmth)
+	Running []Running
 }
 
-// Free is the budget left by the scheduling cost of running jobs, without overcommit (never
-// negative). It is what machines.list shows.
+// Free is the budget its running jobs leave, without overcommit (never negative). It is what
+// machines.list shows.
 func (m Machine) Free() Resources {
 	return Resources{CPUs: max(m.Budget.CPUs-m.Used.CPUs, 0), Mem: max(m.Budget.Mem-m.Used.Mem, 0)}
 }
@@ -109,6 +124,15 @@ type Job struct {
 	Fair     string        // fairness key: the requester label, else the submitting token
 	Est      time.Duration // predicted duration (p75); 0 = unknown
 	EstP90   time.Duration
+	Timeout  time.Duration
+}
+
+// p90 is how long j is conservatively expected to run: its p90, else its timeout (0: unknown).
+func (j Job) p90() time.Duration {
+	if j.EstP90 > 0 {
+		return j.EstP90
+	}
+	return j.Timeout
 }
 
 // Policy is the scheduling settings.
@@ -117,13 +141,14 @@ type Policy struct {
 	CPUOvercommit float64        // <= 1: none
 	PackWindow    int            // <= 1: first fit
 	HoldMax       time.Duration  // 0: never hold a job for a better machine
-	ReserveAfter  time.Duration  // starvation guard and fallback reservation; 0: off
+	StarveAfter   time.Duration  // queued this long: served in order; 0: off
+	ReserveAfter  time.Duration  // fallback reservation without durations; 0: off
 	PreemptAfter  time.Duration  // 0: no preemption
 	Backfill      bool           // duration-aware (EASY) backfill
 }
 
 // State is a snapshot to decide from. Build it, then call its methods; do not change it after
-// the first call (derived data is cached).
+// the first call (derived data is cached), and do not share it between goroutines.
 type State struct {
 	Now      time.Time
 	Machines []Machine
@@ -134,23 +159,34 @@ type State struct {
 
 	prepared bool
 	order    []Job
-	pos      map[string]int // job id -> index in order
-	shadow   *Shadow
+	pos      map[string]int    // job id -> index in order
+	shadow   *Shadow           //
 	onlyFit  map[string]string // job id -> the one machine that could ever fit it
-	preempt  map[string]string // machine -> queued job its preempted jobs make room for
+	onlyOn   map[string][]Job  // machine -> the queued jobs only it could ever fit
+	served   map[string]string // machine -> the queued job its preempted jobs make room for
 }
 
 // Decision is what a polling machine gets.
 type Decision struct {
 	Job Job
 	OK  bool
-	// Recheck is when the answer may change without any other change (a hold expires); zero
-	// when only a state change can change it.
-	Recheck time.Time
 }
 
 // defaultCharge is the duration fair share charges a job whose duration is unknown.
 const defaultCharge = 5 * time.Minute
+
+// chargeDur is the duration fair share charges for a predicted duration.
+func chargeDur(est time.Duration) time.Duration {
+	if est <= 0 {
+		return defaultCharge
+	}
+	return est
+}
+
+// starving reports whether j has waited starve_after: it is then served in order.
+func (s *State) starving(j Job) bool {
+	return s.Policy.StarveAfter > 0 && s.Now.Sub(j.Queued) >= s.Policy.StarveAfter
+}
 
 func (s *State) prepare() {
 	if s.prepared {
@@ -165,36 +201,35 @@ func (s *State) prepare() {
 		}
 		return cmp.Compare(a.Seq, b.Seq)
 	})
-	if s.Fair != nil {
-		out := make([]Job, 0, len(q))
-		for i := 0; i < len(q); {
-			j := i
-			for j < len(q) && q[j].Priority == q[i].Priority {
-				j++
-			}
-			// Jobs that have waited reserve_after are not reordered by fair share: they go
-			// first, in order, so the head job and its backfill shadow cannot starve them.
-			var starving, rest []Job
-			for _, job := range q[i:j] {
-				if ra := s.Policy.ReserveAfter; ra > 0 && s.Now.Sub(job.Queued) >= ra {
-					starving = append(starving, job)
-				} else {
-					rest = append(rest, job)
-				}
-			}
-			out = append(out, starving...)
-			out = append(out, fairInterleave(rest, s.Fair)...)
-			i = j
+	// Within a priority, starving jobs first, in order: neither fair share, packing nor the
+	// backfill shadow of a younger head can pass them.
+	out := make([]Job, 0, len(q))
+	for i := 0; i < len(q); {
+		j := i
+		for j < len(q) && q[j].Priority == q[i].Priority {
+			j++
 		}
-		q = out
+		var rest []Job
+		for _, job := range q[i:j] {
+			if s.starving(job) {
+				out = append(out, job)
+			} else {
+				rest = append(rest, job)
+			}
+		}
+		if s.Fair != nil {
+			rest = fairInterleave(rest, s.Fair)
+		}
+		out = append(out, rest...)
+		i = j
 	}
-	s.order = q
-	s.pos = make(map[string]int, len(q))
-	for i, j := range q {
+	s.order = out
+	s.pos = make(map[string]int, len(out))
+	for i, j := range out {
 		s.pos[j.ID] = i
 	}
-	s.onlyFit = map[string]string{}
-	for _, j := range q {
+	s.onlyFit, s.onlyOn = map[string]string{}, map[string][]Job{}
+	for _, j := range out {
 		only := ""
 		for i := range s.Machines {
 			if s.everFits(&s.Machines[i], j) {
@@ -207,13 +242,14 @@ func (s *State) prepare() {
 		}
 		if only != "" {
 			s.onlyFit[j.ID] = only
+			s.onlyOn[only] = append(s.onlyOn[only], j)
 		}
 	}
-	s.preempt = map[string]string{}
+	s.served = map[string]string{}
 	for _, m := range s.Machines {
 		for _, r := range m.Running {
-			if _, queued := s.pos[r.PreemptFor]; r.PreemptFor != "" && queued {
-				s.preempt[m.Name] = r.PreemptFor
+			if _, queued := s.pos[r.Stop.For]; r.Stop.Reason == StopPreempt && queued {
+				s.served[m.Name] = r.Stop.For
 			}
 		}
 	}
@@ -253,11 +289,7 @@ func fairInterleave(tier []Job, usage map[string]float64) []Job {
 		}
 		j := queues[best][0]
 		queues[best] = queues[best][1:]
-		d := j.Est
-		if d <= 0 {
-			d = defaultCharge
-		}
-		charge[best] += j.Need.CPUs * d.Seconds()
+		charge[best] += j.Need.CPUs * chargeDur(j.Est).Seconds()
 		out = append(out, j)
 	}
 	return out
@@ -285,11 +317,10 @@ func (s *State) capacity(m *Machine) Resources {
 	return Resources{CPUs: m.Budget.CPUs * s.overcommit(), Mem: m.Budget.Mem}
 }
 
-// free is what a machine may still schedule. Memory counts the larger of the scheduled and the
-// actually used memory, so a job that outgrew its estimate makes room for nothing.
+// free is what a machine may still schedule (never negative).
 func (s *State) free(m *Machine) Resources {
 	c := s.capacity(m)
-	return Resources{CPUs: max(c.CPUs-m.Used.CPUs, 0), Mem: max(c.Mem-max(m.Used.Mem, m.ActualMem), 0)}
+	return Resources{CPUs: max(c.CPUs-m.Used.CPUs, 0), Mem: max(c.Mem-m.Used.Mem, 0)}
 }
 
 // fits reports whether m can take j right now, class limits aside.
@@ -305,9 +336,9 @@ func (s *State) everFits(m *Machine, j Job) bool {
 func (s *State) classOpen(class string) bool { return ClassOpen(class, s.Classes, s.Policy.Limits) }
 
 // Eligible reports whether the named machine could take j right now (fit and class limit),
-// ignoring backfill, packing and holds. jobs.submit --if-idle uses it.
+// ignoring the queue: backfill, packing and holds. It needs only Machines, Classes and Policy,
+// and does no other work, for jobs.submit --if-idle.
 func (s *State) Eligible(name string, j Job) bool {
-	s.prepare()
 	m := s.machine(name)
 	return m != nil && s.fits(m, j) && s.classOpen(j.Class)
 }
@@ -339,15 +370,14 @@ func (s *State) pick(name string, holds bool) Decision {
 		if len(cands) == window || (len(cands) > 0 && j.Priority != cands[0].Priority) {
 			break
 		}
-		if s.fits(m, j) && s.classOpen(j.Class) && s.allowed(m, j, i) {
+		if s.fits(m, j) && s.classOpen(j.Class) && s.allowed(m, j, i) == "" {
 			cands = append(cands, j)
 		}
 	}
 	if len(cands) == 0 {
 		return Decision{}
 	}
-	// Starvation guard: a job that has waited reserve_after is served in order.
-	if ra := s.Policy.ReserveAfter; ra > 0 && s.Now.Sub(cands[0].Queued) >= ra {
+	if s.starving(cands[0]) {
 		return Decision{Job: cands[0], OK: true}
 	}
 	scores := make(map[string]float64, len(cands))
@@ -356,38 +386,37 @@ func (s *State) pick(name string, holds bool) Decision {
 	}
 	ranked := slices.Clone(cands)
 	slices.SortStableFunc(ranked, func(a, b Job) int { return cmp.Compare(scores[b.ID], scores[a.ID]) })
-	var recheck time.Time
 	for _, j := range ranked {
 		if holds {
-			if _, until, held := s.holdFor(m, j); held {
-				if recheck.IsZero() || until.Before(recheck) {
-					recheck = until
-				}
+			if _, held := s.holdFor(m, j); held {
 				continue
 			}
 		}
 		return Decision{Job: j, OK: true}
 	}
-	return Decision{Recheck: recheck}
+	return Decision{}
 }
 
 // allowed applies the backfill and preemption reservations to job j (at index i of the serving
-// order) on machine m.
-func (s *State) allowed(m *Machine, j Job, i int) bool {
-	if h, ok := s.preempt[m.Name]; ok && h != j.ID && i > s.pos[h] {
-		return false // room being made by preemption is for that job
+// order) on machine m. It returns the id of the job j must leave the machine to, "" if none.
+func (s *State) allowed(m *Machine, j Job, i int) string {
+	if h, ok := s.served[m.Name]; ok && h != j.ID && i > s.pos[h] {
+		return h // room being made by preemption is for that job
 	}
 	sh := s.shadow
 	if sh == nil || sh.Machine != m.Name || i <= s.pos[sh.Head.ID] {
-		return true
+		return ""
 	}
 	if sh.Fallback {
-		return false
+		return sh.Head.ID
 	}
-	if j.EstP90 > 0 && !s.Now.Add(j.EstP90).After(sh.At) {
-		return true // predicted to end before the head can start
+	if d := j.p90(); d > 0 && !s.Now.Add(d).After(sh.At) {
+		return "" // predicted to end before the head can start
 	}
-	return fitsIn(sh.Extra, j.Need) // leaves room for the head at its shadow time
+	if fitsIn(sh.Extra, j.Need) {
+		return "" // leaves room for the head at its shadow time
+	}
+	return sh.Head.ID
 }
 
 // Weights of the packing score.
@@ -428,63 +457,102 @@ func (s *State) score(m *Machine, j Job, i, n int) float64 {
 	return fit + weightAge*age + weightOrder*order + weightWarm*warm
 }
 
-// rank orders machines for a job when choosing between them: a machine that is not the only
-// one able to fit some other queued job beats one that is, then a warm machine beats a cold one.
-func (s *State) rank(m *Machine, j Job) int {
-	r := 0
-	if !s.scarce(m, j) {
-		r += 2
-	}
-	if m.Warm[j.Project] {
-		r++
-	}
-	return r
+// standing is how good a machine is for a job when choosing between machines: one that is not
+// the only one able to fit some other queued job (plenty) beats one that is, then a machine that
+// ran the project lately (warm) beats one that did not.
+type standing struct{ plenty, warm bool }
+
+func (a standing) above(b standing) bool {
+	return a.plenty && !b.plenty || a.plenty == b.plenty && a.warm && !b.warm
+}
+
+func (s *State) standing(m *Machine, j Job) standing {
+	return standing{plenty: !s.scarce(m, j), warm: m.Warm[j.Project]}
 }
 
 // scarce reports whether giving j to m would stand in the way of another queued job that only
 // m could ever run.
 func (s *State) scarce(m *Machine, j Job) bool {
 	rest := s.free(m).sub(j.Need)
-	for _, b := range s.order {
-		if b.ID != j.ID && s.onlyFit[b.ID] == m.Name && !fitsIn(rest, b.Need) {
+	for _, b := range s.onlyOn[m.Name] {
+		if b.ID != j.ID && !fitsIn(rest, b.Need) {
 			return true
 		}
 	}
 	return false
 }
 
-// holdFor reports whether m should leave j to a better machine, which one, and until when at
-// most. The
-// better machine must rank strictly higher (so two machines never defer to each other) and
-// either be waiting now and take j itself, or (when m is scarce) be predicted to have room for
-// j before the hold ends.
-func (s *State) holdFor(m *Machine, j Job) (string, time.Time, bool) {
+// holdFor reports whether m should leave j to a better machine, and which one, at most until
+// hold_max after j was queued. The better machine must stand strictly higher (so two machines
+// never defer to each other) and either be waiting now and take j itself, or (when m is scarce
+// and it is not) be predicted to have room for j before the hold ends.
+func (s *State) holdFor(m *Machine, j Job) (string, bool) {
 	if s.Policy.HoldMax <= 0 {
-		return "", time.Time{}, false
+		return "", false
 	}
 	until := j.Queued.Add(s.Policy.HoldMax)
 	if !s.Now.Before(until) {
-		return "", time.Time{}, false
+		return "", false
 	}
-	mine := s.rank(m, j)
+	mine := s.standing(m, j)
 	for i := range s.Machines {
 		w := &s.Machines[i]
-		if w.Name == m.Name || w.State != Active || !w.Online || !s.everFits(w, j) || s.rank(w, j) <= mine {
+		if w.Name == m.Name || !s.everFits(w, j) {
 			continue
 		}
-		if w.Waiting && s.fits(w, j) {
-			if d := s.pick(w.Name, false); d.OK && d.Job.ID == j.ID {
-				return w.Name, until, true
+		theirs := s.standing(w, j)
+		if !theirs.above(mine) {
+			continue
+		}
+		if s.fits(w, j) {
+			if w.Waiting {
+				if d := s.pick(w.Name, false); d.OK && d.Job.ID == j.ID {
+					return w.Name, true
+				}
 			}
 			continue
 		}
-		if mine < 2 && s.rank(w, j) >= 2 && !s.fits(w, j) { // m is scarce, w is not: wait for w to free up
-			if at, _, ok := s.roomAt(w, j); ok && !at.After(until) {
-				return w.Name, until, true
+		if !mine.plenty && theirs.plenty { // m is scarce, w is not: wait for w to free up
+			if at, _, ok := s.roomAt(w, w.Used, s.releases(w), j.Need); ok && !at.After(until) {
+				return w.Name, true
 			}
 		}
 	}
-	return "", time.Time{}, false
+	return "", false
+}
+
+// NextChange is the earliest time after Now at which a decision may change with nothing else
+// changing: a hold expires, a queued job crosses starve_after, reserve_after or preempt_after,
+// or a running job passes its p75, its p90 or its timeout (its predicted end moves). Zero when
+// only a change of state can change anything.
+func (s *State) NextChange() time.Time {
+	var next time.Time
+	consider := func(t time.Time) {
+		if t.After(s.Now) && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	p := s.Policy
+	for _, j := range s.Queue {
+		for _, d := range []time.Duration{p.HoldMax, p.StarveAfter, p.ReserveAfter, p.PreemptAfter} {
+			if d > 0 {
+				consider(j.Queued.Add(d))
+			}
+		}
+	}
+	if len(s.Queue) == 0 {
+		return next
+	}
+	for _, m := range s.Machines {
+		for _, r := range m.Running {
+			for _, d := range []time.Duration{r.Est, r.EstP90, r.Timeout} {
+				if d > 0 {
+					consider(r.Started.Add(d))
+				}
+			}
+		}
+	}
+	return next
 }
 
 // HeartbeatInterval is how often a machine should send log/heartbeat calls for a lease TTL.

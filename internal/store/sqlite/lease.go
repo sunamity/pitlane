@@ -27,7 +27,7 @@ func (s *Store) Claim(ctx context.Context, org, machine string, waiting []string
 			return nil
 		}
 		d := sn.st.Pick(machine)
-		out.Recheck = d.Recheck
+		out.Recheck = sn.st.NextChange()
 		if !d.OK {
 			return nil
 		}

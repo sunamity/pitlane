@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
 )
 
 // Wait explains a queued job: a short human reason and, when the running jobs' durations allow
@@ -20,20 +22,85 @@ type Wait struct {
 // maxPlan caps how many queued jobs get a predicted start; the rest get a reason only.
 const maxPlan = 200
 
-// Explain returns a Wait for every queued job.
+// Explain returns a Wait for every queued job. It agrees with Pick: a job is "starting" only if
+// some machine would pick it now. Predicted starts use the live scheduler's accounting: the
+// shadow time for the head job; for the others, in serving order, the earliest time a machine has
+// room for them (roomAt) once the running jobs and the jobs placed before them end, each placed
+// job counted for its p90 (its timeout when unknown).
 func (s *State) Explain() map[string]Wait {
 	s.prepare()
-	plan := s.plan()
+	picks := map[string]Job{} // machine -> the job it would pick now
+	for i := range s.Machines {
+		if d := s.pick(s.Machines[i].Name, true); d.OK {
+			picks[s.Machines[i].Name] = d.Job
+		}
+	}
+	// The plan: per machine, what it holds now and what it frees over time.
+	used := make([]Resources, len(s.Machines))
+	rel := make([][]release, len(s.Machines))
+	for k := range s.Machines {
+		used[k], rel[k] = s.Machines[k].Used, s.releases(&s.Machines[k])
+	}
+	place := func(k int, j Job, at time.Time) {
+		used[k] = used[k].add(j.Need)
+		r := release{holds: j.Need}
+		if d := j.p90(); d > 0 {
+			r.at, r.ok = at.Add(d), true
+		}
+		i, _ := slices.BinarySearchFunc(rel[k], r, releaseOrder)
+		rel[k] = slices.Insert(rel[k], i, r)
+	}
+
 	out := make(map[string]Wait, len(s.order))
+	lastSeq := map[int]int64{} // per priority, the highest seq placed before in serving order
 	for i, j := range s.order {
-		w := plan[j.ID]
-		w.Reason = s.reason(j, i, w)
+		behindFair := lastSeq[j.Priority] > j.Seq
+		lastSeq[j.Priority] = max(lastSeq[j.Priority], j.Seq)
+		var w Wait
+		w.Reason = s.reason(j, i, picks, behindFair)
+		if i >= maxPlan || !s.classOpen(j.Class) {
+			out[j.ID] = w
+			continue
+		}
+		k := -1
+		switch sh := s.shadow; {
+		case w.Reason == "starting":
+			for n := range s.Machines {
+				if picks[s.Machines[n].Name].ID == j.ID {
+					k, w.Start = n, s.Now
+				}
+			}
+		case sh != nil && !sh.Fallback && sh.Head.ID == j.ID:
+			k, w.Start = slices.IndexFunc(s.Machines, func(m Machine) bool { return m.Name == sh.Machine }), sh.At
+		default:
+			for n := range s.Machines {
+				m := &s.Machines[n]
+				if !s.everFits(m, j) {
+					continue
+				}
+				if at, _, ok := s.roomAt(m, used[n], rel[n], j.Need); ok && (k < 0 || at.Before(w.Start)) {
+					k, w.Start = n, at
+				}
+			}
+		}
+		if k >= 0 {
+			w.Machine = s.Machines[k].Name
+			place(k, j, w.Start)
+			if w.Reason == "" {
+				w.Reason = fmt.Sprintf("starts ~%s on %s", api.FormatWait(w.Start.Sub(s.Now)), w.Machine)
+			}
+		}
+		if w.Reason == "" {
+			w.Reason = s.shortOf(j)
+		}
 		out[j.ID] = w
 	}
 	return out
 }
 
-func (s *State) reason(j Job, i int, w Wait) string {
+// reason says why j (at index i of the serving order) waits, or "starting". It returns "" when
+// j waits for room: the caller then gives its predicted start, or what it lacks.
+func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) string {
 	var online []*Machine
 	for k := range s.Machines {
 		if m := &s.Machines[k]; m.Online && m.State == Active {
@@ -68,210 +135,51 @@ func (s *State) reason(j Job, i int, w Wait) string {
 		if j.Need.CPUs > biggest.CPUs+cpuEpsilon {
 			return fmt.Sprintf("no machine has %s CPU", fmtCPU(j.Need.CPUs))
 		}
-		return fmt.Sprintf("no machine has %s memory", fmtMem(j.Need.Mem))
+		return fmt.Sprintf("no machine has %s memory", api.FormatMem(j.Need.Mem))
 	}
 	if !s.classOpen(j.Class) {
 		return j.Class + " class at limit"
 	}
-	fitsNow, heldForHead := false, false
-	holder := ""
+	blocker, holder := "", ""
+	var ahead *Job
 	for _, m := range labelled {
 		if !s.fits(m, j) {
 			continue
 		}
-		fitsNow = true
-		if !s.allowed(m, j, i) {
-			heldForHead = true
+		if p, ok := picks[m.Name]; ok && p.ID == j.ID {
+			return "starting"
+		}
+		if b := s.allowed(m, j, i); b != "" {
+			blocker = b
 			continue
 		}
-		if w, _, held := s.holdFor(m, j); held {
+		if w, held := s.holdFor(m, j); held {
 			holder = w
 			continue
 		}
-		return "starting"
+		if p, ok := picks[m.Name]; ok && ahead == nil {
+			ahead = &p
+		}
 	}
 	switch {
 	case holder != "":
 		return "waiting for " + holder
-	case heldForHead && s.shadow != nil:
-		return fmt.Sprintf("held for #%d", s.shadow.Head.Seq)
-	case heldForHead:
-		if h, ok := s.preemptHead(); ok {
-			return fmt.Sprintf("held for #%d", h.Seq)
-		}
-		return "held for another job"
-	case fitsNow:
-		return "starting"
+	case ahead != nil:
+		return fmt.Sprintf("behind #%d", ahead.Seq) // a machine with room takes that job first
+	case blocker != "":
+		return fmt.Sprintf("held for #%d", s.order[s.pos[blocker]].Seq)
+	case behindFair:
+		return "behind fair share"
 	}
-	for _, k := range s.order[:i] {
-		if k.Priority == j.Priority && k.Seq > j.Seq {
-			return "behind fair share"
-		}
-	}
-	if !w.Start.IsZero() {
-		return fmt.Sprintf("starts ~%s on %s", fmtWait(w.Start.Sub(s.Now)), w.Machine)
-	}
-	// What it waits for on the machine closest to fitting it.
-	var best *Machine
-	bestShort := 0.0
-	for _, m := range labelled {
-		if !fitsIn(s.capacity(m), j.Need) {
-			continue
-		}
-		if sh := shortfall(s.free(m), j.Need); best == nil || sh < bestShort {
-			best, bestShort = m, sh
-		}
-	}
-	if best != nil && j.Need.CPUs > s.free(best).CPUs+cpuEpsilon {
+	return ""
+}
+
+// shortOf says what j lacks on the machine closest to fitting it.
+func (s *State) shortOf(j Job) string {
+	if m := s.closest(j); m != nil && j.Need.CPUs > s.free(m).CPUs+cpuEpsilon {
 		return fmt.Sprintf("needs %s CPU", fmtCPU(j.Need.CPUs))
 	}
-	return fmt.Sprintf("needs %s memory", fmtMem(j.Need.Mem))
-}
-
-// preemptHead is a queued job some machine is making room for by preemption.
-func (s *State) preemptHead() (Job, bool) {
-	for _, m := range s.Machines {
-		if id, ok := s.preempt[m.Name]; ok {
-			return s.order[s.pos[id]], true
-		}
-	}
-	return Job{}, false
-}
-
-// alloc is a job's predicted stay on a machine in the plan.
-type alloc struct {
-	start, end time.Time
-	open       bool // the end is unknown
-	need       Resources
-	class      string
-}
-
-func (a alloc) activeAt(t time.Time) bool {
-	return !t.Before(a.start) && (a.open || t.Before(a.end))
-}
-
-// plan predicts start times by placing queued jobs in serving order at the earliest time a
-// machine has room for them for their whole predicted duration (conservative backfill over the
-// running jobs' predicted ends). A job that depends on an unknown duration gets no start.
-func (s *State) plan() map[string]Wait {
-	out := map[string]Wait{}
-	allocs := make([][]alloc, len(s.Machines))
-	for k, m := range s.Machines {
-		var last time.Time
-		open := false
-		for _, r := range m.Running {
-			end, ok := s.predictEnd(r)
-			allocs[k] = append(allocs[k], alloc{start: s.Now, end: end, open: !ok, need: r.Need, class: r.Class})
-			open = open || !ok
-			if end.After(last) {
-				last = end
-			}
-		}
-		// Memory measured above the schedule stays taken while the running jobs run.
-		if extra := m.ActualMem - m.Used.Mem; extra > 0 && len(m.Running) > 0 {
-			allocs[k] = append(allocs[k], alloc{start: s.Now, end: last, open: open, need: Resources{Mem: extra}})
-		}
-	}
-	for n, j := range s.order {
-		if n == maxPlan {
-			break
-		}
-		times := []time.Time{s.Now}
-		for _, as := range allocs {
-			for _, a := range as {
-				if !a.open && a.end.After(s.Now) {
-					times = append(times, a.end)
-				}
-			}
-		}
-		slices.SortFunc(times, func(a, b time.Time) int { return a.Compare(b) })
-		placed := false
-		for _, t := range times {
-			for k := range s.Machines {
-				m := &s.Machines[k]
-				if !s.everFits(m, j) || !s.roomDuring(m, allocs[k], allocs, j, t) {
-					continue
-				}
-				a := alloc{start: t, need: j.Need, class: j.Class, open: j.Est <= 0}
-				if !a.open {
-					a.end = t.Add(j.Est)
-				}
-				allocs[k] = append(allocs[k], a)
-				out[j.ID] = Wait{Start: t, Machine: m.Name}
-				placed = true
-				break
-			}
-			if placed {
-				break
-			}
-		}
-	}
-	return out
-}
-
-// roomDuring reports whether j fits machine m from t for its predicted duration, and its class
-// limit holds over that time across all machines.
-func (s *State) roomDuring(m *Machine, mine []alloc, all [][]alloc, j Job, t time.Time) bool {
-	end, open := t.Add(j.Est), j.Est <= 0
-	checks := []time.Time{t}
-	for _, a := range mine {
-		if a.start.After(t) && (open || a.start.Before(end)) {
-			checks = append(checks, a.start)
-		}
-	}
-	c := s.capacity(m)
-	limit, limited := s.Policy.Limits[j.Class]
-	for _, at := range checks {
-		var used Resources
-		for _, a := range mine {
-			if a.activeAt(at) {
-				used = used.add(a.need)
-			}
-		}
-		if !fitsIn(c.sub(used), j.Need) {
-			return false
-		}
-		if j.Class != "" && limited {
-			n := 0
-			for _, as := range all {
-				for _, a := range as {
-					if a.class == j.Class && a.activeAt(at) {
-						n++
-					}
-				}
-			}
-			if n >= limit {
-				return false
-			}
-		}
-	}
-	return true
+	return fmt.Sprintf("needs %s memory", api.FormatMem(j.Need.Mem))
 }
 
 func fmtCPU(c float64) string { return strconv.FormatFloat(math.Round(c*100)/100, 'f', -1, 64) }
-
-func fmtMem(b int64) string {
-	switch {
-	case b >= 1<<30:
-		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(b)/(1<<30)), ".0") + "GiB"
-	default:
-		return fmt.Sprintf("%dMiB", (b+(1<<20)-1)>>20)
-	}
-}
-
-// fmtWait renders a wait as ~45s, ~3m or ~1h20m.
-func fmtWait(d time.Duration) string {
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds", max(int(d.Round(5*time.Second).Seconds()), 5))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Round(time.Minute).Minutes()))
-	default:
-		d = d.Round(10 * time.Minute)
-		h, m := int(d.Hours()), int(d.Minutes())%60
-		if m == 0 {
-			return fmt.Sprintf("%dh", h)
-		}
-		return fmt.Sprintf("%dh%dm", h, m)
-	}
-}

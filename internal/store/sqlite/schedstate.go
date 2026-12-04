@@ -48,6 +48,7 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 		CPUOvercommit: sn.set.CPUOvercommit,
 		PackWindow:    sn.set.PackWindow,
 		HoldMax:       sn.set.HoldMax,
+		StarveAfter:   sn.set.ReserveAfter, // until starve_after is its own setting
 		ReserveAfter:  sn.set.ReserveAfter,
 		PreemptAfter:  sn.set.PreemptAfter,
 		Backfill:      sn.set.Backfill,
@@ -154,7 +155,7 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 	// Fair share: each requester's decayed CPU-seconds of ended attempts (fair_usage), plus
 	// its running jobs.
 	if hl := sn.set.FairHalflife; hl > 0 {
-		fair := sched.FairUsage(uses, now, hl)
+		fair := sched.FairUsage(uses, now)
 		rows, err := t.QueryContext(ctx, `SELECT key, value, at FROM fair_usage WHERE org = ?`, org)
 		if err != nil {
 			return nil, err
@@ -198,8 +199,8 @@ func estimate(ctx context.Context, q querier, org, key string, set store.Sched) 
 	if err != nil {
 		return nil, err
 	}
-	e, ok := sched.Learn(samples, set.MemoryHeadroom)
-	if !ok {
+	e := sched.Learn(samples, set.MemoryHeadroom)
+	if !e.Usable() {
 		return nil, nil
 	}
 	return &e, nil
@@ -374,9 +375,9 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 		if _, hash, ok := strings.Cut(strings.TrimPrefix(k.key, k.project+"/"+k.scope), "/"); ok {
 			p.CommandHash = hash
 		}
-		e, ok := sched.Learn(samples, set.MemoryHeadroom)
+		e := sched.Learn(samples, set.MemoryHeadroom)
 		p.Estimate = *apiEstimate(&e)
-		p.Active = ok && set.ProfileWindow > 0
+		p.Active = e.Usable() && set.ProfileWindow > 0
 		cost := declared
 		if p.Active {
 			cost = sched.SchedCost(declared, &e)

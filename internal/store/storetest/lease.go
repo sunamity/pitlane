@@ -360,8 +360,10 @@ func testLogCap(t *testing.T, e *env) {
 // from backfilling smaller jobs, until it can take the big one.
 func testReservation(t *testing.T, e *env) {
 	e.project()
-	// Exact budgets: with the default CPU overcommit the big job would simply fit.
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 })
+	// Exact budgets: with the default CPU overcommit the big job would simply fit. Backfill off:
+	// with it, the running jobs' timeouts give the big job a shadow time and the reservation
+	// rule never applies.
+	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1; s.Backfill = "off" })
 	m1 := e.join("m1", 8, "32GiB")
 	m2 := e.join("m2", 2, "4GiB") // can never fit the big job
 	touch := func() {

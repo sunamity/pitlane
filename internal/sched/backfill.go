@@ -13,8 +13,8 @@ type Shadow struct {
 	// room left there at that time once the head runs.
 	At    time.Time
 	Extra Resources
-	// Fallback is the reserve_after rule, used when the running jobs' durations are unknown:
-	// Machine takes nothing queued behind the head.
+	// Fallback is the reserve_after rule, used when what the head waits on has no predicted end
+	// (no estimate and no timeout): Machine takes nothing queued behind the head.
 	Fallback bool
 }
 
@@ -33,14 +33,19 @@ const overrunGrace = 30 * time.Second
 
 // predictEnd is when a running job is expected to end: start (its lease) + estimate; if it
 // already ran longer, start + p90; past that, a short rolling extension (a quarter of the
-// estimate, at least overrunGrace), never beyond its timeout. ok is false when the duration is
-// unknown.
+// estimate, at least overrunGrace), never beyond its timeout. Without an estimate it is bounded
+// by its timeout. ok is false when neither is known.
 func (s *State) predictEnd(r Running) (time.Time, bool) {
-	if r.PreemptFor != "" || r.Cancelling {
-		return s.Now.Add(overrunGrace), true
+	grace := s.Now.Add(overrunGrace)
+	if r.Stop.Reason != "" {
+		return grace, true
 	}
+	limit := r.Started.Add(r.Timeout)
 	if r.Est <= 0 {
-		return time.Time{}, false
+		if r.Timeout <= 0 {
+			return time.Time{}, false
+		}
+		return later(limit, grace), true
 	}
 	for _, d := range []time.Duration{r.Est, r.EstP90} {
 		if e := r.Started.Add(d); d > 0 && e.After(s.Now) {
@@ -48,59 +53,70 @@ func (s *State) predictEnd(r Running) (time.Time, bool) {
 		}
 	}
 	e := s.Now.Add(max(overrunGrace, r.Est/4))
-	if limit := r.Started.Add(r.Timeout); r.Timeout > 0 && limit.After(s.Now) && limit.Before(e) {
+	if r.Timeout > 0 && limit.After(s.Now) && limit.Before(e) {
 		e = limit
 	}
 	return e, true
 }
 
-// roomAt is when machine m is predicted to have room for j as its running jobs end, and the
-// room left over then. ok is false if that depends on a job whose duration is unknown, or m
-// could never fit j.
-func (s *State) roomAt(m *Machine, j Job) (time.Time, Resources, bool) {
-	if !s.everFits(m, j) {
-		return time.Time{}, Resources{}, false
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
 	}
-	free := s.free(m)
-	if fitsIn(free, j.Need) {
-		return s.Now, free.sub(j.Need), true
+	return b
+}
+
+// release is a running (or, in a prediction, a planned) job's end and what it frees then.
+type release struct {
+	at    time.Time
+	ok    bool // false: the end is unknown
+	holds Resources
+}
+
+// releaseOrder sorts known ends first, earliest first.
+func releaseOrder(a, b release) int {
+	if a.ok != b.ok {
+		if a.ok {
+			return -1
+		}
+		return 1
 	}
-	type end struct {
-		at   time.Time
-		ok   bool
-		need Resources
-	}
-	ends := make([]end, 0, len(m.Running))
+	return a.at.Compare(b.at)
+}
+
+// releases is what m's running jobs free as they end, in releaseOrder.
+func (s *State) releases(m *Machine) []release {
+	out := make([]release, 0, len(m.Running))
 	for _, r := range m.Running {
 		at, ok := s.predictEnd(r)
-		ends = append(ends, end{at, ok, r.Need})
+		out = append(out, release{at, ok, r.holds()})
 	}
-	slices.SortStableFunc(ends, func(a, b end) int {
-		if a.ok != b.ok {
-			if a.ok {
-				return -1
-			}
-			return 1
-		}
-		return a.at.Compare(b.at)
-	})
+	slices.SortStableFunc(out, releaseOrder)
+	return out
+}
+
+// roomAt is the one capacity accounting of the scheduler: when machine m, holding used now and
+// freeing rel (in releaseOrder) over time, has room for need, and the room left over then. ok is
+// false if that depends on an end that is unknown, or it never has room.
+func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources) (time.Time, Resources, bool) {
 	c := s.capacity(m)
-	usedCPU, usedMem := m.Used.CPUs, max(m.Used.Mem, m.ActualMem)
-	for _, e := range ends {
-		if !e.ok {
-			return time.Time{}, Resources{}, false
+	if free := c.sub(used); fitsIn(free, need) {
+		return s.Now, free.sub(need), true
+	}
+	for _, r := range rel {
+		if !r.ok {
+			break
 		}
-		usedCPU, usedMem = max(usedCPU-e.need.CPUs, 0), max(usedMem-e.need.Mem, 0)
-		free := Resources{CPUs: c.CPUs - usedCPU, Mem: c.Mem - usedMem}
-		if fitsIn(free, j.Need) {
-			return e.at, free.sub(j.Need), true
+		used = used.sub(r.holds)
+		if free := c.sub(used); fitsIn(free, need) {
+			return later(r.at, s.Now), free.sub(need), true
 		}
 	}
 	return time.Time{}, Resources{}, false
 }
 
-// computeShadow finds the head job and its shadow (EASY backfill). Without duration estimates
-// for what the head waits on, it falls back to the reserve_after reservation.
+// computeShadow finds the head job and its shadow (EASY backfill). If what the head waits on
+// has no predicted end, it falls back to the reserve_after reservation.
 func (s *State) computeShadow() *Shadow {
 	if s.Policy.Backfill {
 		for _, j := range s.order {
@@ -115,7 +131,7 @@ func (s *State) computeShadow() *Shadow {
 					continue
 				}
 				able = true
-				at, extra, ok := s.roomAt(m, j)
+				at, extra, ok := s.roomAt(m, m.Used, s.releases(m), j.Need)
 				if ok && (best == nil || at.Before(best.At)) {
 					best = &Shadow{Head: j, Machine: m.Name, At: at, Extra: extra}
 				}
@@ -126,7 +142,7 @@ func (s *State) computeShadow() *Shadow {
 			if best != nil {
 				return best
 			}
-			break // the head waits on unknown durations: fall back
+			break // the head waits on unknown ends: fall back
 		}
 	}
 	return s.reservation()
@@ -144,8 +160,8 @@ func (s *State) fitsSomewhere(j Job) bool {
 
 // reservation is the reserve_after rule: the first job in serving order that has waited
 // reserve_after, whose class limit is open, that fits no online machine now and that some
-// online machine could fit once idle, reserves the one machine closest to fitting it
-// (smallest relative shortfall; ties by name). That machine takes no job queued behind it.
+// online machine could fit once idle, reserves the one machine closest to fitting it. That
+// machine takes no job queued behind it.
 func (s *State) reservation() *Shadow {
 	after := s.Policy.ReserveAfter
 	if after <= 0 {
@@ -158,22 +174,28 @@ func (s *State) reservation() *Shadow {
 		if s.fitsSomewhere(j) {
 			return nil // a machine can take it now: nothing to reserve
 		}
-		holder, best := "", 0.0
-		for i := range s.Machines {
-			m := &s.Machines[i]
-			if !s.everFits(m, j) {
-				continue
-			}
-			short := shortfall(s.free(m), j.Need)
-			if holder == "" || short < best {
-				holder, best = m.Name, short
-			}
-		}
-		if holder != "" {
-			return &Shadow{Head: j, Machine: holder, Fallback: true}
+		if m := s.closest(j); m != nil {
+			return &Shadow{Head: j, Machine: m.Name, Fallback: true}
 		}
 	}
 	return nil
+}
+
+// closest is the machine that could fit j once idle and is closest to fitting it now (smallest
+// relative shortfall; ties by name), nil if none could.
+func (s *State) closest(j Job) *Machine {
+	var best *Machine
+	bestShort := 0.0
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if !s.everFits(m, j) {
+			continue
+		}
+		if short := shortfall(s.free(m), j.Need); best == nil || short < bestShort {
+			best, bestShort = m, short
+		}
+	}
+	return best
 }
 
 // shortfall is how far free is from need, as the larger relative gap of CPU and memory.

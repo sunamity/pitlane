@@ -11,7 +11,7 @@ package sched
 // machine exceeds its budget, every job there slows down in proportion), memory ramp-up (a job
 // reaches its peak memory over the first fifth of its run), noisy true usage per run, learning
 // from finished runs through Learn/SchedCost, preemption with a stop delay, and fair share
-// through FairUsage.
+// charged as the store charges it: running jobs through FairUsage, ended attempts decayed.
 
 import (
 	"fmt"
@@ -79,8 +79,8 @@ var (
 	configReserve = simConfig{name: "fifo-fit + reserve_after (v0.1)", policy: Policy{CPUOvercommit: 1, PackWindow: 1, ReserveAfter: 10 * time.Minute}}
 	configLearn   = simConfig{name: "fifo-fit + learned costs", learn: true, actual: true, policy: Policy{CPUOvercommit: 1, PackWindow: 1, ReserveAfter: 10 * time.Minute}}
 	configSmart   = simConfig{name: "smart (defaults)", learn: true, fair: true, actual: true, policy: Policy{
-		CPUOvercommit: 1.25, PackWindow: 8, HoldMax: 15 * time.Second, ReserveAfter: 10 * time.Minute,
-		PreemptAfter: 2 * time.Minute, Backfill: true}}
+		CPUOvercommit: 1.25, PackWindow: 8, HoldMax: 15 * time.Second, StarveAfter: 10 * time.Minute,
+		ReserveAfter: 10 * time.Minute, PreemptAfter: 2 * time.Minute, Backfill: true}}
 )
 
 type simResult struct {
@@ -107,10 +107,31 @@ type sim struct {
 	samples  map[string][]Sample
 	limits   map[string]int
 	res      simResult
-	served   map[string]float64 // CPU-seconds by requester while a and b both wait
+	served   map[string]float64   // CPU-seconds by requester while a and b both wait
+	ended    map[string]simCharge // decayed CPU-seconds of ended attempts, as the store keeps them
+}
+
+// simCharge is a requester's decayed usage of ended attempts (the store's fair_usage row).
+type simCharge struct {
+	value float64
+	at    time.Time
+}
+
+// simHalflife is the fair-share half-life the simulator runs with (the default).
+const simHalflife = time.Hour
+
+// charge adds an ending attempt of j to its requester's usage, as the store does.
+func (s *sim) charge(j *simJob) {
+	c := s.ended[j.fair]
+	c.value = Decay(c.value, s.now.Sub(c.at), simHalflife) + j.need.CPUs*s.now.Sub(j.start).Seconds()
+	c.at = s.now
+	s.ended[j.fair] = c
 }
 
 const simTick = 15 * time.Second
+
+// simTimeout is every simulated job's timeout.
+const simTimeout = 4 * time.Hour
 
 // simSetup is the time between a lease and the command starting (pull, checkout, services).
 const simSetup = 20 * time.Second
@@ -120,7 +141,7 @@ func (j *simJob) working(t time.Time) bool { return j.running && !t.Before(j.sta
 
 func newSim(t *testing.T, cfg simConfig, machines []*simMachine, jobs []*simJob, limits map[string]int) *sim {
 	s := &sim{t: t, cfg: cfg, now: t0, machines: machines, samples: map[string][]Sample{}, limits: limits,
-		served: map[string]float64{}}
+		served: map[string]float64{}, ended: map[string]simCharge{}}
 	for _, m := range machines {
 		m.warm = map[string]time.Time{}
 	}
@@ -137,8 +158,8 @@ func (s *sim) estimate(typ *simType) *Estimate {
 	if !s.cfg.learn {
 		return nil
 	}
-	e, ok := Learn(s.samples[typ.name], 1.2)
-	if !ok {
+	e := Learn(s.samples[typ.name], 1.2)
+	if !e.Usable() {
 		return nil
 	}
 	return &e
@@ -199,46 +220,49 @@ func (s *sim) state() *State {
 			if !j.running || j.machine != m.name {
 				continue
 			}
-			r := Running{ID: j.id, Project: j.typ.project, Priority: j.prio, Need: j.need, Class: j.typ.class,
-				Started: j.start, Preemptible: j.typ.preemptible, PreemptFor: j.prFor, Timeout: 4 * time.Hour}
+			r := Running{ID: j.id, Project: j.typ.project, Priority: j.prio, Need: j.need, Mem: j.need.Mem, Class: j.typ.class,
+				Started: j.start, Preemptible: j.typ.preemptible, Timeout: simTimeout}
+			if j.prFor != "" {
+				r.Stop = Stop{Reason: StopPreempt, For: j.prFor}
+			}
+			if s.cfg.actual { // it holds the larger of its scheduled and its measured memory
+				r.Mem = max(j.need.Mem, s.jobMem(j, s.now))
+			}
 			if e := s.estimate(j.typ); e != nil {
 				r.Est, r.EstP90 = e.Duration, e.DurationP90
 			}
 			sm.Running = append(sm.Running, r)
-			sm.Used = sm.Used.add(j.need)
+			sm.Used = sm.Used.add(r.holds())
 			if j.typ.class != "" {
 				st.Classes[j.typ.class]++
 			}
 			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, Est: r.Est})
 		}
-		if s.cfg.actual { // each job counts as the larger of its scheduled and measured memory
-			for _, j := range s.jobs {
-				if j.running && j.machine == m.name {
-					sm.ActualMem += max(j.need.Mem, s.jobMem(j, s.now))
-				}
-			}
-		}
 		// Waiting: the agent polls while its scheduled jobs leave room.
-		sm.Waiting = sm.Used.CPUs < m.budget.CPUs*max(s.cfg.policy.CPUOvercommit, 1)-cpuEpsilon && sm.Used.Mem < m.budget.Mem
+		var sched Resources
+		for _, r := range sm.Running {
+			sched = sched.add(r.Need)
+		}
+		sm.Waiting = sched.CPUs < m.budget.CPUs*max(s.cfg.policy.CPUOvercommit, 1)-cpuEpsilon && sched.Mem < m.budget.Mem
 		st.Machines = append(st.Machines, sm)
 	}
 	for _, j := range s.jobs {
-		if j.done {
-			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, End: j.end})
-		}
 		if j.running || j.done || j.arrive.After(s.now) {
 			continue
 		}
 		e := s.estimate(j.typ)
 		q := Job{ID: j.id, Priority: j.prio, Seq: j.seq, Need: SchedCost(j.typ.declared, e), Class: j.typ.class,
-			Queued: j.queued, Project: j.typ.project, Fair: j.fair}
+			Queued: j.queued, Project: j.typ.project, Fair: j.fair, Timeout: simTimeout}
 		if e != nil {
 			q.Est, q.EstP90 = e.Duration, e.DurationP90
 		}
 		st.Queue = append(st.Queue, q)
 	}
 	if s.cfg.fair {
-		st.Fair = FairUsage(uses, s.now, time.Hour)
+		st.Fair = FairUsage(uses, s.now)
+		for k, c := range s.ended {
+			st.Fair[k] += Decay(c.value, s.now.Sub(c.at), simHalflife)
+		}
 	}
 	return st
 }
@@ -296,12 +320,14 @@ func (s *sim) run() simResult {
 			}
 			switch {
 			case j.left <= 1e-6:
+				s.charge(j)
 				j.running, j.done, j.end = false, true, s.now
 				s.samples[j.typ.name] = append(s.samples[j.typ.name], Sample{PeakMem: j.peak, AvgCPUs: j.cpu, Duration: s.now.Sub(j.start)})
 				if n := len(s.samples[j.typ.name]); n > 20 {
 					s.samples[j.typ.name] = s.samples[j.typ.name][n-20:]
 				}
 			case !j.stopAt.IsZero() && !s.now.Before(j.stopAt):
+				s.charge(j)
 				j.running, j.left, j.stopAt, j.prFor, j.queued = false, j.work, time.Time{}, "", s.now
 				j.preempt++
 				s.res.preemptions++
@@ -368,8 +394,8 @@ func (s *sim) poll() time.Time {
 				continue
 			}
 			d := st.Pick(m.name)
-			if !d.Recheck.IsZero() && (recheck.IsZero() || d.Recheck.Before(recheck)) {
-				recheck = d.Recheck
+			if t := st.NextChange(); !t.IsZero() && (recheck.IsZero() || t.Before(recheck)) {
+				recheck = t
 			}
 			if !d.OK {
 				continue
@@ -391,8 +417,9 @@ func (s *sim) poll() time.Time {
 
 // audit checks a decision against the invariants before it is applied.
 func (s *sim) audit(st *State, m *Machine, j Job) {
-	// Memory: the scheduled memory, or the actual memory if larger, plus the new job, fits.
-	if max(m.Used.Mem, m.ActualMem)+j.Need.Mem > m.Budget.Mem {
+	// Memory: what the running jobs hold (scheduled or measured, whichever is larger) plus the
+	// new job fits.
+	if m.Used.Mem+j.Need.Mem > m.Budget.Mem {
 		s.res.admitOver++
 	}
 	// Priority: a lower tier only when every higher-tier job that fits here is reserved away
@@ -401,7 +428,7 @@ func (s *sim) audit(st *State, m *Machine, j Job) {
 		if h.Priority <= j.Priority {
 			break
 		}
-		if st.fits(m, h) && st.classOpen(h.Class) && st.allowed(m, h, i) {
+		if st.fits(m, h) && st.classOpen(h.Class) && st.allowed(m, h, i) == "" {
 			s.res.tierViolations++
 		}
 	}
@@ -703,4 +730,30 @@ func TestSimulatorNoStarvation(t *testing.T) {
 		}
 	}
 	t.Log(line.String())
+}
+
+// Without the reservation fallback (reserve_after 0) and with no history for the stream (its
+// durations are unknown, bounded by the timeout), a big job that fits the machine badly amid a
+// steady stream of small jobs still starts once the jobs running when it arrived have ended: the
+// shadow is bounded by their timeouts, so no small job may take the machine's room meanwhile.
+func TestSimulatorNoStarvationWithoutReservation(t *testing.T) {
+	small := &simType{name: "fresh", project: "p", declared: res(2, 2), cpu: 2, mem: 1, dur: 3 * time.Minute}
+	big := &simType{name: "wide", project: "p", declared: res(6, 14), cpu: 6, mem: 12, dur: 10 * time.Minute}
+	var jobs []*simJob
+	for i := range 240 {
+		jobs = append(jobs, &simJob{id: fmt.Sprintf("s%03d", i), seq: int64(i + 1), typ: small, fair: "a",
+			arrive: t0.Add(time.Duration(i) * 30 * time.Second), cpu: 2, peak: gib, work: 180})
+	}
+	jobs = append(jobs, &simJob{id: "big", seq: 1000, typ: big, fair: "b", arrive: t0.Add(time.Minute), cpu: 6, peak: 12 * gib, work: 600})
+	cfg := configSmart
+	cfg.name = "smart, reserve_after 0"
+	cfg.policy.ReserveAfter = 0
+	s := newSim(t, cfg, []*simMachine{{name: "m", budget: res(8, 16)}}, jobs, nil)
+	s.run()
+	b := s.job("big")
+	wait := b.first.Sub(b.arrive)
+	t.Logf("%s: the big job waited %s", cfg.name, wait.Round(time.Second))
+	if wait > 5*time.Minute {
+		t.Errorf("big job waited %s, want <= 5m (the small jobs running when it arrived)", wait)
+	}
 }

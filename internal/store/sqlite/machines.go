@@ -75,9 +75,17 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var started sql.NullInt64
 		var declared, frozen sched.Resources
 		var memNow int64
+		var preemptFor string
+		var cancelling bool
 		if err := rows.Scan(&r.run.ID, &machine, &r.run.Project, &r.run.Priority, &declared.CPUs, &declared.Mem, &frozen.CPUs,
-			&frozen.Mem, &r.run.Class, &started, &spec, &r.run.Preemptible, &r.run.PreemptFor, &r.run.Cancelling, &r.key, &r.fair, &memNow); err != nil {
+			&frozen.Mem, &r.run.Class, &started, &spec, &r.run.Preemptible, &preemptFor, &cancelling, &r.key, &r.fair, &memNow); err != nil {
 			return nil, info, err
+		}
+		switch {
+		case cancelling:
+			r.run.Stop = sched.Stop{Reason: sched.StopCancel}
+		case preemptFor != "":
+			r.run.Stop = sched.Stop{Reason: sched.StopPreempt, For: preemptFor}
 		}
 		r.run.Need = declared
 		if frozen.CPUs > 0 {
@@ -90,11 +98,10 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		if r.run.Class != "" {
 			info.classes[r.run.Class]++
 		}
+		r.run.Mem = max(r.run.Need.Mem, memNow) // it holds the larger of its scheduled and measured memory
 		if v, ok := views[machine]; ok {
 			v.sched.Used.CPUs += r.run.Need.CPUs
-			v.sched.Used.Mem += r.run.Need.Mem
-			// Each job counts as the larger of its scheduled and its measured memory.
-			v.sched.ActualMem += max(r.run.Need.Mem, memNow)
+			v.sched.Used.Mem += r.run.Mem
 			v.api.Jobs = append(v.api.Jobs, r.run.ID)
 			v.running = append(v.running, r)
 		}
