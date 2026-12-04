@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -81,7 +82,9 @@ func ValidateSpec(s api.ProjectSpec) error {
 		if sc.Timeout != "" {
 			checkDuration(bad, "scope "+name+": timeout", sc.Timeout)
 		}
+		jobTimeout := jobTimeout(s, sc)
 		checkCaches(bad, "scope "+name+": ", sc.Caches)
+		checkJobCaches(bad, "scope "+name+": ", jobCaches(s, sc), sc.Services)
 		for _, svc := range slices.Sorted(maps.Keys(sc.Services)) {
 			def := sc.Services[svc]
 			if !ValidName(svc) {
@@ -103,7 +106,7 @@ func ValidateSpec(s api.ProjectSpec) error {
 			}
 			where := "scope " + name + ": service " + svc + ": "
 			if def.Ready != nil {
-				checkReady(bad, where, *def.Ready)
+				checkReady(bad, where, *def.Ready, jobTimeout)
 			}
 			checkCaches(bad, where, def.Caches)
 		}
@@ -114,22 +117,93 @@ func ValidateSpec(s api.ProjectSpec) error {
 	return nil
 }
 
-// checkCaches checks cache names and paths. A path may be any absolute path (a home directory, a
-// runtime's download cache, /opt/…) except the root itself.
-func checkCaches(bad func(string, ...any), where string, caches map[string]string) {
+// checkCaches checks cache names and paths, and that no two caches of one container share a
+// path. A path may be any clean absolute path (a home directory, a runtime's download cache,
+// /opt/…) except the root, the kernel's filesystems and the agent's own mounts.
+func checkCaches(bad func(string, ...any), where string, caches map[string]api.Cache) {
+	at := map[string]string{} // path -> cache name
 	for _, name := range slices.Sorted(maps.Keys(caches)) {
-		p := caches[name]
+		p := caches[name].Path
 		if !ValidName(name) {
 			bad("%scache name %q is invalid", where, name)
 		}
-		if !strings.HasPrefix(p, "/") || strings.Trim(p, "/") == "" {
-			bad("%scache %s: path %q must be an absolute path other than /", where, name, p)
+		switch {
+		case !strings.HasPrefix(p, "/") || path.Clean(p) != p || p == "/":
+			bad("%scache %s: path %q must be a clean absolute path other than /, like /root/.cache/deps", where, name, p)
+		case reservedPath(p) != "":
+			bad("%scache %s: path %q is under %s, which a cache cannot replace", where, name, p, reservedPath(p))
+		case at[p] != "":
+			bad("%scaches %s and %s have the same path %q", where, at[p], name, p)
+		default:
+			at[p] = name
 		}
 	}
 }
 
-// checkReady checks a service's readiness check: exactly one kind, and sane values.
-func checkReady(bad func(string, ...any), where string, r api.Ready) {
+// reservedPath is the reserved directory p is or is under: a kernel filesystem or one of the
+// agent's mounts (api.ReservedPaths). "" when there is none.
+func reservedPath(p string) string {
+	for _, r := range api.ReservedPaths {
+		if p == r || strings.HasPrefix(p, r+"/") {
+			return r
+		}
+	}
+	return ""
+}
+
+// jobCaches is a scope's job container caches: the project's, plus the scope's (same name: the
+// scope's entry wins).
+func jobCaches(p api.ProjectSpec, sc api.ScopeSpec) map[string]api.Cache {
+	var caches map[string]api.Cache
+	for _, m := range []map[string]api.Cache{p.Caches, sc.Caches} {
+		if len(m) > 0 && caches == nil {
+			caches = map[string]api.Cache{}
+		}
+		maps.Copy(caches, m)
+	}
+	return caches
+}
+
+// checkJobCaches checks a job's merged caches: no two share a path in the job container, and a
+// cache name is per-job everywhere in the job or nowhere (one name is one volume in a job).
+func checkJobCaches(bad func(string, ...any), where string, caches map[string]api.Cache, services map[string]api.Service) {
+	at := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(caches)) {
+		p := caches[name].Path
+		if other := at[p]; other != "" {
+			bad("%scaches %s and %s have the same path %q in the job container", where, other, name, p)
+		}
+		at[p] = name
+	}
+	perJob := map[string]bool{}
+	for name, c := range caches {
+		perJob[name] = c.PerJob
+	}
+	for _, svc := range slices.Sorted(maps.Keys(services)) {
+		for _, name := range slices.Sorted(maps.Keys(services[svc].Caches)) {
+			pj := services[svc].Caches[name].PerJob
+			if was, seen := perJob[name]; seen && was != pj {
+				bad("%scache %s is per_job in one place and shared in another; use one name for each", where, name)
+			}
+			perJob[name] = pj
+		}
+	}
+}
+
+// jobTimeout is the timeout of a scope's jobs: the scope's, else the project's, else the default.
+func jobTimeout(p api.ProjectSpec, sc api.ScopeSpec) time.Duration {
+	timeout := DefaultTimeout
+	for _, v := range []string{p.Timeout, sc.Timeout} {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			timeout = d
+		}
+	}
+	return timeout
+}
+
+// checkReady checks a service's readiness check: exactly one kind, and sane values. Its timeout
+// may not exceed the job's: the wait counts toward nothing else that would stop it.
+func checkReady(bad func(string, ...any), where string, r api.Ready, jobTimeout time.Duration) {
 	kinds := 0
 	if r.TCP != 0 {
 		kinds++
@@ -154,7 +228,11 @@ func checkReady(bad func(string, ...any), where string, r api.Ready) {
 		bad("%sready needs exactly one of tcp, http or command", where)
 	}
 	if r.Timeout != "" {
-		checkDuration(bad, where+"ready.timeout", r.Timeout)
+		if d, err := time.ParseDuration(r.Timeout); err == nil && d > jobTimeout {
+			bad("%sready.timeout %s is longer than the job's timeout %s", where, r.Timeout, jobTimeout)
+		} else {
+			checkDuration(bad, where+"ready.timeout", r.Timeout)
+		}
 	}
 	if r.Interval != "" {
 		if d, err := time.ParseDuration(r.Interval); err == nil && d > 0 && d < api.MinReadyInterval {
@@ -200,12 +278,7 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 		return api.JobSpec{}, "", api.E(api.CodeBadRequest, "pass command", "scope %s/%s has no command; this scope needs one", p.Name, req.Scope)
 	}
 
-	timeout := DefaultTimeout
-	for _, v := range []string{p.Spec.Timeout, sc.Timeout} {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			timeout = d
-		}
-	}
+	timeout := jobTimeout(p.Spec, sc)
 	outputsMax := int64(DefaultOutputsMax)
 	if n, err := api.ParseSize(p.Spec.OutputsMax); p.Spec.OutputsMax != "" && err == nil {
 		outputsMax = n
@@ -226,19 +299,22 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 			svc.Env = maps.Clone(svc.Env)
 			svc.Command = slices.Clone(svc.Command)
 			svc.Caches = maps.Clone(svc.Caches)
-			if svc.Ready != nil { // frozen with its defaults, like the cost
+			if svc.Ready != nil { // frozen with its defaults, like the cost, and within the job's timeout
 				r := svc.Ready.WithDefaults()
+				if d, err := time.ParseDuration(r.Timeout); err != nil || d > timeout {
+					r.Timeout = timeout.String()
+				}
 				svc.Ready = &r
 			}
 			services[name] = svc
 		}
 	}
-	var caches map[string]string
-	for _, m := range []map[string]string{p.Spec.Caches, sc.Caches} {
-		if len(m) > 0 && caches == nil {
-			caches = map[string]string{}
-		}
-		maps.Copy(caches, m)
+	// The merge can make two caches share a path, or mix per-job and shared under one name.
+	caches := jobCaches(p.Spec, sc)
+	var errs []string
+	checkJobCaches(func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }, "", caches, sc.Services)
+	if len(errs) > 0 {
+		return api.JobSpec{}, "", api.E(api.CodeInvalidSpec, "fix the project's caches and apply it again", "%s", strings.Join(errs, "; "))
 	}
 	spec := api.JobSpec{
 		Image:       p.Spec.Image,

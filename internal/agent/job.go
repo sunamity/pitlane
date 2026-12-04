@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -207,19 +210,27 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		j.logf("warning: cannot resolve the image user (%v); the workspace stays owned by root", err)
 	}
 
-	mirrorVol := "pitlane-git-" + sanitize(l.Project)
+	mirrorVol := volumeName("pitlane-git-", j.org(), l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
-	var cacheVols []string // the job's and its services' caches
-	for _, name := range cacheNames(spec) {
-		cacheVols = append(cacheVols, j.cacheVolume(name))
+	caches := jobCacheSet(spec)
+	j.persistent = []string{mirrorVol}
+	for _, name := range sortedKeys(caches) {
+		if !caches[name].PerJob {
+			j.persistent = append(j.persistent, j.cacheVolume(name, false))
+		}
 	}
-	j.persistent = append([]string{mirrorVol}, cacheVols...)
 	a.touchVolumes(j.persistent...) // used now (and again when the job ends)
 	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
 		return j.fail(ctx, err)
 	}
-	for _, vol := range cacheVols {
-		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
+	for _, name := range sortedKeys(caches) {
+		// A shared cache is kept (and pruned when unused); a per-job one carries the job's label,
+		// so cleanup removes it with the workspace.
+		labels := map[string]string{LabelCacheName: name}
+		if !caches[name].PerJob {
+			labels[LabelCache] = "1"
+		}
+		if err := j.volume(ctx, j.cacheVolume(name, caches[name].PerJob), labels, caches[name].PerJob); err != nil {
 			return j.fail(ctx, err)
 		}
 	}
@@ -637,31 +648,47 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 	return nil
 }
 
-// cacheVolume is the volume of the project's cache name. Job and service caches share one
-// namespace per project: the same name is the same volume.
-func (j *job) cacheVolume(name string) string {
-	return "pitlane-cache-" + sanitize(j.l.Project) + "-" + sanitize(name)
+// org is the job's org (DefaultOrg from servers that do not say).
+func (j *job) org() string { return cmp.Or(j.l.Org, api.DefaultOrg) }
+
+// volumeName is prefix plus a hash of parts: unambiguous whatever characters the parts hold
+// ("a-b"+"c" and "a"+"b-c" differ), and of a fixed length.
+func volumeName(prefix string, parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return prefix + hex.EncodeToString(sum[:8])
 }
 
-// cacheNames lists every cache the job and its services mount, sorted, without duplicates.
-func cacheNames(spec api.JobSpec) []string {
-	set := map[string]bool{}
-	for name := range spec.Caches {
-		set[name] = true
+// cacheVolume is the volume of the job's cache name. Job and service caches share one namespace
+// per project: the same name is the same volume, shared by the project's jobs, or, per job, by
+// the job and its services only.
+func (j *job) cacheVolume(name string, perJob bool) string {
+	if perJob {
+		return volumeName("pitlane-cache-", j.org(), j.l.Project, name, j.l.JobID)
 	}
+	return volumeName("pitlane-cache-", j.org(), j.l.Project, name)
+}
+
+// jobCacheSet is every cache the job and its services mount, by name (the server checked that a
+// name is per-job everywhere in the job or nowhere).
+func jobCacheSet(spec api.JobSpec) map[string]api.Cache {
+	set := maps.Clone(spec.Caches)
 	for _, svc := range spec.Services {
-		for name := range svc.Caches {
-			set[name] = true
+		for name, c := range svc.Caches {
+			if set == nil {
+				set = map[string]api.Cache{}
+			}
+			set[name] = c
 		}
 	}
-	return sortedKeys(set)
+	return set
 }
 
 // cacheMounts mounts the caches (name -> path); execute created their volumes.
-func (j *job) cacheMounts(caches map[string]string) []docker.Mount {
+func (j *job) cacheMounts(caches map[string]api.Cache) []docker.Mount {
 	var mounts []docker.Mount
 	for _, name := range sortedKeys(caches) {
-		mounts = append(mounts, docker.Mount{Type: "volume", Source: j.cacheVolume(name), Target: caches[name]})
+		c := caches[name]
+		mounts = append(mounts, docker.Mount{Type: "volume", Source: j.cacheVolume(name, c.PerJob), Target: c.Path})
 	}
 	return mounts
 }

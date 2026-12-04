@@ -26,12 +26,13 @@ var Version = "dev"
 
 // Labels on every container, network and volume the agent creates.
 const (
-	LabelAgent   = docker.LabelAgent
-	LabelInstall = docker.LabelInstall
-	LabelJob     = "dev.pitlane.job"
-	LabelProject = "dev.pitlane.project"
-	LabelMirror  = "dev.pitlane.mirror"
-	LabelCache   = "dev.pitlane.cache"
+	LabelAgent     = docker.LabelAgent
+	LabelInstall   = docker.LabelInstall
+	LabelJob       = "dev.pitlane.job"
+	LabelProject   = "dev.pitlane.project"
+	LabelMirror    = "dev.pitlane.mirror"
+	LabelCache     = "dev.pitlane.cache"      // a shared cache volume (kept, pruned when unused)
+	LabelCacheName = "dev.pitlane.cache.name" // a cache volume's name in the project's spec
 )
 
 const leaseWait = 30 * time.Second

@@ -93,15 +93,15 @@ type Cost struct {
 // Cost limits the service container (class is not allowed); nil means DefaultServiceCost. A
 // service's cost counts toward the job's cost when the scheduler fits the job on a machine.
 // Ready, when set, holds the job container back until the service passes its check. Caches are
-// named volumes mounted into the service container (name -> path); a cache name means the same
-// volume as the project's cache of that name.
+// named volumes mounted into the service container (name -> path); a shared cache name means the
+// same volume as the project's cache of that name.
 type Service struct {
 	Image   string            `json:"image" yaml:"image"`
 	Env     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Command []string          `json:"command,omitempty" yaml:"command,omitempty"`
 	Cost    *Cost             `json:"cost,omitempty" yaml:"cost,omitempty"`
 	Ready   *Ready            `json:"ready,omitempty" yaml:"ready,omitempty"`
-	Caches  map[string]string `json:"caches,omitempty" yaml:"caches,omitempty"`
+	Caches  map[string]Cache  `json:"caches,omitempty" yaml:"caches,omitempty"`
 }
 
 // Ready is a service's readiness check. Exactly one of TCP, HTTP and Command is set:
@@ -158,7 +158,7 @@ type ScopeSpec struct {
 	Requires     []string           `json:"requires,omitempty" yaml:"requires,omitempty"`
 	Services     map[string]Service `json:"services,omitempty" yaml:"services,omitempty"`
 	Env          map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
-	Caches       map[string]string  `json:"caches,omitempty" yaml:"caches,omitempty"`   // added to the project's caches (same name: the scope's path wins)
+	Caches       map[string]Cache   `json:"caches,omitempty" yaml:"caches,omitempty"`   // added to the project's caches (same name: the scope's entry wins)
 	Timeout      string             `json:"timeout,omitempty" yaml:"timeout,omitempty"` // Go duration, default the project's
 	// Preemptible jobs may be stopped and requeued for a higher-priority job (architecture §3).
 	Preemptible bool `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
@@ -168,7 +168,7 @@ type ScopeSpec struct {
 type ProjectSpec struct {
 	Project    string               `json:"project" yaml:"project"`
 	Image      string               `json:"image" yaml:"image"`
-	Caches     map[string]string    `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> absolute path in the job container
+	Caches     map[string]Cache     `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> absolute path in the job container
 	Env        map[string]string    `json:"env,omitempty" yaml:"env,omitempty"`
 	Setup      []string             `json:"setup,omitempty" yaml:"setup,omitempty"`
 	Timeout    string               `json:"timeout,omitempty" yaml:"timeout,omitempty"`         // default 1h
@@ -308,7 +308,7 @@ type SubmitResult struct {
 // JobSpec is the frozen, resolved description a machine runs.
 type JobSpec struct {
 	Image      string             `json:"image"`
-	Caches     map[string]string  `json:"caches,omitempty"` // project + scope caches, merged
+	Caches     map[string]Cache   `json:"caches,omitempty"` // project + scope caches, merged
 	Env        map[string]string  `json:"env,omitempty"`    // project + scope + submit env, merged
 	Setup      []string           `json:"setup,omitempty"`
 	Command    string             `json:"command"`
@@ -509,6 +509,7 @@ type LeaseRequest struct {
 
 // Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.
 type Lease struct {
+	Org         string            `json:"org,omitempty"` // the job's org; "" (older servers): DefaultOrg
 	JobID       string            `json:"job_id"`
 	LeaseID     string            `json:"lease_id"`
 	Attempt     int               `json:"attempt"`

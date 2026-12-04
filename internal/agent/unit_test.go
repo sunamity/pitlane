@@ -748,3 +748,26 @@ func TestWatchExitPollsWhenTheWaitFails(t *testing.T) {
 		t.Fatal("the exit was never seen")
 	}
 }
+
+// Volume names hash their parts: no choice of names makes two different caches share a volume.
+func TestVolumeNamesAreUnambiguous(t *testing.T) {
+	if volumeName("pitlane-cache-", "default", "a-b", "c") == volumeName("pitlane-cache-", "default", "a", "b-c") {
+		t.Error("project a-b's cache c and project a's cache b-c share a volume")
+	}
+	if volumeName("pitlane-git-", "org1", "app") == volumeName("pitlane-git-", "org2", "app") {
+		t.Error("two orgs' projects share a mirror")
+	}
+	if n := volumeName("pitlane-cache-", "default", "p", "c"); len(n) != len("pitlane-cache-")+16 {
+		t.Errorf("volume name %q", n)
+	}
+	// The agent's mounts are what api.ReservedPaths keeps caches away from.
+	for _, p := range []string{pathWorkspace, pathMirror, pathIn, pathOut} {
+		reserved := false
+		for _, r := range api.ReservedPaths {
+			reserved = reserved || p == r || strings.HasPrefix(p, r+"/")
+		}
+		if !reserved {
+			t.Errorf("%s is not in api.ReservedPaths", p)
+		}
+	}
+}

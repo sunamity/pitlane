@@ -22,6 +22,9 @@ export interface Cost {
   class?: string
 }
 
+/** A named volume: its path (a shared cache), or {path, per_job} (a fresh volume per job). */
+export type Cache = string | { path: string; per_job?: boolean }
+
 /** A service's readiness check: exactly one of tcp, http and command (architecture §4). */
 export interface Ready {
   tcp?: number
@@ -37,7 +40,7 @@ export interface Service {
   command?: string[] | null
   cost?: Cost | null
   ready?: Ready | null
-  caches?: Record<string, string> | null
+  caches?: Record<string, Cache> | null
 }
 
 /** The check a readiness spec runs, in a few words: "tcp 5432", "http /health", "command pg_isready". */
@@ -61,15 +64,15 @@ export interface ScopeSpec {
   requires?: string[] | null
   services?: Record<string, Service> | null
   env?: Record<string, string> | null
-  /** Added to the project's caches; the same name takes the scope's path. */
-  caches?: Record<string, string> | null
+  /** Added to the project's caches; the same name takes the scope's entry. */
+  caches?: Record<string, Cache> | null
   timeout?: string
 }
 
 export interface ProjectSpec {
   project: string
   image: string
-  caches?: Record<string, string> | null
+  caches?: Record<string, Cache> | null
   env?: Record<string, string> | null
   setup?: string[] | null
   timeout?: string
@@ -125,7 +128,7 @@ export interface Settings {
 
 export interface JobSpec {
   image: string
-  caches?: Record<string, string> | null
+  caches?: Record<string, Cache> | null
   env?: Record<string, string> | null
   setup?: string[] | null
   command: string

@@ -458,7 +458,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	// A: a service reachable by name, setup, cache, outputs, a failing exit code.
 	jobA := fs.add("job-a", api.JobSpec{
 		Image:  "alpine:3.20",
-		Caches: map[string]string{"deps": "/cache/deps"},
+		Caches: map[string]api.Cache{"deps": {Path: "/cache/deps"}},
 		Env:    map[string]string{"GREETING": "hi"},
 		Setup:  []string{"export FOO=bar", "echo setup ran"},
 		Command: `cat README.md; echo "FOO=$FOO GREETING=$GREETING CI=$CI job=$PITLANE_JOB_ID"
@@ -735,7 +735,7 @@ echo survived`
 		vnames = append(vnames, v.Name)
 	}
 	sort.Strings(vnames)
-	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != "pitlane-cache-"+fs.project+"-deps,pitlane-git-"+fs.project {
+	if want := sortedNames(volumeName("pitlane-cache-", api.DefaultOrg, fs.project, "deps"), volumeName("pitlane-git-", api.DefaultOrg, fs.project)); len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != want {
 		t.Errorf("leftovers: %d containers, %d networks, volumes %v", len(cs), len(ns), vnames)
 	}
 	if ents, _ := os.ReadDir(filepath.Join(workDir, "jobs")); len(ents) != 0 {
@@ -787,6 +787,12 @@ exec nc -lk -p 8080 -e /h.sh`
 
 var readyInRE = regexp.MustCompile(`service (\S+) ready in ([0-9.]+m?s)`)
 
+// sortedNames is names sorted and joined with commas.
+func sortedNames(names ...string) string {
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
 // readyAfter returns how long the job log says a service took to become ready.
 func readyAfter(t *testing.T, log, service string) time.Duration {
 	t.Helper()
@@ -822,7 +828,7 @@ func TestServiceReadiness(t *testing.T) {
 	// 503 for 2s (http check must see a 2xx). The job connects once each, with no retry.
 	jobA := h.fs.add("job-a", api.JobSpec{
 		Image:  "alpine:3.20",
-		Caches: map[string]string{"runtime-cache": "/root/.runtime/cache"},
+		Caches: map[string]api.Cache{"runtime-cache": {Path: "/root/.runtime/cache"}},
 		Command: `wget -q -O- http://web:8080/ | sed 's/^/web said: /'
 wget -q -O- http://api:8080/ | sed 's/^/api said: /'
 echo downloaded > /root/.runtime/cache/marker`,
@@ -852,16 +858,18 @@ echo downloaded > /root/.runtime/cache/marker`,
 		t.Errorf("A: the job started before every service was ready:\n%s", logA)
 	}
 
-	// B: a command check (docker exec in the service); the service writes into its cache, which
-	// the job mounts too (same name, same volume); the runtime cache under /root kept A's file.
+	// B: a command check (docker exec in the service); the service writes into its caches, which
+	// the job mounts too (same name, same volume): a shared one, kept, and a per-job one, removed
+	// with the job. The runtime cache under /root kept A's file.
 	jobB := h.fs.add("job-b", api.JobSpec{
-		Image:  "alpine:3.20",
-		Caches: map[string]string{"runtime-cache": "/root/.runtime/cache", "db-data": "/svc-data"},
+		Image: "alpine:3.20",
+		Caches: map[string]api.Cache{"runtime-cache": {Path: "/root/.runtime/cache"}, "db-data": {Path: "/svc-data", PerJob: true},
+			"shared": {Path: "/svc-shared"}},
 		Command: `echo "runtime cache: $(cat /root/.runtime/cache/marker)"
-echo "service cache: $(cat /svc-data/from-svc)"`,
+echo "service cache: $(cat /svc-data/from-svc) $(cat /svc-shared/from-svc)"`,
 		Services: map[string]api.Service{"db": {Image: "alpine:3.20",
-			Command: []string{"sh", "-c", "echo svc > /data/from-svc; sleep 2; touch /tmp/ready; exec sleep 3600"},
-			Caches:  map[string]string{"db-data": "/data"},
+			Command: []string{"sh", "-c", "echo per-job > /data/from-svc; echo shared > /shared/from-svc; sleep 2; touch /tmp/ready; exec sleep 3600"},
+			Caches:  map[string]api.Cache{"db-data": {Path: "/data", PerJob: true}, "shared": {Path: "/shared"}},
 			Ready:   &api.Ready{Command: []string{"test", "-f", "/tmp/ready"}, Interval: "200ms"}}},
 		Cost: small, TimeoutSec: 120,
 	}, h.commit, nil)
@@ -870,7 +878,7 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 	if repB.State != api.StatePassed {
 		t.Fatalf("B: report %+v\n%s", repB, logB)
 	}
-	for _, want := range []string{"runtime cache: downloaded", "service cache: svc"} {
+	for _, want := range []string{"runtime cache: downloaded", "service cache: per-job shared"} {
 		if !strings.Contains(logB, want) {
 			t.Errorf("B: log lacks %q:\n%s", want, logB)
 		}
@@ -1013,7 +1021,9 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 	}
 	sort.Strings(vnames)
 	p := h.fs.project
-	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != "pitlane-cache-"+p+"-db-data,pitlane-cache-"+p+"-runtime-cache,pitlane-git-"+p {
+	want := sortedNames(volumeName("pitlane-cache-", api.DefaultOrg, p, "runtime-cache"), volumeName("pitlane-cache-", api.DefaultOrg, p, "shared"),
+		volumeName("pitlane-git-", api.DefaultOrg, p)) // the per-job db-data went with job B
+	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != want {
 		t.Errorf("leftovers: containers %+v, %d networks, volumes %v", cs, len(ns), vnames)
 	}
 }

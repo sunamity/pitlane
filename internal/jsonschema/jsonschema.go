@@ -1,6 +1,6 @@
 // Package jsonschema generates JSON Schemas from Go types by reflection, for the MCP tool list and
 // `pitlane schema`. It covers what the wire contract uses: structs (json tags, omitempty), maps,
-// slices, pointers, time.Time, []byte and basic types.
+// slices, pointers, time.Time, []byte, basic types and types that describe themselves (Describer).
 package jsonschema
 
 import (
@@ -13,6 +13,11 @@ import (
 type Schema = map[string]any
 
 var timeType = reflect.TypeOf(time.Time{})
+
+// Describer is a type that gives its own schema, e.g. one with a custom JSON form.
+type Describer interface{ JSONSchema() map[string]any }
+
+var describerType = reflect.TypeOf((*Describer)(nil)).Elem()
 
 // For returns the schema of v's type; nil v gives an empty object schema.
 func For(v any) Schema {
@@ -39,6 +44,9 @@ func of(t reflect.Type, seen map[reflect.Type]bool) Schema {
 	}
 	if t == timeType {
 		return Schema{"type": "string", "format": "date-time"}
+	}
+	if t.Implements(describerType) {
+		return reflect.Zero(t).Interface().(Describer).JSONSchema()
 	}
 	switch t.Kind() {
 	case reflect.Bool:

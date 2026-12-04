@@ -26,4 +26,4 @@ scopes:
         cost: { cpus: 0.25, memory: 64MiB }
         ready: { command: [test, -f, /tmp/ready], interval: 200ms }
         caches:
-          db-data: /data
+          db-data: { path: /data, per_job: true }   # a fresh volume per job: concurrent jobs never share it
