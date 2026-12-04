@@ -26,6 +26,8 @@ IMAGE=${E2E_IMAGE:-pitlane-base:e2e}
 # Everything the agent creates is labelled dev.pitlane.agent=$MACHINE; cleanup removes exactly
 # that label, so the name is unique per run (two runs on one Docker engine never touch each other).
 MACHINE=${WEB_E2E_MACHINE:-web-e2e-$$-$RANDOM}
+# The project too: its mirror and cache volumes are named after it, not after the machine.
+PROJECT=web-e2e-$$-$RANDOM
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-web-e2e.XXXXXX")
 PL=$TMP/bin/pitlane
@@ -136,7 +138,7 @@ ADMIN=$(cat "$DATA/admin.token")
 pl login --server "$URL" --token "$ADMIN" >/dev/null
 
 log "project and machine"
-sed "s|__IMAGE__|$IMAGE|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
+sed -e "s|__IMAGE__|$IMAGE|" -e "s|^project: web-e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
 pl project apply "$TMP/project.yaml" >/dev/null
 CODE=$(pl machine invite --json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("invite", d)["code"])')
 pl machine join --server "$URL" --code "$CODE" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service >/dev/null
@@ -155,14 +157,14 @@ git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid add -A
 git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm fixture
 
 export PITLANE_E2E_URL=$URL PITLANE_E2E_ADMIN=$ADMIN PITLANE_E2E_BIN=$PL PITLANE_E2E_REPO=$REPO
-export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE PITLANE_E2E_IMAGE=$IMAGE
+export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE PITLANE_E2E_IMAGE=$IMAGE PITLANE_E2E_PROJECT=$PROJECT
 export PITLANE_E2E_UI_URL=http://127.0.0.1:$UI_PORT PITLANE_E2E_JWKS_PORT=$JWKS_PORT PITLANE_E2E_ACCESS_AUD=$ACCESS_AUD
 export PITLANE_E2E_ACCESS_KEY=$TMP/access-key.pem # the stand-in Access team's key, for the whole run
 export PITLANE_E2E_GITHUB_URL=http://127.0.0.1:$GITHUB_PORT PITLANE_E2E_GITHUB_TOKEN=$GITHUB_TOKEN
 if [[ ${WEB_E2E_HOLD:-} == 1 ]]; then
   log "holding: $URL (admin token in $DATA/admin.token); Ctrl-C to stop"
-  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q PITLANE_E2E_ACCESS_KEY=%q PITLANE_E2E_GITHUB_URL=%q PITLANE_E2E_GITHUB_TOKEN=%q\n' \
-    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" "$PITLANE_E2E_ACCESS_KEY" "$PITLANE_E2E_GITHUB_URL" "$GITHUB_TOKEN" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
+  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_PROJECT=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q PITLANE_E2E_ACCESS_KEY=%q PITLANE_E2E_GITHUB_URL=%q PITLANE_E2E_GITHUB_TOKEN=%q\n' \
+    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "$PROJECT" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" "$PITLANE_E2E_ACCESS_KEY" "$PITLANE_E2E_GITHUB_URL" "$GITHUB_TOKEN" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
   while alive "$SERVER_PID" && alive "$AGENT_PID" && alive "$GITHUB_PID"; do sleep 2; done
   die "server, agent or fake GitHub exited"
 fi

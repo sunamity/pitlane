@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,7 +64,7 @@ type fakeLog struct {
 	capBody   int // accept at most this many bytes per post (0 = all)
 }
 
-func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte, _ int64) (api.LogReply, error) {
+func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte, _ int64, _ string) (api.LogReply, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, off)
@@ -200,7 +201,7 @@ type failingLog struct {
 	calls int
 }
 
-func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte, _ int64) (api.LogReply, error) {
+func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte, _ int64, _ string) (api.LogReply, error) {
 	f.mu.Lock()
 	f.calls++
 	f.mu.Unlock()
@@ -470,16 +471,16 @@ func TestMachineClientErrors(t *testing.T) {
 	if l, err := c.Lease(ctx, api.LeaseRequest{WaitMs: 10}); l != nil || err != nil {
 		t.Fatalf("204 lease: %v %v", l, err)
 	}
-	_, err := c.Log(ctx, "j", "l", 5, nil, 0)
+	_, err := c.Log(ctx, "j", "l", 5, nil, 0, "")
 	var lc *logConflict
 	if !errors.As(err, &lc) || lc.accepted != 0 || !isCode(err, api.CodeConflict) {
 		t.Fatalf("conflict: %#v", err)
 	}
-	_, err = c.Log(ctx, "j", "l", 7, nil, 0)
+	_, err = c.Log(ctx, "j", "l", 7, nil, 0, "")
 	if !errors.As(err, &lc) || lc.accepted != 3 {
 		t.Fatalf("conflict with header: %#v", err)
 	}
-	if _, err := c.Log(ctx, "j", "l", 0, nil, 0); !isCode(err, api.CodeStaleLease) || retryable(err) {
+	if _, err := c.Log(ctx, "j", "l", 0, nil, 0, ""); !isCode(err, api.CodeStaleLease) || retryable(err) {
 		t.Fatalf("stale: %v", err)
 	}
 	if err := c.Report(ctx, "j", "l", api.Report{}); !retryable(err) || !isCode(err, api.CodeInternal) {
@@ -562,7 +563,7 @@ type blockingLog struct {
 	release chan struct{}
 }
 
-func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte, mem int64) (api.LogReply, error) {
+func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte, mem int64, phase string) (api.LogReply, error) {
 	if len(p) > 0 {
 		select { // only the first post is announced; later ones pass once released
 		case f.entered <- struct{}{}:
@@ -570,7 +571,7 @@ func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte,
 		}
 		<-f.release
 	}
-	return f.fakeLog.Log(ctx, j, l, off, p, mem)
+	return f.fakeLog.Log(ctx, j, l, off, p, mem, phase)
 }
 
 func TestLogBufferWriteDuringPost(t *testing.T) {
@@ -692,5 +693,86 @@ func TestStaleVolumes(t *testing.T) {
 	}
 	if remove, _ := staleVolumes(vols, state, now, 0); len(remove) != 0 {
 		t.Fatalf("retention 0 removes nothing: %v", remove)
+	}
+}
+
+func TestReadyDurations(t *testing.T) {
+	for _, tc := range []struct {
+		r                 api.Ready
+		timeout, interval time.Duration
+	}{
+		{api.Ready{}, 60 * time.Second, time.Second},
+		{api.Ready{Timeout: "5s", Interval: "250ms"}, 5 * time.Second, 250 * time.Millisecond},
+		{api.Ready{Timeout: "5s", Interval: "1ms"}, 5 * time.Second, api.MinReadyInterval},
+		{api.Ready{Timeout: "-1s", Interval: "soon"}, 60 * time.Second, time.Second},
+	} {
+		if to, iv := readyDurations(tc.r); to != tc.timeout || iv != tc.interval {
+			t.Errorf("%+v: %s %s, want %s %s", tc.r, to, iv, tc.timeout, tc.interval)
+		}
+	}
+}
+
+// When the runtime's wait fails, an early exit is still seen, by polling the container's state.
+func TestWatchExitPollsWhenTheWaitFails(t *testing.T) {
+	var mu sync.Mutex
+	inspects := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/wait"):
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"message":"wait broke"}`))
+		case strings.HasSuffix(r.URL.Path, "/json"):
+			mu.Lock()
+			inspects++
+			running := inspects < 2
+			mu.Unlock()
+			fmt.Fprintf(w, `{"State":{"Running":%t,"ExitCode":3}}`, running)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "m1", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &job{a: a, l: &api.Lease{JobID: "j1"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	select {
+	case code := <-j.watchExit(ctx, "c1"):
+		if code != 3 {
+			t.Errorf("exit code %d, want 3", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the exit was never seen")
+	}
+}
+
+// Volume names hash their parts: no choice of names makes two different caches share a volume.
+func TestVolumeNamesAreUnambiguous(t *testing.T) {
+	if volumeName("pitlane-cache-", "default", "a-b", "c") == volumeName("pitlane-cache-", "default", "a", "b-c") {
+		t.Error("project a-b's cache c and project a's cache b-c share a volume")
+	}
+	if volumeName("pitlane-git-", "org1", "app") == volumeName("pitlane-git-", "org2", "app") {
+		t.Error("two orgs' projects share a mirror")
+	}
+	if n := volumeName("pitlane-cache-", "default", "p", "c"); len(n) != len("pitlane-cache-")+16 {
+		t.Errorf("volume name %q", n)
+	}
+	// The agent's mounts are what api.ReservedPaths keeps caches away from; the workspace is
+	// api.ReservedMounts (a cache may sit inside the checkout, not replace it).
+	for _, p := range []string{pathMirror, pathIn, pathOut} {
+		reserved := false
+		for _, r := range api.ReservedPaths {
+			reserved = reserved || p == r || strings.HasPrefix(p, r+"/")
+		}
+		if !reserved {
+			t.Errorf("%s is not in api.ReservedPaths", p)
+		}
+	}
+	if !slices.Contains(api.ReservedMounts, pathWorkspace) {
+		t.Errorf("%s is not in api.ReservedMounts", pathWorkspace)
 	}
 }

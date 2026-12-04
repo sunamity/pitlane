@@ -108,11 +108,52 @@ type Cost struct {
 // Service is a sidecar container started on the job's private network, reachable by its name.
 // Cost limits the service container (class is not allowed); nil means DefaultServiceCost. A
 // service's cost counts toward the job's cost when the scheduler fits the job on a machine.
+// Ready, when set, holds the job container back until the service passes its check. Caches are
+// named volumes mounted into the service container (name -> path); a shared cache name means the
+// same volume as the project's cache of that name.
 type Service struct {
 	Image   string            `json:"image" yaml:"image"`
 	Env     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Command []string          `json:"command,omitempty" yaml:"command,omitempty"`
 	Cost    *Cost             `json:"cost,omitempty" yaml:"cost,omitempty"`
+	Ready   *Ready            `json:"ready,omitempty" yaml:"ready,omitempty"`
+	Caches  map[string]Cache  `json:"caches,omitempty" yaml:"caches,omitempty"`
+}
+
+// Ready is a service's readiness check. Exactly one of TCP, HTTP and Command is set:
+//   - TCP: a TCP connect to the service's name on this port succeeds;
+//   - HTTP: a GET of this URL from inside the service's network namespace (so localhost is the
+//     service) answers 2xx;
+//   - Command: this command, run in the service container (docker exec), exits 0.
+//
+// The agent checks every Interval (default 1s, at least 100ms) until the check passes or Timeout
+// (default 60s) has passed since the service started, or the service exits; then the job ends in
+// state error.
+type Ready struct {
+	TCP      int      `json:"tcp,omitempty" yaml:"tcp,omitempty"`
+	HTTP     string   `json:"http,omitempty" yaml:"http,omitempty"`
+	Command  []string `json:"command,omitempty" yaml:"command,omitempty"`
+	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`   // Go duration, default 60s
+	Interval string   `json:"interval,omitempty" yaml:"interval,omitempty"` // Go duration, default 1s, at least 100ms
+}
+
+// Readiness defaults and the shortest interval between probes.
+const (
+	DefaultReadyTimeout  = "60s"
+	DefaultReadyInterval = "1s"
+	MinReadyInterval     = 100 * time.Millisecond
+)
+
+// WithDefaults returns a copy of r with Timeout and Interval filled in.
+func (r Ready) WithDefaults() Ready {
+	r.Command = append([]string(nil), r.Command...)
+	if r.Timeout == "" {
+		r.Timeout = DefaultReadyTimeout
+	}
+	if r.Interval == "" {
+		r.Interval = DefaultReadyInterval
+	}
+	return r
 }
 
 // DefaultServiceCost limits a service container that declares no cost.
@@ -133,6 +174,7 @@ type ScopeSpec struct {
 	Requires     []string           `json:"requires,omitempty" yaml:"requires,omitempty"`
 	Services     map[string]Service `json:"services,omitempty" yaml:"services,omitempty"`
 	Env          map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
+	Caches       map[string]Cache   `json:"caches,omitempty" yaml:"caches,omitempty"`   // added to the project's caches (same name: the scope's entry wins)
 	Timeout      string             `json:"timeout,omitempty" yaml:"timeout,omitempty"` // Go duration, default the project's
 	// Preemptible jobs may be stopped and requeued for a higher-priority job (architecture §3).
 	Preemptible bool `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
@@ -142,7 +184,7 @@ type ScopeSpec struct {
 type ProjectSpec struct {
 	Project    string               `json:"project" yaml:"project"`
 	Image      string               `json:"image" yaml:"image"`
-	Caches     map[string]string    `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> path in the job container
+	Caches     map[string]Cache     `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> absolute path in the job container
 	Env        map[string]string    `json:"env,omitempty" yaml:"env,omitempty"`
 	Setup      []string             `json:"setup,omitempty" yaml:"setup,omitempty"`
 	Timeout    string               `json:"timeout,omitempty" yaml:"timeout,omitempty"`         // default 1h
@@ -285,8 +327,8 @@ type SubmitResult struct {
 // JobSpec is the frozen, resolved description a machine runs.
 type JobSpec struct {
 	Image      string             `json:"image"`
-	Caches     map[string]string  `json:"caches,omitempty"`
-	Env        map[string]string  `json:"env,omitempty"` // project + scope + submit env, merged
+	Caches     map[string]Cache   `json:"caches,omitempty"` // project + scope caches, merged
+	Env        map[string]string  `json:"env,omitempty"`    // project + scope + submit env, merged
 	Setup      []string           `json:"setup,omitempty"`
 	Command    string             `json:"command"`
 	Services   map[string]Service `json:"services,omitempty"`
@@ -344,6 +386,9 @@ type Job struct {
 	Preemptible bool `json:"preemptible,omitempty"`
 	PreemptReq  bool `json:"preempt_requested,omitempty"` // the machine was asked to stop it for a higher-priority job
 	Preemptions int  `json:"preemptions,omitempty"`       // times it was preempted (not counted against max_attempts)
+	// Phase is what a running job's attempt is doing, as its machine last reported: PhaseSetup,
+	// PhaseServices or PhaseRunning. "" when the job is not running, or its machine does not say.
+	Phase string `json:"phase,omitempty"`
 	// OOMRetries is how many times it was killed for memory below its declared limit and
 	// requeued (not counted against max_attempts). From then on it is scheduled at its declared
 	// memory.
@@ -486,6 +531,7 @@ type LeaseRequest struct {
 
 // Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.
 type Lease struct {
+	Org         string            `json:"org,omitempty"` // the job's org; "" (older servers): DefaultOrg
 	JobID       string            `json:"job_id"`
 	LeaseID     string            `json:"lease_id"`
 	Attempt     int               `json:"attempt"`
@@ -510,7 +556,18 @@ type Lease struct {
 	MemoryLimitFactor float64 `json:"memory_limit_factor,omitempty"`
 }
 
-// LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem= (raw body; empty = plain
+// The phases of a running attempt (Job.Phase), sent by the machine with each heartbeat (the
+// phase query parameter of the log call).
+const (
+	PhaseSetup    = "setup"    // pulling images, fetching and checking out the commit
+	PhaseServices = "services" // starting services and waiting for their readiness checks
+	PhaseRunning  = "running"  // the command runs
+)
+
+// Phases lists the phases a machine may report, in order.
+var Phases = []string{PhaseSetup, PhaseServices, PhaseRunning}
+
+// LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem=&phase= (raw body; empty = plain
 // heartbeat). mem is the memory the job's containers use now: the server counts a running job
 // as the larger of it and its scheduled memory, and admits a job only if what the running jobs
 // hold plus its scheduling cost fits the budget.
@@ -555,6 +612,7 @@ const (
 	EvJobFinished        = "job.finished"
 	EvJobCancelRequested = "job.cancel_requested"
 	EvJobPrioritized     = "job.prioritized"
+	EvJobPhase           = "job.phase" // a running attempt moved on (Job.Phase)
 	EvMachineJoined      = "machine.joined"
 	EvMachineState       = "machine.state"
 	EvMachineRemoved     = "machine.removed"

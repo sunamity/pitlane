@@ -41,7 +41,7 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		ttl := store.LeaseTTL(b.settings)
 		leaseID := newID("l")
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'running', attempt = attempt + 1, machine = ?, lease_id = ?,
-			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0,
+			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0, phase = '',
 			sched_cpus = ?, sched_mem = ? WHERE id = ? AND state = 'queued'`,
 			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
 			return err
@@ -56,7 +56,7 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if err := t.emit(ctx, jobEvent(api.EvJobStarted, "", j, map[string]any{"state": j.State, "attempt": j.Attempt})); err != nil {
 			return err
 		}
-		out.Lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
+		out.Lease = &api.Lease{Org: org, JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
 			Commit: j.Commit, Spec: j.Spec, Labels: j.Labels, HeartbeatMs: sched.HeartbeatInterval(ttl).Milliseconds(),
 			LeaseTTLMs: ttl.Milliseconds(), SchedCost: apiResources(pick.Need), CPUOvercommit: b.set.CPUOvercommit,
 			MemoryLimitFactor: b.set.MemoryLimitFactor}
@@ -104,7 +104,7 @@ func (t *txn) fence(ctx context.Context, org, machine, id, lease string) (leased
 	return l, t.seen(ctx, org, machine)
 }
 
-func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64) (api.LogReply, error) {
+func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64, phase string) (api.LogReply, error) {
 	var reply api.LogReply
 	err := s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
@@ -131,8 +131,17 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 			q, args = q+`, mem_now = ?`, append(args, mem)
 			t.sched = t.sched || mem > l.held
 		}
+		newPhase := phase != "" && phase != l.job.Phase
+		if newPhase {
+			q, args = q+`, phase = ?`, append(args, phase)
+		}
 		if _, err := t.ExecContext(ctx, q+` WHERE id = ?`, append(args, id)...); err != nil {
 			return err
+		}
+		if newPhase {
+			if err := t.emit(ctx, jobEvent(api.EvJobPhase, "", l.job, map[string]any{"phase": phase, "attempt": l.job.Attempt})); err != nil {
+				return err
+			}
 		}
 		// A retry may resend bytes the server already holds; keep only the new suffix. Bytes
 		// over log_max still count as accepted, so the machine's offsets keep moving.
@@ -342,7 +351,7 @@ func (t *txn) toQueue(ctx context.Context, id string) error {
 	}
 	_, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
 		started_at = NULL, attempt_bytes = 0, queued_at = ?, stop = '', stop_for = '', stop_sent = 0, sched_cpus = 0, sched_mem = 0,
-		mem_now = 0 WHERE id = ?`, ms(t.now), id)
+		mem_now = 0, phase = '' WHERE id = ?`, ms(t.now), id)
 	return err
 }
 

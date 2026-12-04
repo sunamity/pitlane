@@ -22,11 +22,39 @@ export interface Cost {
   class?: string
 }
 
+/** A named volume: its path (a shared cache), or {path, per_job} (a fresh volume per job). */
+export type Cache = string | { path: string; per_job?: boolean }
+
+/** A service's readiness check: exactly one of tcp, http and command (architecture §4). */
+export interface Ready {
+  tcp?: number
+  http?: string
+  command?: string[] | null
+  timeout?: string
+  interval?: string
+}
+
 export interface Service {
   image: string
   env?: Record<string, string> | null
   command?: string[] | null
   cost?: Cost | null
+  ready?: Ready | null
+  caches?: Record<string, Cache> | null
+}
+
+/** The check a readiness spec runs, in a few words: "tcp 5432", "http /health", "command pg_isready". */
+export function readyLabel(r: Ready): string {
+  if (r.tcp) return `tcp ${r.tcp}`
+  if (r.http) {
+    try {
+      return `http ${new URL(r.http).pathname}`
+    } catch {
+      return "http"
+    }
+  }
+  if (r.command?.length) return `command ${r.command[0]}`
+  return "check"
 }
 
 export interface ScopeSpec {
@@ -36,13 +64,15 @@ export interface ScopeSpec {
   requires?: string[] | null
   services?: Record<string, Service> | null
   env?: Record<string, string> | null
+  /** Added to the project's caches; the same name takes the scope's entry. */
+  caches?: Record<string, Cache> | null
   timeout?: string
 }
 
 export interface ProjectSpec {
   project: string
   image: string
-  caches?: Record<string, string> | null
+  caches?: Record<string, Cache> | null
   env?: Record<string, string> | null
   setup?: string[] | null
   timeout?: string
@@ -109,7 +139,7 @@ export interface Settings {
 
 export interface JobSpec {
   image: string
-  caches?: Record<string, string> | null
+  caches?: Record<string, Cache> | null
   env?: Record<string, string> | null
   setup?: string[] | null
   command: string
@@ -190,6 +220,8 @@ export interface Job {
   preemptions?: number
   /** Times it was killed for memory below its declared limit and requeued at its declared memory. */
   oom_retries?: number
+  /** What a running attempt does, as its machine last reported: setup, services or running. */
+  phase?: "setup" | "services" | "running" | (string & {})
   /** Why a queued job waits: the scheduler's explanation. */
   wait_reason?: string
   /** When and where a queued job is predicted to start. */
@@ -322,6 +354,7 @@ export const EVENT_TYPES = [
   "job.finished",
   "job.cancel_requested",
   "job.prioritized",
+  "job.phase",
   "job.preempted",
   "machine.joined",
   "machine.requested",

@@ -29,7 +29,7 @@ Key facts for agents:
 
 ## Examples
 
-- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, services, scopes, an `allow_command` run scope)
+- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, services with readiness checks, scopes, an `allow_command` run scope)
 - [examples/images/node/Dockerfile](examples/images/node/Dockerfile): a project image FROM any base
 
 ## Key commands

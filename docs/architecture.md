@@ -135,19 +135,31 @@ So a bigger machine runs more jobs at once, a busy machine stops asking, and add
 
 For each job the agent:
 
-1. fetches the commit from `pitlane serve` as a **git bundle**, excluding the commits the machine already has. Machines need no repository credentials and no git on the host. The machine's mirror (`pitlane-git-<project>` volume) and the job's workspace (`pitlane-ws-<job>` volume) are **container volumes**, filled by a short-lived helper container from `pitlane-base`. The code never sits on the host filesystem, so macOS and Linux share one code path, with no case-insensitive or slow bind-mounted checkouts.
-2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services. Each is limited to its own `cost` (default 0.5 cpus / 512 MiB);
-3. starts a **fresh job container** from the project image with `--cpus` from the job's cost and the memory limits of §3 (`--memory`: the declared memory, or its share of the scheduling cost × `memory_limit_factor`). It mounts the workspace volume at `/workspace` and the project's cache volumes. The container runs the setup steps and then the command with `sh`, under the container runtime's own init (`--init`), which reaps processes and forwards signals. The image needs nothing except a POSIX shell.
-4. streams the log to the server, which doubles as the heartbeat, and stops everything on cancellation, preemption or timeout. Meanwhile it samples the containers' CPU and memory every 2 s (§3). The agent holds at most 8 MiB of log the server has not accepted yet; beyond that it drops the oldest unsent bytes and puts one `[pitlane] dropped N bytes of log` line in their place;
+1. fetches the commit from `pitlane serve` as a **git bundle**, excluding the commits the machine already has. Machines need no repository credentials and no git on the host. The machine's mirror of the project (a `pitlane-git-<hash>` volume, the hash of org and project) and the job's workspace (`pitlane-ws-<job>` volume) are **container volumes**, filled by a short-lived helper container from `pitlane-base`. The code never sits on the host filesystem, so macOS and Linux share one code path, with no case-insensitive or slow bind-mounted checkouts.
+2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services, each reachable by its name. Each is limited to its own `cost` (default 0.5 cpus / 512 MiB). Then it waits until every service that declares a **readiness check** (`ready`) passes it, so the job never races a database that is still starting:
+   - `ready: {tcp: 6379}`: a TCP connect to the service's name on that port succeeds. It is probed from a short-lived helper container over the job network, so it tests the name the job uses;
+   - `ready: {http: "http://localhost:80/health"}`: a GET answers 2xx. It runs from a helper container in the service's own network namespace, so `localhost` is the service. Redirects are not followed: a `302` is a failed check, so point it at a URL that answers 2xx itself;
+   - `ready: {command: ["redis-cli", "ping"]}`: the command, run in the service container (`docker exec`), exits 0. It must exit by itself: an exec cannot be killed, so one that has not returned after its attempt (at most 10 s) counts as failed, and the next check of that service starts only once it has returned.
+
+   It checks every `interval` (default 1s, at least 100ms) until `timeout` (default 60s, counted from the service's start; at most the job's `timeout`, and frozen within it) and logs `[pitlane] service redis ready in 1.2s`. A service that runs out of time ends the job in state `error`, the reason naming the last check's result: `service redis not ready after 60s (last check: exit 1)`, `(last check: HTTP 503)`, `(last check: connect to redis:6379: Connection refused)` or `(last check: did not finish within 10s)`. One that exits first ends the wait at once: `service redis exited before it was ready (exit 1)`. Each such service's reason and last 50 log lines (at most 64 KiB, long lines cut) go into the job log; the job container never starts. `error` is final, not retried, except for a service the kernel killed for memory below its declared limit (§3): like a job container killed there, the job runs again at its declared memory. Killed at its declared limit, the reason is `service redis out of memory`. Services without `ready` are not waited for. Meanwhile the job's `phase` (in `jobs.get`, with a `job.phase` event on each change) is `services`: `setup` before, `running` once the command runs;
+3. starts a **fresh job container** from the project image with `--cpus` from the job's cost and the memory limits of §3 (`--memory`: the declared memory, or its share of the scheduling cost × `memory_limit_factor`). It mounts the workspace volume at `/workspace` and the job's cache volumes (the project's and the scope's). The container runs the setup steps and then the command with `sh`, under the container runtime's own init (`--init`), which reaps processes and forwards signals. The image needs nothing except a POSIX shell.
+4. streams the log to the server, which doubles as the heartbeat (with the job's `phase` and the memory it uses), and stops everything on cancellation, preemption or timeout. Meanwhile it samples the containers' CPU and memory every 2 s (§3). The agent holds at most 8 MiB of log the server has not accepted yet; beyond that it drops the oldest unsent bytes and puts one `[pitlane] dropped N bytes of log` line in their place;
 5. collects the files the job wrote to `$PITLANE_OUT` (size-capped), reports the exit code and the measured usage, and removes the containers, the network and the workspace volume.
 
 Every container, network and volume the agent creates carries the labels `dev.pitlane.agent` (the machine name), `dev.pitlane.install` (a random id generated at join and kept in the agent config as `install_id`) and, for per-job objects, `dev.pitlane.job`. When the agent starts, it removes any left over from jobs it no longer holds, selecting by name **and** install id: resources from before install ids existed (no `dev.pitlane.install` label) are never touched and can be removed by hand. A machine whose lease was taken away (`409`), whose token is rejected, or that has gone a full lease TTL without a successful heartbeat kills the job's containers at once.
 
 **Container hardening.** Job, service and helper containers all get a process limit (`pids_limit`, default 4096, in the agent config), `no-new-privileges`, and only these capabilities (all others dropped): `CHOWN`, `DAC_OVERRIDE`, `FOWNER` (a root process may own, read and write files it did not create: package installs, fixtures, the helper's chown of the workspace), `SETUID`, `SETGID` (images that drop to another user: gosu, su-exec, database entrypoints), `KILL` (signal another user's processes) and `NET_BIND_SERVICE` (ports below 1024). So a job cannot `mount`, create device nodes or open raw sockets, and `sudo` inside a job does not gain privileges. Containers with a memory limit get no swap (`MemorySwap` = `Memory`), so a job over its limit is killed and retried rather than paging on a host that has swap.
 
-**Images.** `ghcr.io/sunamity/pitlane-base` is a minimal Debian with git, a shell, CA certificates and the linux `pitlane` binary (the helper). A project image is any image with a POSIX shell (`FROM pitlane-base`, or `FROM node`, `FROM python`…). Images are pulled once and cached per machine.
+**Images.** `ghcr.io/sunamity/pitlane-base` is a minimal Debian with git, a shell, CA certificates and the linux `pitlane` binary (the helper); its `bash`, `curl` and `timeout` run the readiness probes, so a custom `helper_image` needs them too (the agent checks once and logs a warning when one is missing). Readiness helpers run with fixed small limits (0.25 cpus, 64 MiB), outside the job's cost. A project image is any image with a POSIX shell (`FROM pitlane-base`, or `FROM node`, `FROM python`…). Images are pulled once and cached per machine.
 
-**Caches.** Named volumes per project (`<project>-<name>`), declared in the config (package manager cache, build cache, …). They persist across jobs and are shared between a project's jobs on that machine. The agent removes mirror and cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
+**Caches.** Named volumes per project, declared in the config (package manager cache, build cache, …) and mounted at any clean absolute path, `/root/...` included, except `/`, the kernel's `/proc`, `/sys` and `/dev`, the agent's own mounts `/git`, `/in` and `/pitlane` and anything under them, and `/workspace` itself (a cache inside the checkout, such as `/workspace/node_modules`, is allowed and mounted over that directory). Two caches of one container may not share a path, also after the scope's caches are merged into the project's. The project declares caches for every scope; a scope adds its own (same name: the scope's entry wins), and a service may mount caches into its own container (`services.<name>.caches`). A cache name is one volume per project, whoever mounts it.
+
+- A **shared** cache (`deps: /root/.cache/deps`) persists across jobs and is mounted read-write by every job of the project on the machine at the same time. It must only hold data that can be re-created: package and build caches, downloaded runtimes.
+- A **per-job** cache (`db-data: {path: /var/lib/postgresql/data, per_job: true}`) is a fresh, empty volume for each job, shared only by the job and its services and removed with the job. It suits a service's data directory: two concurrent jobs' databases never share one. A name is per-job everywhere in a scope or nowhere.
+
+A shared cache's volume is `pitlane-cache-<hash>`, the hash of org, project and cache name, labelled `dev.pitlane.project` and `dev.pitlane.cache.name`, so no two projects' names can collide. (Volumes named `pitlane-cache-<project>-<name>` and `pitlane-git-<project>` by earlier versions are no longer used; they age out through the pruning below.) The agent removes mirror and shared cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
+
+*Runtime cache.* Tools that download their own binaries or images on first use (a database runtime, a browser, a toolchain manager) keep them in a directory under the home directory. Declaring that directory as a cache, e.g. `runtime-cache: /root/.cache/<tool>`, makes the download happen once per machine instead of once per job.
 
 ## 5. Configuration as data
 
@@ -157,7 +169,7 @@ Projects are server-side **resources**, versioned and managed through the API:
 # what `pitlane projects apply` takes (also valid as an optional .pitlane.yml overlay in a repo)
 project: example
 image: ghcr.io/example/test-image:2026-12
-caches: { deps: /root/.cache/deps, build: /workspace/.build-cache }
+caches: { deps: /root/.cache/deps, build: /root/.cache/build, runtime-cache: /root/.cache/runtime }
 env: { CI: "true", TZ: UTC }
 setup:
   - ./scripts/install-deps.sh
@@ -168,8 +180,17 @@ scopes:
   integration:
     command: ./scripts/check.sh --integration
     cost: { cpus: 4, memory: 12GiB }
+    caches: { fixtures: /root/.cache/fixtures }   # on top of the project's caches
     services:                # each service's cost counts toward the job's (default 0.5 cpus / 512MiB)
-      redis: { image: redis:7, env: { }, cost: { cpus: 1, memory: 1GiB } }
+      redis:
+        image: redis:7
+        cost: { cpus: 1, memory: 1GiB }
+        ready: { command: [redis-cli, ping], timeout: 30s }   # or { tcp: 6379 } or { http: URL }; interval default 1s
+      db:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: test }
+        ready: { tcp: 5432 }                                   # timeout default 60s, at most the job's
+        caches: { db-data: { path: /var/lib/postgresql/data, per_job: true } }   # a fresh data directory per job
   full:
     command: ./scripts/check.sh --full
     cost: { cpus: 6, memory: 24GiB, class: full }

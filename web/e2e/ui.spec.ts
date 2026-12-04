@@ -10,9 +10,9 @@ import { env, jobId, login, pl } from "./pitlane"
 
 /** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
  * work tree changed just before, so it is a new job rather than joining an identical active one. */
-function submit(title: string, description: string, extraEnv: Record<string, string> = {}): string {
+function submit(title: string, description: string, extraEnv: Record<string, string> = {}, scope = "stream"): string {
   writeFileSync(`${env("PITLANE_E2E_REPO")}/submission.txt`, `${title} ${Date.now()} ${Math.random()}\n`)
-  const out = pl(["run", "--project", "web-e2e", "--scope", "stream", "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
+  const out = pl(["run", "--project", env("PITLANE_E2E_PROJECT"), "--scope", scope, "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
   return jobId(out)
 }
 
@@ -83,6 +83,27 @@ test("the queue says why a job waits and when it is predicted to start", async (
   await expect(page.locator("[data-cost-table]")).toContainText("Declared")
   await expect(page.locator("[data-cost-table]")).toContainText("Scheduled")
   for (const i of ids) pl(["cancel", i])
+})
+
+test("a job waits for its service's readiness check; the spec shows ready and caches", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  const id = submit("E2E: waits for a service", "Its db is ready after 8 seconds.", {}, "services")
+  await page.goto(`/jobs/${id}`)
+  const setup = page.locator("[data-setup]")
+  await expect(setup).toContainText("Waiting for service db to be ready", { timeout: 60_000 })
+  // Gone once the service is ready and the command runs.
+  await expect(setup).toHaveCount(0, { timeout: 60_000 })
+  await page.getByText("Frozen spec").click()
+  const spec = page.locator("pre").filter({ hasText: "ready:" })
+  for (const want of [/command:\s+- test/, /interval: "?200ms/, /timeout: "?60s/, /db-data:\s*path: \/data\s*per_job: true/, "scope-cache: /root/.cache/e2e"]) await expect(spec).toContainText(want)
+  pl(["cancel", id])
+  // The project page names the readiness check next to the service.
+  await page.goto(`/projects/${env("PITLANE_E2E_PROJECT")}`)
+  const row = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "services", exact: true }) })
+  await expect(row).toContainText("db")
+  await expect(row).toContainText("command test")
+  const yaml = page.locator("pre").filter({ hasText: "scope-cache" })
+  for (const want of ["ready:", "scope-cache: /root/.cache/e2e", /db-data:\s*path: \/data\s*per_job: true/]) await expect(yaml).toContainText(want)
 })
 
 test("the Agents page shows a session submitted with PITLANE_SESSION and PITLANE_AGENT", async ({ page }) => {
@@ -191,13 +212,13 @@ test("Cloudflare Access logs people in on ui_listen; the API needs a login there
     await expect(page.getByRole("button", { name: "Add machine" })).toHaveCount(0)
 
     // Read sees env keys, never their values: in the API and on the project page.
-    const project = await (await page.request.get("/v1/projects/web-e2e")).json()
+    const project = await (await page.request.get(`/v1/projects/${env("PITLANE_E2E_PROJECT")}`)).json()
     expect(project.spec.env).toEqual({ E2E_SECRET: "••••" })
-    await page.goto("/projects/web-e2e")
+    await page.goto(`/projects/${env("PITLANE_E2E_PROJECT")}`)
     await expect(page.getByText("E2E_SECRET").first()).toBeVisible()
     await expect(page.locator("body")).not.toContainText("e2e-secret-value")
     // An admin token sees the value.
-    const adminView = await (await page.request.get("/v1/projects/web-e2e", { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
+    const adminView = await (await page.request.get(`/v1/projects/${env("PITLANE_E2E_PROJECT")}`, { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
     expect(adminView.spec.env).toEqual({ E2E_SECRET: "e2e-secret-value" })
     await ctx.close()
 

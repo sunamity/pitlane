@@ -10,6 +10,8 @@ import { env, jobId, login, pl } from "./pitlane"
 // release PR, tags, and merged pull requests in and out of the latest release.
 
 const repo = () => env("PITLANE_E2E_REPO")
+/** The run's project (run.sh names it per run); its vcs repo is the stand-in GitHub's. */
+const project = () => env("PITLANE_E2E_PROJECT")
 
 function git(...args: string[]): string {
   return execFileSync("git", ["-C", repo(), "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...args], { encoding: "utf8" }).trim()
@@ -26,7 +28,7 @@ function branch(name: string): string {
 
 /** Runs a command on the checked-out commit (a clean tree: the job's commit is HEAD), detached. */
 function run(title: string, cmd: string[], extra: Record<string, string> = {}): string {
-  return jobId(pl(["run", "--project", "web-e2e", "--scope", "run", "--title", title, "--detach", "--", ...cmd], extra))
+  return jobId(pl(["run", "--project", project(), "--scope", "run", "--title", title, "--detach", "--", ...cmd], extra))
 }
 
 function waitFinal(id: string) {
@@ -234,16 +236,17 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
   await login(page, /plt_[a-z2-7]+/.exec(read)![0])
   await expect(page.getByRole("link", { name: "Queue" })).toBeVisible()
   await expect(page.getByRole("link", { name: "Work" })).toHaveCount(0)
-  await page.goto("/work?project=web-e2e")
+  await page.goto(`/work?project=${project()}`)
   await expect(page.locator("[data-work-hidden]")).toContainText("vcs.expose: read")
 
   // A project without vcs: how to connect it.
-  const yaml = pl(["project", "get", "web-e2e"]).replace(/^project: web-e2e$/m, "project: web-e2e-plain").replace(/^vcs:[\s\S]*$/m, "")
+  const plain = `${project()}-plain`
+  const yaml = pl(["project", "get", project()]).replace(/^project: .*$/m, `project: ${plain}`).replace(/^vcs:[\s\S]*$/m, "")
   const file = `${env("PITLANE_E2E_HOME")}/plain.yaml`
   writeFileSync(file, yaml)
   pl(["project", "apply", file])
-  await page.goto("/work?project=web-e2e-plain")
-  await expect(page.getByText("web-e2e-plain is not connected to a repository")).toBeVisible()
+  await page.goto(`/work?project=${plain}`)
+  await expect(page.getByText(`${plain} is not connected to a repository`)).toBeVisible()
   await expect(page.locator('[data-vcs-notice="unconfigured"]')).toBeVisible()
   await expect(page.getByText("provider: github")).toBeVisible()
   if (shots) {

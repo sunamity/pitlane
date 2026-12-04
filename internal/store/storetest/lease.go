@@ -126,24 +126,24 @@ func testLogAndFencing(t *testing.T, e *env) {
 		t.Fatalf("lease: %+v", l)
 	}
 
-	r, err := e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello "), 0)
+	r, err := e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello "), 0, "")
 	e.must(err)
 	if r.Accepted != 6 || r.Cancel {
 		t.Fatalf("append: %+v", r)
 	}
-	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello world\n"), 0)
+	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello world\n"), 0, "")
 	e.must(err)
 	if r.Accepted != 12 {
 		t.Fatalf("resend keeps only the new suffix: %+v", r)
 	}
-	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 20, []byte("gap"), 0)
+	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 20, []byte("gap"), 0, "")
 	e.wantCode(err, api.CodeConflict)
 	if r.Accepted != 12 {
 		t.Fatalf("conflict reply carries accepted: %+v", r)
 	}
-	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, "l-wrong", 12, []byte("x"), 0)
+	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, "l-wrong", 12, []byte("x"), 0, "")
 	e.wantCode(err, api.CodeStaleLease)
-	_, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l.LeaseID, 12, []byte("x"), 0)
+	_, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l.LeaseID, 12, []byte("x"), 0, "")
 	e.wantCode(err, api.CodeStaleLease)
 	_, err = e.s.LeasedJob(e.ctx, org, m1, j.ID, l.LeaseID)
 	e.must(err)
@@ -164,14 +164,14 @@ func testLogAndFencing(t *testing.T, e *env) {
 	if l2 == nil || l2.Attempt != 2 || l2.LeaseID == l.LeaseID {
 		t.Fatalf("second lease: %+v", l2)
 	}
-	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 12, []byte("late"), 0)
+	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 12, []byte("late"), 0, "")
 	e.wantCode(err, api.CodeStaleLease)
 	e.wantCode(e.s.Report(e.ctx, org, m1, j.ID, l.LeaseID, api.Report{State: api.StatePassed}), api.CodeStaleLease)
 	_, err = e.s.LeasedJob(e.ctx, org, m1, j.ID, l.LeaseID)
 	e.wantCode(err, api.CodeStaleLease)
 
 	// The new attempt's offsets start at zero.
-	r, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l2.LeaseID, 0, []byte("again\n"), 0)
+	r, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l2.LeaseID, 0, []byte("again\n"), 0, "")
 	e.must(err)
 	if r.Accepted != 6 {
 		t.Fatalf("attempt 2 accepted: %+v", r)
@@ -201,7 +201,7 @@ func testHeartbeatExtends(t *testing.T, e *env) {
 		t.Fatalf("lease_ttl_ms %d, want the settings' 30s", l.LeaseTTLMs)
 	}
 	e.clock.Advance(20 * time.Second)
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, nil, 0)
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	e.clock.Advance(20 * time.Second)
 	if n, _ := e.s.Reap(e.ctx, org); n != 0 {
@@ -326,7 +326,7 @@ func testLogCap(t *testing.T, e *env) {
 	post := func(n int) {
 		t.Helper()
 		data := []byte(strings.Repeat(string(chunk), n))
-		r, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, data, 0)
+		r, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, data, 0, "")
 		e.must(err)
 		sent += int64(len(data))
 		if r.Accepted != sent {
@@ -337,7 +337,7 @@ func testLogCap(t *testing.T, e *env) {
 	post(40) // crosses 64KiB
 	post(40) // past the cap
 	e.clock.Advance(20 * time.Second)
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, nil, 0) // heartbeat
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, nil, 0, "") // heartbeat
 	e.must(err)
 	e.clock.Advance(20 * time.Second)
 	if n, _ := e.s.Reap(e.ctx, org); n != 0 {

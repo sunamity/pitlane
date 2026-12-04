@@ -4,8 +4,9 @@
 # can pull from. Any image with a POSIX shell works; Pitlane installs nothing into it.
 project: web-app
 image: ghcr.io/example/web-app-test:2026-12
-caches:                         # named volumes per machine, kept across jobs
+caches:                         # named volumes per machine, kept across jobs and shared by them: re-creatable data only
   npm: /root/.npm
+  runtime-cache: /root/.cache/runtime   # a runtime cache: what a tool downloads on first use, once per machine
 env:
   CI: "true"
   TZ: UTC
@@ -27,7 +28,9 @@ scopes:
     env:
       REDIS_URL: redis://redis:6379   # services are reachable by their name
     services:
-      redis: { image: "redis:7-alpine" }
+      redis:
+        image: "redis:7-alpine"
+        ready: { command: [redis-cli, ping], timeout: 30s }   # or { tcp: 6379 }, or { http: URL }
     timeout: 45m
   e2e:
     command: npm run test:e2e
