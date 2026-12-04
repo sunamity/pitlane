@@ -213,6 +213,9 @@ func Main(ctx context.Context, args []string, build Build) error {
 		return err
 	}
 	log := slog.Default()
+	if a := cfg.Auth.CloudflareAccess; a != nil && cfg.UIListen == "" && !a.ApplyOnMain {
+		log.Warn("auth.cloudflare_access applies to nothing: Access logins count only on ui_listen, which is not set (or set apply_on_main: true)")
+	}
 
 	addr := *unsafeAddr
 	if addr == "" {
