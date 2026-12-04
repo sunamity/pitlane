@@ -198,6 +198,9 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 					}
 					updated = append(updated, f.Name)
 				})
+				if err := old.Validate(); err != nil { // e.g. --cpus 0: the agent would not start
+					return a.usageErr(cf, "%v", err)
+				}
 				if err := old.Save(path); err != nil {
 					return a.fail(cf.c, err)
 				}

@@ -169,11 +169,19 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 		t.Fatalf("pulls %q", ta.pulls)
 	}
 
+	// An option the agent cannot run with is refused before anything is written.
+	saved, _ := os.ReadFile(cfgPath)
+	if code := ta.run("machine", "join", "--server", other, "--code", "c2", "--skip-if-joined", "--cpus", "0"); code != ExitUsage {
+		t.Fatalf("--cpus 0: exit %d", code)
+	}
+	if now, _ := os.ReadFile(cfgPath); string(now) != string(saved) {
+		t.Fatal("an invalid option was written")
+	}
+
 	// The server cannot be reached: fail, config untouched.
 	down := clienttest.New()
 	downURL := down.URL
 	down.Close()
-	saved, _ := os.ReadFile(cfgPath)
 	if code := ta.run("machine", "join", "--server", downURL, "--code", "c3", "--skip-if-joined", "--cpus", "1"); code != ExitUsage {
 		t.Fatalf("server down: exit %d", code)
 	}
