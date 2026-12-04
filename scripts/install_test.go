@@ -1,0 +1,428 @@
+package scripts_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/server"
+)
+
+// The installer runs against the real server handler (GET /install.sh, /healthz, /dl/...),
+// piped from curl as people run it, with stub tools in place of uname, Tailscale, Docker,
+// Homebrew and pitlane itself. PATH holds only the stubs and a few real basics, so nothing on
+// the host is installed, started or asked.
+
+const fakePitlane = `#!/bin/sh
+echo "pitlane $*" >>"$STUB_LOG"
+case $1 in
+version) echo "pitlane v0.0.0-test" ;;
+doctor) echo "ok   version: pitlane v0.0.0-test"; exit "${STUB_DOCTOR_RC:-0}" ;;
+machine)
+	case $2 in
+	join)
+		if [ -f "$STUB_STATE/joined" ]; then
+			echo "Already joined as \"box\" (agent config x); the join code was not used."
+		else
+			: >"$STUB_STATE/joined"
+			echo "Joined as \"box\" (6 cpus, 16GiB)."
+		fi ;;
+	leave) echo "Removed the agent service and config." ;;
+	esac ;;
+esac
+`
+
+var stubs = map[string]string{
+	"uname": `#!/bin/sh
+case $1 in -s) echo "$STUB_OS" ;; -m) echo "$STUB_ARCH" ;; *) echo "$STUB_OS" ;; esac`,
+	"sudo": `#!/bin/sh
+echo "sudo $*" >>"$STUB_LOG"
+exec "$@"`,
+	"docker": `#!/bin/sh
+echo "docker $*" >>"$STUB_LOG"
+case $1 in info) [ -f "$STUB_STATE/docker-up" ] ;; *) exit 1 ;; esac`,
+	"open": `#!/bin/sh
+echo "open $*" >>"$STUB_LOG"
+[ "$2" = OrbStack ] && : >"$STUB_STATE/docker-up"
+exit 0`,
+	"brew": `#!/bin/sh
+echo "brew $*" >>"$STUB_LOG"
+case $3 in
+tailscale-app) mkdir -p "$PITLANE_APPS_DIR/Tailscale.app/Contents/MacOS" && cp "$STUB_DIR/tailscale" "$PITLANE_APPS_DIR/Tailscale.app/Contents/MacOS/Tailscale" ;;
+orbstack) mkdir -p "$PITLANE_APPS_DIR/OrbStack.app" ;;
+esac`,
+	"launchctl": `#!/bin/sh
+echo "launchctl $*" >>"$STUB_LOG"`,
+	"systemctl": `#!/bin/sh
+echo "systemctl $*" >>"$STUB_LOG"`,
+	// Not on PATH by default: tests that have Tailscale installed link it in; brew copies it.
+	"tailscale": `#!/bin/sh
+echo "tailscale $*" >>"$STUB_LOG"
+case $1 in
+status)
+	state=NeedsLogin
+	[ -f "$STUB_STATE/ts-up" ] && state=Running
+	eph=""
+	[ -n "${STUB_EPHEMERAL:-}" ] && eph=',
+    "Ephemeral": true'
+	printf '{\n  "BackendState": "%s",\n  "Self": {\n    "HostName": "box"%s\n  },\n  "Peer": {}\n}\n' "$state" "$eph" ;;
+up)
+	for a in "$@"; do
+		case $a in --auth-key=file:*) cp "${a#--auth-key=file:}" "$STUB_STATE/authkey" ;; esac
+	done
+	: >"$STUB_STATE/ts-up"
+	[ -n "${STUB_NO_SERVER:-}" ] || : >"$STUB_STATE/server-up" ;;
+esac`,
+}
+
+// Real tools the installer needs besides the stubs.
+var basics = []string{"sh", "curl", "sed", "awk", "grep", "head", "id", "mktemp", "rm", "chmod", "cp", "mv", "mkdir",
+	"dirname", "sleep", "cat", "tee", "sha256sum", "printf", "env"}
+
+type env struct {
+	t                                 *testing.T
+	url                               string
+	dir, bin, apps, state, log, stubs string
+	vars                              map[string]string
+	gate                              bool // healthz answers only once state/server-up exists
+	tamper                            bool // SHA256SUMS does not match
+}
+
+func newEnv(t *testing.T, osName, arch string) *env {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("POSIX shell test")
+	}
+	e := &env{t: t, dir: t.TempDir()}
+	e.bin = filepath.Join(e.dir, "bin")
+	e.apps = filepath.Join(e.dir, "Applications")
+	e.state = filepath.Join(e.dir, "state")
+	e.log = filepath.Join(e.dir, "log")
+	e.stubs = filepath.Join(e.dir, "stubs")
+	path := filepath.Join(e.dir, "path")
+	for _, d := range []string{e.apps, e.state, e.stubs, path, filepath.Join(e.dir, "home"), filepath.Join(e.dir, "tmp")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, b := range basics {
+		p, err := exec.LookPath(b)
+		if err != nil {
+			if b == "sha256sum" || b == "printf" || b == "env" {
+				continue
+			}
+			t.Skipf("%s not found", b)
+		}
+		os.Symlink(p, filepath.Join(path, b))
+	}
+	for name, body := range stubs {
+		os.WriteFile(filepath.Join(e.stubs, name), []byte(body+"\n"), 0o755)
+		if name != "tailscale" {
+			os.Symlink(filepath.Join(e.stubs, name), filepath.Join(path, name))
+		}
+	}
+
+	// The real server, with fake release files in its downloads dir.
+	ctx, cancel := context.WithCancel(context.Background())
+	data := filepath.Join(e.dir, "data")
+	srv, err := server.New(ctx, server.Options{DataDir: data, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dl := filepath.Join(data, "downloads")
+	os.MkdirAll(dl, 0o755)
+	var sums strings.Builder
+	for _, n := range api.DownloadFiles[:4] {
+		os.WriteFile(filepath.Join(dl, n), []byte(fakePitlane), 0o644)
+		sum := sha256.Sum256([]byte(fakePitlane))
+		sums.WriteString(hex.EncodeToString(sum[:]) + "  " + n + "\n")
+	}
+	os.WriteFile(filepath.Join(dl, "SHA256SUMS"), []byte(sums.String()), 0o644)
+	h := srv.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" && e.gate && !e.exists("server-up") {
+			http.Error(w, "unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path == "/dl/SHA256SUMS" && e.tamper {
+			io.WriteString(w, strings.Repeat("0", 64)+"  pitlane-"+osName+"-"+arch+"\n")
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() { ts.Close(); cancel(); srv.Close() })
+	e.url = ts.URL
+
+	unameArch := map[string]string{"amd64": "x86_64", "arm64": "arm64"}[arch]
+	if osName == "linux" && arch == "arm64" {
+		unameArch = "aarch64"
+	}
+	e.vars = map[string]string{
+		"PATH": path, "HOME": filepath.Join(e.dir, "home"), "TMPDIR": filepath.Join(e.dir, "tmp"),
+		"STUB_OS": map[string]string{"linux": "Linux", "darwin": "Darwin"}[osName], "STUB_ARCH": unameArch,
+		"STUB_LOG": e.log, "STUB_STATE": e.state, "STUB_DIR": e.stubs,
+		"PITLANE_BIN_DIR": e.bin, "PITLANE_APPS_DIR": e.apps, "PITLANE_INSTALL_SOCKETS": "",
+		"PITLANE_INSTALL_POLL": "1", "PITLANE_INSTALL_TIMEOUT": "3",
+	}
+	return e
+}
+
+func (e *env) exists(name string) bool {
+	_, err := os.Stat(filepath.Join(e.state, name))
+	return err == nil
+}
+
+func (e *env) touch(name string) { os.WriteFile(filepath.Join(e.state, name), nil, 0o644) }
+
+// tailscaleOnPath installs the Tailscale stub as an existing CLI.
+func (e *env) tailscaleOnPath() {
+	os.Symlink(filepath.Join(e.stubs, "tailscale"), filepath.Join(e.vars["PATH"], "tailscale"))
+}
+
+// install runs `curl -fsSL <server>/install.sh | sh -s -- args...` in a new session (no
+// terminal) and returns the exit code and the combined output.
+func (e *env) install(shell string, args ...string) (int, string) {
+	e.t.Helper()
+	cmd := exec.Command(shell, append([]string{"-c", `curl -fsSL "$0/install.sh" | ` + shell + ` -s -- "$@"`, e.url}, args...)...)
+	return e.runCmd(cmd)
+}
+
+func (e *env) runCmd(cmd *exec.Cmd) (int, string) {
+	e.t.Helper()
+	cmd.Env = nil
+	for k, v := range e.vars {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		e.t.Fatal(err)
+	}
+	return code, string(out)
+}
+
+func (e *env) calls() string {
+	b, _ := os.ReadFile(e.log)
+	return string(b)
+}
+
+// shells are the POSIX shells to run the installer with: sh, and bash in POSIX mode (macOS's
+// /bin/sh is bash 3.2 in POSIX mode).
+func shells(t *testing.T) []string {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	out := []string{sh}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		dir := t.TempDir()
+		wrapper := filepath.Join(dir, "bash-posix")
+		os.WriteFile(wrapper, []byte("#!"+sh+"\nexec "+bash+" --posix \"$@\"\n"), 0o755)
+		out = append(out, wrapper)
+	}
+	return out
+}
+
+func mustContain(t *testing.T, what, s string, wants ...string) {
+	t.Helper()
+	for _, w := range wants {
+		if !strings.Contains(s, w) {
+			t.Errorf("%s lacks %q:\n%s", what, w, s)
+		}
+	}
+}
+
+func TestInstallLinuxReachableAndRerun(t *testing.T) {
+	for _, sh := range shells(t) {
+		t.Run(filepath.Base(sh), func(t *testing.T) {
+			e := newEnv(t, "linux", "amd64")
+			e.touch("docker-up")
+			code, out := e.install(sh, "--server", e.url+"/", "--code", "plj_x", "--name", "box", "--label", "a", "--label=b", "--no-service")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			mustContain(t, "output", out, "Tailscale setup is not needed", "Container runtime: docker info", "checksum verified",
+				"Installing pitlane to "+e.bin, "Pitlane machine ready.", "doctor:  all checks passed")
+			got, err := os.ReadFile(filepath.Join(e.bin, "pitlane"))
+			if err != nil || string(got) != fakePitlane {
+				t.Fatalf("binary: %v", err)
+			}
+			calls := e.calls()
+			mustContain(t, "calls", calls, "pitlane machine join --server "+e.url+" --code plj_x --skip-if-joined --name box --label a,b --no-service\n", "pitlane doctor\n")
+			if strings.Contains(calls, "tailscale") || strings.Contains(calls, "sudo") {
+				t.Fatalf("touched Tailscale or sudo:\n%s", calls)
+			}
+
+			// Again: the binary is current, join keeps the earlier join, nothing restarts.
+			code, out = e.install(sh, "--server", e.url, "--code", "plj_y")
+			if code != 0 {
+				t.Fatalf("rerun exit %d:\n%s", code, out)
+			}
+			mustContain(t, "rerun", out, "pitlane is up to date", "Already joined")
+			if strings.Contains(e.calls(), "systemctl") {
+				t.Fatalf("restarted without an upgrade:\n%s", e.calls())
+			}
+			// An upgrade on an already joined machine restarts the agent.
+			os.WriteFile(filepath.Join(e.bin, "pitlane"), []byte("#!/bin/sh\necho old\n"), 0o755)
+			if code, out = e.install(sh, "--server", e.url, "--code", "plj_z"); code != 0 {
+				t.Fatalf("upgrade exit %d:\n%s", code, out)
+			}
+			mustContain(t, "upgrade", e.calls(), "systemctl")
+			mustContain(t, "upgrade", out, "Restarting the agent")
+		})
+	}
+}
+
+func TestInstallChecksumMismatch(t *testing.T) {
+	e := newEnv(t, "linux", "arm64")
+	e.touch("docker-up")
+	e.tamper = true
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
+	if code == 0 || !strings.Contains(out, "checksum mismatch for pitlane-linux-arm64") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil || strings.Contains(e.calls(), "pitlane ") {
+		t.Fatal("installed or ran a binary that failed its checksum")
+	}
+}
+
+func TestInstallMacFreshWithBrew(t *testing.T) {
+	for _, sh := range shells(t) {
+		t.Run(filepath.Base(sh), func(t *testing.T) {
+			e := newEnv(t, "darwin", "arm64")
+			e.gate = true
+			key := "tskey-auth-SECRET123"
+			link := "https://login.tailscale.com/admin/invite/abc"
+			code, out := e.install(sh, "--server", e.url, "--code", "plj_x", "--yes", "--ts-authkey", key, "--share-link", link)
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s\ncalls:\n%s", code, out, e.calls())
+			}
+			calls := e.calls()
+			mustContain(t, "calls", calls,
+				"brew install --cask tailscale-app\n", "brew install --cask orbstack\n", "open -a Tailscale\n",
+				"open "+link+"\n", "open -a OrbStack\n", "pitlane machine join --server "+e.url+" --code plj_x --skip-if-joined\n")
+			if !strings.Contains(calls, "tailscale up --auth-key=file:") || strings.Contains(calls, "sudo") {
+				t.Fatalf("tailscale up:\n%s", calls)
+			}
+			if strings.Contains(out, key) || strings.Contains(calls, key) {
+				t.Fatal("the auth key was shown")
+			}
+			if b, _ := os.ReadFile(filepath.Join(e.state, "authkey")); strings.TrimSpace(string(b)) != key {
+				t.Fatalf("tailscale got key %q", b)
+			}
+			mustContain(t, "output", out, "LaunchAgent dev.pitlane.agent")
+			if strings.Contains(out, "ephemeral node") {
+				t.Fatal("ephemeral warning without an ephemeral node")
+			}
+		})
+	}
+}
+
+func TestInstallMacNoBrew(t *testing.T) {
+	e := newEnv(t, "darwin", "amd64")
+	e.gate = true
+	os.Remove(filepath.Join(e.vars["PATH"], "brew"))
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--yes")
+	if code != 1 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "output", out, "Homebrew is not installed, and this script does not install it", "https://brew.sh",
+		"https://tailscale.com/download/mac", "https://orbstack.dev/download")
+	if c := strings.ReplaceAll(e.calls(), "docker info\n", ""); c != "" {
+		t.Fatalf("ran %s", c)
+	}
+}
+
+func TestInstallAsksWithoutYes(t *testing.T) {
+	e := newEnv(t, "darwin", "arm64")
+	e.gate = true
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
+	if code != 1 || !strings.Contains(out, "no terminal to ask on; re-run with --yes") || strings.Contains(e.calls(), "brew install") {
+		t.Fatalf("exit %d:\n%s\n%s", code, out, e.calls())
+	}
+}
+
+func TestInstallLinuxMissingPrintsOfficialInstallers(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	e.gate = true
+	os.Remove(filepath.Join(e.vars["PATH"], "docker"))
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
+	if code != 1 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "output", out, "curl -fsSL https://tailscale.com/install.sh | sh", "curl -fsSL https://get.docker.com | sh", "re-run with --yes")
+	if c := e.calls(); c != "" {
+		t.Fatalf("ran %s", c)
+	}
+	// --yes --dry-run shows the official installers without running them.
+	code, out = e.install(shells(t)[0], "--server", e.url, "--code", "c", "--yes", "--dry-run")
+	if code != 0 {
+		t.Fatalf("dry run exit %d:\n%s", code, out)
+	}
+	mustContain(t, "dry run", out, "[dry-run] sh -c curl -fsSL https://tailscale.com/install.sh | sh", "Dry run done")
+}
+
+func TestInstallServerUnreachableAfterTailscale(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	e.gate = true
+	e.tailscaleOnPath()
+	e.touch("docker-up")
+	e.vars["STUB_NO_SERVER"] = "1"
+	e.vars["STUB_EPHEMERAL"] = "1"
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
+	if code != 1 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "output", out, "Tailscale: signed in", "ephemeral node",
+		"ask the server's admin for", "a Tailscale share link to the server machine, open it, accept, then re-run", "does not answer")
+	if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil {
+		t.Fatal("installed without a server")
+	}
+}
+
+func TestInstallDryRun(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	e.touch("docker-up")
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--dry-run")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "output", out, "dry run: nothing is installed", "checksum verified", "[dry-run] install pitlane-linux-amd64 as "+e.bin+"/pitlane",
+		"machine join --server "+e.url+" --code c --skip-if-joined", "Dry run done")
+	if _, err := os.Stat(e.bin); err == nil {
+		t.Fatal("a dry run created the bin dir")
+	}
+	if strings.Contains(e.calls(), "pitlane ") {
+		t.Fatalf("a dry run ran pitlane:\n%s", e.calls())
+	}
+}
+
+func TestUninstall(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	os.MkdirAll(e.bin, 0o755)
+	os.WriteFile(filepath.Join(e.bin, "pitlane"), []byte(fakePitlane), 0o755)
+	script, _ := filepath.Abs("uninstall.sh")
+	code, out := e.runCmd(exec.Command(shells(t)[0], script, "--yes"))
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil || !strings.Contains(e.calls(), "pitlane machine leave") {
+		t.Fatalf("not removed: %s", e.calls())
+	}
+	mustContain(t, "output", out, "pitlane machine remove <name>", "sudo tailscale logout")
+}

@@ -24,17 +24,21 @@ jobs:
           cache: true
       - name: go vet
         run: go vet ./...
+      - name: shellcheck
+        run: shellcheck -s sh scripts/install.sh scripts/uninstall.sh
       - name: go test
         run: go test -race ./...
       - name: cross-build
         env:
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          REPO: ${{ github.repository }}
         run: |
           mkdir -p dist
+          pkg=github.com/sunamity/pitlane/internal/cli
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
             os=${target%/*} arch=${target#*/}
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
-              -ldflags "-s -w -X main.version=$VERSION -X github.com/sunamity/pitlane/internal/cli.Version=$VERSION" -o "dist/pitlane-$os-$arch" ./cmd/pitlane
+              -ldflags "-s -w -X $pkg.Version=$VERSION -X $pkg.ReleaseRepo=$REPO" -o "dist/pitlane-$os-$arch" ./cmd/pitlane
           done
           ls -l dist
       - uses: actions/upload-artifact@v4
@@ -59,7 +63,8 @@ jobs:
 
   image:
     needs: [test, e2e]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    # main only: tags are built and pushed (with `latest`) by release.yml
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -78,10 +83,10 @@ jobs:
         with:
           # lowercase on purpose: registry names must be, the org name is not
           images: ghcr.io/sunamity/pitlane-base
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=main
             type=sha,prefix=sha-,format=short
-            type=ref,event=tag
       - uses: docker/build-push-action@v6
         with:
           context: .
