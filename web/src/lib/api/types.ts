@@ -22,11 +22,36 @@ export interface Cost {
   class?: string
 }
 
+/** A service's readiness check: exactly one of tcp, http and command (architecture §4). */
+export interface Ready {
+  tcp?: number
+  http?: string
+  command?: string[] | null
+  timeout?: string
+  interval?: string
+}
+
 export interface Service {
   image: string
   env?: Record<string, string> | null
   command?: string[] | null
   cost?: Cost | null
+  ready?: Ready | null
+  caches?: Record<string, string> | null
+}
+
+/** The check a readiness spec runs, in a few words: "tcp 5432", "http /health", "command pg_isready". */
+export function readyLabel(r: Ready): string {
+  if (r.tcp) return `tcp ${r.tcp}`
+  if (r.http) {
+    try {
+      return `http ${new URL(r.http).pathname}`
+    } catch {
+      return "http"
+    }
+  }
+  if (r.command?.length) return `command ${r.command[0]}`
+  return "check"
 }
 
 export interface ScopeSpec {
@@ -36,6 +61,8 @@ export interface ScopeSpec {
   requires?: string[] | null
   services?: Record<string, Service> | null
   env?: Record<string, string> | null
+  /** Added to the project's caches; the same name takes the scope's path. */
+  caches?: Record<string, string> | null
   timeout?: string
 }
 

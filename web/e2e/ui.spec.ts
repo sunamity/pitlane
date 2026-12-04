@@ -116,6 +116,27 @@ test("the queue says why a job waits and when it is predicted to start", async (
   for (const i of ids) pl(["cancel", i])
 })
 
+test("a job waits for its service's readiness check; the spec shows ready and caches", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  const id = submit("E2E: waits for a service", "Its db is ready after 8 seconds.", {}, "services")
+  await page.goto(`/jobs/${id}`)
+  const setup = page.locator("[data-setup]")
+  await expect(setup).toContainText("Waiting for service db to be ready", { timeout: 60_000 })
+  // Gone once the service is ready and the command runs.
+  await expect(setup).toHaveCount(0, { timeout: 60_000 })
+  await page.getByText("Frozen spec").click()
+  const spec = page.locator("pre").filter({ hasText: "ready:" })
+  for (const want of [/command:\s+- test/, /interval: "?200ms/, /timeout: "?60s/, "db-data: /data", "scope-cache: /root/.cache/e2e"]) await expect(spec).toContainText(want)
+  pl(["cancel", id])
+  // The project page names the readiness check next to the service.
+  await page.goto(`/projects/${env("PITLANE_E2E_PROJECT")}`)
+  const row = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "services", exact: true }) })
+  await expect(row).toContainText("db")
+  await expect(row).toContainText("command test")
+  const yaml = page.locator("pre").filter({ hasText: "scope-cache" })
+  for (const want of ["ready:", "scope-cache: /root/.cache/e2e", "db-data: /data"]) await expect(yaml).toContainText(want)
+})
+
 test("the Agents page shows a session submitted with PITLANE_SESSION and PITLANE_AGENT", async ({ page }) => {
   const session = `e2e-session-${Date.now()}`
   const id = submit("E2E: an agent's job", "From a coding agent.", {

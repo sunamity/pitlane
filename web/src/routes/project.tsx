@@ -24,7 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
-import { parseSize, type ProjectVersion } from "@/lib/api/types"
+import { parseSize, readyLabel, type ProjectVersion } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { formatAgo, formatBytes, formatCpus, formatDateTime } from "@/lib/format"
 import { useSession } from "@/lib/session"
@@ -119,7 +119,17 @@ export function ProjectPage() {
                         {formatCpus(s.cost.cpus)} CPU · {formatBytes(parseSize(s.cost.memory))}
                         {s.cost.class && <span className="ml-1.5 rounded-[4px] bg-muted px-1 text-2xs text-muted-foreground">class {s.cost.class}</span>}
                       </td>
-                      <td className="text-xs text-muted-foreground">{Object.keys(s.services ?? {}).join(", ") || "—"}</td>
+                      <td className="text-xs text-muted-foreground">
+                        {Object.keys(s.services ?? {}).length
+                          ? Object.entries(s.services ?? {}).map(([svc, def], i) => (
+                              <React.Fragment key={svc}>
+                                {i > 0 && ", "}
+                                <span className="text-foreground/85">{svc}</span>
+                                {def.ready && <span className="ml-1 text-2xs text-faint" title="Readiness check: the job waits until it passes">{readyLabel(def.ready)}</span>}
+                              </React.Fragment>
+                            ))
+                          : "—"}
+                      </td>
                       <td className="text-xs text-muted-foreground">{(s.requires ?? []).join(", ") || "—"}</td>
                     </tr>
                   ))}
