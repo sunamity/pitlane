@@ -38,6 +38,11 @@ type Config struct {
 	// VolumeRetention: mirror and cache volumes unused for this long are removed ("14d", "336h";
 	// "0" keeps them). Default 14d.
 	VolumeRetention string `yaml:"volume_retention,omitempty"`
+	// CgroupParent puts every container the agent creates (job, service, helper) under this
+	// parent cgroup, e.g. pitlane.slice. Give that cgroup a memory limit equal to the machine's
+	// budget (operations.md) and the jobs together can never take more, whatever each one does
+	// between heartbeats. Default: none (the runtime's default parent).
+	CgroupParent string `yaml:"cgroup_parent,omitempty"`
 }
 
 // Defaults for the optional config fields.

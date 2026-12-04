@@ -650,7 +650,7 @@ func TestCreateContainerStampsHardening(t *testing.T) {
 	}))
 	defer srv.Close()
 	a, err := New(&Config{Server: "http://x", Token: "t", Name: "m1", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
-		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1"})
+		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1", CgroupParent: "pitlane.slice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +661,7 @@ func TestCreateContainerStampsHardening(t *testing.T) {
 	labels := got["Labels"].(map[string]any)
 	if hc["PidsLimit"] != float64(DefaultPidsLimit) || fmt.Sprint(hc["CapDrop"]) != "[ALL]" ||
 		fmt.Sprint(hc["CapAdd"]) != "[CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE]" ||
-		fmt.Sprint(hc["SecurityOpt"]) != "[no-new-privileges]" {
+		fmt.Sprint(hc["SecurityOpt"]) != "[no-new-privileges]" || hc["CgroupParent"] != "pitlane.slice" {
 		t.Fatalf("host config %v", hc)
 	}
 	if labels[LabelAgent] != "m1" || labels[LabelInstall] != "i1" || labels["x"] != "y" {

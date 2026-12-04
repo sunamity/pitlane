@@ -354,6 +354,9 @@ type HostConfig struct {
 	CapDrop           []string `json:"CapDrop,omitempty"`
 	CapAdd            []string `json:"CapAdd,omitempty"`
 	SecurityOpt       []string `json:"SecurityOpt,omitempty"`
+	// CgroupParent places the container's cgroup under this one: a slice such as pitlane.slice
+	// with the systemd cgroup driver, a path under the cgroup root with cgroupfs.
+	CgroupParent string `json:"CgroupParent,omitempty"`
 }
 
 type EndpointSettings struct {

@@ -793,6 +793,15 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 	if docker.OK {
 		out = append(out, a.helperCheck(ctx, host, cfg))
 	}
+	if a.GOOS == "linux" {
+		cg := api.Check{Name: "memory cap", OK: true, Detail: "containers run under cgroup " + cfg.CgroupParent}
+		if cfg.CgroupParent == "" {
+			cg.Warn = true
+			cg.Detail = "no cgroup_parent: jobs that each stay within their limits can still exhaust this machine's memory together"
+			cg.Next = "create a slice with MemoryMax = the budget and set cgroup_parent in the agent config (docs/operations.md)"
+		}
+		out = append(out, cg)
+	}
 
 	if _, err := a.LookPath("tailscale"); err == nil {
 		ts := api.Check{Name: "tailscale"}
