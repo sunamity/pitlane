@@ -2,12 +2,12 @@ import * as React from "react"
 import { useMutation } from "@tanstack/react-query"
 import { CheckIcon, CopyIcon, TerminalIcon } from "lucide-react"
 import { CopyButton, useCopy } from "@/components/bits"
-import { toastError } from "@/lib/errors"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import * as api from "@/lib/api/client"
+import { ApiError } from "@/lib/api/http"
 import { formatDateTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -29,8 +29,8 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   const { copied, copy } = useCopy()
   // The server puts the budget into the commands (quoted), for `pitlane machine join`.
   const invite = useMutation({
+    // A refusal (e.g. no public_url behind the tunnel) shows in the dialog, next to the button.
     mutationFn: () => api.machinesInvite({ labels: labelList(labels), ttl, cpus: Number(cpus) || undefined, memory: memory.trim() || undefined }),
-    onError: (e) => toastError(e, "Could not create a join code"),
   })
 
   React.useEffect(() => {
@@ -84,6 +84,11 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
               </Button>
             )}
           </div>
+          {invite.error && (
+            <p role="alert" data-invite-error className="rounded-md border border-st-failed/30 bg-st-failed/8 px-2.5 py-1.5 text-xs text-pretty text-foreground/90">
+              {invite.error instanceof ApiError ? invite.error.message : String(invite.error)}
+            </p>
+          )}
           {inv && (
             <div className="flex min-w-0 flex-col gap-2">
               <div className="flex items-start justify-between gap-3">

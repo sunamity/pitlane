@@ -54,12 +54,26 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 			return nil, api.E(api.CodeBadRequest, "", "memory %q must be a size like 8GiB", req.Memory)
 		}
 	}
+	server, err := s.inviteServer(c.r)
+	if err != nil {
+		return nil, err
+	}
 	code := newSecret("plj_")
 	inv := api.Invite{Code: code, ExpiresAt: s.now().Add(ttl).UTC().Truncate(time.Second), Labels: emptyIfNil(req.Labels)}
 	if err := s.store.CreateInvite(c.r.Context(), c.org(), hashSecret(code), inv.ExpiresAt, inv.Labels, c.p.Name); err != nil {
 		return nil, err
 	}
-	return s.inviteResult(inv, s.publicURL(c.r), req), nil
+	return s.inviteResult(inv, server, req), nil
+}
+
+// inviteServer is the server URL an invite's commands use. Through ui_listen the request's host
+// is the tunnel's, which serves no installer and no join: only public_url will do there.
+func (s *Server) inviteServer(r *http.Request) (string, error) {
+	if onUI(r) && s.opts.PublicURL == "" {
+		return "", api.E(api.CodeBadRequest, "set public_url in serve.yaml so machines know the server's tailnet address",
+			"this page came through the tunnel (ui_listen), whose address machines cannot join through; set public_url in serve.yaml so machines know the server's tailnet address")
+	}
+	return s.publicURL(r), nil
 }
 
 // inviteResult adds the install commands and the ways onto the server's network to an invite.

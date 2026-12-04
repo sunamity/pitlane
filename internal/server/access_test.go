@@ -270,3 +270,37 @@ func TestInviteBudget(t *testing.T) {
 	}
 	h.fail("POST", "/v1/machines/invites", h.admin, api.InviteRequest{Memory: "lots; rm -rf /"}, api.CodeBadRequest)
 }
+
+// An invite made through ui_listen never points machines at the tunnel's host: it uses
+// public_url, and without one it is refused with what to set.
+func TestInviteThroughUIListen(t *testing.T) {
+	h, _, uiURL := accessHarness(t)
+	b := h.login(h.admin)
+	b.base = uiURL
+	_, data := b.do("GET", "/v1/session", nil, nil)
+	var info api.SessionInfo
+	json.Unmarshal(data, &info)
+	b.csrf = info.CSRF
+	resp, data := b.write("POST", "/v1/machines/invites", api.InviteRequest{})
+	wantStatus(t, resp, data, 400, "set public_url in serve.yaml so machines know the server's tailnet address")
+	// No invite was created.
+	var evs []api.Event
+	h.call("GET", "/v1/events/list?types="+api.EvMachineInvited, h.admin, nil, &evs)
+	if len(evs) != 0 {
+		t.Fatalf("invite events %+v", evs)
+	}
+	// The main listener still falls back to the request's address.
+	var inv api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+	if inv.Server != h.ts.URL {
+		t.Fatalf("main listener invite server %q", inv.Server)
+	}
+
+	// With public_url, ui_listen invites use it.
+	h.srv.opts.PublicURL = "http://pitlane.example.ts.net:7420"
+	resp, data = b.write("POST", "/v1/machines/invites", api.InviteRequest{})
+	wantStatus(t, resp, data, 200, `"server":"http://pitlane.example.ts.net:7420"`, "http://pitlane.example.ts.net:7420/install.sh")
+	if strings.Contains(string(data), uiURL) {
+		t.Fatalf("the invite names the tunnel's host: %s", data)
+	}
+}
