@@ -190,7 +190,7 @@ func TestSyncPullRequests(t *testing.T) {
 		t.Errorf("status: %+v", st)
 	}
 
-	// The stages: pr 1 has failing checks and no job, so it is failed; pr 2 has no job: building.
+	// The stages, by checks alone (no job): pr 1's fail, pr 2's are pending.
 	stages, err := e.st.Work(e.ctx, api.DefaultOrg, e.p)
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestSyncPullRequests(t *testing.T) {
 			got[it.Key] = s.Stage
 		}
 	}
-	if got["pr:1"] != api.StageFailed || got["pr:2"] != api.StageBuilding || got["pr:4"] != api.StageMerged {
+	if got["pr:1"] != api.StageFailed || got["pr:2"] != api.StageTesting || got["pr:4"] != api.StageMerged {
 		t.Errorf("stages: %v", got)
 	}
 }
@@ -220,7 +220,12 @@ func TestSyncETags(t *testing.T) {
 	if len(log) == 0 {
 		t.Fatal("no requests")
 	}
+	compares := 0
 	for _, r := range log {
+		if strings.Contains(r.Path, "/compare/") { // never cached: large, and moving
+			compares++
+			continue
+		}
 		if !r.Conditional || r.Status != 304 {
 			t.Errorf("%s: conditional %v, status %d", r.Path, r.Conditional, r.Status)
 		}
@@ -229,8 +234,8 @@ func TestSyncETags(t *testing.T) {
 		}
 	}
 	e.gh.Do(func(f *vcstest.Fake) {
-		if f.Remaining != before {
-			t.Errorf("304s spent rate limit: %d -> %d", before, f.Remaining)
+		if f.Remaining != before-compares {
+			t.Errorf("304s spent rate limit: %d -> %d (%d compares)", before, f.Remaining, compares)
 		}
 	})
 	if n := e.workEvents(); n != 1 {
@@ -310,7 +315,7 @@ func TestSyncChecksForbidden(t *testing.T) {
 	if !e.s.Status(e.p).StatusesOnly {
 		t.Error("status does not say statuses only")
 	}
-	checks := e.s.Doctor(e.ctx, []api.Project{e.p})
+	checks := e.s.Doctor(e.ctx, []api.Project{e.p}, true)
 	var found bool
 	for _, ck := range checks {
 		if ck.Name == "github app" {
@@ -473,14 +478,14 @@ func TestSyncToken(t *testing.T) {
 	if st.Connected || !strings.Contains(st.Detail, "cannot read github_token_file") {
 		t.Errorf("status: %+v", st)
 	}
-	if ck := e.s.Doctor(e.ctx, []api.Project{e.p}); len(ck) != 1 || ck[0].OK || ck[0].Next == "" {
+	if ck := e.s.Doctor(e.ctx, []api.Project{e.p}, true); len(ck) != 1 || ck[0].OK || ck[0].Next == "" {
 		t.Errorf("doctor without a token: %+v", ck)
 	}
 	none := New(e.st, Options{})
 	if st := none.Status(e.p); st.Connected || st.Detail != "no github_token_file in serve.yaml" {
 		t.Errorf("no token file: %+v", st)
 	}
-	if ck := none.Doctor(e.ctx, nil); ck != nil {
+	if ck := none.Doctor(e.ctx, nil, true); ck != nil {
 		t.Errorf("doctor with nothing configured: %+v", ck)
 	}
 	// A wrong token is refused (401) and not logged anywhere we return.
@@ -497,16 +502,16 @@ func TestSyncToken(t *testing.T) {
 
 	// Expiry: within 14 days warns; the header's absence is no expiry.
 	e.gh.Do(func(f *vcstest.Fake) { f.Expiry = now0.Add(5 * 24 * time.Hour).Format("2006-01-02 15:04:05 MST") })
-	ck := e.s.Doctor(e.ctx, []api.Project{e.p})
+	ck := e.s.Doctor(e.ctx, []api.Project{e.p}, true)
 	if len(ck) != 2 || ck[0].Name != "github token" || !ck[0].Warn || !strings.Contains(ck[0].Detail, "in 5 days") || ck[1].Warn || !ck[1].OK {
 		t.Errorf("doctor, expiring: %+v", ck)
 	}
 	e.gh.Do(func(f *vcstest.Fake) { f.Expiry = now0.Add(90 * 24 * time.Hour).Format("2006-01-02 15:04:05 -0700") })
-	if ck := e.s.Doctor(e.ctx, []api.Project{e.p}); ck[0].Warn || !strings.Contains(ck[0].Detail, "expires 2026-05-31") {
+	if ck := e.s.Doctor(e.ctx, []api.Project{e.p}, true); ck[0].Warn || !strings.Contains(ck[0].Detail, "expires 2026-05-31") {
 		t.Errorf("doctor, far expiry: %+v", ck[0])
 	}
 	e.gh.Do(func(f *vcstest.Fake) { f.Expiry = "" })
-	if ck := e.s.Doctor(e.ctx, []api.Project{e.p}); !strings.Contains(ck[0].Detail, "no expiry") {
+	if ck := e.s.Doctor(e.ctx, []api.Project{e.p}, true); !strings.Contains(ck[0].Detail, "no expiry") {
 		t.Errorf("doctor, no expiry: %+v", ck[0])
 	}
 	// A repository the token cannot read.
@@ -514,7 +519,7 @@ func TestSyncToken(t *testing.T) {
 	v := *e.p.Spec.VCS
 	v.Repo = "example-org/private"
 	other.Name, other.Spec.VCS = "private", &v
-	if ck := e.s.Doctor(e.ctx, []api.Project{other}); ck[1].OK || !strings.Contains(ck[1].Detail, "404") {
+	if ck := e.s.Doctor(e.ctx, []api.Project{other}, true); ck[1].OK || !strings.Contains(ck[1].Detail, "404") {
 		t.Errorf("doctor, unreadable repo: %+v", ck)
 	}
 }

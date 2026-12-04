@@ -8,6 +8,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -52,23 +53,22 @@ const (
 // prefers the one of the component the tag pattern names (pattern "web-v*": component web).
 func releasePR(open []api.PullRequest, pattern string) *api.ReleasePR {
 	component := strings.TrimSuffix(strings.TrimSuffix(strings.TrimRight(pattern, "*"), "v"), "-")
-	var found []api.PullRequest
-	for _, pr := range open {
-		if slices.Contains(pr.Labels, releasePRLabel) || strings.HasPrefix(pr.HeadRef, releasePRBranch) {
-			found = append(found, pr)
+	// A release PR of a monorepo component has a branch ending "--components--<name>"; the
+	// pattern's component must match one, or none is ours. Without a component in the pattern,
+	// only a release PR of no component is.
+	var pick *api.PullRequest
+	for i, pr := range open {
+		if !slices.Contains(pr.Labels, releasePRLabel) && !strings.HasPrefix(pr.HeadRef, releasePRBranch) {
+			continue
+		}
+		_, of, isComponent := strings.Cut(pr.HeadRef, "--components--")
+		if component == "" && !isComponent || component != "" && (of == component || !isComponent && strings.Contains(" "+pr.Title+" ", " "+component+" ")) {
+			pick = &open[i]
+			break
 		}
 	}
-	if len(found) == 0 {
+	if pick == nil {
 		return nil
-	}
-	pick := found[0]
-	if component != "" {
-		for _, pr := range found {
-			if strings.HasSuffix(pr.HeadRef, "--components--"+component) || strings.Contains(pr.Title, " "+component+" ") {
-				pick = pr
-				break
-			}
-		}
 	}
 	r := &api.ReleasePR{Number: pick.Number, Title: pick.Title, URL: pick.URL, State: pick.State, Checks: pick.Checks.State}
 	if v, ok := conventional.ParseVersion(pick.Title); ok {
@@ -93,39 +93,45 @@ func change(pr api.PullRequest) api.Change {
 func NextRelease(vcs api.VCSSpec, st api.ReleaseState, prs []api.PullRequest) api.NextRelease {
 	r := api.NextRelease{Convention: vcs.Convention(), LatestTag: st.LatestTag, Current: st.Current, ReleasePR: st.ReleasePR,
 		Capped: st.Capped, Waiting: api.ReleaseGroup{Feat: []api.Change{}, Fix: []api.Change{}, Other: []api.Change{}}, Released: []api.Released{}}
+	// A merged pull request is one change, typed by its title; its squash-merge commit on the
+	// default branch (found by merge commit, or "(#N)" at the end of its subject) is not listed
+	// again, but a BREAKING CHANGE footer in that commit's body makes the change breaking too.
+	// Merge commits of a pull request that was not squashed carry their own subjects, which
+	// are listed as commits.
 	var waiting []api.Change
-	listed := map[string]bool{}
-	numbers := map[int]bool{}
+	bySHA := map[string]int{} // merge commit -> index in waiting, -1: released or the release PR
+	byNumber := map[int]int{} // pull request -> the same
 	released := map[string][]api.Change{}
 	for _, pr := range prs {
 		if pr.State != api.PRMerged || pr.BaseRef != vcs.Branch() {
 			continue
 		}
-		numbers[pr.Number] = true
-		if pr.MergeSHA != "" {
-			listed[pr.MergeSHA] = true
-		}
-		if pr.ReleasedIn != "" {
+		at := -1
+		switch {
+		case pr.ReleasedIn != "":
 			released[pr.ReleasedIn] = append(released[pr.ReleasedIn], change(pr))
-			continue
+		case st.ReleasePR != nil && pr.Number == st.ReleasePR.Number:
+		default:
+			at = len(waiting)
+			waiting = append(waiting, change(pr))
 		}
-		if st.ReleasePR != nil && pr.Number == st.ReleasePR.Number {
-			continue
+		byNumber[pr.Number] = at
+		if pr.MergeSHA != "" {
+			bySHA[pr.MergeSHA] = at
 		}
-		waiting = append(waiting, change(pr))
 	}
 	for _, c := range st.Commits {
-		if listed[c.SHA] {
-			continue
+		at, ok := bySHA[c.SHA]
+		if m := prRef.FindStringSubmatch(c.Title); !ok && m != nil {
+			n, _ := strconv.Atoi(m[1])
+			at, ok = byNumber[n]
 		}
-		if m := prRef.FindStringSubmatch(c.Title); m != nil {
-			var n int
-			fmt.Sscan(m[1], &n)
-			if numbers[n] {
-				continue
-			}
+		switch {
+		case !ok:
+			waiting = append(waiting, c)
+		case at >= 0:
+			waiting[at].Breaking = waiting[at].Breaking || c.Breaking
 		}
-		waiting = append(waiting, c)
 	}
 	for _, c := range waiting {
 		switch c.Type {
@@ -148,7 +154,11 @@ func NextRelease(vcs api.VCSSpec, st api.ReleaseState, prs []api.PullRequest) ap
 	case api.ReleaseConventional:
 		if r.Next = conventional.Next(st.Current, waiting); r.Next == "" {
 			r.NextNote = "nothing to release"
+			if st.Capped {
+				r.NextNote = "nothing to release in the commits read"
+			}
 		}
+		r.NextAtLeast = r.Next != "" && st.Capped
 	default:
 		r.NextNote = "tags only"
 	}

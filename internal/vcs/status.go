@@ -40,9 +40,11 @@ const probeTimeout = 10 * time.Second
 
 const tokenNext = "put a read-only fine-grained token in the file serve.yaml's github_token_file names (operations.md, \"GitHub for the Work view\")"
 
-// Doctor checks the token and, for each project with vcs, that its repository and check runs are
-// readable. It returns nothing when no project has vcs and no token file is configured.
-func (s *Syncer) Doctor(ctx context.Context, projects []api.Project) []api.Check {
+// Doctor checks the token (present, private to the server's user, its expiry) and, for each
+// project with vcs, that its repository and check runs are readable and that the sync reads all
+// of its pull requests. It returns nothing when no project has vcs and no token file is
+// configured. Only with full (operate and above) does it name the token file.
+func (s *Syncer) Doctor(ctx context.Context, projects []api.Project, full bool) []api.Check {
 	var withVCS []api.Project
 	for _, p := range projects {
 		if p.Spec.VCS != nil {
@@ -52,11 +54,15 @@ func (s *Syncer) Doctor(ctx context.Context, projects []api.Project) []api.Check
 	if len(withVCS) == 0 && s.o.TokenFile == "" {
 		return nil
 	}
+	file := ""
+	if full && s.o.TokenFile != "" {
+		file = " (" + s.o.TokenFile + ")"
+	}
 	token, err := s.token()
 	if err != nil {
-		return []api.Check{{Name: "github", OK: false, Detail: err.Error() + "; the Work view shows Pitlane's own jobs only", Next: tokenNext}}
+		return []api.Check{{Name: "github", OK: false, Detail: err.Error() + file + "; the Work view shows Pitlane's own jobs only", Next: tokenNext}}
 	}
-	tokenCheck := api.Check{Name: "github token", OK: true, Detail: "present in " + s.o.TokenFile}
+	tokenCheck := api.Check{Name: "github token", OK: true, Detail: "present" + file}
 	if len(withVCS) == 0 {
 		tokenCheck.Detail += "; no project has vcs"
 		return []api.Check{tokenCheck}
@@ -84,6 +90,9 @@ func (s *Syncer) Doctor(ctx context.Context, projects []api.Project) []api.Check
 				Next: "grant the token Checks: read"})
 		case pr.Checks != nil:
 			checks = append(checks, api.Check{Name: name, OK: true, Warn: true, Detail: fmt.Sprintf("%s readable; reading check runs: %v", v.Repo, pr.Checks)})
+		case s.Status(p).Truncated:
+			checks = append(checks, api.Check{Name: name, OK: true, Warn: true,
+				Detail: v.Repo + " has more open or recently closed pull requests than the sync reads (1000); the Work view shows the most recently updated"})
 		default:
 			checks = append(checks, api.Check{Name: name, OK: true, Detail: v.Repo + " readable, check runs readable"})
 		}

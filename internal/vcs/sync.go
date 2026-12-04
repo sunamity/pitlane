@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -25,8 +26,9 @@ import (
 // Provider reads one repository. GitHub is the only provider today; another host (e.g. GitLab)
 // implements the same and is picked by vcs.provider.
 type Provider interface {
-	// PullRequests lists the open pull requests, or those closed since `since`.
-	PullRequests(ctx context.Context, open bool, since time.Time) ([]api.PullRequest, error)
+	// PullRequests lists the open pull requests, or those closed since `since`; truncated says
+	// that more exist than it reads.
+	PullRequests(ctx context.Context, open bool, since time.Time) (prs []api.PullRequest, truncated bool, err error)
 	PullRequest(ctx context.Context, number int) (api.PullRequest, error)
 	Review(ctx context.Context, pr api.PullRequest) (string, error)
 	Checks(ctx context.Context, sha string) (api.Checks, error)
@@ -59,6 +61,8 @@ type Options struct {
 	// Polling: open pull requests every OpenEvery (default 60 s), closed ones and the release
 	// every ClosedEvery (default 5 min); the loop wakes every Tick (default 5 s) to see what is due.
 	OpenEvery, ClosedEvery, Tick time.Duration
+	// Deadline bounds one project's sync (default 2 min); a sync past it fails and backs off.
+	Deadline time.Duration
 }
 
 // Syncer polls every project with vcs and writes what it reads to the store.
@@ -120,6 +124,7 @@ func New(st Store, o Options) *Syncer {
 	o.OpenEvery = cmp.Or(o.OpenEvery, time.Minute)
 	o.ClosedEvery = cmp.Or(o.ClosedEvery, 5*time.Minute)
 	o.Tick = cmp.Or(o.Tick, 5*time.Second)
+	o.Deadline = cmp.Or(o.Deadline, 2*time.Minute)
 	return &Syncer{o: o, st: st, limiter: &Limiter{}, kick: make(chan struct{}, 1), projects: map[string]*project{}}
 }
 
@@ -169,6 +174,14 @@ func (s *Syncer) syncDue(ctx context.Context) {
 		}
 		return
 	}
+	// Forget projects that were deleted or lost their vcs.
+	synced := map[string]bool{}
+	for _, p := range projects {
+		synced[p.Name] = p.Spec.VCS != nil
+	}
+	s.mu.Lock()
+	maps.DeleteFunc(s.projects, func(name string, _ *project) bool { return !synced[name] })
+	s.mu.Unlock()
 	for _, p := range projects {
 		if ctx.Err() != nil {
 			return
@@ -202,22 +215,34 @@ func (s *Syncer) state(p api.Project) *project {
 // errNoTokenFile is the status of a server with no github_token_file.
 var errNoTokenFile = errors.New("no github_token_file in serve.yaml")
 
-// token reads the token file; the error never carries its content.
+// token reads the token file. It refuses a file that others may read or that another user
+// owns (checkTokenFile). Its errors never carry the content, nor the path: the sync status
+// reaches read callers.
 func (s *Syncer) token() (string, error) {
 	if s.o.TokenFile == "" {
 		return "", errNoTokenFile
 	}
-	b, err := os.ReadFile(s.o.TokenFile)
+	f, err := os.Open(s.o.TokenFile)
 	if err != nil {
 		var pe *os.PathError
 		if errors.As(err, &pe) {
-			return "", fmt.Errorf("cannot read github_token_file %s: %v", s.o.TokenFile, pe.Err)
+			return "", fmt.Errorf("cannot read github_token_file: %v", pe.Err)
 		}
-		return "", fmt.Errorf("cannot read github_token_file %s", s.o.TokenFile)
+		return "", errors.New("cannot read github_token_file")
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return "", errors.New("cannot read github_token_file")
+	} else if err := checkTokenFile(fi); err != nil {
+		return "", err
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return "", errors.New("cannot read github_token_file")
 	}
 	tok := strings.TrimSpace(string(b))
 	if tok == "" {
-		return "", fmt.Errorf("github_token_file %s is empty", s.o.TokenFile)
+		return "", errors.New("github_token_file is empty")
 	}
 	return tok, nil
 }
@@ -249,7 +274,9 @@ func (s *Syncer) sync(ctx context.Context, p api.Project, full bool) error {
 	s.mu.Lock()
 	st.lastTry = now
 	s.mu.Unlock()
-	err := s.syncOnce(ctx, p, st, full)
+	sctx, cancel := context.WithTimeout(ctx, s.o.Deadline)
+	err := s.syncOnce(sctx, p, st, full)
+	cancel()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -265,7 +292,7 @@ func (s *Syncer) sync(ctx context.Context, p api.Project, full bool) error {
 		if full {
 			st.nextClosed, st.lastFull = now.Add(s.o.ClosedEvery), now
 		}
-	case ctx.Err() != nil:
+	case ctx.Err() != nil: // shutting down
 		return err
 	case errors.As(err, &rl):
 		// Not a failure: wait for the reset, then carry on where the schedule was.
@@ -317,29 +344,50 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 		byNumber[pr.Number] = pr
 	}
 
-	open, err := gh.PullRequests(ctx, true, time.Time{})
+	open, truncated, err := gh.PullRequests(ctx, true, time.Time{})
 	if err != nil {
 		return err
 	}
 	statusesOnly := false
 	var update []api.PullRequest
 	seen := map[int]bool{}
-	for _, pr := range open {
+	// Rate limited halfway, the pull requests read so far are stored all the same: the rest
+	// keep what was stored of their checks and review until the limit resets.
+	var limited error
+	for i, pr := range open {
 		seen[pr.Number] = true
-		if pr, err = s.details(ctx, gh, st, pr); err != nil {
-			return err
+		if limited == nil {
+			var rl *RateLimitError
+			if pr, err = s.details(ctx, gh, st, pr); errors.As(err, &rl) {
+				limited = err
+			} else if err != nil {
+				return err
+			}
+		}
+		if limited != nil {
+			old := byNumber[pr.Number]
+			pr.Checks, pr.Review = old.Checks, old.Review
 		}
 		statusesOnly = statusesOnly || pr.Checks.StatusesOnly
+		open[i] = pr // the release PR's checks come from here
 		update = append(update, pr)
 	}
 	s.mu.Lock()
 	maps.DeleteFunc(st.reviews, func(n int, _ review) bool { return !seen[n] })
+	st.status.StatusesOnly = statusesOnly
 	s.mu.Unlock()
+	if limited != nil {
+		if err := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update}); err != nil {
+			return err
+		}
+		return limited
+	}
 	if full {
-		closed, err := gh.PullRequests(ctx, false, s.o.Now().Add(-store.WorkWindow))
+		closed, cut, err := gh.PullRequests(ctx, false, s.o.Now().Add(-store.WorkWindow))
 		if err != nil {
 			return err
 		}
+		truncated = truncated || cut
 		for _, pr := range closed {
 			seen[pr.Number] = true
 			if old, ok := byNumber[pr.Number]; ok {
@@ -348,6 +396,11 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 			update = append(update, pr)
 		}
 	}
+	s.mu.Lock()
+	if full || truncated {
+		st.status.Truncated = truncated
+	}
+	s.mu.Unlock()
 	// Stored open pull requests in neither list were closed or merged: read them one by one.
 	vanished := 0
 	for _, pr := range stored {
@@ -375,9 +428,6 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 			return err
 		}
 	}
-	s.mu.Lock()
-	st.status.StatusesOnly = statusesOnly
-	s.mu.Unlock()
 	return s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release})
 }
 

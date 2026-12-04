@@ -174,7 +174,7 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) int {
 				out = append(out, f.pr(p))
 			}
 		}
-		return f.send(w, r, http.StatusOK, emptyIfNil(out))
+		return f.send(w, r, http.StatusOK, emptyIfNil(paginate(w, r, out)))
 	case len(parts) == 2 && parts[0] == "pulls":
 		n, _ := strconv.Atoi(parts[1])
 		for _, p := range f.PRs {
@@ -188,7 +188,7 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) int {
 		for _, rv := range f.Reviews[n] {
 			out = append(out, map[string]any{"user": map[string]string{"login": rv.User}, "state": rv.State})
 		}
-		return f.send(w, r, http.StatusOK, emptyIfNil(out))
+		return f.send(w, r, http.StatusOK, emptyIfNil(paginate(w, r, out)))
 	case len(parts) == 3 && parts[0] == "commits" && parts[2] == "check-runs":
 		if f.ChecksForbidden {
 			return f.send(w, r, http.StatusForbidden, map[string]string{"message": "Resource not accessible by personal access token"})
@@ -197,13 +197,13 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) int {
 		for _, c := range f.CheckRuns[parts[1]] {
 			runs = append(runs, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion})
 		}
-		return f.send(w, r, http.StatusOK, map[string]any{"total_count": len(runs), "check_runs": emptyIfNil(runs)})
+		return f.send(w, r, http.StatusOK, map[string]any{"total_count": len(runs), "check_runs": emptyIfNil(paginate(w, r, runs))})
 	case len(parts) == 3 && parts[0] == "commits" && parts[2] == "status":
 		var sts []map[string]any
 		for _, s := range f.Statuses[parts[1]] {
 			sts = append(sts, map[string]any{"context": s.Context, "state": s.State})
 		}
-		return f.send(w, r, http.StatusOK, map[string]any{"statuses": emptyIfNil(sts)})
+		return f.send(w, r, http.StatusOK, map[string]any{"total_count": len(sts), "statuses": emptyIfNil(paginate(w, r, sts))})
 	case path == "/tags":
 		var out []map[string]any
 		for i, t := range f.Tags {
@@ -277,6 +277,29 @@ func (f *Fake) commits(cs []Commit) []map[string]any {
 			"author": map[string]string{"login": c.Author}, "commit": map[string]any{"message": c.Message, "author": map[string]string{"name": c.Author}}})
 	}
 	return out
+}
+
+// paginate returns the page of items that per_page and page (default 30 and 1) ask for, and
+// names the next page in a Link header as GitHub does.
+func paginate[T any](w http.ResponseWriter, r *http.Request, items []T) []T {
+	per, err := strconv.Atoi(r.URL.Query().Get("per_page"))
+	if err != nil || per <= 0 {
+		per = 30
+	}
+	page, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || page <= 0 {
+		page = 1
+	}
+	from := min((page-1)*per, len(items))
+	to := min(from+per, len(items))
+	if to < len(items) {
+		next := *r.URL
+		q := next.Query()
+		q.Set("page", strconv.Itoa(page+1))
+		next.RawQuery = q.Encode()
+		w.Header().Set("Link", fmt.Sprintf(`<http://%s%s>; rel="next"`, r.Host, next.RequestURI()))
+	}
+	return items[from:to]
 }
 
 func emptyIfNil[T any](s []T) []T {
