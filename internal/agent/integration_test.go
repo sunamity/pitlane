@@ -509,12 +509,15 @@ if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refuse
 
 	// U: the agent measures what the job uses (stats sampled every 500ms here): 50 MB in
 	// /dev/shm (charged to the container's memory) and one core burned for 6 s. While it runs,
-	// a lease poll reports the memory in use.
+	// its heartbeats report the memory in use. Scheduled at half its declared memory, its
+	// container gets that as a soft reservation (cgroup v2 memory.low) under the 256 MiB limit.
 	jobU := fs.add("job-u", api.JobSpec{Image: "alpine:3.20", Command: `head -c 50000000 /dev/zero > /dev/shm/fill
+echo "reservation=$(cat /sys/fs/cgroup/memory.low 2>/dev/null || cat /sys/fs/cgroup/memory/memory.soft_limit_in_bytes)"
 echo burning
 timeout 6 sh -c 'while :; do :; done'
 rm /dev/shm/fill
-echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commit, nil)
+echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commit,
+		func(j *fakeJob) { j.lease.SchedCost = &api.Resources{CPUs: 0.5, Memory: 128 << 20} })
 	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(logOf(jobU), "burning"); {
 		if time.Now().After(deadline) {
 			t.Fatalf("U never started:\n%s", logOf(jobU))
@@ -528,6 +531,9 @@ echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commi
 	if u := repU.Usage; repU.State != api.StatePassed || u == nil || u.Samples < 6 || u.PeakMemory < 40e6 || u.AvgCPUs < 0.4 ||
 		u.P95CPUs < 0.8 || u.DurationMs < 6000 {
 		t.Errorf("U: report %+v usage %+v\n%s", repU, repU.Usage, logOf(jobU))
+	}
+	if !strings.Contains(logOf(jobU), "reservation=134217728") {
+		t.Errorf("U: soft memory reservation:\n%s", logOf(jobU))
 	}
 	if !strings.Contains(logOf(jobU), "[pitlane] measured: peak memory") {
 		t.Errorf("U: no measurement line:\n%s", logOf(jobU))

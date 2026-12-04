@@ -20,7 +20,7 @@ type statser interface {
 	ContainerStats(ctx context.Context, id string) (docker.Stats, error)
 }
 
-// series is one container's (or the job's total) samples.
+// series is the job's samples, summed over its containers.
 type series struct {
 	peak int64
 	cpus []float64 // cores, one per interval
@@ -54,8 +54,8 @@ type cpuMark struct {
 }
 
 // sampler measures a job while it runs: every interval it reads the stats of the job container
-// and its service containers, and keeps the peak memory (cgroup v2 has no max_usage, so the max
-// of the samples) and the CPU cores used per interval, per container and summed.
+// and its service containers, and keeps the peak of their summed memory (cgroup v2 has no
+// max_usage, so the max of the samples) and the CPU cores they used per interval.
 type sampler struct {
 	dk         statser
 	containers map[string]string // service name ("" = the job container) -> container id
@@ -63,16 +63,11 @@ type sampler struct {
 	mu      sync.Mutex
 	last    map[string]cpuMark
 	total   series
-	each    map[string]*series
 	current int64 // total memory at the last sample
 }
 
 func newSampler(dk statser, containers map[string]string) *sampler {
-	s := &sampler{dk: dk, containers: containers, last: map[string]cpuMark{}, each: map[string]*series{}}
-	for name := range containers {
-		s.each[name] = &series{}
-	}
-	return s
+	return &sampler{dk: dk, containers: containers, last: map[string]cpuMark{}}
 }
 
 // run samples now and then every interval until ctx ends.
@@ -110,7 +105,6 @@ func (s *sampler) sample(ctx context.Context) {
 		if cOK {
 			c = float64(now.total-prev.total) / float64(now.at.Sub(prev.at))
 		}
-		s.each[name].add(m, c, cOK)
 		s.mu.Unlock()
 		mem += m
 		cpu += c
@@ -141,14 +135,5 @@ func (s *sampler) result(d time.Duration) *api.JobUsage {
 		return nil
 	}
 	u := s.total.usage(d)
-	for name, se := range s.each {
-		if name == "" || se.mems == 0 {
-			continue
-		}
-		if u.Services == nil {
-			u.Services = map[string]api.JobUsage{}
-		}
-		u.Services[name] = se.usage(d)
-	}
 	return &u
 }

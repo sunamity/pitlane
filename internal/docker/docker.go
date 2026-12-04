@@ -342,15 +342,18 @@ type Mount struct {
 }
 
 type HostConfig struct {
-	Mounts      []Mount  `json:"Mounts,omitempty"`
-	NanoCPUs    int64    `json:"NanoCpus,omitempty"`
-	Memory      int64    `json:"Memory,omitempty"`
-	NetworkMode string   `json:"NetworkMode,omitempty"`
-	Init        *bool    `json:"Init,omitempty"`
-	PidsLimit   *int64   `json:"PidsLimit,omitempty"`
-	CapDrop     []string `json:"CapDrop,omitempty"`
-	CapAdd      []string `json:"CapAdd,omitempty"`
-	SecurityOpt []string `json:"SecurityOpt,omitempty"`
+	Mounts   []Mount `json:"Mounts,omitempty"`
+	NanoCPUs int64   `json:"NanoCpus,omitempty"`
+	Memory   int64   `json:"Memory,omitempty"`
+	// MemoryReservation is a soft limit: under memory pressure the kernel reclaims from
+	// containers above it first. At most Memory.
+	MemoryReservation int64    `json:"MemoryReservation,omitempty"`
+	NetworkMode       string   `json:"NetworkMode,omitempty"`
+	Init              *bool    `json:"Init,omitempty"`
+	PidsLimit         *int64   `json:"PidsLimit,omitempty"`
+	CapDrop           []string `json:"CapDrop,omitempty"`
+	CapAdd            []string `json:"CapAdd,omitempty"`
+	SecurityOpt       []string `json:"SecurityOpt,omitempty"`
 }
 
 type EndpointSettings struct {

@@ -72,13 +72,6 @@ func TestSamplerPeakAndCPU(t *testing.T) {
 	if math.Abs(u.AvgCPUs-(1.5+2+0.25)/3) > 1e-9 || u.P95CPUs < 1.9 {
 		t.Fatalf("cpu avg %g p95 %g", u.AvgCPUs, u.P95CPUs)
 	}
-	db := u.Services["db"]
-	if db.PeakMemory != 60*mib || db.AvgCPUs != 0.5 || db.Samples != 2 {
-		t.Fatalf("service usage %+v", db)
-	}
-	if _, ok := u.Services[""]; ok {
-		t.Fatal("the job container is not a service")
-	}
 }
 
 func TestStatsMemoryCgroupV1(t *testing.T) {
@@ -124,5 +117,28 @@ func TestUploaderPreempt(t *testing.T) {
 	f.cancel, preempted = true, false
 	if err := u.sync(context.Background()); err != nil || preempted {
 		t.Fatal("a cancel wins over a preemption")
+	}
+}
+
+// A container's soft memory reservation is its share of the job's scheduling cost, never above
+// its hard limit, and none when the job is scheduled at its declared cost.
+func TestSoftMem(t *testing.T) {
+	const mib = 1 << 20
+	spec := api.JobSpec{Cost: api.Cost{CPUs: 1, Memory: "768MiB"},
+		Services: map[string]api.Service{"db": {Cost: &api.Cost{CPUs: 0.5, Memory: "256MiB"}}}}
+	j := &job{l: &api.Lease{Spec: spec, SchedCost: &api.Resources{CPUs: 0.5, Memory: 512 * mib}}}
+	if got := j.softMem(768 * mib); got != 384*mib {
+		t.Errorf("job container: %d MiB, want half of 768", got/mib)
+	}
+	if got := j.softMem(256 * mib); got != 128*mib {
+		t.Errorf("service: %d MiB, want half of 256", got/mib)
+	}
+	j.l.SchedCost = &api.Resources{CPUs: 1.5, Memory: 1024 * mib}
+	if got := j.softMem(768 * mib); got != 0 {
+		t.Errorf("scheduled at the declared cost: %d", got)
+	}
+	j.l.SchedCost = nil
+	if got := j.softMem(768 * mib); got != 0 {
+		t.Errorf("an older server: %d", got)
 	}
 }

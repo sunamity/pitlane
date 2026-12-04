@@ -16,16 +16,14 @@ type Resources struct {
 }
 
 // JobUsage is what a job actually used, measured by the machine from container stats sampled
-// every 2 s. The top-level numbers cover the job container and its services together (summed per
-// sample); Services has each service on its own. (Named JobUsage because Usage is the
-// usage.report result.)
+// every 2 s, the job container and its services together (summed per sample). (Named JobUsage
+// because Usage is the usage.report result.)
 type JobUsage struct {
-	PeakMemory int64               `json:"peak_memory"` // bytes, highest sample
-	AvgCPUs    float64             `json:"avg_cpus"`    // cores, mean over the run
-	P95CPUs    float64             `json:"p95_cpus"`    // cores, 95th percentile of samples
-	DurationMs int64               `json:"duration_ms"` // wall time of the command
-	Samples    int                 `json:"samples"`
-	Services   map[string]JobUsage `json:"services,omitempty"`
+	PeakMemory int64   `json:"peak_memory"` // bytes, highest sample
+	AvgCPUs    float64 `json:"avg_cpus"`    // cores, mean over the run
+	P95CPUs    float64 `json:"p95_cpus"`    // cores, 95th percentile of samples
+	DurationMs int64   `json:"duration_ms"` // wall time of the command
+	Samples    int     `json:"samples"`
 }
 
 // Estimate is a cost learned from a scope's recent successful runs.

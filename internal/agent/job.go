@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -245,11 +246,12 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		WorkingDir: pathWorkspace,
 		Labels:     j.labels,
 		HostConfig: docker.HostConfig{
-			Mounts:      mounts,
-			NanoCPUs:    int64(spec.Cost.CPUs * 1e9),
-			Memory:      memory,
-			NetworkMode: network,
-			Init:        &init,
+			Mounts:            mounts,
+			NanoCPUs:          int64(spec.Cost.CPUs * 1e9),
+			Memory:            memory,
+			MemoryReservation: j.softMem(memory),
+			NetworkMode:       network,
+			Init:              &init,
 		},
 	}
 	id, err := a.createContainer(ctx, "pitlane-"+sanitize(l.JobID), cfg)
@@ -285,7 +287,8 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	statsCtx, stopStats := context.WithCancel(bg)
 	statsDone := make(chan struct{})
 	go func() { defer close(statsDone); smp.run(statsCtx, every) }()
-	defer func() { stopStats(); <-statsDone }()
+	endStats := sync.OnceFunc(func() { stopStats(); <-statsDone })
+	defer endStats()
 
 	logsCtx, stopLogs := context.WithCancel(bg)
 	defer stopLogs()
@@ -328,7 +331,6 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 		a.dk.ContainerStop(bg, id, stopGrace)
 		res = <-waitCh
 	case <-ctx.Done():
-		stopStats()
 		if errors.Is(context.Cause(ctx), errStale) {
 			a.dk.ContainerKill(bg, id, "KILL")
 		} else {
@@ -346,8 +348,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	if res.err != nil && !timedOut && ctx.Err() == nil {
 		return j.fail(ctx, fmt.Errorf("wait for job container: %w", res.err))
 	}
-	stopStats()
-	<-statsDone
+	endStats() // the last sample is in: read the results
 	code := res.code
 	elapsed := time.Since(started)
 	dur := elapsed.Round(100 * time.Millisecond)
@@ -376,7 +377,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	rep.ExitCode = &code
 	rep.Usage = smp.result(elapsed)
 	if u := rep.Usage; u != nil {
-		j.logf("measured: peak memory %s, %.2f cpus on average (p95 %.2f), %d samples", api.FormatSize(u.PeakMemory), u.AvgCPUs, u.P95CPUs, u.Samples)
+		j.logf("measured: peak memory %s, %.2f cpus on average (p95 %.2f), %d samples", api.FormatMem(u.PeakMemory), u.AvgCPUs, u.P95CPUs, u.Samples)
 	}
 	if rep.State == api.StatePreempted {
 		rep.ExitCode = nil
@@ -631,7 +632,7 @@ func (j *job) startServices(ctx context.Context, network string) error {
 			Env:    env,
 			Labels: j.labels,
 			HostConfig: docker.HostConfig{NetworkMode: network,
-				NanoCPUs: int64(cost.CPUs * 1e9), Memory: mem},
+				NanoCPUs: int64(cost.CPUs * 1e9), Memory: mem, MemoryReservation: j.softMem(mem)},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
 			}},
@@ -649,6 +650,19 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		j.logf("service %s up (%s)", name, svc.Image)
 	}
 	return nil
+}
+
+// softMem is the soft memory reservation of a container whose hard limit is limit: its share
+// of the job's scheduling cost (what the server counts the job as holding when it learned the
+// job needs less than declared), never above the limit. 0 (none) when the job is scheduled at
+// its declared cost. The hard limit stays the declared cost, so the job can still burst to it.
+func (j *job) softMem(limit int64) int64 {
+	sc := j.l.SchedCost
+	_, declared := j.l.Spec.Total()
+	if sc == nil || declared <= 0 || sc.Memory <= 0 || sc.Memory >= declared {
+		return 0
+	}
+	return min(limit, int64(float64(limit)*float64(sc.Memory)/float64(declared)))
 }
 
 // cleanup removes everything labelled with this job (containers, network, workspace volume) and
