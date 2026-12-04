@@ -170,12 +170,12 @@ test("a read token sees everything and is offered no action", async ({ page }) =
   pl(["cancel", id])
 })
 
-// One Access team for the whole file: the server caches its key by key id, so a second team
-// (a new key under the same id) would not verify until the server fetched the keys again.
+// One Access team for the whole run, its key kept in a file: the server caches the key by key
+// id, so a second key under the same id (another team, or a retry in a new worker) would not verify.
 let team: AccessTeam | undefined
 async function accessTeam(): Promise<AccessTeam> {
   if (!team) {
-    team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
+    team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"))
     await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
   }
   return team

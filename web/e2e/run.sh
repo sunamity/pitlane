@@ -144,10 +144,11 @@ git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm fix
 export PITLANE_E2E_URL=$URL PITLANE_E2E_ADMIN=$ADMIN PITLANE_E2E_BIN=$PL PITLANE_E2E_REPO=$REPO
 export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE
 export PITLANE_E2E_UI_URL=http://127.0.0.1:$UI_PORT PITLANE_E2E_JWKS_PORT=$JWKS_PORT PITLANE_E2E_ACCESS_AUD=$ACCESS_AUD
+export PITLANE_E2E_ACCESS_KEY=$TMP/access-key.pem # the stand-in Access team's key, for the whole run
 if [[ ${WEB_E2E_HOLD:-} == 1 ]]; then
   log "holding: $URL (admin token in $DATA/admin.token); Ctrl-C to stop"
-  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q\n' \
-    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
+  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q PITLANE_E2E_ACCESS_KEY=%q\n' \
+    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" "$PITLANE_E2E_ACCESS_KEY" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
   while alive "$SERVER_PID" && alive "$AGENT_PID"; do sleep 2; done
   die "server or agent exited"
 fi

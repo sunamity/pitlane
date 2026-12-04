@@ -1,6 +1,7 @@
 // A stand-in for a Cloudflare Access team: a locally generated RSA key, its JWKS on the port the
 // server's serve.yaml names (certs_url), and RS256 assertions signed with it.
-import { generateKeyPairSync, sign, type KeyObject } from "node:crypto"
+import { createPrivateKey, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer, type Server } from "node:http"
 
 const TEAM = "example.cloudflareaccess.com"
@@ -10,8 +11,18 @@ export class AccessTeam {
   private key: KeyObject
   private server?: Server
 
-  constructor(private audience: string) {
+  /** keyFile (PEM) keeps the team's key for the whole run: the server caches keys by key id, so
+   * a retried test (a new worker) must sign with the same key. Without one, a new key: a forger. */
+  constructor(
+    private audience: string,
+    keyFile?: string,
+  ) {
+    if (keyFile && existsSync(keyFile)) {
+      this.key = createPrivateKey(readFileSync(keyFile))
+      return
+    }
     this.key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+    if (keyFile) writeFileSync(keyFile, this.key.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
   }
 
   /** Serves the key set on 127.0.0.1:port at /cdn-cgi/access/certs. */
