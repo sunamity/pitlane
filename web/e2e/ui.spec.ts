@@ -156,7 +156,7 @@ test("a read token sees everything and is offered no action", async ({ page }) =
   await expect(page.getByRole("button", { name: /^Actions for / })).toHaveCount(0)
   await page.goto("/settings")
   await expect(page.locator(`[data-setting="preempt_after"]`)).toBeVisible()
-  await expect(page.locator(`[data-setting="memory_limit_factor"]`)).toContainText("1.5 (default)")
+  await expect(page.locator(`[data-setting="memory_limit_factor"]`)).toContainText(/1\.5$/)
   await expect(page.getByRole("button", { name: "Edit" })).toHaveCount(0)
   for (const p of ["/agents", "/profiles", "/events"]) {
     await page.goto(p)
