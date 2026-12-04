@@ -333,10 +333,11 @@ func TestDockerExecAndLogTail(t *testing.T) {
 			t.Errorf("exec %v: %d %v, want %d", tc.cmd, code, err, tc.code)
 		}
 	}
-	// With a writer, its stdout and stderr come back too.
+	// With a writer, its stdout and stderr come back too (the two streams' relative order is not
+	// guaranteed).
 	var execOut bytes.Buffer
 	if code, err := c.ContainerExec(ctx, sel, id, []string{"sh", "-c", "echo to-out; echo to-err >&2; exit 4"}, &execOut); err != nil || code != 4 ||
-		execOut.String() != "to-out\nto-err\n" {
+		!strings.Contains(execOut.String(), "to-out\n") || !strings.Contains(execOut.String(), "to-err\n") || execOut.Len() != len("to-out\nto-err\n") {
 		t.Errorf("exec with output: %d %v %q", code, err, execOut.String())
 	}
 	// A missing program fails at start (an error from the daemon), never as a success.

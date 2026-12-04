@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -760,8 +761,9 @@ func TestVolumeNamesAreUnambiguous(t *testing.T) {
 	if n := volumeName("pitlane-cache-", "default", "p", "c"); len(n) != len("pitlane-cache-")+16 {
 		t.Errorf("volume name %q", n)
 	}
-	// The agent's mounts are what api.ReservedPaths keeps caches away from.
-	for _, p := range []string{pathWorkspace, pathMirror, pathIn, pathOut} {
+	// The agent's mounts are what api.ReservedPaths keeps caches away from; the workspace is
+	// api.ReservedMounts (a cache may sit inside the checkout, not replace it).
+	for _, p := range []string{pathMirror, pathIn, pathOut} {
 		reserved := false
 		for _, r := range api.ReservedPaths {
 			reserved = reserved || p == r || strings.HasPrefix(p, r+"/")
@@ -769,5 +771,8 @@ func TestVolumeNamesAreUnambiguous(t *testing.T) {
 		if !reserved {
 			t.Errorf("%s is not in api.ReservedPaths", p)
 		}
+	}
+	if !slices.Contains(api.ReservedMounts, pathWorkspace) {
+		t.Errorf("%s is not in api.ReservedMounts", pathWorkspace)
 	}
 }
