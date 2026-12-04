@@ -79,6 +79,12 @@ type logClient interface {
 }
 
 // uploader posts the log to machine.log; every post (empty or not) is also the lease heartbeat.
+//
+// The server requeues a job whose lease has not been extended for the lease TTL. So once the
+// uploader has had no successful post for a full TTL, another machine may already run the job:
+// the uploader then calls onStale (kill, no report) instead of retrying forever. It measures
+// from the moment the last successful post was sent, never later than the server extended the
+// lease, on the monotonic clock.
 type uploader struct {
 	c        logClient
 	jobID    string
@@ -86,15 +92,71 @@ type uploader struct {
 	buf      *logBuffer
 	interval time.Duration
 	chunk    int
-	onCancel func() // the server asked to stop the job
-	onStale  func() // the lease moved on: kill, no report
+	ttl      time.Duration    // lease TTL (0: defaultLeaseTTL)
+	now      func() time.Time // clock (nil: time.Now); tests inject a fake one
+	onCancel func()           // the server asked to stop the job
+	onStale  func()           // the lease moved on or was lost: kill, no report
 
 	mu sync.Mutex // serialises sync calls (ticker and final flush)
+
+	okMu   sync.Mutex
+	lastOK time.Time // when the last successful post was sent (start: when the uploader began)
 }
 
-const defaultChunk = 1 << 20
+const (
+	defaultChunk    = 1 << 20
+	defaultLeaseTTL = 30 * time.Second
+)
 
 var errStaleLease = errors.New("lease is stale")
+
+func (u *uploader) clock() time.Time {
+	if u.now != nil {
+		return u.now()
+	}
+	return time.Now()
+}
+
+func (u *uploader) leaseTTL() time.Duration {
+	if u.ttl > 0 {
+		return u.ttl
+	}
+	return defaultLeaseTTL
+}
+
+// start sets the heartbeat reference to now: the lease was granted just before.
+func (u *uploader) start() {
+	u.okMu.Lock()
+	defer u.okMu.Unlock()
+	if u.lastOK.IsZero() {
+		u.lastOK = u.clock()
+	}
+}
+
+// ok records a successful post that was sent at sent.
+func (u *uploader) ok(sent time.Time) {
+	u.okMu.Lock()
+	defer u.okMu.Unlock()
+	if sent.After(u.lastOK) {
+		u.lastOK = sent
+	}
+}
+
+// remaining is how long the lease surely lasts on the server without another successful post.
+func (u *uploader) remaining() time.Duration {
+	u.okMu.Lock()
+	defer u.okMu.Unlock()
+	if u.lastOK.IsZero() {
+		return u.leaseTTL()
+	}
+	return u.leaseTTL() - u.clock().Sub(u.lastOK)
+}
+
+// revoked reports errors after which the machine may no longer run the job: the lease moved on,
+// or the machine's token was revoked (machines.remove) or lost its scope.
+func revoked(err error) bool {
+	return isCode(err, api.CodeStaleLease) || isCode(err, api.CodeUnauthorized) || isCode(err, api.CodeForbidden)
+}
 
 // sync posts everything pending (in chunks) or, with nothing pending, one heartbeat.
 func (u *uploader) sync(ctx context.Context) error {
@@ -110,13 +172,17 @@ func (u *uploader) sync(ctx context.Context) error {
 		if len(p) == 0 && !first {
 			return nil
 		}
+		sent := u.clock()
 		reply, err := u.c.Log(ctx, u.jobID, u.lease, off, p)
+		if err == nil {
+			u.ok(sent)
+		}
 		if err != nil {
-			if isCode(err, api.CodeStaleLease) {
+			if revoked(err) {
 				if u.onStale != nil {
 					u.onStale()
 				}
-				return errStaleLease
+				return fmt.Errorf("%w: %v", errStaleLease, err)
 			}
 			var lc *logConflict
 			if errors.As(err, &lc) && conflicts < 3 {
@@ -140,19 +206,39 @@ func (u *uploader) sync(ctx context.Context) error {
 	}
 }
 
-// loop syncs every interval until ctx ends. A failed post is retried on the next tick; the server
-// requeues the job if heartbeats stop for longer than the lease TTL.
+// loop syncs every interval until ctx ends. A failed post is retried on the next tick, but no
+// post may outlast the lease: once a full TTL has passed without a successful post, the server
+// has requeued the job, so loop calls onStale and returns.
 func (u *uploader) loop(ctx context.Context, logf func(string, ...any)) {
+	u.start()
 	t := time.NewTicker(u.interval)
 	defer t.Stop()
 	for {
-		if err := u.sync(ctx); err != nil {
+		left := u.remaining()
+		if left > 0 {
+			callCtx, cancel := context.WithTimeout(ctx, left)
+			err := u.sync(callCtx)
+			cancel()
 			if errors.Is(err, errStaleLease) {
+				if logf != nil {
+					logf("job %s: %v; stopping it without a report", u.jobID, err)
+				}
 				return
 			}
-			if ctx.Err() == nil && logf != nil {
+			if err != nil && ctx.Err() == nil && logf != nil {
 				logf("job %s: log upload: %v", u.jobID, err)
 			}
+			left = u.remaining()
+		}
+		if left <= 0 && ctx.Err() == nil {
+			if logf != nil {
+				logf("job %s: no successful heartbeat for %s (the lease TTL); the server has requeued the job, stopping it without a report",
+					u.jobID, u.leaseTTL())
+			}
+			if u.onStale != nil {
+				u.onStale()
+			}
+			return
 		}
 		select {
 		case <-ctx.Done():

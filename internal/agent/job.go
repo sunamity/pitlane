@@ -76,9 +76,11 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	}
 	up := &uploader{
 		c: a.mc, jobID: l.JobID, lease: l.LeaseID, buf: j.log, interval: interval,
+		ttl:      time.Duration(l.LeaseTTLMs) * time.Millisecond,
 		onCancel: func() { cancel(errCancelled) },
 		onStale:  func() { cancel(errStale) },
 	}
+	up.start() // the lease was granted just now: its TTL runs from here
 	upCtx, stopUp := context.WithCancel(context.Background())
 	upDone := make(chan struct{})
 	go func() { defer close(upDone); up.loop(upCtx, a.logf) }()
@@ -99,7 +101,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 
 	switch {
 	case errors.Is(cause, errStale):
-		a.logf("job %s: lease is stale; stopped without report", l.JobID)
+		a.logf("job %s: lease is stale or lost; stopped without report", l.JobID)
 		return
 	case errors.Is(cause, errShutdown):
 		a.logf("job %s: stopped by shutdown; the server will requeue it", l.JobID)
@@ -519,7 +521,7 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 	got, err := j.a.mc.Bundle(ctx, l.JobID, l.LeaseID, haves, f)
 	cerr := f.Close()
 	if err != nil {
-		if isCode(err, api.CodeStaleLease) {
+		if revoked(err) {
 			j.cancel(errStale)
 			return errStale
 		}

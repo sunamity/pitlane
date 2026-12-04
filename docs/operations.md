@@ -112,7 +112,7 @@ pitlane doctor
 
 - **Budget** (`--cpus`, `--memory`) is what Pitlane may use at once, not what the laptop has. Leave room for yourself. Jobs only start when their cost fits the free budget.
 - **Labels.** The agent adds `linux` and the container architecture (`arm64` or `amd64`), because jobs run in Linux containers. Add your own (`--label mac`, `--label gpu`) for scopes with `requires`.
-- **Sleep and network loss** stop the heartbeat. After the lease TTL (default 30 s), the job is requeued on another machine; after `max_attempts` (default 2) it is `lost`.
+- **Sleep and network loss** stop the heartbeat. After the lease TTL (default 30 s), the job is requeued on another machine; after `max_attempts` (default 2) it is `lost`. The cut-off machine kills the job itself once it has gone a full TTL without a successful heartbeat, and a removed machine kills its jobs at its next heartbeat, so the same job does not keep running in two places.
 - **`agent.yaml`** also holds `helper_image` (default `ghcr.io/sunamity/pitlane-base:latest`; pin a version tag for reproducible fleets), `docker_host` and `work_dir`. Restart the agent after editing it.
 
 A Linux machine joins the same way. `machine join` installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise. For a user unit, run `loginctl enable-linger $USER` so it runs without a login session.

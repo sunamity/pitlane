@@ -195,6 +195,9 @@ func testHeartbeatExtends(t *testing.T, e *env) {
 	m := e.join("m1", 8, "16GiB")
 	j := e.submit("unit")
 	l := e.claim(m)
+	if l.LeaseTTLMs != 30000 {
+		t.Fatalf("lease_ttl_ms %d, want the settings' 30s", l.LeaseTTLMs)
+	}
 	e.clock.Advance(20 * time.Second)
 	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, nil)
 	e.must(err)

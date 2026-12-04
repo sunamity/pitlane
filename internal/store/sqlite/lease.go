@@ -56,7 +56,8 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (*api.Lease, err
 			return err
 		}
 		lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
-			Commit: j.Commit, Spec: j.Spec, Labels: j.Labels, HeartbeatMs: sched.HeartbeatInterval(ttl).Milliseconds()}
+			Commit: j.Commit, Spec: j.Spec, Labels: j.Labels, HeartbeatMs: sched.HeartbeatInterval(ttl).Milliseconds(),
+			LeaseTTLMs: ttl.Milliseconds()}
 		return nil
 	})
 	return lease, err

@@ -167,6 +167,149 @@ func TestUploaderLoopHeartbeats(t *testing.T) {
 	}
 }
 
+// manualClock is a fake monotonic clock for the uploader.
+type manualClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *manualClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *manualClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+// failingLog answers every post with err (after blocking until ctx ends, if hang is set).
+type failingLog struct {
+	err   error
+	hang  bool
+	mu    sync.Mutex
+	calls int
+}
+
+func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte) (api.LogReply, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if f.hang {
+		<-ctx.Done()
+		return api.LogReply{}, ctx.Err()
+	}
+	return api.LogReply{}, f.err
+}
+
+func (f *failingLog) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// A machine cut off from the server keeps retrying heartbeats until a full lease TTL has passed
+// since the last successful one; then it stops the job (no report) because the server has
+// requeued it. Measured on the injected clock, so the test does not wait 30 s.
+func TestUploaderStopsAfterLeaseTTLWithoutHeartbeat(t *testing.T) {
+	clk := &manualClock{t: time.Unix(1000, 0)}
+	f := &fakeLog{}
+	stale := make(chan struct{})
+	u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: time.Millisecond, ttl: 30 * time.Second,
+		now: clk.now, onStale: func() { close(stale) }}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); u.loop(ctx, t.Logf) }()
+
+	// Healthy heartbeats for a while: the reference moves along with the clock. Two posts after
+	// each step guarantee one was sent after it.
+	healthy := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.calls) }
+	for i := 0; i < 5; i++ {
+		clk.advance(20 * time.Second)
+		waitCalls(t, healthy, healthy()+2)
+	}
+	// The network goes: every post fails. 29 s later the job still runs.
+	down := &failingLog{err: errors.New("dial tcp: connection refused")}
+	u.mu.Lock()
+	u.c = down
+	u.mu.Unlock()
+	waitCalls(t, down.n, 1)
+	clk.advance(29 * time.Second)
+	waitCalls(t, down.n, down.n()+2)
+	select {
+	case <-stale:
+		t.Fatal("stopped before a full lease TTL without heartbeat")
+	default:
+	}
+	clk.advance(2 * time.Second)
+	select {
+	case <-stale:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still running a full lease TTL after the last successful heartbeat")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not return after stopping the job")
+	}
+}
+
+func waitCalls(t *testing.T, n func() int, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); n() < want; {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls, want %d", n(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A post that hangs (a partition with no reset) must not hold the job past the lease TTL.
+func TestUploaderHangingHeartbeatHonoursTTL(t *testing.T) {
+	f := &failingLog{hang: true}
+	stale := make(chan struct{})
+	u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: 10 * time.Millisecond, ttl: 300 * time.Millisecond,
+		onStale: func() { close(stale) }}
+	start := time.Now()
+	go u.loop(context.Background(), nil)
+	select {
+	case <-stale:
+		if d := time.Since(start); d < 300*time.Millisecond {
+			t.Fatalf("stopped after %s, before the TTL", d)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hanging heartbeat kept the job past the lease TTL")
+	}
+}
+
+// A machine whose token was revoked (machines.remove) or lost its scope stops at once, like a
+// stale lease, and never reports.
+func TestUploaderUnauthorizedIsRevoked(t *testing.T) {
+	for _, code := range []string{api.CodeUnauthorized, api.CodeForbidden, api.CodeStaleLease} {
+		f := &failingLog{err: &api.Error{Code: code, Status: api.StatusOf(code)}}
+		stale := make(chan struct{})
+		var once sync.Once
+		u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: time.Hour, onStale: func() { once.Do(func() { close(stale) }) }}
+		done := make(chan struct{})
+		go func() { defer close(done); u.loop(context.Background(), nil) }()
+		select {
+		case <-stale:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: job not stopped", code)
+		}
+		<-done
+		if n := f.n(); n != 1 {
+			t.Errorf("%s: %d posts, want 1 (no retry)", code, n)
+		}
+		if err := u.flush(context.Background()); !errors.Is(err, errStaleLease) {
+			t.Errorf("%s: flush = %v, want stale (no report)", code, err)
+		}
+	}
+}
+
 func TestBackoff(t *testing.T) {
 	b := newBackoff(time.Second, 30*time.Second)
 	b.rnd = func() float64 { return 0.999999 }
