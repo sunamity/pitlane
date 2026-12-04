@@ -75,6 +75,8 @@ type ScopeSpec struct {
 	Services     map[string]Service `json:"services,omitempty" yaml:"services,omitempty"`
 	Env          map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
 	Timeout      string             `json:"timeout,omitempty" yaml:"timeout,omitempty"` // Go duration, default the project's
+	// Preemptible jobs may be stopped and requeued for a higher-priority job (architecture §3).
+	Preemptible bool `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
 }
 
 // ProjectSpec is what `projects.apply` takes, as JSON or YAML (also the .pitlane.yml overlay).
@@ -129,6 +131,33 @@ type Settings struct {
 	// queued behind it, so it is not starved by smaller jobs (architecture §3); "0" disables.
 	// Default "10m".
 	ReserveAfter string `json:"reserve_after"`
+
+	// Smart scheduling (architecture §3). A zero value takes the default; each field says how
+	// to turn its behaviour off.
+
+	// ProfileWindow is how many recent successful runs of a scope its learned estimate uses.
+	// Default 20; -1 turns learning off (declared costs only).
+	ProfileWindow int `json:"profile_window"`
+	// MemoryHeadroom multiplies the p90 of measured peak memory. Default 1.2; at least 1.
+	MemoryHeadroom float64 `json:"memory_headroom"`
+	// CPUOvercommit lets the CPU of scheduled jobs add up to this multiple of a machine's
+	// budget. Memory is never overcommitted. Default 1.25; 1 turns it off.
+	CPUOvercommit float64 `json:"cpu_overcommit"`
+	// PackWindow is how many fitting jobs, in serving order, a machine chooses among by fit.
+	// Default 8; 1 takes the first job that fits.
+	PackWindow int `json:"pack_window"`
+	// HoldMax is the longest a job is held back for a better machine. Default "15s"; "0" never
+	// holds a job back.
+	HoldMax string `json:"hold_max"`
+	// FairHalflife is the half-life of each requester's recorded CPU-seconds; within a
+	// priority, the requester with the least goes first. Default "1h"; "0" turns fair share off.
+	FairHalflife string `json:"fair_halflife"`
+	// PreemptAfter is how long a higher-priority job waits before preemptible jobs are stopped
+	// to make room for it. Default "2m"; "0" turns preemption off.
+	PreemptAfter string `json:"preempt_after"`
+	// Backfill limits backfill on the machine a waiting big job will use to jobs predicted to
+	// end before it can start. Default "on"; "off" falls back to the reserve_after rule only.
+	Backfill string `json:"backfill"`
 }
 
 // ---- jobs ----
@@ -145,7 +174,10 @@ type SubmitRequest struct {
 	DedupeKey *string           `json:"dedupe_key,omitempty"` // nil = default; "" = never join
 	Handoff   bool              `json:"handoff,omitempty"`    // may be withdrawn; implies no dedupe
 	IfIdle    bool              `json:"if_idle,omitempty"`    // refuse (code no_idle_machine) unless a matching machine waits now
-	RequestID string            `json:"request_id,omitempty"` // idempotency key
+	// Preemptible lets the job be stopped and requeued for a higher-priority job (also set
+	// when its scope is preemptible).
+	Preemptible bool   `json:"preemptible,omitempty"`
+	RequestID   string `json:"request_id,omitempty"` // idempotency key
 }
 
 type SubmitResult struct {
@@ -165,6 +197,8 @@ type JobSpec struct {
 	Requires   []string           `json:"requires,omitempty"`
 	TimeoutSec int64              `json:"timeout_s"`
 	OutputsMax int64              `json:"outputs_max"`
+	// Preemptible is the scope's or the submission's preemptible flag, frozen.
+	Preemptible bool `json:"preemptible,omitempty"`
 }
 
 // Total is what the job takes from a machine: the job container's cost plus every service's
@@ -204,6 +238,21 @@ type Job struct {
 	StartedAt   *time.Time        `json:"started_at,omitempty"`
 	FinishedAt  *time.Time        `json:"finished_at,omitempty"`
 	CancelReq   bool              `json:"cancel_requested,omitempty"`
+
+	// Scheduling (architecture §3).
+	Preemptible bool `json:"preemptible,omitempty"`
+	PreemptReq  bool `json:"preempt_requested,omitempty"` // the machine was asked to stop it for a higher-priority job
+	Preemptions int  `json:"preemptions,omitempty"`       // times it was preempted (not counted against max_attempts)
+	// WaitReason says why a queued job has not started, e.g. "needs 5 CPU", "held for #3".
+	WaitReason string `json:"wait_reason,omitempty"`
+	// EstimatedStart is when a queued job is predicted to start, if the running jobs' durations
+	// are known.
+	EstimatedStart *time.Time `json:"estimated_start,omitempty"`
+	// SchedCost is what the scheduler counts the job as taking: min(declared, estimate), with a
+	// floor. Frozen when the job is leased; the container limit stays the declared cost.
+	SchedCost *Resources `json:"sched_cost,omitempty"`
+	Estimate  *Estimate  `json:"estimate,omitempty"` // the learned estimate for its scope, if any
+	Usage     *JobUsage  `json:"usage,omitempty"`    // what the last attempt measured
 }
 
 // JobFilter selects jobs for list and bulk cancel. Labels match all given key=value pairs.
@@ -311,6 +360,10 @@ type LeaseRequest struct {
 	Running []string `json:"running"` // job ids the agent is still running (lets the server spot drift)
 	WaitMs  int64    `json:"wait_ms"` // <= 60000
 	Version string   `json:"version"`
+	// MemUsed is the memory the machine's job and service containers use right now (bytes,
+	// from container stats); 0 = unknown. The server admits a job only if the larger of this
+	// and the scheduled memory, plus the job's estimate, fits the budget.
+	MemUsed int64 `json:"mem_used,omitempty"`
 }
 
 // Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.
@@ -328,19 +381,28 @@ type Lease struct {
 	// successful heartbeat for this long stops the job without reporting it: by then the server
 	// has requeued it. 0 (older servers) means 30 s.
 	LeaseTTLMs int64 `json:"lease_ttl_ms,omitempty"`
+	// SchedCost is what the server counts the job as taking on this machine, and CPUOvercommit
+	// the CPU overcommit it schedules with. The machine keeps asking for work while the
+	// scheduled cost of its jobs leaves room. Zero (older servers): the declared total.
+	SchedCost     *Resources `json:"sched_cost,omitempty"`
+	CPUOvercommit float64    `json:"cpu_overcommit,omitempty"`
 }
 
 // LogReply answers POST /v1/jobs/{id}/log?lease=&offset= (raw body; empty = plain heartbeat).
 type LogReply struct {
 	Accepted int64 `json:"accepted"` // bytes of this attempt's log the server holds
 	Cancel   bool  `json:"cancel"`
+	// Preempt asks the machine to stop the job and report state "preempted"; the server
+	// requeues it without counting the attempt.
+	Preempt bool `json:"preempt,omitempty"`
 }
 
 type Report struct {
-	State    string            `json:"state"` // passed | failed | cancelled | error
+	State    string            `json:"state"` // passed | failed | cancelled | error | preempted
 	ExitCode *int              `json:"exit_code,omitempty"`
 	Reason   string            `json:"reason,omitempty"`
 	Outputs  map[string][]byte `json:"outputs,omitempty"`
+	Usage    *JobUsage         `json:"usage,omitempty"` // measured usage of this attempt
 }
 
 // ---- tokens ----
@@ -409,6 +471,9 @@ type Check struct {
 	OK     bool   `json:"ok"`
 	Detail string `json:"detail,omitempty"`
 	Next   string `json:"next,omitempty"`
+	// Warn marks a passing check with something worth a look (e.g. declared costs far above
+	// the measured ones); Next then says what to do.
+	Warn bool `json:"warn,omitempty"`
 }
 
 type Doctor struct {

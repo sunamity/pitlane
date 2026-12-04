@@ -240,7 +240,51 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.ReserveAfter == "" {
 		s.ReserveAfter = "10m"
 	}
+	if s.ProfileWindow == 0 {
+		s.ProfileWindow = DefaultProfileWindow
+	}
+	if s.MemoryHeadroom == 0 {
+		s.MemoryHeadroom = 1.2
+	}
+	if s.CPUOvercommit == 0 {
+		s.CPUOvercommit = 1.25
+	}
+	if s.PackWindow == 0 {
+		s.PackWindow = 8
+	}
+	if s.HoldMax == "" {
+		s.HoldMax = "15s"
+	}
+	if s.FairHalflife == "" {
+		s.FairHalflife = "1h"
+	}
+	if s.PreemptAfter == "" {
+		s.PreemptAfter = "2m"
+	}
+	if s.Backfill == "" {
+		s.Backfill = "on"
+	}
 	var errs []string
+	if s.ProfileWindow < -1 || s.ProfileWindow > 1000 {
+		errs = append(errs, fmt.Sprintf("profile_window %d must be -1 (off) or 1..1000", s.ProfileWindow))
+	}
+	if s.MemoryHeadroom < 1 || s.MemoryHeadroom > 10 {
+		errs = append(errs, fmt.Sprintf("memory_headroom %g must be between 1 and 10", s.MemoryHeadroom))
+	}
+	if s.CPUOvercommit < 1 || s.CPUOvercommit > 4 {
+		errs = append(errs, fmt.Sprintf("cpu_overcommit %g must be between 1 (off) and 4", s.CPUOvercommit))
+	}
+	if s.PackWindow < 1 || s.PackWindow > 100 {
+		errs = append(errs, fmt.Sprintf("pack_window %d must be 1 (first fit) to 100", s.PackWindow))
+	}
+	for name, v := range map[string]string{"hold_max": s.HoldMax, "fair_halflife": s.FairHalflife, "preempt_after": s.PreemptAfter} {
+		if d, err := api.ParseDuration(v); err != nil || d < 0 {
+			errs = append(errs, fmt.Sprintf("%s %q must be 0 (off) or a duration like 15s", name, v))
+		}
+	}
+	if s.Backfill != "on" && s.Backfill != "off" {
+		errs = append(errs, fmt.Sprintf("backfill %q must be on or off", s.Backfill))
+	}
 	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
 		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))
 	}
@@ -298,4 +342,58 @@ func ReserveAfter(s api.Settings) time.Duration {
 		return d
 	}
 	return 10 * time.Minute
+}
+
+// DefaultProfileWindow is how many recent successful runs a usage profile keeps by default.
+const DefaultProfileWindow = 20
+
+// Sched is the scheduling part of the settings, parsed. Garbage (which NormalizeSettings
+// rejects) falls back to the defaults.
+type Sched struct {
+	Limits         map[string]int
+	ReserveAfter   time.Duration
+	ProfileWindow  int // 0 = learning off
+	MemoryHeadroom float64
+	CPUOvercommit  float64
+	PackWindow     int
+	HoldMax        time.Duration
+	FairHalflife   time.Duration
+	PreemptAfter   time.Duration
+	Backfill       bool
+}
+
+// SchedSettings parses the scheduling settings.
+func SchedSettings(s api.Settings) Sched {
+	n, _ := NormalizeSettings(s)
+	dur := func(v string, def time.Duration) time.Duration {
+		if d, err := api.ParseDuration(v); err == nil && d >= 0 {
+			return d
+		}
+		return def
+	}
+	out := Sched{
+		Limits:         n.Limits,
+		ReserveAfter:   ReserveAfter(n),
+		ProfileWindow:  n.ProfileWindow,
+		MemoryHeadroom: n.MemoryHeadroom,
+		CPUOvercommit:  n.CPUOvercommit,
+		PackWindow:     n.PackWindow,
+		HoldMax:        dur(n.HoldMax, 15*time.Second),
+		FairHalflife:   dur(n.FairHalflife, time.Hour),
+		PreemptAfter:   dur(n.PreemptAfter, 2*time.Minute),
+		Backfill:       n.Backfill != "off",
+	}
+	if out.ProfileWindow < 0 || out.ProfileWindow > 1000 {
+		out.ProfileWindow = 0
+	}
+	if out.MemoryHeadroom < 1 || out.MemoryHeadroom > 10 {
+		out.MemoryHeadroom = 1.2
+	}
+	if out.CPUOvercommit < 1 || out.CPUOvercommit > 4 {
+		out.CPUOvercommit = 1.25
+	}
+	if out.PackWindow < 1 || out.PackWindow > 100 {
+		out.PackWindow = 8
+	}
+	return out
 }
