@@ -17,13 +17,38 @@ import (
 // started stands in for the embedded installer's modification time (If-Modified-Since).
 var started = time.Now()
 
-// installScript serves the embedded installer, so a machine that reaches the server needs nothing
-// else: curl -fsSL <server>/install.sh | sh -s -- --server <server> --code <code>.
+// installScript serves the installer, so a machine that reaches the server needs nothing else:
+// curl -fsSL <server>/install.sh | sh -s -- --server <server> --code <code>. The release's copy
+// that `pitlane release fetch` put into the downloads dir matches the binaries there; without
+// it, the installer embedded in this binary.
 func (s *Server) installScript(c *call) (any, error) {
 	c.w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	c.w.Header().Set("Cache-Control", "no-cache")
-	http.ServeContent(c.w, c.r, "install.sh", started, bytes.NewReader(scripts.Install))
+	f, st, err := s.openDownload("install.sh")
+	if err != nil {
+		http.ServeContent(c.w, c.r, "install.sh", started, bytes.NewReader(scripts.Install))
+		return written, nil
+	}
+	defer f.Close()
+	http.ServeContent(c.w, c.r, "install.sh", st.ModTime(), f)
 	return written, nil
+}
+
+// openDownload opens a regular file of the downloads dir.
+func (s *Server) openDownload(name string) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(filepath.Join(s.opts.DownloadsDir, name))
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = fs.ErrNotExist
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, st, nil
 }
 
 // downloadsGet serves one release file from the downloads dir. Only the exact names in
@@ -36,7 +61,7 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 	}
 	missing := api.E(api.CodeNotFound, "on the server: pitlane release fetch (or copy the release files into "+s.opts.DownloadsDir+")",
 		"the server has no %s in its downloads dir", name)
-	f, err := os.Open(filepath.Join(s.opts.DownloadsDir, name))
+	f, st, err := s.openDownload(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, missing
 	}
@@ -44,15 +69,8 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() {
-		return nil, missing
-	}
 	ctype := "application/octet-stream"
-	if name == "SHA256SUMS" {
+	if name == "SHA256SUMS" || name == "install.sh" {
 		ctype = "text/plain; charset=utf-8"
 	}
 	c.w.Header().Set("Content-Type", ctype)

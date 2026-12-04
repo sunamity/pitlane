@@ -30,9 +30,10 @@ type InviteResult struct {
 	Warning string `json:"warning,omitempty"`
 }
 
-// DownloadFiles are the only names downloads.get serves (GET /dl/{file}): the release binaries
-// and their checksums. `pitlane release fetch` puts them into the server's downloads_dir.
-var DownloadFiles = []string{"pitlane-darwin-arm64", "pitlane-darwin-amd64", "pitlane-linux-arm64", "pitlane-linux-amd64", "SHA256SUMS"}
+// DownloadFiles are the only names downloads.get serves (GET /dl/{file}): the release binaries,
+// the release's installer and their checksums (last). `pitlane release fetch` puts them into the
+// server's downloads_dir; GET /install.sh prefers that installer over the embedded one.
+var DownloadFiles = []string{"pitlane-darwin-arm64", "pitlane-darwin-amd64", "pitlane-linux-arm64", "pitlane-linux-amd64", "install.sh", "SHA256SUMS"}
 
 var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
 

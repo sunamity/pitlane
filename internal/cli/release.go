@@ -34,9 +34,10 @@ func (a *App) cmdRelease(ctx context.Context, args []string) int {
 	return ExitUsage
 }
 
-// releaseFetch downloads the release binaries and SHA256SUMS with the gh CLI (its existing login
-// reaches a private repository), verifies every binary, and moves them into the server's
-// downloads_dir, where GET /dl/{file} serves them to the installer.
+// releaseFetch downloads the release binaries, install.sh and SHA256SUMS with the gh CLI (its
+// existing login reaches a private repository), verifies each against SHA256SUMS, and moves them
+// into the server's downloads_dir, where GET /dl/{file} serves them and GET /install.sh serves
+// the release's installer.
 func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	cf := a.newFlags("release fetch", "[--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]")
 	version := cf.String("version", "", "release tag (default: this binary's version, or the latest release for a development build)")
@@ -98,7 +99,7 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	if err := verifyRelease(tmp); err != nil {
 		return a.fail(cf.c, err)
 	}
-	// SHA256SUMS goes last: a reader that sees the new checksums also finds the new binaries.
+	// SHA256SUMS goes last: a reader that sees the new checksums also finds the new files.
 	for _, name := range api.DownloadFiles {
 		if err := os.Chmod(filepath.Join(tmp, name), 0o644); err != nil {
 			return a.fail(cf.c, err)
@@ -115,8 +116,8 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	return 0
 }
 
-// verifyRelease checks that dir holds every download file and that each binary matches its
-// line in SHA256SUMS.
+// verifyRelease checks that dir holds every download file and that each one matches its line
+// in SHA256SUMS.
 func verifyRelease(dir string) error {
 	sums, err := readSums(filepath.Join(dir, "SHA256SUMS"))
 	if err != nil {

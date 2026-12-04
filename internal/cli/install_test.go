@@ -257,7 +257,7 @@ func TestReleaseFetch(t *testing.T) {
 		t.Fatalf("fetch: %s", ta.errb.String())
 	}
 	gh := ta.commands()[0]
-	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern SHA256SUMS") {
+	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern install.sh") || !strings.Contains(gh, "--pattern SHA256SUMS") {
 		t.Fatalf("gh call %q", gh)
 	}
 	dl := server.DefaultDownloadsDir(dir)
@@ -274,13 +274,15 @@ func TestReleaseFetch(t *testing.T) {
 
 	// A tampered binary is refused and nothing is replaced.
 	bad := newTestApp(t, nil)
-	fakeRelease(t, bad, releaseFiles("pitlane-darwin-arm64"))
 	other := t.TempDir()
-	if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), "checksum mismatch for pitlane-darwin-arm64") {
-		t.Fatalf("tampered: %d %s", code, bad.errb.String())
-	}
-	if ents, _ := os.ReadDir(other); len(ents) != 0 {
-		t.Fatalf("a failed fetch left %v", ents)
+	for _, corrupt := range []string{"pitlane-darwin-arm64", "install.sh"} {
+		fakeRelease(t, bad, releaseFiles(corrupt))
+		if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), "checksum mismatch for "+corrupt) {
+			t.Fatalf("tampered %s: %d %s", corrupt, code, bad.errb.String())
+		}
+		if ents, _ := os.ReadDir(other); len(ents) != 0 {
+			t.Fatalf("a failed fetch left %v", ents)
+		}
 	}
 	// A binary missing from SHA256SUMS is refused too.
 	files := releaseFiles("")

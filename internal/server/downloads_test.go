@@ -24,6 +24,22 @@ func TestInstallScript(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
 		t.Fatalf("content type %q", ct)
 	}
+	// The release's installer in the downloads dir wins over the embedded one.
+	dir := h.srv.opts.DownloadsDir
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "install.sh"), []byte("#!/bin/sh\necho release\n"), 0o644)
+	if resp, body = h.do("GET", "/install.sh", "", nil); resp.StatusCode != 200 || string(body) != "#!/bin/sh\necho release\n" {
+		t.Fatalf("downloads install.sh: %d %q", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("content type %q", ct)
+	}
+	// Not a regular file: the embedded one.
+	os.Remove(filepath.Join(dir, "install.sh"))
+	os.Mkdir(filepath.Join(dir, "install.sh"), 0o755)
+	if resp, body = h.do("GET", "/install.sh", "", nil); resp.StatusCode != 200 || !bytes.Equal(body, scripts.Install) {
+		t.Fatalf("install.sh with a directory in downloads: %d", resp.StatusCode)
+	}
 }
 
 // rawGet sends path exactly as given (no client-side cleaning or escaping) and returns the status.
