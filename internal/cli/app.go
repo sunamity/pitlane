@@ -136,6 +136,7 @@ func commands() []command {
 		{"usage", "Metered usage", (*App).cmdUsage},
 		{"profiles", "Learned usage per scope against the declared cost", (*App).cmdProfiles},
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
+		{"work", "Pull requests and branches by stage, synced with the VCS", (*App).cmdWork},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},
