@@ -63,7 +63,9 @@ func (s *State) Preempt() []Victim {
 				}
 				return cmp.Compare(a.ID, b.ID)
 			})
-			free := s.free(m)
+			// Not s.free: that clamps at zero, so on a machine whose measured use is above its
+			// budget, adding back what a victim holds would overstate the room it makes.
+			free := s.capacity(m).sub(m.Used)
 			p := plan{machine: m.Name}
 			for _, r := range cands {
 				if fitsIn(free, h.Need) {

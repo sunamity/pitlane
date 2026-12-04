@@ -523,6 +523,45 @@ func TestPreempt(t *testing.T) {
 	}
 }
 
+// A machine whose measured use is above its budget: a victim frees only what it holds, so the
+// room it makes is counted from the overrun, not from zero.
+func TestPreemptOverBudget(t *testing.T) {
+	p := plain
+	p.PreemptAfter = 2 * time.Minute
+	urgent := qj("urgent", 5, 1, res(1, 2))
+	urgent.Queued = t0.Add(-3 * time.Minute)
+
+	// Budget 8G, 9G held (a job measured at 7G above its 4G cost, and a 2G victim): stopping
+	// the victim leaves 1G, not room for 2G.
+	m := mach("m", 8, 8)
+	m.Running = []Running{
+		{ID: "fat", Need: res(1, 4), Mem: 7 * gib, Started: t0.Add(-time.Hour)},
+		{ID: "v", Need: res(1, 2), Mem: 2 * gib, Started: t0.Add(-time.Minute), Preemptible: true},
+	}
+	m.Used = res(2, 9)
+	if vs := state(p, []Machine{m}, urgent).Preempt(); len(vs) != 0 {
+		t.Fatalf("stopping v frees no room for 2G: %+v", vs)
+	}
+
+	// 9G held by a 3G job and three 2G victims: two victims make the room, the two with the
+	// least progress.
+	m.Running = []Running{
+		{ID: "fixed", Need: res(1, 3), Mem: 3 * gib, Started: t0.Add(-time.Hour)},
+		{ID: "a", Need: res(1, 2), Mem: 2 * gib, Started: t0.Add(-30 * time.Minute), Preemptible: true},
+		{ID: "b", Need: res(1, 2), Mem: 2 * gib, Started: t0.Add(-2 * time.Minute), Preemptible: true},
+		{ID: "c", Need: res(1, 2), Mem: 2 * gib, Started: t0.Add(-time.Minute), Preemptible: true},
+	}
+	m.Used = res(4, 9)
+	vs := state(p, []Machine{m}, urgent).Preempt()
+	var ids []string
+	for _, v := range vs {
+		ids = append(ids, v.JobID)
+	}
+	if strings.Join(ids, ",") != "c,b" {
+		t.Fatalf("victims %v, want c,b", ids)
+	}
+}
+
 func TestExplain(t *testing.T) {
 	m1 := busy(mach("m1", 8, 32, "linux"), "r1", res(6, 8), t0, 3*time.Minute)
 	arm := qj("arm", 0, 1, res(1, 1))
