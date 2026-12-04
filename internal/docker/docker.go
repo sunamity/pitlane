@@ -545,24 +545,23 @@ func keep[T any](xs []T, sel Selector, labels func(T) map[string]string) []T {
 // ContainerLogs returns the container's stdout and stderr stream (multiplexed unless the container
 // has a TTY; use Demux). follow keeps it open until the container exits.
 func (c *Client) ContainerLogs(ctx context.Context, id string, follow bool) (io.ReadCloser, error) {
-	q := url.Values{"stdout": {"1"}, "stderr": {"1"}}
+	q := url.Values{}
 	if follow {
 		q.Set("follow", "1")
 	}
-	resp, err := c.do(ctx, "GET", "/containers/"+id+"/logs", q, nil)
-	if err != nil {
-		return nil, err
-	}
-	if strings.Contains(resp.Header.Get("Content-Type"), "raw-stream") {
-		return &rawStream{resp.Body}, nil
-	}
-	return resp.Body, nil
+	return c.logs(ctx, id, q)
 }
 
 // ContainerLogTail returns the last lines of the container's stdout and stderr (not followed;
 // multiplexed unless the container has a TTY; use Demux).
 func (c *Client) ContainerLogTail(ctx context.Context, id string, lines int) (io.ReadCloser, error) {
-	q := url.Values{"stdout": {"1"}, "stderr": {"1"}, "tail": {strconv.Itoa(lines)}}
+	return c.logs(ctx, id, url.Values{"tail": {strconv.Itoa(lines)}})
+}
+
+// logs is GET /containers/{id}/logs of stdout and stderr with the extra query q.
+func (c *Client) logs(ctx context.Context, id string, q url.Values) (io.ReadCloser, error) {
+	q.Set("stdout", "1")
+	q.Set("stderr", "1")
 	resp, err := c.do(ctx, "GET", "/containers/"+id+"/logs", q, nil)
 	if err != nil {
 		return nil, err
