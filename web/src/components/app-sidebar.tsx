@@ -43,6 +43,7 @@ import { q } from "@/lib/api/queries"
 import { PERSON_SCOPES } from "@/lib/api/types"
 import type { LiveState } from "@/lib/live"
 import { useSession } from "@/lib/session"
+import { useWorkVisible } from "@/lib/work"
 import { cn } from "@/lib/utils"
 
 export function Logo({ className }: { className?: string }) {
@@ -116,6 +117,7 @@ function NavItem({ to, icon: Icon, label, hint, badge }: { to: string; icon: typ
 
 export function AppSidebar({ live }: { live: LiveState }) {
   const { session, can, logout } = useSession()
+  const workVisible = useWorkVisible()
   const navigate = useNavigate()
   const stats = useQuery(q.stats())
   const machines = useQuery(q.machines())
@@ -139,7 +141,7 @@ export function AppSidebar({ live }: { live: LiveState }) {
           <SidebarGroupContent>
             <SidebarMenu className="gap-px">
               <NavItem to="/" icon={ListIcon} label="Queue" hint="G Q" badge={active || undefined} />
-              <NavItem to="/work" icon={GitPullRequestIcon} label="Work" hint="G W" />
+              {workVisible && <NavItem to="/work" icon={GitPullRequestIcon} label="Work" hint="G W" />}
               <NavItem to="/agents" icon={BotIcon} label="Agents" hint="G A" badge={agentsActive || undefined} />
               <NavItem to="/machines" icon={ServerIcon} label="Machines" hint="G M" badge={machines.data ? `${online}/${machines.data.length}` : undefined} />
               <NavItem to="/projects" icon={FolderGit2Icon} label="Projects" hint="G P" />

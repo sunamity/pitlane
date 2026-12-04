@@ -57,6 +57,8 @@ export interface VCSSpec {
   repo: string
   default_branch?: string
   release?: { convention: string; tag_pattern?: string } | null
+  /** The lowest scope that may read its pull requests: "operate" (default) or "read". */
+  expose?: "read" | "operate" | (string & {})
 }
 
 export interface Project {
@@ -450,6 +452,8 @@ export interface Checks {
   pending: number
   failed?: string[] | null
   statuses_only?: boolean
+  /** More checks than the sync reads: the state is failing or pending, never passing. */
+  truncated?: boolean
 }
 
 export interface WorkJob {
@@ -511,6 +515,8 @@ export interface VCSStatus {
   synced_at?: string | null
   statuses_only?: boolean
   rate_limited_until?: string | null
+  /** More pull requests than the sync reads; the most recently updated are shown. */
+  truncated?: boolean
 }
 
 export interface Work {
@@ -544,6 +550,8 @@ export interface NextRelease {
   latest_tag?: string
   current?: string
   next?: string
+  /** Next is a lower bound: more commits wait than were read. */
+  next_at_least?: boolean
   /** Why next is empty: "nothing to release", "no release PR open", "tags only". */
   next_note?: string
   release_pr?: ReleasePR | null

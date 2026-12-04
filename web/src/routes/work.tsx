@@ -5,6 +5,7 @@ import {
   BotIcon,
   ChevronDownIcon,
   EyeIcon,
+  EyeOffIcon,
   FolderGit2Icon,
   GitBranchIcon,
   GitMergeIcon,
@@ -29,7 +30,10 @@ import { q } from "@/lib/api/queries"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { isActive, type Change, type Checks, type NextRelease, type Stage, type VCSStatus, type WorkItem, type WorkJob } from "@/lib/api/types"
 import { formatAge, formatAgo, formatDateTime, formatDuration, formatUntil, matchesWords, plural, shortSha } from "@/lib/format"
+import { ApiError } from "@/lib/api/http"
 import { useHotkeys } from "@/lib/hotkeys"
+import { useSession } from "@/lib/session"
+import { canSeeWork } from "@/lib/work"
 import { cn } from "@/lib/utils"
 import { FilterChip } from "@/routes/queue"
 
@@ -108,6 +112,7 @@ function ChecksCell({ checks: c }: { checks?: Checks | null }) {
         </span>
         {(c.failed ?? []).length > 0 && <span className="text-muted-foreground">Failing: {(c.failed ?? []).join(", ")}</span>}
         {c.statuses_only && <span className="text-muted-foreground">Commit statuses only: the token cannot read check runs</span>}
+        {c.truncated && <span className="text-muted-foreground">More checks than the sync reads: never shown as passing</span>}
       </TooltipContent>
     </Tooltip>
   )
@@ -382,7 +387,7 @@ function ReleaseBar({ r }: { r: NextRelease }) {
           <span className="text-muted-foreground">{r.latest_tag || "none yet"}</span>
           <span className="text-faint">→</span>
           <span className={cn("font-medium", r.next ? "text-foreground" : "text-muted-foreground")} data-next>
-            {r.next || r.next_note || "?"}
+            {r.next ? `${r.next_at_least ? "≥ " : ""}${r.next}` : r.next_note || "?"}
           </span>
         </span>
         <span className="rounded-[5px] border border-border px-1.5 py-px text-2xs text-muted-foreground">{r.convention}</span>
@@ -492,7 +497,13 @@ function StatusNotice({ status, project }: { status: VCSStatus; project: string 
         </Link>
       </div>
     )
-  if (status.connected) return null
+  if (status.connected)
+    return status.truncated ? (
+      <div className="flex items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground md:px-5" data-vcs-notice="truncated">
+        <TriangleAlertIcon className="size-3.5 text-faint" />
+        More open or recently closed pull requests than the sync reads (1000): the most recently updated are shown.
+      </div>
+    ) : null
   return (
     <div role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b px-4 py-2 text-xs md:px-5" data-vcs-notice="disconnected">
       <TriangleAlertIcon className="size-3.5 text-st-lost" />
@@ -519,6 +530,7 @@ function SyncState({ status, now }: { status: VCSStatus; now: number }) {
         {status.synced_at && <span className="text-muted-foreground">Last sync {formatDateTime(status.synced_at)}</span>}
         {status.rate_limited_until && <span className="text-muted-foreground">Rate limited until {formatDateTime(status.rate_limited_until)}</span>}
         {status.statuses_only && <span className="text-muted-foreground">Commit statuses only: the token cannot read check runs</span>}
+        {status.truncated && <span className="text-muted-foreground">More pull requests than the sync reads: the most recently updated are shown</span>}
       </TooltipContent>
     </Tooltip>
   )
@@ -531,8 +543,10 @@ export function WorkPage() {
   const navigate = useNavigate({ from: "/work" })
   const set = (patch: Partial<WorkSearch>) => navigate({ search: (s) => ({ ...s, ...patch }), replace: true })
   const now = useNow(5_000)
+  const { can } = useSession()
   const projects = useQuery(q.projects())
-  const work = useQuery(q.work(search.project))
+  const visibleProjects = (projects.data ?? []).filter((p) => canSeeWork(p, can))
+  const work = useQuery({ ...q.work(search.project), retry: (n, e) => !(e instanceof ApiError && e.status === 403) && n < 3 })
   const project = work.data?.project ?? search.project
   const status = work.data?.status
   const release = useQuery({ ...q.release(project ?? ""), enabled: !!project && !!status?.configured })
@@ -565,10 +579,10 @@ export function WorkPage() {
       <div className="flex min-h-full flex-col">
         <div className="flex flex-col gap-2 border-b px-4 py-2.5 md:px-5 lg:flex-row lg:items-center lg:gap-4">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {(projects.data?.length ?? 0) > 1 && (
+            {visibleProjects.length > 1 && (
               <FilterChip icon={FolderGit2Icon} label="Project" value={project} onClear={() => set({ project: undefined })}>
                 <DropdownMenuRadioGroup value={project ?? ""} onValueChange={(v) => set({ project: v || undefined, who: undefined })}>
-                  {(projects.data ?? []).map((p) => (
+                  {visibleProjects.map((p) => (
                     <DropdownMenuRadioItem key={p.name} value={p.name}>
                       {p.name}
                       {p.spec.vcs && <span className="ml-auto font-mono text-2xs text-muted-foreground">{p.spec.vcs.repo}</span>}
@@ -642,7 +656,16 @@ export function WorkPage() {
         {release.data && <ReleaseBar r={release.data} />}
 
         <div role="table" aria-label="Work" className="flex-1">
-          {work.isError ? (
+          {work.error instanceof ApiError && work.error.status === 403 ? (
+            <div className="p-4">
+              <EmptyState icon={EyeOffIcon} title="Work is not shown to this login">
+                <p className="max-w-md text-sm text-muted-foreground" data-work-hidden>
+                  The pull requests of {search.project ?? "this server's projects"} are visible to the <code className={code}>operate</code> scope and above. An admin can show a project&apos;s to every login with{" "}
+                  <code className={code}>vcs.expose: read</code> in its configuration.
+                </p>
+              </EmptyState>
+            </div>
+          ) : work.isError ? (
             <div className="p-4">
               <LoadError error={work.error} what="work" />
             </div>

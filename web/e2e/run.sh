@@ -107,7 +107,7 @@ ACCESS_AUD=pitlane-web-e2e
 GITHUB_PORT=$(free_port)
 GITHUB_REPO=example-org/web-e2e
 GITHUB_TOKEN=e2e-not-a-real-token-$RANDOM
-printf '%s\n' "$GITHUB_TOKEN" >"$TMP/github.token"
+(umask 077 && printf '%s\n' "$GITHUB_TOKEN" >"$TMP/github.token") # the server refuses a token others can read
 node "$WEB/e2e/fake-github.mjs" "$GITHUB_PORT" "$GITHUB_REPO" "$GITHUB_TOKEN" >"$LOGS/github.log" 2>&1 &
 GITHUB_PID=$!
 wait_for "fake GitHub" 10 curl -sS "http://127.0.0.1:$GITHUB_PORT/" -o /dev/null

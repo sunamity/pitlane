@@ -226,6 +226,17 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
   }
   await setGitHub(github)
 
+  // A read login sees no Work page: the only project keeps its pull requests to operate and
+  // above (vcs.expose), and the page says how to change that. (A project without vcs would show
+  // it its jobs' branches.)
+  await page.context().clearCookies()
+  const read = pl(["token", "create", `e2e-work-read-${Date.now()}`, "--scope", "read"])
+  await login(page, /plt_[a-z2-7]+/.exec(read)![0])
+  await expect(page.getByRole("link", { name: "Queue" })).toBeVisible()
+  await expect(page.getByRole("link", { name: "Work" })).toHaveCount(0)
+  await page.goto("/work?project=web-e2e")
+  await expect(page.locator("[data-work-hidden]")).toContainText("vcs.expose: read")
+
   // A project without vcs: how to connect it.
   const yaml = pl(["project", "get", "web-e2e"]).replace(/^project: web-e2e$/m, "project: web-e2e-plain").replace(/^vcs:[\s\S]*$/m, "")
   const file = `${env("PITLANE_E2E_HOME")}/plain.yaml`
