@@ -146,7 +146,7 @@ func newEnv(t *testing.T, osName, arch string) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dl := filepath.Join(data, "downloads")
+	dl := server.DefaultDownloadsDir(data)
 	os.MkdirAll(dl, 0o755)
 	var sums strings.Builder
 	for _, n := range api.DownloadFiles[:4] {

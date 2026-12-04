@@ -96,7 +96,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return nil, err
 	}
 	if opts.DownloadsDir == "" {
-		opts.DownloadsDir = filepath.Join(opts.DataDir, "downloads")
+		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:   filepath.Join(opts.DataDir, "pitlane.db"),

@@ -16,6 +16,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
 	"github.com/sunamity/pitlane/internal/docker"
+	"github.com/sunamity/pitlane/internal/server"
 )
 
 func TestMachineInviteOutput(t *testing.T) {
@@ -259,7 +260,7 @@ func TestReleaseFetch(t *testing.T) {
 	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern SHA256SUMS") {
 		t.Fatalf("gh call %q", gh)
 	}
-	dl := filepath.Join(dir, "downloads")
+	dl := server.DefaultDownloadsDir(dir)
 	ents, _ := os.ReadDir(dl)
 	if len(ents) != len(api.DownloadFiles) {
 		t.Fatalf("downloads dir: %v", ents)

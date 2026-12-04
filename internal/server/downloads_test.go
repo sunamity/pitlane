@@ -47,7 +47,7 @@ func rawGet(t *testing.T, base, path string) (int, string) {
 func TestDownloads(t *testing.T) {
 	h := newHarness(t)
 	dir := h.srv.opts.DownloadsDir
-	if dir != filepath.Join(h.srv.opts.DataDir, "downloads") {
+	if dir != DefaultDownloadsDir(h.srv.opts.DataDir) {
 		t.Fatalf("default downloads dir %q", dir)
 	}
 

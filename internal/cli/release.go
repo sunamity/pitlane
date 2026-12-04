@@ -55,11 +55,7 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	if *dir == "" {
 		*dir = cfg.Downloads()
 	}
-	for _, r := range []string{cfg.ReleaseRepo, ReleaseRepo} {
-		if *repo == "" {
-			*repo = r
-		}
-	}
+	*repo = cfg.ReleaseRepoOr(*repo, ReleaseRepo)
 	if *repo == "" {
 		return a.usageErr(cf, "no release repository known: pass --repo owner/name (or set release_repo in serve.yaml)")
 	}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -37,11 +38,15 @@ type Config struct {
 
 // Downloads is the directory GET /dl/{file} serves from.
 func (c Config) Downloads() string {
-	if c.DownloadsDir != "" {
-		return c.DownloadsDir
-	}
-	return filepath.Join(c.DataDir, "downloads")
+	return cmp.Or(c.DownloadsDir, DefaultDownloadsDir(c.DataDir))
 }
+
+// DefaultDownloadsDir is the downloads dir when none is configured: <data_dir>/downloads.
+func DefaultDownloadsDir(dataDir string) string { return filepath.Join(dataDir, "downloads") }
+
+// ReleaseRepoOr is the GitHub repository (owner/name) of the releases: flag, then serve.yaml
+// release_repo, then the build's.
+func (c Config) ReleaseRepoOr(flag, build string) string { return cmp.Or(flag, c.ReleaseRepo, build) }
 
 // Build describes the running binary: its version and the repository its releases come from
 // (both set at build time with -ldflags -X in internal/cli).
@@ -162,12 +167,8 @@ func Main(ctx context.Context, args []string, build Build) error {
 		log.Warn("listening without the tailnet/loopback check", "addr", addr)
 	}
 
-	repo := cfg.ReleaseRepo
-	if repo == "" {
-		repo = build.ReleaseRepo
-	}
 	srv, err := New(ctx, Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
-		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: repo})
+		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo)})
 	if err != nil {
 		return err
 	}
