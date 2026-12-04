@@ -3,6 +3,7 @@ package storetest
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -237,4 +238,49 @@ func testIfIdle(t *testing.T, e *env) {
 	e.must(err)
 	_, err = e.submitErr("unit", handoff, ifIdle(m))
 	e.wantCode(err, api.CodeNoIdleMachine)
+}
+
+// Purge removes finished jobs older than the cutoff (rows, logs, outputs, request ids) and
+// nothing else; Commits lists the commits of the jobs still stored.
+func testPurge(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 8, "16GiB")
+	old := e.submit("unit", requestID("r-old"))
+	l := e.claim(m)
+	e.must(e.s.Report(e.ctx, org, m, old.ID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int),
+		Outputs: map[string][]byte{"a.txt": []byte("a")}}))
+	queuedLongAgo := e.submit("unit")
+	e.clock.Advance(40 * 24 * time.Hour)
+	recent := e.submit("full")
+	_, err := e.s.Cancel(e.ctx, org, recent.ID, "", "alice", true)
+	e.must(err)
+
+	n, err := e.s.Purge(e.ctx, org, e.clock.Now().Add(-30*24*time.Hour))
+	e.must(err)
+	if n != 1 {
+		t.Fatalf("purged %d, want only the old finished job", n)
+	}
+	if _, err := e.s.Job(e.ctx, org, old.ID); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("old job still there: %v", err)
+	}
+	if _, _, _, err := e.s.ReadLog(e.ctx, org, old.ID, 0, 100); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("old log still readable: %v", err)
+	}
+	if _, err := e.s.Outputs(e.ctx, org, old.ID); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("old outputs still there: %v", err)
+	}
+	if e.job(queuedLongAgo.ID).State != api.StateQueued || e.job(recent.ID).State != api.StateCancelled {
+		t.Fatal("an active or recent job was purged")
+	}
+	// The request id of the purged job no longer resolves to it.
+	again, err := e.submitErr("unit", requestID("r-old"))
+	e.must(err)
+	if again.Job.ID == old.ID {
+		t.Fatal("request id still points at a purged job")
+	}
+	cs, err := e.s.Commits(e.ctx, org)
+	e.must(err)
+	if cs["demo"][old.Commit] || !cs["demo"][queuedLongAgo.Commit] || !cs["demo"][recent.Commit] {
+		t.Fatalf("commits %v", cs)
+	}
 }

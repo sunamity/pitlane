@@ -170,6 +170,8 @@ Restore: stop the server, put the files back in `data_dir` (owned by `pitlane`),
 What grows, and what bounds it (settings via `pitlane settings`, agent fields in `agent.yaml`):
 
 - **Job logs** (`logs/`): at most `log_max` per job (setting, default `32MiB`, all attempts together). The server keeps the first `log_max` bytes, then writes one `[pitlane] log truncated at N bytes` line and drops the rest of the job's output; its own lines (requeued, passed, …) still follow. Write long reports to `$PITLANE_OUT` instead, which has its own cap (`outputs_max`).
+- **Finished jobs** (database rows with their outputs, and their log files): kept for `retention` (setting, default `30d`; `0` keeps everything). Once an hour the server deletes jobs that ended longer ago and logs one summary line. Queued and running jobs are never deleted. Events (the audit log) are kept.
+- **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
 
 ## 9. Troubleshooting
 

@@ -33,6 +33,10 @@ func (s *Server) submit(c *call) (any, error) {
 		return nil, api.E(api.CodeCommitMissing, "git.negotiate + git.upload",
 			"commit %s is not in the server's mirror of %s", req.Commit, req.Project)
 	}
+	// Seen now: the retention task will not prune it before the job exists.
+	if err := s.relay.Touch(c.org(), req.Project, req.Commit); err != nil {
+		return nil, err
+	}
 	return s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Waiting: s.waitingMachines(c.org())})
 }
 

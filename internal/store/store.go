@@ -85,6 +85,12 @@ type Store interface {
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 
+	// Retention. Purge deletes jobs that ended before `before` (row, outputs, log, request ids)
+	// and returns how many. Commits returns, per project, the commits of every job still stored
+	// (active or retained), which the git mirrors must keep.
+	Purge(ctx context.Context, org string, before time.Time) (int, error)
+	Commits(ctx context.Context, org string) (map[string]map[string]bool, error)
+
 	// Events and usage.
 	Events(ctx context.Context, org string, since int64, types []string, limit int) ([]api.Event, error)
 	Usage(ctx context.Context, org string, from, until time.Time) (api.Usage, error)

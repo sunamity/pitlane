@@ -63,6 +63,7 @@ func Run(t *testing.T, open Factory) {
 		{"IfIdle", testIfIdle},
 		{"ServiceCost", testServiceCost},
 		{"LogCap", testLogCap},
+		{"Purge", testPurge},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

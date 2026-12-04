@@ -1,8 +1,10 @@
 // Package gitrelay keeps one bare git mirror per project on the server. Clients upload bundles of
 // the commits the mirror lacks; machines download bundles of a job's commit minus what they have.
 //
-// Every commit the mirror learns about gets a ref refs/pitlane/c/<sha>, so nothing is ever garbage
-// collected and the most recent refs are the tips offered to clients during negotiation.
+// Every commit the mirror learns about gets a ref refs/pitlane/c/<sha>, so git never collects it
+// on its own, and the most recent refs are the tips offered to clients during negotiation. Prune
+// removes the refs of commits no stored job uses once they are older than the retention, then
+// collects the objects only they kept alive.
 package gitrelay
 
 import (
@@ -11,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -31,9 +35,22 @@ const (
 
 type Relay struct {
 	root, tmp string
+	// Now is the clock for "last seen" times (tests set it). Default time.Now.
+	Now func() time.Time
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+}
+
+// seenFile, inside a mirror, records when the server last saw each commit (upload, negotiate,
+// submit): "<sha> <unix seconds>" lines, appended, compacted by Prune.
+const seenFile = "pitlane-seen"
+
+func (r *Relay) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 // New stores mirrors under root (<root>/<org>/<project>.git) and temporary bundles under tmp.
@@ -131,6 +148,12 @@ func (r *Relay) Negotiate(ctx context.Context, org, project, commit string) (api
 	if res.Present, err = r.Has(ctx, org, project, commit); err != nil {
 		return res, err
 	}
+	if res.Present {
+		// The client will submit it without uploading: keep it from being pruned meanwhile.
+		if err := r.Touch(org, project, commit); err != nil {
+			return res, err
+		}
+	}
 	out, err := git(ctx, dir, nil, "for-each-ref", "--sort=-committerdate", "--count="+strconv.Itoa(MaxTips),
 		"--format=%(objectname)", knownPrefix)
 	if err != nil {
@@ -200,7 +223,162 @@ func (r *Relay) Upload(ctx context.Context, org, project string, body io.Reader)
 		return nil, err
 	}
 	slices.Sort(commits)
-	return slices.Compact(commits), nil
+	commits = slices.Compact(commits)
+	return commits, r.touchLocked(dir, commits...)
+}
+
+// Touch records that the server just saw commit (e.g. a submit for it), so Prune keeps it for
+// another retention period even if no job uses it yet.
+func (r *Relay) Touch(org, project string, commits ...string) error {
+	dir := r.dir(org, project)
+	if !exists(dir) {
+		return nil
+	}
+	defer r.lock(dir)()
+	return r.touchLocked(dir, commits...)
+}
+
+func (r *Relay) touchLocked(dir string, commits ...string) error {
+	if len(commits) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(dir, seenFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return err
+	}
+	now := r.now().Unix()
+	var b strings.Builder
+	for _, c := range commits {
+		fmt.Fprintf(&b, "%s %d\n", c, now)
+	}
+	_, err = f.WriteString(b.String())
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// Projects lists the projects of org that have a mirror.
+func (r *Relay) Projects(org string) ([]string, error) {
+	ents, err := os.ReadDir(filepath.Join(r.root, org))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if name, ok := strings.CutSuffix(e.Name(), ".git"); ok && e.IsDir() {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+// Prune removes from a project's mirror the ref of every commit that keep does not contain and
+// that was last seen (uploaded, negotiated, submitted, or committed, whichever is latest) before
+// cutoff, plus leftover temporary refs. When it removed any, it runs `git gc --prune=now` on this
+// mirror so the objects only those refs kept alive are deleted. It holds the mirror's lock, so
+// no upload or bundle runs meanwhile. It returns how many commit refs it removed.
+func (r *Relay) Prune(ctx context.Context, org, project string, keep map[string]bool, cutoff time.Time) (int, error) {
+	dir := r.dir(org, project)
+	if !exists(dir) {
+		return 0, nil
+	}
+	defer r.lock(dir)()
+	seen, err := readSeen(dir)
+	if err != nil {
+		return 0, err
+	}
+	out, err := git(ctx, dir, nil, "for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", "refs/pitlane/")
+	if err != nil {
+		return 0, err
+	}
+	var updates strings.Builder
+	removed, temp := 0, 0
+	kept := map[string]int64{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		ref, sha := f[0], f[1]
+		if !strings.HasPrefix(ref, knownPrefix) {
+			// refs/pitlane/job/* and incoming/* only exist while the lock is held: a leftover.
+			fmt.Fprintf(&updates, "delete %s\n", ref)
+			temp++
+			continue
+		}
+		last, _ := strconv.ParseInt(f[2], 10, 64)
+		last = max(last, seen[sha])
+		if keep[sha] || last >= cutoff.Unix() {
+			kept[sha] = seen[sha]
+			continue
+		}
+		fmt.Fprintf(&updates, "delete %s\n", ref)
+		removed++
+	}
+	if removed+temp > 0 {
+		if _, err := git(ctx, dir, strings.NewReader(updates.String()), "update-ref", "--stdin"); err != nil {
+			return 0, err
+		}
+	}
+	if err := writeSeen(dir, kept); err != nil {
+		return removed, err
+	}
+	if removed+temp > 0 {
+		if _, err := git(ctx, dir, nil, "gc", "--quiet", "--prune=now"); err != nil {
+			return removed, err
+		}
+	}
+	return removed, nil
+}
+
+func readSeen(dir string) (map[string]int64, error) {
+	b, err := os.ReadFile(filepath.Join(dir, seenFile))
+	if os.IsNotExist(err) {
+		return map[string]int64{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]int64{}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		if t, err := strconv.ParseInt(f[1], 10, 64); err == nil && t > seen[f[0]] {
+			seen[f[0]] = t
+		}
+	}
+	return seen, nil
+}
+
+// writeSeen replaces the seen file with the entries of kept commits that have one.
+func writeSeen(dir string, kept map[string]int64) error {
+	var b strings.Builder
+	for _, sha := range slices.Sorted(maps.Keys(kept)) {
+		if t := kept[sha]; t > 0 {
+			fmt.Fprintf(&b, "%s %d\n", sha, t)
+		}
+	}
+	tmp, err := os.CreateTemp(dir, seenFile+".*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.WriteString(b.String())
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(dir, seenFile))
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // Bundle is a temporary bundle file; Close removes it.
@@ -216,8 +394,11 @@ func (b *Bundle) Close() error {
 
 // Bundle creates a bundle with the single ref `ref` pointing at commit, excluding everything
 // reachable from the haves the mirror knows. It returns nil when the haves already contain commit.
+//
+// It holds the mirror's lock throughout, so Prune never collects objects it is reading.
 func (r *Relay) Bundle(ctx context.Context, org, project, commit, ref string, haves []string) (*Bundle, error) {
 	dir := r.dir(org, project)
+	defer r.lock(dir)()
 	if ok, _ := r.Has(ctx, org, project, commit); !ok {
 		return nil, fmt.Errorf("mirror %s/%s lacks commit %s", org, project, commit)
 	}
@@ -245,7 +426,6 @@ func (r *Relay) Bundle(ctx context.Context, org, project, commit, ref string, ha
 		return nil, err
 	}
 
-	unlock := r.lock(dir)
 	_, err = git(ctx, dir, nil, "update-ref", ref, commit)
 	if err == nil {
 		// `bundle create` refuses to overwrite a file in some versions; let it create its own.
@@ -255,7 +435,6 @@ func (r *Relay) Bundle(ctx context.Context, org, project, commit, ref string, ha
 			err = derr
 		}
 	}
-	unlock()
 	if err != nil {
 		return fail(err)
 	}

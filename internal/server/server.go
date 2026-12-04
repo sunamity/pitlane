@@ -69,10 +69,18 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 // Close closes the store. Stop Run and the HTTP server first.
 func (s *Server) Close() error { return s.store.Close() }
 
-// Run reaps expired leases every second until ctx is done.
+// How often the retention task runs, and how long after start it first runs.
+const (
+	retentionEvery = time.Hour
+	retentionFirst = time.Minute
+)
+
+// Run reaps expired leases every second, and applies the retention every hour, until ctx is done.
 func (s *Server) Run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	retain := time.NewTimer(retentionFirst)
+	defer retain.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -83,7 +91,52 @@ func (s *Server) Run(ctx context.Context) {
 			} else if n > 0 {
 				s.log.Info("reaper: expired leases handled", "jobs", n)
 			}
+		case <-retain.C:
+			s.retain(ctx, time.Now())
+			retain.Reset(retentionEvery)
 		}
+	}
+}
+
+// retain deletes jobs that finished longer than the retention ago (rows, logs, outputs), then
+// prunes each project's mirror of commits no stored job uses and nobody has uploaded, negotiated
+// or submitted within the retention. It logs one summary line, nothing per job.
+func (s *Server) retain(ctx context.Context, now time.Time) {
+	org := api.DefaultOrg
+	st, err := s.store.Settings(ctx, org)
+	if err != nil {
+		s.log.Error("retention", "err", err)
+		return
+	}
+	keepFor := store.Retention(st)
+	if keepFor == 0 {
+		return
+	}
+	cutoff := now.Add(-keepFor)
+	jobs, err := s.store.Purge(ctx, org, cutoff)
+	if err != nil {
+		s.log.Error("retention: purging jobs", "err", err)
+	}
+	commits, err := s.store.Commits(ctx, org)
+	if err != nil {
+		s.log.Error("retention: listing commits", "err", err)
+		return
+	}
+	projects, err := s.relay.Projects(org)
+	if err != nil {
+		s.log.Error("retention: listing mirrors", "err", err)
+		return
+	}
+	pruned := 0
+	for _, p := range projects {
+		n, err := s.relay.Prune(ctx, org, p, commits[p], cutoff)
+		if err != nil {
+			s.log.Error("retention: pruning mirror", "project", p, "err", err)
+		}
+		pruned += n
+	}
+	if jobs > 0 || pruned > 0 {
+		s.log.Info("retention: removed old data", "jobs", jobs, "mirror_commits", pruned, "older_than", cutoff.UTC().Format(time.RFC3339))
 	}
 }
 
