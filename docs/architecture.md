@@ -72,7 +72,7 @@ Every container, network and volume the agent creates carries the labels `dev.pi
 
 **Images.** `ghcr.io/sunamity/pitlane-base` is a minimal Debian with git, a shell, CA certificates and the linux `pitlane` binary (the helper). A project image is any image with a POSIX shell (`FROM pitlane-base`, or `FROM node`, `FROM python`…). Images are pulled once and cached per machine.
 
-**Caches.** Named volumes per project (`<project>-<name>`), declared in the config (package manager cache, build cache, …). They persist across jobs and are shared between a project's jobs on that machine.
+**Caches.** Named volumes per project (`<project>-<name>`), declared in the config (package manager cache, build cache, …). They persist across jobs and are shared between a project's jobs on that machine. The agent removes mirror and cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
 
 ## 5. Configuration as data
 

@@ -43,6 +43,8 @@ type job struct {
 	labels map[string]string
 	start  time.Time
 	cancel context.CancelCauseFunc
+
+	persistent []string // mirror and cache volumes this job uses
 }
 
 // logf writes an agent line into the job's log.
@@ -186,6 +188,11 @@ func (j *job) execute(ctx context.Context) *api.Report {
 
 	mirrorVol := "pitlane-git-" + sanitize(l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
+	j.persistent = append(j.persistent, mirrorVol)
+	for _, name := range sortedKeys(spec.Caches) {
+		j.persistent = append(j.persistent, "pitlane-cache-"+sanitize(l.Project)+"-"+sanitize(name))
+	}
+	a.touchVolumes(j.persistent...) // used now (and again when the job ends)
 	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
 		return j.fail(ctx, err)
 	}
@@ -603,6 +610,9 @@ func (j *job) startServices(ctx context.Context, network string) error {
 // cleanup removes everything labelled with this job (containers, network, workspace volume) and
 // the job directory. Mirror and cache volumes carry no job label and stay.
 func (j *job) cleanup(ctx context.Context) {
+	if len(j.persistent) > 0 {
+		j.a.touchVolumes(j.persistent...)
+	}
 	j.a.removeLabelled(ctx, j.a.owned().With(LabelJob, j.l.JobID), func(map[string]string) bool { return true })
 	j.a.removeDir(ctx, j.dir)
 }

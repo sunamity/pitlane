@@ -110,6 +110,9 @@ type Agent struct {
 	imgLock  map[string]*sync.Mutex
 	killJobs context.CancelCauseFunc
 	done     chan struct{}
+
+	lastPrune time.Time  // last volume prune (guarded by mu)
+	volMu     sync.Mutex // serialises the volume state file
 }
 
 // runningJob is one attempt this agent holds.
@@ -179,6 +182,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	a.sweep(ctx)
+	a.pruneVolumes(ctx, time.Now()) // no job runs yet
 	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)
 
@@ -243,6 +247,11 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 	bo := newBackoff(time.Second, 30*time.Second)
 	for ctx.Err() == nil {
+		// Volumes are pruned only while nothing runs: this loop is what starts jobs, so none
+		// can start meanwhile.
+		if now := time.Now(); a.runningCount() == 0 && a.pruneDue(now) {
+			a.pruneVolumes(ctx, now)
+		}
 		if !a.hasCapacity() {
 			select {
 			case <-a.wake:

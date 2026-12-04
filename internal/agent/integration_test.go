@@ -601,6 +601,28 @@ if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refuse
 	if ents, _ := os.ReadDir(filepath.Join(workDir, "jobs")); len(ents) != 0 {
 		t.Errorf("job directories left: %d", len(ents))
 	}
+
+	// Volume retention: 15 days later the mirror and cache volumes (unused for more than the
+	// default 14 days) go; another install's volume with the same agent name and labels stays.
+	foreign, _ := docker.Select(map[string]string{LabelAgent: name, LabelInstall: "other-" + suffix})
+	foreignVol := "pitlane-git-foreign-" + suffix
+	fl := foreign.With(LabelMirror, "1").Labels()
+	fl[testLabel] = "1"
+	if err := dk.VolumeCreate(ctx, foreignVol, fl); err != nil {
+		t.Fatal(err)
+	}
+	defer removeVolume(context.Background(), dk, foreign, foreignVol)
+	a.pruneVolumes(ctx, time.Now().Add(time.Hour)) // nothing is old yet
+	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 2 {
+		t.Errorf("volumes pruned too early: %d left", len(vs))
+	}
+	a.pruneVolumes(ctx, time.Now().Add(15*24*time.Hour))
+	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 0 {
+		t.Errorf("unused mirror/cache volumes kept: %+v", vs)
+	}
+	if vs, _ := dk.VolumeList(ctx, foreign); len(vs) != 1 {
+		t.Errorf("another install's volume was touched: %+v", vs)
+	}
 	for _, v := range vs {
 		if v.Labels[testLabel] != "1" {
 			t.Errorf("volume %s lacks the test label", v.Name)

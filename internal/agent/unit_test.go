@@ -671,3 +671,20 @@ func TestCreateContainerStampsHardening(t *testing.T) {
 func dockerConfigWithLabel(k, v string) docker.ContainerConfig {
 	return docker.ContainerConfig{Image: "x", Labels: map[string]string{k: v, "x": "y"}}
 }
+
+func TestStaleVolumes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	vols := []docker.Volume{{Name: "old"}, {Name: "recent"}, {Name: "unknown"}}
+	state := map[string]time.Time{"old": now.Add(-15 * day), "recent": now.Add(-2 * day), "gone": now.Add(-100 * day)}
+	remove, next := staleVolumes(vols, state, now, 14*day)
+	if fmt.Sprint(remove) != "[old]" {
+		t.Fatalf("remove %v", remove)
+	}
+	if !next["recent"].Equal(now.Add(-2*day)) || !next["unknown"].Equal(now) || len(next) != 2 {
+		t.Fatalf("next state %v: unknown volumes start now, deleted ones are forgotten", next)
+	}
+	if remove, _ := staleVolumes(vols, state, now, 0); len(remove) != 0 {
+		t.Fatalf("retention 0 removes nothing: %v", remove)
+	}
+}
