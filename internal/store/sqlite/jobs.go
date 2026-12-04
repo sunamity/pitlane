@@ -15,7 +15,7 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description`
+	title, description, branch, repo`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
@@ -25,7 +25,7 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo)
 	if err != nil {
 		return j, err
 	}
@@ -257,7 +257,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	if !store.ValidCommit(req.Commit) {
 		return api.SubmitResult{}, api.E(api.CodeBadRequest, "pass the full commit hash (git rev-parse HEAD)", "commit %q is not a full object name", req.Commit)
 	}
-	title, description, err := store.JobContext(req)
+	text, err := store.JobContext(req)
 	if err != nil {
 		return api.SubmitResult{}, err
 	}
@@ -297,12 +297,13 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	id := newID("j")
 	_, err = t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible, title, description)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible, title, description,
+		branch, repo)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
 		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
 		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible,
-		title, description)
+		text.Title, text.Description, text.Branch, text.Repo)
 	if err != nil {
 		return res, err
 	}

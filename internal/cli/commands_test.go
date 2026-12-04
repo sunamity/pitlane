@@ -37,6 +37,10 @@ func TestRunSnapshotsUploadsAndExits(t *testing.T) {
 	gitRun(t, repo, "add", "-A")
 	gitRun(t, repo, "commit", "-q", "-m", "init")
 	os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("x"), 0o644)
+	// The branch and origin go into the request; the agent labels default from the environment.
+	gitRun(t, repo, "checkout", "-q", "-b", "feature/vat")
+	gitRun(t, repo, "remote", "add", "origin", "https://bot:secret@git.example.com/example-org/app.git")
+	ta.env["PITLANE_SESSION"], ta.env["PITLANE_AGENT"], ta.env["PITLANE_LINK"] = "s-1", "coder", "https://agents.example.com/s-1"
 
 	var negotiated string
 	f.OnNegotiate = func(project string, r api.NegotiateRequest) api.NegotiateResult {
@@ -54,7 +58,7 @@ func TestRunSnapshotsUploadsAndExits(t *testing.T) {
 		f.AppendLog("j1", "hello from remote\n")
 		f.Finish("j1", api.StateFailed, clienttest.Exit(7), "")
 	}()
-	code := ta.run("run", "--label", "requester=me", "--", "go", "test", "-run", "it's")
+	code := ta.run("run", "--label", "requester=me", "--label", "agent=given", "--", "go", "test", "-run", "it's")
 	if code != 7 {
 		t.Fatalf("exit %d, stderr %s", code, ta.errb.String())
 	}
@@ -63,7 +67,9 @@ func TestRunSnapshotsUploadsAndExits(t *testing.T) {
 	}
 	var req api.SubmitRequest
 	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
-	if req.Project != "demo" || req.Scope != "run" || req.Command != `go test -run 'it'"'"'s'` || req.Labels["requester"] != "me" {
+	if req.Project != "demo" || req.Scope != "run" || req.Command != `go test -run 'it'"'"'s'` || req.Labels["requester"] != "me" ||
+		req.Labels["agent"] != "given" || req.Labels["session"] != "s-1" || req.Labels["link"] != "https://agents.example.com/s-1" ||
+		req.Labels["model"] != "" || req.Branch != "feature/vat" || req.Repo != "git.example.com/example-org/app" {
 		t.Fatalf("request %+v", req)
 	}
 	head := gitRun(t, repo, "rev-parse", "HEAD")

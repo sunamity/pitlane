@@ -34,7 +34,8 @@ A job is: project, scope, commit, labels, priority and optional keys. Everything
 
 | Field | Purpose |
 | --- | --- |
-| `labels` | Free-form key/values from the submitter (`requester`, `branch`, `pr`, `thread`, …). Filter, cancel and prioritize by label. Pitlane never interprets them. |
+| `labels` | Free-form key/values from the submitter (`requester`, `pr`, `thread`, …). Filter, cancel and prioritize by label. Pitlane never interprets them. The standard agent labels `agent`, `session`, `session_title`, `model` and `link` say which coding agent session asked; the CLI and MCP tools fill them from `PITLANE_*` environment variables, and `agents.list` groups by them. |
+| `branch`, `repo` | Where the commit comes from: the checkout's branch and `origin` remote (`host/owner/name`, no credentials), filled by the CLI. Shown to people; not in the dedupe key. |
 | `dedupe_key` | Default `project/scope/commit`, plus a hash of the command for `allow_command` scopes and a hash of the submission's extra env (`--env`, `--env-file`) when given. A matching queued or running job is joined, not duplicated. Labels are metadata and never part of the key: two submissions that differ only in labels join, and the joined job keeps the first submitter's labels. A **hand-off** submission (one that may withdraw its job, §7) gets no dedupe key and is never joined, so withdrawing it never takes a job away from someone else. |
 | `supersede_key` | e.g. `branch=foo`. A new job cancels older jobs with the same key whose commit is an ancestor of the new commit. |
 | `run` | Groups jobs submitted together (lint + unit + integration); the run's status aggregates them. |
@@ -186,7 +187,7 @@ Every operation exists in three forms generated from one definition: an HTTP end
 
 | Area | Operations |
 | --- | --- |
-| Jobs | `jobs.run` (snapshot work tree, submit, wait; a `title` and markdown `description` for people), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.stats` (counts per state, jobs finished per hour), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
+| Jobs | `jobs.run` (snapshot work tree, submit, wait; a `title` and markdown `description` for people), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.stats` (counts per state, jobs finished per hour), `agents.list` (recent jobs grouped by agent session), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
 | Runs | `runs.submit`, `runs.get`, `runs.wait` |
 | Logs | `logs.tail`, `logs.get` (range, grep), `outputs.get` |
 | Machines | `machines.list`, `machines.invite` (one-time join code), `machines.drain`, `machines.pause`, `machines.resume`, `machines.remove` |

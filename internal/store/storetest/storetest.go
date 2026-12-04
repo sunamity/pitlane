@@ -81,6 +81,7 @@ func Run(t *testing.T, open Factory) {
 		{"Sessions", testSessions},
 		{"JobStats", testJobStats},
 		{"JobContext", testJobContext},
+		{"Agents", testAgents},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

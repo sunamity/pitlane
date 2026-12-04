@@ -163,8 +163,10 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
+	branch, repo := gitsnap.Where(ctx, wd)
 	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
-		Labels: labels, Title: title, Description: description, Priority: *prio, Preemptible: *preemptible})
+		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repo,
+		Priority: *prio, Preemptible: *preemptible})
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -315,9 +317,10 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	if err != nil {
 		return done(errOutcome(err, nil))
 	}
+	branch, repoName := gitsnap.Where(ctx, *repo)
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
-		Labels: labels, Title: title, Description: description, Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle,
-		RequestID: *requestID, Preemptible: *preemptible}
+		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repoName,
+		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible}
 	if len(env) == 0 {
 		req.Env = nil
 	}

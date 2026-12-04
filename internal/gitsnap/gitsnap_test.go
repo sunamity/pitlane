@@ -264,3 +264,42 @@ func TestUploadRetriesBusy(t *testing.T) {
 		t.Fatalf("sent=%v err=%v tries=%d", sent, err, b.tries)
 	}
 }
+
+func TestRemoteRepo(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://github.com/example-org/app.git":                        "github.com/example-org/app",
+		"https://user:ghp_secret@github.com/example-org/app.git":        "github.com/example-org/app",
+		"https://oauth2:token@GitLab.example.com:8443/grp/sub/app.git/": "gitlab.example.com/grp/sub/app",
+		"git@github.com:example-org/app.git":                            "github.com/example-org/app",
+		"github.com:example-org/app":                                    "github.com/example-org/app",
+		"ssh://git@git.example.com:2222/example-org/app.git":            "git.example.com/example-org/app",
+		"git://git.example.com/app":                                     "git.example.com/app",
+		"/srv/git/app.git":                                              "",
+		"../app":                                                        "",
+		"file:///srv/git/app.git":                                       "",
+		"":                                                              "",
+	} {
+		if got := RemoteRepo(in); got != want {
+			t.Errorf("RemoteRepo(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWhere(t *testing.T) {
+	dir := newRepo(t)
+	if b, r := Where(context.Background(), dir); b == "" || r != "" {
+		t.Fatalf("no origin: %q %q", b, r)
+	}
+	run(t, dir, "checkout", "-q", "-b", "feature/vat")
+	run(t, dir, "remote", "add", "origin", "https://bot:secret@git.example.com/example-org/app.git")
+	if b, r := Where(context.Background(), dir); b != "feature/vat" || r != "git.example.com/example-org/app" {
+		t.Fatalf("branch and origin: %q %q", b, r)
+	}
+	run(t, dir, "checkout", "-q", "--detach")
+	if b, _ := Where(context.Background(), dir); b != "" {
+		t.Fatalf("detached: %q", b)
+	}
+	if b, r := Where(context.Background(), t.TempDir()); b != "" || r != "" {
+		t.Fatalf("not a repo: %q %q", b, r)
+	}
+}

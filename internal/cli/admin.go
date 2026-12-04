@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -800,6 +801,41 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 		out = append(out, svc)
 	}
 	return out
+}
+
+// ---- agents ----
+
+func (a *App) cmdAgents(ctx context.Context, args []string) int {
+	cf := a.newFlags("agents", "[--hours N]")
+	hours := cf.Int("hours", 0, "sessions active in the last N hours (default 24, max 168)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	sessions, err := c.Agents(ctx, *hours)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(sessions)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "SESSION\tAGENT\tMODEL\tBRANCH\tCURRENT\tPASSED\tFAILED\tLAST")
+	for _, s := range sessions {
+		name := cmp.Or(s.SessionTitle, s.Session, s.Token)
+		current := "-"
+		if j := s.Current; j != nil {
+			current = j.ID + " " + j.State
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n", name, cmp.Or(s.Agent, "-"), cmp.Or(s.Model, "-"),
+			cmp.Or(s.Branch, "-"), current, s.Passed, s.Failed, s.LastActivity.Local().Format("Jan 2 15:04"))
+	}
+	tw.Flush()
+	return 0
 }
 
 // ---- profiles ----

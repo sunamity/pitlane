@@ -66,7 +66,7 @@ func buildTools() []tool {
 			"scope":        {"type": "string", "description": "scope (default \"run\" when command is given)"},
 			"command":      {"type": "string", "description": "shell command for an allow_command scope"},
 			"repo_path":    {"type": "string", "description": "path to the git work tree (default: the MCP server's working directory)"},
-			"labels":       {"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "labels, e.g. {\"requester\":\"agent\"}"},
+			"labels":       {"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "labels, e.g. {\"requester\":\"agent\"}; agent, session, session_title, model and link default from PITLANE_AGENT, PITLANE_SESSION, PITLANE_SESSION_TITLE, PITLANE_MODEL and PITLANE_LINK"},
 			"title":        {"type": "string", "description": "one line saying what the job is for, shown to people (at most 120 characters)"},
 			"description":  {"type": "string", "description": "markdown: what the change does, why it is being tested, links to the PR or issue (at most 8 KiB)"},
 			"priority":     {"type": "integer"},
@@ -158,6 +158,15 @@ func callOp(ctx context.Context, c *client.Client, op api.Op, args map[string]an
 	if op.Name == "logs.get" {
 		return logsGet(ctx, c, path["id"], q)
 	}
+	if op.Name == "jobs.submit" {
+		labels, err := labelArgs(body["labels"])
+		if err != nil {
+			return nil, err
+		}
+		if labels = api.WithAgentLabels(labels, os.Getenv); len(labels) > 0 {
+			body["labels"] = labels
+		}
+	}
 	var in any
 	if op.In != nil {
 		in = body
@@ -173,6 +182,22 @@ func callOp(ctx context.Context, c *client.Client, op api.Op, args map[string]an
 		return nil, err
 	}
 	return out, nil
+}
+
+// labelArgs reads a labels argument: an object of strings, or nothing.
+func labelArgs(v any) (map[string]string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, api.E(api.CodeBadRequest, "", "labels must be an object of strings")
+	}
+	labels := make(map[string]string, len(m))
+	for k, v := range m {
+		labels[k] = str(v)
+	}
+	return labels, nil
 }
 
 type logResult struct {
@@ -272,13 +297,9 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	if repo == "" {
 		repo, _ = os.Getwd()
 	}
-	labels := map[string]string{}
-	if m, ok := args["labels"].(map[string]any); ok {
-		for k, v := range m {
-			labels[k] = str(v)
-		}
-	} else if args["labels"] != nil {
-		return nil, api.E(api.CodeBadRequest, "", "labels must be an object of strings")
+	labels, err := labelArgs(args["labels"])
+	if err != nil {
+		return nil, err
 	}
 	wait := intArg(args, "wait_seconds", 300)
 	if wait > 3600 {
@@ -295,9 +316,10 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	if _, err := gitsnap.Upload(ctx, c, project, top, commit); err != nil {
 		return nil, err
 	}
+	branch, repoName := gitsnap.Where(ctx, repo)
 	req := api.SubmitRequest{Project: project, Scope: scope, Commit: commit, Command: command, Priority: int(intArg(args, "priority", 0)),
-		Title: str(args["title"]), Description: str(args["description"])}
-	if len(labels) > 0 {
+		Title: str(args["title"]), Description: str(args["description"]), Branch: branch, Repo: repoName}
+	if labels = api.WithAgentLabels(labels, os.Getenv); len(labels) > 0 {
 		req.Labels = labels
 	}
 	res, err := c.Submit(ctx, req)

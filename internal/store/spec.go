@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -456,25 +457,34 @@ func ParseSpec(b []byte) (api.ProjectSpec, map[string]string, error) {
 	return spec, limits, nil
 }
 
-// JobContext validates and normalizes a submission's title and description: the title is trimmed
-// and must be one line of at most api.TitleMax characters; the description is markdown of at most
-// api.DescriptionMax bytes (line endings normalized to \n, trailing whitespace trimmed).
-func JobContext(req api.SubmitRequest) (title, description string, err error) {
-	title = strings.TrimSpace(req.Title)
-	if strings.ContainsAny(title, "\r\n") {
-		return "", "", api.E(api.CodeBadRequest, "put details in description", "title must be one line")
+// JobText is a submission's text for people: title, description, branch and repo.
+type JobText struct{ Title, Description, Branch, Repo string }
+
+// JobContext validates and normalizes a submission's text: the title is trimmed and must be one
+// line of at most api.TitleMax characters; the description is markdown of at most
+// api.DescriptionMax bytes (line endings normalized to \n, trailing whitespace trimmed); branch
+// and repo are trimmed, at most api.BranchMax bytes, without control characters.
+func JobContext(req api.SubmitRequest) (JobText, error) {
+	jt := JobText{Title: strings.TrimSpace(req.Title), Branch: strings.TrimSpace(req.Branch), Repo: strings.TrimSpace(req.Repo)}
+	if strings.ContainsAny(jt.Title, "\r\n") {
+		return jt, api.E(api.CodeBadRequest, "put details in description", "title must be one line")
 	}
-	if n := utf8.RuneCountInString(title); n > api.TitleMax {
-		return "", "", api.E(api.CodeBadRequest, "shorten the title; put details in description",
+	if n := utf8.RuneCountInString(jt.Title); n > api.TitleMax {
+		return jt, api.E(api.CodeBadRequest, "shorten the title; put details in description",
 			"title is %d characters, at most %d", n, api.TitleMax)
 	}
-	if !utf8.ValidString(title) || !utf8.ValidString(req.Description) {
-		return "", "", api.E(api.CodeBadRequest, "", "title and description must be UTF-8")
+	if !utf8.ValidString(jt.Title) || !utf8.ValidString(req.Description) {
+		return jt, api.E(api.CodeBadRequest, "", "title and description must be UTF-8")
 	}
-	description = strings.TrimRight(strings.ReplaceAll(req.Description, "\r\n", "\n"), " \t\r\n")
-	if len(description) > api.DescriptionMax {
-		return "", "", api.E(api.CodeBadRequest, "shorten the description; link to the details instead",
-			"description is %d bytes, at most %d", len(description), api.DescriptionMax)
+	jt.Description = strings.TrimRight(strings.ReplaceAll(req.Description, "\r\n", "\n"), " \t\r\n")
+	if len(jt.Description) > api.DescriptionMax {
+		return jt, api.E(api.CodeBadRequest, "shorten the description; link to the details instead",
+			"description is %d bytes, at most %d", len(jt.Description), api.DescriptionMax)
 	}
-	return title, description, nil
+	for name, v := range map[string]string{"branch": jt.Branch, "repo": jt.Repo} {
+		if len(v) > api.BranchMax || !utf8.ValidString(v) || strings.ContainsFunc(v, unicode.IsControl) {
+			return jt, api.E(api.CodeBadRequest, "", "%s must be UTF-8 without control characters, at most %d bytes", name, api.BranchMax)
+		}
+	}
+	return jt, nil
 }

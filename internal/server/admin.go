@@ -24,6 +24,7 @@ func (s *Server) handlers() map[string]handler {
 		"jobs.submit":          s.submit,
 		"jobs.list":            s.jobsList,
 		"jobs.stats":           s.jobsStats,
+		"agents.list":          s.agentsList,
 		"jobs.get":             s.jobsGet,
 		"jobs.wait":            s.jobsWait,
 		"jobs.cancel":          s.jobsCancel,

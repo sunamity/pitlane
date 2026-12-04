@@ -235,12 +235,16 @@ type SubmitRequest struct {
 	// Title and Description say what the job is for, usually written by the agent that submits it:
 	// one line (at most TitleMax characters, trimmed) and markdown (at most DescriptionMax bytes).
 	// People see them in the UI and agents in jobs.get; neither is part of the dedupe key.
-	Title       string  `json:"title,omitempty"`
-	Description string  `json:"description,omitempty"`
-	Priority    int     `json:"priority,omitempty"`
-	DedupeKey   *string `json:"dedupe_key,omitempty"` // nil = default; "" = never join
-	Handoff     bool    `json:"handoff,omitempty"`    // may be withdrawn; implies no dedupe
-	IfIdle      bool    `json:"if_idle,omitempty"`    // refuse (code no_idle_machine) unless a matching machine waits now
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Branch and Repo say where the commit comes from: the checkout's branch and its origin
+	// remote without credentials (host/owner/name). The CLI fills them; not part of the dedupe key.
+	Branch    string  `json:"branch,omitempty"`
+	Repo      string  `json:"repo,omitempty"`
+	Priority  int     `json:"priority,omitempty"`
+	DedupeKey *string `json:"dedupe_key,omitempty"` // nil = default; "" = never join
+	Handoff   bool    `json:"handoff,omitempty"`    // may be withdrawn; implies no dedupe
+	IfIdle    bool    `json:"if_idle,omitempty"`    // refuse (code no_idle_machine) unless a matching machine waits now
 	// Preemptible lets the job be stopped and requeued for a higher-priority job (also set
 	// when its scope is preemptible).
 	Preemptible bool   `json:"preemptible,omitempty"`
@@ -294,6 +298,8 @@ type Job struct {
 	Labels      map[string]string `json:"labels,omitempty"`
 	Title       string            `json:"title,omitempty"`       // from the submitter (SubmitRequest.Title)
 	Description string            `json:"description,omitempty"` // markdown, from the submitter
+	Branch      string            `json:"branch,omitempty"`      // SubmitRequest.Branch
+	Repo        string            `json:"repo,omitempty"`        // SubmitRequest.Repo
 	Priority    int               `json:"priority"`
 	DedupeKey   string            `json:"dedupe_key,omitempty"`
 	Handoff     bool              `json:"handoff,omitempty"`
@@ -335,6 +341,7 @@ type Job struct {
 // Limits of the job context fields.
 const (
 	TitleMax       = 120     // characters
+	BranchMax      = 255     // bytes, also for Repo
 	DescriptionMax = 8 << 10 // bytes
 )
 

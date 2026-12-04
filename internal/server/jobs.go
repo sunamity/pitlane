@@ -74,6 +74,15 @@ func (s *Server) shownJob(c *call, id string) (api.Job, error) {
 	return js[0], err
 }
 
+func (s *Server) agentsList(c *call) (any, error) {
+	hours, err := queryInt(c, "hours", 24)
+	if err != nil {
+		return nil, err
+	}
+	since := s.now().Add(-time.Duration(min(max(hours, 1), 168)) * time.Hour)
+	return s.store.Agents(c.r.Context(), c.org(), since)
+}
+
 func (s *Server) jobsStats(c *call) (any, error) {
 	labels, err := labelsParam(c)
 	if err != nil {

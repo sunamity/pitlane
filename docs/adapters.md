@@ -17,7 +17,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 
 ### HTTP
 
-- Every request except `/healthz` and `POST /v1/machines/join` sends `Authorization: Bearer <token>`.
+- Every request except `/healthz` and `POST /v1/machines/join` sends `Authorization: Bearer <token>`. Scopes, each implying the ones before it: `read` (view only), `submit`, `operate`, `admin`.
 - JSON in, JSON out. A few endpoints are raw: `logs.get` (log bytes), `git.upload` (a git bundle), `events.watch` (SSE).
 - Writes accept an optional `request_id`. A retry with the same token and `request_id` returns the first result instead of acting twice. Always set it when you retry.
 - `jobs.wait` and `logs.get` long-poll with `wait_ms` (max 60000). Loop on them; never sleep-poll `jobs.get`.
@@ -25,17 +25,18 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | Operation | HTTP | Scope |
 | --- | --- | --- |
 | `jobs.submit` | `POST /v1/jobs` | submit |
-| `jobs.list` | `GET /v1/jobs?state=&project=&label=k=v&limit=` | submit |
-| `jobs.stats` | `GET /v1/jobs/stats?project=&label=k=v&hours=24` | submit |
-| `jobs.get` / `jobs.wait` | `GET /v1/jobs/{id}` / `GET /v1/jobs/{id}/wait?wait_ms=` | submit |
+| `jobs.list` | `GET /v1/jobs?state=&project=&label=k=v&limit=` | read |
+| `jobs.stats` | `GET /v1/jobs/stats?project=&label=k=v&hours=24` | read |
+| `jobs.get` / `jobs.wait` | `GET /v1/jobs/{id}` / `GET /v1/jobs/{id}/wait?wait_ms=` | read |
 | `jobs.cancel` | `POST /v1/jobs/{id}/cancel` | submit (own jobs), operate (any) |
 | `jobs.cancel_matching` | `POST /v1/jobs/cancel` with `{"filter":{"labels":{…}}}` | operate |
 | `jobs.withdraw` | `POST /v1/jobs/{id}/withdraw` | submit |
 | `jobs.prioritize` | `POST /v1/jobs/{id}/prioritize` | operate |
-| `logs.get` | `GET /v1/jobs/{id}/log?offset=&wait_ms=` | submit |
-| `outputs.get` | `GET /v1/jobs/{id}/outputs` → `{name: base64}` | submit |
+| `logs.get` | `GET /v1/jobs/{id}/log?offset=&wait_ms=` | read |
+| `outputs.get` | `GET /v1/jobs/{id}/outputs` → `{name: base64}` | read |
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
-| `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | submit |
+| `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
+| `agents.list` | `GET /v1/agents?hours=24` | read |
 | `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
@@ -132,12 +133,24 @@ Labels are free-form `key=value` pairs that Pitlane stores, returns, filters on 
 | --- | --- |
 | `requester` | Who asked: a person's handle or an agent's name |
 | `source` | The adapter that submitted the job, e.g. `local-queue`, `agent-runtime` |
-| `session` | The agent session or conversation id the result must go back to |
-| `branch` | Git branch name |
 | `pr` | Pull/merge request number |
 | `<adapter>.<key>` | Anything adapter-specific, namespaced, e.g. `local-queue.job=1234` |
 
-Keep values short, and never put secrets in labels: everyone with a `submit` token can read them.
+**Agent labels.** These say which coding agent session submitted a job. `pitlane run`, `pitlane submit` and the MCP tools `jobs_run` and `jobs_submit` fill each from its environment variable unless the label is given (`--label`, `labels`), so a runtime sets them once in the agent's environment:
+
+| Key | From | Value |
+| --- | --- | --- |
+| `agent` | `PITLANE_AGENT` | The agent, e.g. `coder` |
+| `session` | `PITLANE_SESSION` | The session or conversation id the result must go back to |
+| `session_title` | `PITLANE_SESSION_TITLE` | What the session is about, for people |
+| `model` | `PITLANE_MODEL` | The model the agent runs on |
+| `link` | `PITLANE_LINK` | An `http(s)` URL of the session; the web UI links to it (other schemes are shown as text) |
+
+`agents.list` (`GET /v1/agents?hours=24`, `pitlane agents`, the web UI's **Agents** page) groups the jobs created or finished in the last `hours` (default 24, at most 168), and every queued or running one, by `session`, else `agent`, else the submitting token. For each session it returns the agent, session title, model, link, token, branch, current job (running, else the oldest queued), last activity, counts of passed, failed, running and queued jobs, and the 5 newest jobs. A submission that joins an identical active job does not move that job to its session: the job keeps the labels of its first submitter.
+
+**Branch and repo.** `branch` and `repo` are fields of the job, not labels. The CLI and `jobs_run` fill them from the checkout: the current branch (`git rev-parse --abbrev-ref HEAD`; none on a detached HEAD) and the `origin` remote reduced to `host/owner/name`, with any user, password, port and `.git` removed (a local path gives none). Over HTTP, set them yourself. Neither is part of the dedupe key. The `branch` label still works for filtering (`?label=branch=…`); the web UI groups by the field and falls back to the label.
+
+Keep values short, and never put secrets in labels: everyone with a `read` token can read them.
 
 ### Title and description
 
@@ -210,8 +223,9 @@ Goal: coding agents in some runtime request test runs, and each result goes back
 1. Give the runtime a `submit` token (see [mcp.md](mcp.md)). Agents that speak MCP can use `jobs_run` directly and need no adapter.
 2. Submit with the session in the labels and return at once:
    ```sh
+   PITLANE_SESSION="$SESSION_ID" PITLANE_AGENT="$AGENT_NAME" \
    pitlane submit --project example --scope unit --snapshot --repo "$WORKTREE" \
-     --label session="$SESSION_ID" --label requester="$AGENT_NAME" --label source=agent-runtime \
+     --label requester="$AGENT_NAME" --label source=agent-runtime \
      --title "$TASK_SUMMARY" --description-file "$SESSION_DIR/why.md" \
      --detach --json
    ```
@@ -234,7 +248,7 @@ Goal: coding agents in some runtime request test runs, and each result goes back
 - [ ] It resumes the event stream with `Last-Event-ID`/`since` and tolerates replays, unknown event types and unknown fields.
 - [ ] Every write it retries carries a `request_id`.
 - [ ] It branches on error `code` and follows `next`; it never parses `message`.
-- [ ] Every job it submits carries `source` and, where it applies, `requester`/`session`/`branch`/`pr` labels, and it lists and cancels by label.
+- [ ] Every job it submits carries `source` and, where it applies, `requester`/`agent`/`session`/`pr` labels and the `branch` field, and it lists and cancels by label.
 - [ ] When its own work is cancelled, it cancels or withdraws the Pitlane job (SIGTERM to `pitlane submit`, or `jobs.cancel`), so nothing runs orphaned.
 - [ ] A hand-off adapter treats `not_queued` on withdraw as "a machine has it", and hands off only scopes whose class limit Pitlane alone enforces.
 - [ ] It uses the least token scope that works (`submit` for nearly everything) and never logs the token.

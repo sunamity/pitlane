@@ -72,6 +72,8 @@ type Store interface {
 	// JobStats counts jobs per state (every state present, zero included) and the jobs that
 	// finished since `since`, per state and per hour. f.States and f.Limit are ignored.
 	JobStats(ctx context.Context, org string, f api.JobFilter, since time.Time) (api.JobStats, error)
+	// Agents groups the jobs created or finished since, and the active ones, by agent session.
+	Agents(ctx context.Context, org string, since time.Time) ([]api.AgentSession, error)
 	Withdraw(ctx context.Context, org, id, actor string) (api.Job, error)
 	Prioritize(ctx context.Context, org, id, actor string) (api.Job, error)
 	Outputs(ctx context.Context, org, id string) (map[string][]byte, error)

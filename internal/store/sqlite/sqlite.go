@@ -63,11 +63,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 	cancel_req INTEGER NOT NULL DEFAULT 0, -- v0.1; unused since stop, kept so v0.1 can still open the database
 	class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
-	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0,
-	title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '');
+	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
+CREATE INDEX IF NOT EXISTS jobs_created ON jobs (org, created_at);
 CREATE TABLE IF NOT EXISTS requests (
 	org TEXT NOT NULL, token TEXT NOT NULL, request_id TEXT NOT NULL, job_id TEXT NOT NULL,
 	joined INTEGER NOT NULL, PRIMARY KEY (org, token, request_id));
@@ -162,6 +162,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Job title and description (SubmitRequest).
 	{"jobs", "title", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "description", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "branch", "TEXT NOT NULL DEFAULT ''", ""}, // SubmitRequest.Branch
+	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

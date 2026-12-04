@@ -268,8 +268,14 @@ func TestJobsRun(t *testing.T) {
 		t.Setenv("GIT_"+k+"_NAME", "tester")
 		t.Setenv("GIT_"+k+"_EMAIL", "tester@example.invalid")
 	}
+	for _, le := range api.AgentLabelEnv {
+		t.Setenv(le[1], "")
+	}
+	t.Setenv("PITLANE_SESSION", "s-9")
+	t.Setenv("PITLANE_MODEL", "model-b")
 	repo := t.TempDir()
-	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "init"}} {
+	for _, args := range [][]string{{"init", "-q", "-b", "fix/rounding"}, {"commit", "-q", "--allow-empty", "-m", "init"},
+		{"remote", "add", "origin", "git@git.example.com:example-org/app.git"}} {
 		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
 			t.Fatalf("%v %s", err, out)
 		}
@@ -320,8 +326,18 @@ func TestJobsRun(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if req.Scope != "run" || req.Command != "go test ./..." || req.Labels["requester"] != "agent" || req.Commit != commit || len(f.CallsOf("git.upload")) != 1 ||
-		req.Title != "Fix rounding" || req.Description != "Rounds half-even.\n\nSee #12." {
+		req.Title != "Fix rounding" || req.Description != "Rounds half-even.\n\nSee #12." ||
+		req.Labels["session"] != "s-9" || req.Labels["model"] != "model-b" || req.Branch != "fix/rounding" || req.Repo != "git.example.com/example-org/app" {
 		t.Fatalf("submit %+v", req)
+	}
+	// jobs_submit fills the agent labels too, without overriding given ones.
+	if v, isErr := s.tool(2, "jobs_submit", map[string]any{"project": "p", "scope": "light", "commit": commit, "labels": map[string]any{"model": "given"}}); isErr {
+		t.Fatalf("jobs_submit: %v", v)
+	}
+	req = api.SubmitRequest{}
+	json.Unmarshal(f.CallsOf("jobs.submit")[1].Body, &req)
+	if req.Labels["session"] != "s-9" || req.Labels["model"] != "given" {
+		t.Fatalf("jobs_submit labels %+v", req.Labels)
 	}
 
 	// wait_seconds 0 returns the queued job at once

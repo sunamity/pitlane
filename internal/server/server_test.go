@@ -54,7 +54,7 @@ func TestPublicAndAuth(t *testing.T) {
 
 	// read sees what submit sees and changes nothing.
 	viewer := h.token("viewer", "read")
-	for _, p := range []string{"/v1/jobs", "/v1/machines", "/v1/projects", "/v1/settings", "/v1/profiles", "/v1/events/list", "/v1/doctor"} {
+	for _, p := range []string{"/v1/jobs", "/v1/agents", "/v1/machines", "/v1/projects", "/v1/settings", "/v1/profiles", "/v1/events/list", "/v1/doctor"} {
 		h.call("GET", p, viewer, nil, &json.RawMessage{})
 	}
 	h.fail("POST", "/v1/jobs", viewer, api.SubmitRequest{Project: "demo", Scope: "unit"}, api.CodeForbidden)
