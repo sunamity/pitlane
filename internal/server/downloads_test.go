@@ -130,8 +130,9 @@ func TestInviteCommands(t *testing.T) {
 	h := newHarness(t)
 	var inv api.InviteResult
 	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
-	want := "curl -fsSL " + h.ts.URL + "/install.sh | sh -s -- --server " + h.ts.URL + " --code " + inv.Code
-	if inv.InstallCommand != want || inv.JoinCommand != "pitlane machine join --server "+h.ts.URL+" --code "+inv.Code {
+	// The code is passed in the environment, never as an argument.
+	want := "curl -fsSL " + h.ts.URL + "/install.sh | PITLANE_JOIN_CODE=" + inv.Code + " sh -s -- --server " + h.ts.URL
+	if inv.InstallCommand != want || inv.JoinCommand != "PITLANE_JOIN_CODE="+inv.Code+" pitlane machine join --server "+h.ts.URL {
 		t.Fatalf("commands:\n%s\n%s", inv.InstallCommand, inv.JoinCommand)
 	}
 	// No release repository known: no gh command, and no step (b).
@@ -165,15 +166,15 @@ func TestInviteCommands(t *testing.T) {
 	if inv.Warning != "" || inv.Server != "http://pitlane.example.ts.net:7420" {
 		t.Fatalf("public url: %+v", inv)
 	}
-	wantGH := "gh release download v1.2.3 -R example-org/pitlane -p install.sh -O - | sh -s -- --server http://pitlane.example.ts.net:7420 --code " +
-		inv.Code + " --share-link '" + link + "'"
+	wantGH := "gh release download v1.2.3 -R example-org/pitlane -p install.sh -O - | PITLANE_JOIN_CODE=" + inv.Code +
+		" sh -s -- --server http://pitlane.example.ts.net:7420 --share-link '" + link + "'"
 	if inv.GHInstallCommand != wantGH {
 		t.Fatalf("gh command:\n%s\nwant\n%s", inv.GHInstallCommand, wantGH)
 	}
 	if strings.Contains(inv.InstallCommand, "share-link") {
 		t.Fatal("the curl command cannot use the share link: fetching install.sh already needs the server")
 	}
-	if len(inv.Steps) != 3 || !strings.HasPrefix(inv.Steps[1], "(b)") || !strings.Contains(inv.Steps[1], "non-ephemeral") || !strings.Contains(inv.Steps[2], link) {
+	if len(inv.Steps) != 3 || !strings.HasPrefix(inv.Steps[1], "(b)") || !strings.Contains(inv.Steps[1], "non-ephemeral") || !strings.Contains(inv.Steps[1], "TS_AUTHKEY=KEY") || !strings.Contains(inv.Steps[2], link) {
 		t.Fatalf("steps %q", inv.Steps)
 	}
 

@@ -18,7 +18,7 @@ import (
 var started = time.Now()
 
 // installScript serves the installer, so a machine that reaches the server needs nothing else:
-// curl -fsSL <server>/install.sh | sh -s -- --server <server> --code <code>. The release's copy
+// curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>. The release's copy
 // that `pitlane release fetch` put into the downloads dir matches the binaries there; without
 // it, the installer embedded in this binary.
 func (s *Server) installScript(c *call) (any, error) {

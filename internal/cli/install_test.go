@@ -32,9 +32,9 @@ func TestMachineInviteOutput(t *testing.T) {
 	f.Canned["machines.invite"] = api.InviteResult{
 		Invite:           api.Invite{Code: "plj_x"},
 		Server:           "http://pitlane.example.ts.net:7420",
-		InstallCommand:   "curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- --server http://pitlane.example.ts.net:7420 --code plj_x",
-		GHInstallCommand: "gh release download -R example-org/pitlane -p install.sh -O - | sh -s -- --server http://pitlane.example.ts.net:7420 --code plj_x",
-		JoinCommand:      "pitlane machine join --server http://pitlane.example.ts.net:7420 --code plj_x",
+		InstallCommand:   "curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=plj_x sh -s -- --server http://pitlane.example.ts.net:7420",
+		GHInstallCommand: "gh release download -R example-org/pitlane -p install.sh -O - | PITLANE_JOIN_CODE=plj_x sh -s -- --server http://pitlane.example.ts.net:7420",
+		JoinCommand:      "PITLANE_JOIN_CODE=plj_x pitlane machine join --server http://pitlane.example.ts.net:7420",
 		Steps:            []string{"(a) one", "(b) two", "(c) three"},
 		Warning:          "loopback",
 	}
@@ -48,7 +48,7 @@ func TestMachineInviteOutput(t *testing.T) {
 		t.Fatalf("request %+v", req)
 	}
 	out := ta.out.String()
-	for _, want := range []string{"curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s --", "(a) one", "(b) two", "(c) three", "pitlane machine join --server"} {
+	for _, want := range []string{"curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=plj_x sh -s --", "(a) one", "(b) two", "(c) three", "pitlane machine join --server"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -66,7 +66,7 @@ func TestMachineInviteOutput(t *testing.T) {
 		Command        string           `json:"command"`
 		InstallCommand string           `json:"install_command"`
 	}
-	if err := json.Unmarshal([]byte(ta.out.String()), &j); err != nil || j.Invite.Code != "plj_x" || j.InstallCommand == "" || !strings.HasPrefix(j.Command, "pitlane machine join") {
+	if err := json.Unmarshal([]byte(ta.out.String()), &j); err != nil || j.Invite.Code != "plj_x" || j.InstallCommand == "" || !strings.HasPrefix(j.Command, "PITLANE_JOIN_CODE=plj_x pitlane machine join") {
 		t.Fatalf("json %v %+v", err, j)
 	}
 }
@@ -121,6 +121,43 @@ func TestMachineJoinPullsHelperImage(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(js.out.String()), &res); err != nil || res.HelperImage.OK || !strings.Contains(res.HelperImage.Next, "start the container runtime") {
 		t.Fatalf("json %v %s", err, js.out.String())
+	}
+}
+
+// The join code can come from PITLANE_JOIN_CODE or stdin (--code -), off the command line.
+func TestMachineJoinCodeSources(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+	sent := func() string {
+		calls := f.CallsOf("machines.join")
+		var req api.JoinRequest
+		json.Unmarshal(calls[len(calls)-1].Body, &req)
+		return req.Code
+	}
+
+	env := newTestApp(t, nil)
+	env.env["PITLANE_JOIN_CODE"] = "plj_env"
+	if code := env.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--no-service"); code != 0 || sent() != "plj_env" {
+		t.Fatalf("env: exit %d, code %q: %s", code, sent(), env.errb.String())
+	}
+	// An explicit --code wins over the environment.
+	if code := env.run("machine", "join", "--server", f.URL, "--code", "plj_flag", "--memory", "4GiB", "--no-service"); code != 0 || sent() != "plj_flag" {
+		t.Fatalf("flag: exit %d, code %q", code, sent())
+	}
+
+	stdin := newTestApp(t, nil)
+	stdin.Stdin = strings.NewReader("plj_stdin\n")
+	if code := stdin.run("machine", "join", "--server", f.URL, "--code", "-", "--memory", "4GiB", "--no-service"); code != 0 || sent() != "plj_stdin" {
+		t.Fatalf("stdin: exit %d, code %q: %s", code, sent(), stdin.errb.String())
+	}
+	empty := newTestApp(t, nil)
+	if code := empty.run("machine", "join", "--server", f.URL, "--code", "-", "--memory", "4GiB", "--no-service"); code != ExitUsage || !strings.Contains(empty.errb.String(), "no join code on stdin") {
+		t.Fatalf("empty stdin: exit %d: %s", code, empty.errb.String())
+	}
+	none := newTestApp(t, nil)
+	if code := none.run("machine", "join", "--server", f.URL, "--memory", "4GiB"); code != ExitUsage || !strings.Contains(none.errb.String(), "PITLANE_JOIN_CODE") {
+		t.Fatalf("no code: exit %d: %s", code, none.errb.String())
 	}
 }
 

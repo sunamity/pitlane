@@ -36,6 +36,6 @@ Key facts for agents:
 - `pitlane submit --project P --scope S --snapshot --repo DIR [--handoff --if-idle --claim-timeout D --race-cmd CMD --decline-on-requeue --on-start CMD] [--log F --out-dir D --result-file F]`
 - `pitlane wait JOB`, `pitlane logs JOB -f`, `pitlane jobs --label k=v --json`, `pitlane cancel JOB | --label k=v`, `pitlane outputs JOB --out-dir D`
 - `pitlane machines`, `pitlane machine invite|join|leave|drain|pause|resume|remove`
-- New machine: `pitlane machine invite` prints `curl -fsSL <server>/install.sh | sh -s -- --server <server> --code <code>`; the server serves binaries fetched with `pitlane release fetch`
+- New machine: `pitlane machine invite` prints `curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>` (secrets in the environment, never argv); the installer verifies the release signature of SHA256SUMS; the server serves binaries fetched with `pitlane release fetch`
 - `pitlane project apply FILE [--dry-run]`, `pitlane project get|history|rollback`, `pitlane settings`
 - `pitlane token create NAME --scope submit|operate|admin`, `pitlane tokens`, `pitlane events -f`, `pitlane doctor`, `pitlane schema`, `pitlane mcp`

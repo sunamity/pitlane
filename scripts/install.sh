@@ -1,8 +1,11 @@
 #!/bin/sh
 # Pitlane machine installer: makes this Mac or Linux box a Pitlane machine with one command.
 #
-#   curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- \
-#     --server http://pitlane.example.ts.net:7420 --code <code from `pitlane machine invite`>
+#   curl -fsSL http://pitlane.example.ts.net:7420/install.sh |
+#     PITLANE_JOIN_CODE=<code from `pitlane machine invite`> sh -s -- --server http://pitlane.example.ts.net:7420
+#
+# Secrets (the join code, a Tailscale auth key) are taken from the environment, so they never
+# show on a command line (ps); this script hands the code to `pitlane machine join` the same way.
 #
 # It checks for Tailscale and a container runtime (and Homebrew on macOS), installs what is
 # missing after asking, signs in to Tailscale, starts the runtime, waits for the server, downloads
@@ -28,18 +31,22 @@ RELEASE_NS=pitlane-release
 
 usage() {
 	cat <<'EOF'
-Usage: install.sh --server URL --code CODE [options]
+Usage: PITLANE_JOIN_CODE=CODE install.sh --server URL [options]
+
+  PITLANE_JOIN_CODE   (environment) the one-time join code from `pitlane machine invite`
+  TS_AUTHKEY          (environment) sign in to Tailscale with this auth key instead of a
+                      browser. Use a reusable, non-ephemeral key of YOUR OWN tailnet (an auth key
+                      only works there), optionally tagged, e.g. tag:pitlane-machine. An
+                      ephemeral node is removed whenever the machine sleeps or goes offline.
 
   --server URL        the Pitlane server, e.g. http://pitlane.example.ts.net:7420
-  --code CODE         one-time join code from `pitlane machine invite`
+  --code CODE         the join code as an argument (visible to other processes: prefer
+                      PITLANE_JOIN_CODE). --code - reads it from stdin (not when piped to sh)
   --name NAME         machine name (default: the host name)
   --cpus N            CPUs jobs may use at once (default: all)
   --memory SIZE       memory jobs may use at once, e.g. 16GiB (default: half the RAM)
   --label L           machine label, for scopes with `requires` (repeatable)
-  --ts-authkey KEY    sign in to Tailscale with this auth key instead of a browser. Use a
-                      reusable, non-ephemeral key of YOUR OWN tailnet (an auth key only works
-                      there), optionally tagged, e.g. tag:pitlane-machine. An ephemeral node is
-                      removed whenever the machine sleeps or goes offline.
+  --ts-authkey KEY    the Tailscale auth key as an argument (prefer TS_AUTHKEY)
   --share-link URL    Tailscale share link to the server machine, from the server's admin, for
                       when your machine is in another tailnet: opened in the browser to accept
   --yes               install missing prerequisites without asking
@@ -142,7 +149,11 @@ need_value() {
 }
 
 parse_args() {
-	SERVER='' CODE='' NAME='' CPUS='' MEMORY='' LABELS='' TS_AUTHKEY='' SHARE_LINK=''
+	# Secrets from the environment; options below override them. They are unset again so that
+	# nothing this script starts (brew, official installers) inherits them.
+	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-}
+	unset PITLANE_JOIN_CODE TS_AUTHKEY
+	SERVER='' NAME='' CPUS='' MEMORY='' LABELS='' SHARE_LINK=''
 	YES=0 NO_SERVICE=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
 	while [ $# -gt 0 ]; do
 		case $1 in
@@ -159,7 +170,7 @@ parse_args() {
 		--cpus) need_value "$@" && CPUS=$2 && shift ;;
 		--memory) need_value "$@" && MEMORY=$2 && shift ;;
 		--label) need_value "$@" && LABELS=${LABELS:+$LABELS,}$2 && shift ;;
-		--ts-authkey) need_value "$@" && TS_AUTHKEY=$2 && shift ;;
+		--ts-authkey) need_value "$@" && TSKEY=$2 && shift ;;
 		--share-link) need_value "$@" && SHARE_LINK=$2 && shift ;;
 		--yes | -y) YES=1 ;;
 		--no-service) NO_SERVICE=1 ;;
@@ -176,7 +187,15 @@ parse_args() {
 	done
 	[ -n "$SERVER" ] || die "--server is required (see --help)"
 	[ "$VERIFY_ONLY" = 1 ] && [ "$SKIP_SIG" = 1 ] && die "--verify-only checks the signature; it cannot skip it"
-	[ "$VERIFY_ONLY" = 1 ] || [ -n "$CODE" ] || die "--code is required: get one with \`pitlane machine invite\` (see --help)"
+	if [ "$CODE" = - ]; then
+		# Piped (curl ... | sh), stdin is this script: there is no code to read.
+		if [ ! -f "$0" ] || ! grep -q '^RELEASE_KEY=' "$0" 2>/dev/null; then
+			die "--code - reads stdin, but stdin is this script (piped to sh): pass the code as PITLANE_JOIN_CODE=<code> before sh"
+		fi
+		CODE=
+		read -r CODE || [ -n "$CODE" ] || die "--code -: no join code on stdin"
+	fi
+	[ "$VERIFY_ONLY" = 1 ] || [ -n "$CODE" ] || die "a join code is required: PITLANE_JOIN_CODE=<code> (get one with \`pitlane machine invite\`; see --help)"
 	case $SERVER in
 	http://* | https://*) ;;
 	*://*) die "--server must be an http:// or https:// URL" ;;
@@ -304,7 +323,7 @@ ts() {
 warn_ephemeral() {
 	if printf '%s\n' "$TS_JSON" |
 		awk '/^  "Self": \{/ { s = 1 } s && /^  \}/ { s = 0 } s' | grep -q '"Ephemeral":[[:space:]]*true'; then
-		warn "this machine joined Tailscale as an ephemeral node: it is removed whenever it goes offline (sleep), so it would come back under a new name. Sign in again with a reusable, non-ephemeral auth key: $TS logout, then re-run with --ts-authkey KEY."
+		warn "this machine joined Tailscale as an ephemeral node: it is removed whenever it goes offline (sleep), so it would come back under a new name. Sign in again with a reusable, non-ephemeral auth key: $TS logout, then re-run with TS_AUTHKEY=KEY before sh."
 	fi
 }
 
@@ -329,14 +348,14 @@ setup_tailscale() {
 		warn_ephemeral
 		return 0
 	fi
-	if [ -n "$TS_AUTHKEY" ]; then
+	if [ -n "$TSKEY" ]; then
 		step "Signing in to Tailscale with the auth key (not shown)"
 		if dry; then
 			say "    [dry-run] $TS up --auth-key=file:<temporary file holding the key>"
 		else
 			wait_for "the Tailscale service to start" 60 ts_ready || die "Tailscale does not answer; check \`$TS status\`, then re-run"
 			keyfile=$TMPD/tskey
-			(umask 077 && printf '%s\n' "$TS_AUTHKEY" >"$keyfile")
+			(umask 077 && printf '%s\n' "$TSKEY" >"$keyfile")
 			if ! ts up --auth-key="file:$keyfile" --timeout=60s >"$TMPD/tsup.out" 2>&1; then
 				rm -f "$keyfile"
 				sed 's/^/    /' "$TMPD/tsup.out" >&2
@@ -664,16 +683,22 @@ install_binary() {
 # ---- join ----
 
 join() {
-	set -- machine join --server "$SERVER" --code "$CODE" --skip-if-joined
+	set -- machine join --server "$SERVER" --skip-if-joined
 	[ -n "$NAME" ] && set -- "$@" --name "$NAME"
 	[ -n "$CPUS" ] && set -- "$@" --cpus "$CPUS"
 	[ -n "$MEMORY" ] && set -- "$@" --memory "$MEMORY"
 	[ -n "$LABELS" ] && set -- "$@" --label "$LABELS"
 	[ -n "$DOCKER_HOST_FLAG" ] && set -- "$@" --docker-host "$DOCKER_HOST_FLAG"
 	[ "$NO_SERVICE" = 1 ] && set -- "$@" --no-service
-	step "Joining: pitlane $*"
+	step "Joining: PITLANE_JOIN_CODE=<code> pitlane $*"
+	# The code goes in the environment of this one command, not on its command line.
 	# join (re)installs the agent service, which restarts the agent on this binary and config.
-	run "$BIN" "$@" || die "pitlane machine join failed (see above)"
+	PITLANE_JOIN_CODE=$CODE
+	export PITLANE_JOIN_CODE
+	run "$BIN" "$@"
+	join_rc=$?
+	unset PITLANE_JOIN_CODE
+	[ "$join_rc" = 0 ] || die "pitlane machine join failed (see above)"
 }
 
 summary() {

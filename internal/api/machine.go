@@ -16,7 +16,7 @@ type InviteResult struct {
 	Invite
 	Server string `json:"server"`
 	// InstallCommand installs pitlane and joins, on a machine that already reaches the server:
-	// curl -fsSL <server>/install.sh | sh -s -- --server <server> --code <code>.
+	// curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>.
 	InstallCommand string `json:"install_command"`
 	// GHInstallCommand fetches the installer from the GitHub release instead, for a machine that
 	// is not on a tailnet with the server yet but has gh signed in. Empty when the server knows no

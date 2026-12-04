@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -93,7 +94,7 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	if inv.JoinCommand == "" { // a server from before install commands
-		inv.JoinCommand = "pitlane machine join --server " + c.Server + " --code " + inv.Code
+		inv.JoinCommand = "PITLANE_JOIN_CODE=" + inv.Code + " pitlane machine join --server " + c.Server
 	}
 	if cf.c.json {
 		a.printJSON(map[string]any{"invite": inv, "command": inv.JoinCommand, "install_command": inv.InstallCommand})
@@ -142,8 +143,8 @@ func (a *App) physicalMemory(ctx context.Context) int64 {
 }
 
 func (a *App) machineJoin(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine join", "--server URL --code CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]")
-	code := cf.String("code", "", "join code from `pitlane machine invite` (required)")
+	cf := a.newFlags("machine join", "--server URL [--code CODE | --code -] [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]")
+	code := cf.String("code", "", "join code from `pitlane machine invite`; - reads it from stdin. Better kept off the command line: the PITLANE_JOIN_CODE environment variable")
 	name := cf.String("name", "", "machine name (default: host name)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: all)")
 	memory := cf.String("memory", "", "memory jobs may use (default: half the RAM)")
@@ -157,8 +158,18 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	if _, c, ok := a.parseExact(cf, args, 0); !ok {
 		return c
 	}
+	switch *code {
+	case "-":
+		line, err := bufio.NewReader(a.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return a.usageErr(cf, "--code -: no join code on stdin")
+		}
+		*code = strings.TrimSpace(line)
+	case "":
+		*code = strings.TrimSpace(a.Env.Getenv("PITLANE_JOIN_CODE"))
+	}
 	if cf.c.server == "" || *code == "" {
-		return a.usageErr(cf, "--server and --code are required")
+		return a.usageErr(cf, "--server and a join code are required: PITLANE_JOIN_CODE=<code>, --code - (stdin) or --code <code>")
 	}
 	if *dockerHost != "" && !strings.HasPrefix(*dockerHost, "unix://") && !strings.HasPrefix(*dockerHost, "tcp://") {
 		return a.usageErr(cf, "--docker-host must be unix:///path or tcp://host:port")

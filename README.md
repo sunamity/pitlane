@@ -32,8 +32,8 @@ pitlane project apply examples/projects/node.yaml    # adapt: image, setup, scop
 ```sh
 pitlane machine invite                               # prints the one-line install command
 # on the machine (a Mac or Linux box that reaches the server over Tailscale):
-curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- \
-  --server http://pitlane.example.ts.net:7420 --code <code> --name mbp-alice --memory 16GiB
+curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- \
+  --server http://pitlane.example.ts.net:7420 --name mbp-alice --memory 16GiB
 pitlane machines
 ```
 

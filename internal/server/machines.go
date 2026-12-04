@@ -55,10 +55,12 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 
 // inviteResult adds the install commands and the ways onto the server's network to an invite.
 func (s *Server) inviteResult(inv api.Invite, server, shareLink string) api.InviteResult {
-	args := " --server " + shellQuote(server) + " --code " + shellQuote(inv.Code)
+	// The code goes in the environment, not on a command line other processes can read (ps).
+	code := "PITLANE_JOIN_CODE=" + shellQuote(inv.Code)
+	args := " --server " + shellQuote(server)
 	res := api.InviteResult{Invite: inv, Server: server,
-		InstallCommand: "curl -fsSL " + shellQuote(server+"/install.sh") + " | sh -s --" + args,
-		JoinCommand:    "pitlane machine join" + args,
+		InstallCommand: "curl -fsSL " + shellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
+		JoinCommand:    code + " pitlane machine join" + args,
 	}
 	if s.opts.ReleaseRepo != "" {
 		tag := ""
@@ -69,7 +71,7 @@ func (s *Server) inviteResult(inv api.Invite, server, shareLink string) api.Invi
 		if shareLink != "" {
 			gh += " --share-link " + shellQuote(shareLink)
 		}
-		res.GHInstallCommand = "gh release download" + tag + " -R " + shellQuote(s.opts.ReleaseRepo) + " -p install.sh -O - | sh -s --" + gh
+		res.GHInstallCommand = "gh release download" + tag + " -R " + shellQuote(s.opts.ReleaseRepo) + " -p install.sh -O - | " + code + " sh -s --" + gh
 	}
 	res.Steps = []string{
 		"(a) Same tailnet as the server: install Tailscale and sign in (macOS: brew install --cask tailscale-app; " +
@@ -77,7 +79,7 @@ func (s *Server) inviteResult(inv api.Invite, server, shareLink string) api.Invi
 	}
 	if res.GHInstallCommand != "" {
 		res.Steps = append(res.Steps, "(b) Not on a tailnet yet, but gh is signed in to GitHub: run "+res.GHInstallCommand+
-			" . It installs and starts Tailscale first; add --ts-authkey KEY (a reusable, non-ephemeral auth key of your own tailnet) to sign in without a browser.")
+			" . It installs and starts Tailscale first; add TS_AUTHKEY=KEY before sh (a reusable, non-ephemeral auth key of your own tailnet) to sign in without a browser.")
 	}
 	c := "(c) Own Tailscale account (another tailnet): ask the server's admin to share the server machine with you " +
 		"(Tailscale admin console, Machines, Share) and accept the share link; then run the install command."

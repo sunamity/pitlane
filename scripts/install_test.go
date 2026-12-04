@@ -38,6 +38,7 @@ doctor) echo "ok   version: pitlane v0.0.0-test"; exit "${STUB_DOCTOR_RC:-0}" ;;
 machine)
 	case $2 in
 	join)
+		echo "join-code=${PITLANE_JOIN_CODE:-}" >>"$STUB_LOG"
 		if [ -f "$STUB_STATE/joined" ]; then
 			echo "Already joined as \"box\" (agent config x); the join code was not used."
 		else
@@ -65,6 +66,7 @@ echo "open $*" >>"$STUB_LOG"
 exit 0`,
 	"brew": `#!/bin/sh
 echo "brew $*" >>"$STUB_LOG"
+env | grep -E '^(PITLANE_JOIN_CODE|TS_AUTHKEY)=' | sed 's/^/brew inherited /' >>"$STUB_LOG"
 case $3 in
 tailscale-app) mkdir -p "$PITLANE_APPS_DIR/Tailscale.app/Contents/MacOS" && cp "$STUB_DIR/tailscale" "$PITLANE_APPS_DIR/Tailscale.app/Contents/MacOS/Tailscale" ;;
 orbstack) mkdir -p "$PITLANE_APPS_DIR/OrbStack.app" ;;
@@ -78,6 +80,7 @@ echo "systemctl $*" >>"$STUB_LOG"`,
 	// "Ephemeral" field is synthetic: real Tailscale versions checked so far show no such marker.
 	"tailscale": `#!/bin/sh
 echo "tailscale $*" >>"$STUB_LOG"
+env | grep -E '^(PITLANE_JOIN_CODE|TS_AUTHKEY)=' | sed 's/^/tailscale inherited /' >>"$STUB_LOG"
 [ -f "$STUB_STATE/ts-daemon" ] || { echo "failed to connect to local tailscaled" >&2; exit 1; }
 case $1 in
 status)
@@ -303,14 +306,21 @@ func TestInstallLinuxReachableAndRerun(t *testing.T) {
 				t.Fatalf("binary: %v", err)
 			}
 			calls := e.calls()
-			mustContain(t, "calls", calls, "pitlane machine join --server "+e.url+" --code plj_x --skip-if-joined --name box --label a,b --no-service\n", "pitlane doctor\n")
+			// --code works, but join gets the code in its environment, never as an argument.
+			mustContain(t, "calls", calls, "pitlane machine join --server "+e.url+" --skip-if-joined --name box --label a,b --no-service\njoin-code=plj_x\n", "pitlane doctor\n")
+			if strings.Contains(calls, "--code") || strings.Contains(out, "plj_x") {
+				t.Fatalf("the code was passed or shown:\n%s\n%s", calls, out)
+			}
 			if strings.Contains(calls, "tailscale") || strings.Contains(calls, "sudo") {
 				t.Fatalf("touched Tailscale or sudo:\n%s", calls)
 			}
 
 			// Again: the binary is current, join keeps the earlier join (it restarts the agent
 			// itself); the installer restarts nothing.
-			code, out = e.install(sh, "--server", e.url, "--code", "plj_y")
+			// The invite's form: curl ... | PITLANE_JOIN_CODE=... sh -s -- --server ...
+			e.vars["PITLANE_JOIN_CODE"] = "plj_y"
+			code, out = e.install(sh, "--server", e.url)
+			delete(e.vars, "PITLANE_JOIN_CODE")
 			if code != 0 {
 				t.Fatalf("rerun exit %d:\n%s", code, out)
 			}
@@ -318,7 +328,7 @@ func TestInstallLinuxReachableAndRerun(t *testing.T) {
 			if n := e.binaryGets.Load(); n != 1 {
 				t.Fatalf("the binary was downloaded %d times; the rerun needs only SHA256SUMS", n)
 			}
-			mustContain(t, "rerun", e.calls(), "pitlane machine join --server "+e.url+" --code plj_y --skip-if-joined\n")
+			mustContain(t, "rerun", e.calls(), "pitlane machine join --server "+e.url+" --skip-if-joined\njoin-code=plj_y\n")
 			if strings.Contains(e.calls(), "systemctl") || strings.Contains(e.calls(), "launchctl") {
 				t.Fatalf("the installer restarted the agent:\n%s", e.calls())
 			}
@@ -463,14 +473,19 @@ func TestInstallMacFreshWithBrew(t *testing.T) {
 			e.gate.Store(true)
 			key := "tskey-auth-SECRET123"
 			link := "https://login.tailscale.com/admin/invite/abc"
-			code, out := e.install(sh, "--server", e.url, "--code", "plj_x", "--yes", "--ts-authkey", key, "--share-link", link)
+			e.vars["PITLANE_JOIN_CODE"] = "plj_x"
+			e.vars["TS_AUTHKEY"] = key
+			code, out := e.install(sh, "--server", e.url, "--yes", "--share-link", link)
 			if code != 0 {
 				t.Fatalf("exit %d:\n%s\ncalls:\n%s", code, out, e.calls())
 			}
 			calls := e.calls()
 			mustContain(t, "calls", calls,
 				"brew install --cask tailscale-app\n", "brew install --cask orbstack\n", "open -a Tailscale\n",
-				"open "+link+"\n", "open -a OrbStack\n", "pitlane machine join --server "+e.url+" --code plj_x --skip-if-joined\n")
+				"open "+link+"\n", "open -a OrbStack\n", "pitlane machine join --server "+e.url+" --skip-if-joined\njoin-code=plj_x\n")
+			if strings.Contains(calls, "inherited") {
+				t.Fatalf("a tool the installer ran inherited a secret:\n%s", calls)
+			}
 			if strings.Count(calls, "tailscale up --auth-key=file:") != 1 || strings.Contains(calls, "sudo") {
 				t.Fatalf("tailscale up:\n%s", calls)
 			}
@@ -609,6 +624,31 @@ func TestInstallPassesVerifiedSocket(t *testing.T) {
 	}
 }
 
+// --code - reads the code from stdin when the script is a file; piped to sh, stdin is the
+// script, so it points to PITLANE_JOIN_CODE instead.
+func TestInstallCodeFromStdin(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	e.touch("docker-up")
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "-")
+	if code == 0 || !strings.Contains(out, "PITLANE_JOIN_CODE=<code> before sh") {
+		t.Fatalf("piped: exit %d:\n%s", code, out)
+	}
+	installer := filepath.Join(e.dir, "install.sh")
+	if code, out := e.runCmd(exec.Command("curl", "-fsS", "-o", installer, e.url+"/install.sh")); code != 0 {
+		t.Fatal(out)
+	}
+	cmd := exec.Command(shells(t)[0], installer, "--server", e.url, "--code", "-", "--no-service")
+	cmd.Stdin = strings.NewReader("plj_stdin\n")
+	if code, out = e.runCmd(cmd); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "calls", e.calls(), "join-code=plj_stdin\n")
+	// No code anywhere.
+	if code, out = e.install(shells(t)[0], "--server", e.url); code == 0 || !strings.Contains(out, "a join code is required: PITLANE_JOIN_CODE=<code>") {
+		t.Fatalf("no code: exit %d:\n%s", code, out)
+	}
+}
+
 func TestInstallDryRun(t *testing.T) {
 	e := newEnv(t, "linux", "amd64")
 	e.touch("docker-up")
@@ -617,7 +657,7 @@ func TestInstallDryRun(t *testing.T) {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 	mustContain(t, "output", out, "dry run: nothing is installed", "release signature verified", "checksum verified", "[dry-run] install pitlane-linux-amd64 as "+e.bin+"/pitlane",
-		"machine join --server "+e.url+" --code c --skip-if-joined", "Dry run done")
+		"Joining: PITLANE_JOIN_CODE=<code> pitlane machine join --server "+e.url+" --skip-if-joined", "Dry run done")
 	if _, err := os.Stat(e.bin); err == nil {
 		t.Fatal("a dry run created the bin dir")
 	}

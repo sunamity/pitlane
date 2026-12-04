@@ -122,7 +122,7 @@ Queued jobs keep the spec they were submitted with; a new version affects only n
 The server listens only on its tailnet address. A machine reaches it in one of two ways:
 
 - **Shared node** (recommended when people use their own Tailscale accounts). Each person keeps their own tailnet. In the Tailscale admin console of the server's tailnet, share the server machine with each person (Machines, the server, Share); they accept the share link in their own account. A shared node keeps its `100.x` address, so the tailnet-only listen check still holds. Restrict shared users to the Pitlane port with an ACL rule from `autogroup:shared` to `<server>:7420`, e.g. `{"action": "accept", "src": ["autogroup:shared"], "dst": ["<server>:7420"]}`. Agents only connect out to the server, so the server's tailnet never needs to reach people's machines.
-- **One tailnet.** Every machine signs in to the server's tailnet. For unattended sign-in, create a **reusable, non-ephemeral** auth key, optionally tagged (e.g. `tag:pitlane-machine`, with an ACL that only lets that tag reach `<server>:7420`), and pass it to the installer with `--ts-authkey`. Why not ephemeral: an ephemeral node is removed whenever it goes offline, so a laptop that sleeps would rejoin under a new name every time, and ephemeral nodes count against Tailscale's ephemeral-node quota. An auth key only works in its own tailnet.
+- **One tailnet.** Every machine signs in to the server's tailnet. For unattended sign-in, create a **reusable, non-ephemeral** auth key, optionally tagged (e.g. `tag:pitlane-machine`, with an ACL that only lets that tag reach `<server>:7420`), and pass it to the installer in the environment: `TS_AUTHKEY=<key>` before `sh`. Why not ephemeral: an ephemeral node is removed whenever it goes offline, so a laptop that sleeps would rejoin under a new name every time, and ephemeral nodes count against Tailscale's ephemeral-node quota. An auth key only works in its own tailnet.
 
 Only the machine joins a tailnet. Job containers never do; they reach the network through the machine (see **Network** in §5).
 
@@ -137,21 +137,23 @@ pitlane machine invite --label mac            # a one-time code (valid 24h; --tt
 It prints a one-line install command for the new machine:
 
 ```sh
-curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- \
-  --server http://pitlane.example.ts.net:7420 --code <code>
+curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- \
+  --server http://pitlane.example.ts.net:7420
 ```
+
+Secrets go in the environment, not on the command line, where other processes on the machine could read them (`ps`): the join code as `PITLANE_JOIN_CODE`, a Tailscale auth key as `TS_AUTHKEY` (`… | PITLANE_JOIN_CODE=<code> TS_AUTHKEY=<key> sh -s -- …`). The installer unsets both before it runs anything else and hands the code to `pitlane machine join` in its environment. `--code` and `--ts-authkey` still work; `--code -` reads the code from stdin when the script is a file (piped to `sh`, stdin is the script).
 
 A brand-new machine cannot fetch `install.sh` before it reaches the server, so the invite also prints the ways onto the server's network:
 
 - **(a) Tailscale first.** Install Tailscale and sign in (macOS: `brew install --cask tailscale-app`), then run the install command.
-- **(b) With `gh`.** If `gh` is signed in on the machine, it fetches the installer from the release instead, and the installer sets up Tailscale itself: `gh release download vX.Y.Z -R <owner/name> -p install.sh -O - | sh -s -- --server … --code … [--ts-authkey KEY] [--share-link URL]`. The invite prints this line when the server knows its release repository (`release_repo`, or the build's).
+- **(b) With `gh`.** If `gh` is signed in on the machine, it fetches the installer from the release instead, and the installer sets up Tailscale itself: `gh release download vX.Y.Z -R <owner/name> -p install.sh -O - | PITLANE_JOIN_CODE=… [TS_AUTHKEY=…] sh -s -- --server … [--share-link URL]`. The invite prints this line when the server knows its release repository (`release_repo`, or the build's).
 - **(c) Shared node.** In your own tailnet: accept the share link from the server's admin, then run the install command. `pitlane machine invite --share-link URL` puts the link into the `gh` line (b); the installer opens it and waits for the server.
 
 **On the machine**, the installer:
 
 1. detects the OS and CPU, and checks for Tailscale, a container runtime (OrbStack or Docker Desktop on macOS; Docker Engine or Podman's Docker socket on Linux) and, on macOS, Homebrew;
 2. lists what is missing and asks before installing it (`--yes` skips the question). On macOS it runs `brew install --cask tailscale-app` and `brew install --cask orbstack`. It never installs Homebrew; without Homebrew it stops with manual instructions. On Linux it prints the official installers (`curl -fsSL https://tailscale.com/install.sh | sh`, `curl -fsSL https://get.docker.com | sh`) and runs them only with `--yes`;
-3. signs in to Tailscale, with `--ts-authkey` (one try; the key is never shown, a refused key stops the installer with Tailscale's answer) or interactively, waiting up to 5 minutes. It warns if the node is ephemeral, and opens `--share-link` in the browser;
+3. signs in to Tailscale, with `TS_AUTHKEY` (one try; the key is never shown, a refused key stops the installer with Tailscale's answer) or interactively, waiting up to 5 minutes. It warns if the node is ephemeral, and opens `--share-link` in the browser;
 4. starts OrbStack (or Docker Desktop, Docker, or Podman's socket) and waits until it answers;
 5. waits for `<server>/healthz`, and says what to check if the server does not answer (share link, tailnet, address);
 6. downloads `SHA256SUMS` and `SHA256SUMS.sig` from the server and verifies the signature with the release key it carries (see Trust); it refuses unsigned or badly signed files. If the installed pitlane matches `SHA256SUMS`, it is kept; otherwise it downloads `pitlane-<os>-<arch>` and verifies the checksum. It installs to `/usr/local/bin/pitlane` (with `sudo` if needed), or to `~/.local/bin` without write access or sudo, and says which;
@@ -165,7 +167,7 @@ Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not d
 
 Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and pulls the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them.
 
-`machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `pitlane machine join --server … --code …`.
+`machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
 
 **Private images.** The helper image `ghcr.io/sunamity/pitlane-base` and project images may be private. Right after joining, `machine join` pulls the helper image the way the agent does. If the registry refuses, it prints the fix and still completes the join:
 
