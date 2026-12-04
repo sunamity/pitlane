@@ -6,10 +6,12 @@ package sched
 // v0.1 reserve_after rule) on synthetic workloads: mixed light, heavy and full jobs on three
 // different machines, bursts from several requesters, and declared costs that are wrong.
 //
-// What it models: CPU contention (when the true CPU demand on a machine exceeds its budget,
-// every job there slows down in proportion), memory ramp-up (a job reaches its peak memory over
-// the first fifth of its run), noisy true usage per run, learning from finished runs through
-// Learn/SchedCost, preemption with a stop delay, and fair share through FairUsage.
+// What it models: a setup phase per job (image pull, checkout: no CPU, part of the measured
+// duration, as the store measures from the lease), CPU contention (when the true CPU demand on a
+// machine exceeds its budget, every job there slows down in proportion), memory ramp-up (a job
+// reaches its peak memory over the first fifth of its run), noisy true usage per run, learning
+// from finished runs through Learn/SchedCost, preemption with a stop delay, and fair share
+// through FairUsage.
 
 import (
 	"fmt"
@@ -48,7 +50,8 @@ type simJob struct {
 	done    bool
 	machine string
 	need    Resources // scheduling cost frozen at start
-	start   time.Time // this attempt
+	start   time.Time // this attempt (its lease)
+	end     time.Time // when it finished
 	first   time.Time // first start
 	left    float64   // work left
 	est     *Estimate // estimate at start
@@ -74,6 +77,7 @@ type simConfig struct {
 var (
 	configFIFO    = simConfig{name: "fifo-fit", policy: Policy{CPUOvercommit: 1, PackWindow: 1}}
 	configReserve = simConfig{name: "fifo-fit + reserve_after (v0.1)", policy: Policy{CPUOvercommit: 1, PackWindow: 1, ReserveAfter: 10 * time.Minute}}
+	configLearn   = simConfig{name: "fifo-fit + learned costs", learn: true, actual: true, policy: Policy{CPUOvercommit: 1, PackWindow: 1, ReserveAfter: 10 * time.Minute}}
 	configSmart   = simConfig{name: "smart (defaults)", learn: true, fair: true, actual: true, policy: Policy{
 		CPUOvercommit: 1.25, PackWindow: 8, HoldMax: 15 * time.Second, ReserveAfter: 10 * time.Minute,
 		PreemptAfter: 2 * time.Minute, Backfill: true}}
@@ -108,6 +112,12 @@ type sim struct {
 
 const simTick = 15 * time.Second
 
+// simSetup is the time between a lease and the command starting (pull, checkout, services).
+const simSetup = 20 * time.Second
+
+// working reports whether j's command runs at t (past its setup).
+func (j *simJob) working(t time.Time) bool { return j.running && !t.Before(j.start.Add(simSetup)) }
+
 func newSim(t *testing.T, cfg simConfig, machines []*simMachine, jobs []*simJob, limits map[string]int) *sim {
 	s := &sim{t: t, cfg: cfg, now: t0, machines: machines, samples: map[string][]Sample{}, limits: limits,
 		served: map[string]float64{}}
@@ -138,7 +148,7 @@ func (s *sim) estimate(typ *simType) *Estimate {
 func (s *sim) rate(m *simMachine) float64 {
 	var demand float64
 	for _, j := range s.jobs {
-		if j.running && j.machine == m.name {
+		if j.working(s.now) && j.machine == m.name {
 			demand += j.cpu
 		}
 	}
@@ -151,16 +161,27 @@ func (s *sim) rate(m *simMachine) float64 {
 func (s *sim) actualMem(m *simMachine, at time.Time) int64 {
 	var sum int64
 	for _, j := range s.jobs {
-		if j.running && j.machine == m.name {
+		if j.working(at) && j.machine == m.name {
 			ramp := 0.2 * j.work
 			f := 1.0
-			if el := at.Sub(j.start).Seconds(); el < ramp {
+			if el := at.Sub(j.start.Add(simSetup)).Seconds(); el < ramp {
 				f = el / ramp
 			}
 			sum += int64(f * float64(j.peak))
 		}
 	}
 	return sum
+}
+
+func (s *sim) jobMem(j *simJob, at time.Time) int64 {
+	if !j.working(at) {
+		return 0
+	}
+	f := 1.0
+	if el, ramp := at.Sub(j.start.Add(simSetup)).Seconds(), 0.2*j.work; el < ramp {
+		f = el / ramp
+	}
+	return int64(f * float64(j.peak))
 }
 
 func (s *sim) state() *State {
@@ -190,8 +211,12 @@ func (s *sim) state() *State {
 			}
 			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, Est: r.Est})
 		}
-		if s.cfg.actual {
-			sm.ActualMem = s.actualMem(m, s.now)
+		if s.cfg.actual { // each job counts as the larger of its scheduled and measured memory
+			for _, j := range s.jobs {
+				if j.running && j.machine == m.name {
+					sm.ActualMem += max(j.need.Mem, s.jobMem(j, s.now))
+				}
+			}
 		}
 		// Waiting: the agent polls while its scheduled jobs leave room.
 		sm.Waiting = sm.Used.CPUs < m.budget.CPUs*max(s.cfg.policy.CPUOvercommit, 1)-cpuEpsilon && sm.Used.Mem < m.budget.Mem
@@ -199,7 +224,7 @@ func (s *sim) state() *State {
 	}
 	for _, j := range s.jobs {
 		if j.done {
-			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, End: j.start.Add(time.Duration(j.work * float64(time.Second)))})
+			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, End: j.end})
 		}
 		if j.running || j.done || j.arrive.After(s.now) {
 			continue
@@ -246,7 +271,13 @@ func (s *sim) advance(t time.Time) {
 	}
 	for _, j := range s.jobs {
 		if j.running {
-			j.left -= dt * rates[j.machine]
+			from := s.now
+			if w := j.start.Add(simSetup); w.After(from) {
+				from = w
+			}
+			if eff := t.Sub(from).Seconds(); eff > 0 {
+				j.left -= eff * rates[j.machine]
+			}
 			if bothWait["a"] && bothWait["b"] {
 				s.served[j.fair] += j.need.CPUs * dt
 			}
@@ -265,8 +296,8 @@ func (s *sim) run() simResult {
 			}
 			switch {
 			case j.left <= 1e-6:
-				j.running, j.done = false, true
-				s.samples[j.typ.name] = append(s.samples[j.typ.name], Sample{PeakMem: j.peak, AvgCPUs: j.cpu, Duration: time.Duration(j.work * float64(time.Second))})
+				j.running, j.done, j.end = false, true, s.now
+				s.samples[j.typ.name] = append(s.samples[j.typ.name], Sample{PeakMem: j.peak, AvgCPUs: j.cpu, Duration: s.now.Sub(j.start)})
 				if n := len(s.samples[j.typ.name]); n > 20 {
 					s.samples[j.typ.name] = s.samples[j.typ.name][n-20:]
 				}
@@ -292,9 +323,14 @@ func (s *sim) run() simResult {
 				next = j.arrive
 			}
 			if j.running {
-				fin := s.now.Add(time.Duration(j.left / s.rate(s.machineNamed(j.machine)) * float64(time.Second)))
-				if fin.Before(next) {
-					next = fin
+				if w := j.start.Add(simSetup); w.After(s.now) && w.Before(next) {
+					next = w // the command starts: CPU demand changes
+				}
+				if j.working(s.now) {
+					fin := s.now.Add(time.Duration(j.left / s.rate(s.machineNamed(j.machine)) * float64(time.Second)))
+					if fin.Before(next) {
+						next = fin
+					}
 				}
 				if !j.stopAt.IsZero() && j.stopAt.Before(next) {
 					next = j.stopAt
@@ -398,7 +434,7 @@ func (s *sim) result() simResult {
 		if !j.done {
 			s.t.Fatalf("%s: job %s never finished", s.cfg.name, j.id)
 		}
-		fin := j.start.Add(time.Duration(j.work * float64(time.Second)))
+		fin := j.end
 		if first.IsZero() || j.arrive.Before(first) {
 			first = j.arrive
 		}
@@ -512,7 +548,7 @@ func mixedWorkload(seed uint64) []*simJob {
 func history(s *sim) {
 	for _, t := range simTypes {
 		for range 5 {
-			s.samples[t.name] = append(s.samples[t.name], Sample{PeakMem: int64(t.mem * gib), AvgCPUs: t.cpu, Duration: t.dur})
+			s.samples[t.name] = append(s.samples[t.name], Sample{PeakMem: int64(t.mem * gib), AvgCPUs: t.cpu, Duration: t.dur + simSetup})
 		}
 	}
 }
@@ -521,7 +557,7 @@ func history(s *sim) {
 
 func TestSimulatorMixedWorkload(t *testing.T) {
 	limits := map[string]int{"full": 1}
-	configs := []simConfig{configFIFO, configReserve, configSmart}
+	configs := []simConfig{configFIFO, configReserve, configLearn, configSmart}
 	seeds := []uint64{1, 2, 3, 4, 5}
 	totals := map[string]*simResult{}
 	var table strings.Builder
@@ -653,7 +689,8 @@ func TestSimulatorNoStarvation(t *testing.T) {
 	for _, cfg := range []simConfig{configFIFO, configSmart} {
 		s := newSim(t, cfg, machines(), jobs, nil)
 		history(s)
-		s.samples["small"] = []Sample{{PeakMem: gib, AvgCPUs: 2, Duration: 3 * time.Minute}, {PeakMem: gib, AvgCPUs: 2, Duration: 3 * time.Minute}, {PeakMem: gib, AvgCPUs: 2, Duration: 3 * time.Minute}}
+		d := 3*time.Minute + simSetup
+		s.samples["small"] = []Sample{{PeakMem: gib, AvgCPUs: 2, Duration: d}, {PeakMem: gib, AvgCPUs: 2, Duration: d}, {PeakMem: gib, AvgCPUs: 2, Duration: d}}
 		s.run()
 		b := s.job("big")
 		wait := b.first.Sub(b.arrive)

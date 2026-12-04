@@ -157,9 +157,19 @@ func (s *State) plan() map[string]Wait {
 	out := map[string]Wait{}
 	allocs := make([][]alloc, len(s.Machines))
 	for k, m := range s.Machines {
+		var last time.Time
+		open := false
 		for _, r := range m.Running {
 			end, ok := s.predictEnd(r)
 			allocs[k] = append(allocs[k], alloc{start: s.Now, end: end, open: !ok, need: r.Need, class: r.Class})
+			open = open || !ok
+			if end.After(last) {
+				last = end
+			}
+		}
+		// Memory measured above the schedule stays taken while the running jobs run.
+		if extra := m.ActualMem - m.Used.Mem; extra > 0 && len(m.Running) > 0 {
+			allocs[k] = append(allocs[k], alloc{start: s.Now, end: last, open: open, need: Resources{Mem: extra}})
 		}
 	}
 	for n, j := range s.order {

@@ -31,8 +31,9 @@ func (s *State) Shadow() (Shadow, bool) {
 // to end, and how soon a job being stopped (cancel, preemption) is.
 const overrunGrace = 30 * time.Second
 
-// predictEnd is when a running job is expected to end: start + estimate; if it already ran
-// longer, start + p90; then start + timeout; then shortly. ok is false when the duration is
+// predictEnd is when a running job is expected to end: start (its lease) + estimate; if it
+// already ran longer, start + p90; past that, a short rolling extension (a quarter of the
+// estimate, at least overrunGrace), never beyond its timeout. ok is false when the duration is
 // unknown.
 func (s *State) predictEnd(r Running) (time.Time, bool) {
 	if r.PreemptFor != "" || r.Cancelling {
@@ -41,12 +42,16 @@ func (s *State) predictEnd(r Running) (time.Time, bool) {
 	if r.Est <= 0 {
 		return time.Time{}, false
 	}
-	for _, d := range []time.Duration{r.Est, r.EstP90, r.Timeout} {
+	for _, d := range []time.Duration{r.Est, r.EstP90} {
 		if e := r.Started.Add(d); d > 0 && e.After(s.Now) {
 			return e, true
 		}
 	}
-	return s.Now.Add(overrunGrace), true
+	e := s.Now.Add(max(overrunGrace, r.Est/4))
+	if limit := r.Started.Add(r.Timeout); r.Timeout > 0 && limit.After(s.Now) && limit.Before(e) {
+		e = limit
+	}
+	return e, true
 }
 
 // roomAt is when machine m is predicted to have room for j as its running jobs end, and the

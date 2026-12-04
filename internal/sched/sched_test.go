@@ -310,13 +310,21 @@ func TestBackfillShadow(t *testing.T) {
 	if got := pickID(t, s, "m1"); got != "unknown" {
 		t.Fatalf("12-cpu m1 leaves room for the head after a 2-cpu job: %s", got)
 	}
-	// Overrunning jobs are re-predicted: p90, then the timeout, then shortly.
+	// A job that outran its p90 is predicted to end shortly (a quarter of its estimate), not at
+	// its timeout: the head's machine keeps long jobs off.
 	late := mach("m1", 8, 32)
 	late.Running = []Running{{ID: "r", Need: res(6, 8), Started: t0.Add(-time.Hour), Est: 10 * time.Minute, EstP90: 20 * time.Minute, Timeout: 2 * time.Hour}}
 	late.Used = res(6, 8)
-	s = state(p, []Machine{late}, head)
-	if sh, _ := s.Shadow(); !sh.At.Equal(t0.Add(time.Hour)) {
-		t.Fatalf("overrun job predicted to end at its timeout: %v", sh.At)
+	s = state(p, []Machine{late}, head, long)
+	if sh, _ := s.Shadow(); !sh.At.Equal(t0.Add(150 * time.Second)) {
+		t.Fatalf("overrun job predicted to end in Est/4: %v", sh.At.Sub(t0))
+	}
+	if got := pickID(t, s, "m1"); got != "" {
+		t.Fatalf("a long job must not take the head's machine while the overrunning job ends: %s", got)
+	}
+	late.Running[0].Timeout = time.Hour + time.Minute
+	if sh, _ := state(p, []Machine{late}, head).Shadow(); !sh.At.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("the timeout caps the extension: %v", sh.At.Sub(t0))
 	}
 }
 
