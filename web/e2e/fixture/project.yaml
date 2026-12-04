@@ -9,6 +9,11 @@ scopes:
   stream:
     command: ./stream.sh
     cost: { cpus: 1, memory: 256MiB }
+  built:
+    # Its image is built from ci/ by the machine and shared through the server.
+    build: { context: ci }
+    command: cat /built.txt
+    cost: { cpus: 1, memory: 256MiB }
   run:
     allow_command: true
     cost: { cpus: 1, memory: 256MiB }

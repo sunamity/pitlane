@@ -7,6 +7,7 @@ import {
   CheckIcon,
   ChevronsUpDownIcon,
   CopyIcon,
+  BoxIcon,
   FolderGit2Icon,
   GaugeIcon,
   KeyRoundIcon,
@@ -141,6 +142,7 @@ export function AppSidebar({ live }: { live: LiveState }) {
               <NavItem to="/agents" icon={BotIcon} label="Agents" hint="G A" badge={agentsActive || undefined} />
               <NavItem to="/machines" icon={ServerIcon} label="Machines" hint="G M" badge={machines.data ? `${online}/${machines.data.length}` : undefined} />
               <NavItem to="/projects" icon={FolderGit2Icon} label="Projects" hint="G P" />
+              <NavItem to="/images" icon={BoxIcon} label="Images" />
               <NavItem to="/profiles" icon={GaugeIcon} label="Profiles" />
               <NavItem to="/events" icon={ActivityIcon} label="Events" hint="G E" />
             </SidebarMenu>

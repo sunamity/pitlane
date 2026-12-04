@@ -22,14 +22,34 @@ export interface Cost {
   class?: string
 }
 
+/** Builds an image from the repository at the job's commit instead of pulling one. */
+export interface ImageBuildSpec {
+  context: string
+  dockerfile?: string
+  args?: Record<string, string> | null
+}
+
+/** A build frozen into a job spec: one image key per platform. */
+export interface ImageBuild {
+  project: string
+  context: string
+  dockerfile: string
+  args?: Record<string, string> | null
+  keys: Record<string, string>
+}
+
 export interface Service {
-  image: string
+  image?: string
+  build?: ImageBuildSpec | null
   env?: Record<string, string> | null
   command?: string[] | null
   cost?: Cost | null
+  image_build?: ImageBuild | null
 }
 
 export interface ScopeSpec {
+  image?: string
+  build?: ImageBuildSpec | null
   command?: string
   allow_command?: boolean
   cost: Cost
@@ -41,7 +61,8 @@ export interface ScopeSpec {
 
 export interface ProjectSpec {
   project: string
-  image: string
+  image?: string
+  build?: ImageBuildSpec | null
   caches?: Record<string, string> | null
   env?: Record<string, string> | null
   setup?: string[] | null
@@ -92,10 +113,41 @@ export interface Settings {
   fair_halflife: string
   preempt_after: string
   backfill: string
+  // Images built from project repositories.
+  build_timeout: string
+  image_max: string
+  image_retention: string
+  image_keep: number
+}
+
+/** images.list entry: one image of a project on one platform. */
+export interface ProjectImage {
+  project: string
+  key: string
+  platform: string
+  tag: string
+  state: "built" | "building" | "missing"
+  building_on?: string
+  size?: number
+  sha256?: string
+  built_by?: string
+  built_job?: string
+  built_at?: string | null
+  created_at: string
+  last_used: string
+}
+
+/** Where a job's built image came from. */
+export interface JobImage {
+  tag: string
+  source: "built" | "loaded" | "local"
+  built_by?: string
+  build_ms?: number
 }
 
 export interface JobSpec {
   image: string
+  image_build?: ImageBuild | null
   caches?: Record<string, string> | null
   env?: Record<string, string> | null
   setup?: string[] | null
@@ -188,6 +240,8 @@ export interface Job {
   estimate?: Estimate | null
   /** What its last attempt measured. */
   usage?: JobUsage | null
+  /** Where the last attempt's built image came from. */
+  image?: JobImage | null
 }
 
 /** agents.list entry: an agent session and its recent jobs. */
@@ -294,6 +348,9 @@ export const EVENT_TYPES = [
   "settings.changed",
   "token.created",
   "token.revoked",
+  "image.built",
+  "image.loaded",
+  "image.deleted",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
 

@@ -77,6 +77,11 @@ cleanup() {
   docker ps -aq --filter "$label" | xargs -r docker rm -f >/dev/null
   docker network ls -q --filter "$label" | xargs -r docker network rm >/dev/null
   docker volume ls -q --filter "$label" | xargs -r docker volume rm -f >/dev/null
+  # Images the agent built (labelled the same), and the pitlane-base:latest tag it gave the base
+  # image for `FROM pitlane-base`, only while that tag is still this run's image.
+  docker images -q --filter "$label" | sort -u | xargs -r docker rmi -f >/dev/null 2>&1
+  [[ $(docker image inspect -f '{{.Id}}' pitlane-base:latest 2>/dev/null) == $(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) ]] &&
+    docker rmi pitlane-base:latest >/dev/null 2>&1
   rm -rf "$TMP" 2>/dev/null || docker run --rm -v "$TMP:/t" "$IMAGE" sh -c 'rm -rf /t/* /t/.[!.]*' >/dev/null 2>&1
   rm -rf "$TMP" 2>/dev/null
   exit "$status"
