@@ -1,0 +1,669 @@
+package sched
+
+// A discrete-event simulator of the pull model. Machines poll whenever their scheduled jobs
+// leave room (as the agent does), and every decision goes through State, exactly as the store's
+// claim does. It compares the full scheduler with plain FIFO-fit (and with FIFO-fit plus the
+// v0.1 reserve_after rule) on synthetic workloads: mixed light, heavy and full jobs on three
+// different machines, bursts from several requesters, and declared costs that are wrong.
+//
+// What it models: CPU contention (when the true CPU demand on a machine exceeds its budget,
+// every job there slows down in proportion), memory ramp-up (a job reaches its peak memory over
+// the first fifth of its run), noisy true usage per run, learning from finished runs through
+// Learn/SchedCost, preemption with a stop delay, and fair share through FairUsage.
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type simType struct {
+	name        string
+	project     string
+	declared    Resources
+	class       string
+	cpu         float64       // true average CPU
+	mem         float64       // true peak memory, GiB
+	dur         time.Duration // true duration at full speed
+	outlier     float64       // chance of a run peaking at 1.6x memory (still within declared)
+	preemptible bool
+}
+
+type simJob struct {
+	id      string
+	seq     int64
+	typ     *simType
+	prio    int
+	fair    string
+	arrive  time.Time
+	cpu     float64
+	peak    int64
+	work    float64 // seconds of work at full speed
+	queued  time.Time
+	running bool
+	done    bool
+	machine string
+	need    Resources // scheduling cost frozen at start
+	start   time.Time // this attempt
+	first   time.Time // first start
+	left    float64   // work left
+	est     *Estimate // estimate at start
+	stopAt  time.Time // being preempted: stops then
+	prFor   string
+	preempt int
+}
+
+type simMachine struct {
+	name   string
+	budget Resources
+	warm   map[string]time.Time
+}
+
+type simConfig struct {
+	name   string
+	policy Policy
+	learn  bool // scheduling cost from estimates
+	fair   bool
+	actual bool // report actual memory
+}
+
+var (
+	configFIFO    = simConfig{name: "fifo-fit", policy: Policy{CPUOvercommit: 1, PackWindow: 1}}
+	configReserve = simConfig{name: "fifo-fit + reserve_after (v0.1)", policy: Policy{CPUOvercommit: 1, PackWindow: 1, ReserveAfter: 10 * time.Minute}}
+	configSmart   = simConfig{name: "smart (defaults)", learn: true, fair: true, actual: true, policy: Policy{
+		CPUOvercommit: 1.25, PackWindow: 8, HoldMax: 15 * time.Second, ReserveAfter: 10 * time.Minute,
+		PreemptAfter: 2 * time.Minute, Backfill: true}}
+)
+
+type simResult struct {
+	makespan       time.Duration
+	meanWait       time.Duration
+	p95Wait        time.Duration
+	maxWait        time.Duration
+	util           float64 // true CPU-seconds / (budget x makespan)
+	preemptions    int
+	classOver      int // times more full jobs ran than the limit allows
+	admitOver      int // admissions that broke the memory rule
+	memOver        int // event times where true current memory exceeded a budget
+	tierViolations int // lower tier picked while a higher-tier job was eligible
+	waitByPrio     map[int]time.Duration
+	fairShareB     float64 // requester b's share of CPU-seconds served while a and b both had work queued
+}
+
+type sim struct {
+	t        *testing.T
+	cfg      simConfig
+	now      time.Time
+	machines []*simMachine
+	jobs     []*simJob
+	samples  map[string][]Sample
+	limits   map[string]int
+	res      simResult
+	served   map[string]float64 // CPU-seconds by requester while a and b both wait
+}
+
+const simTick = 15 * time.Second
+
+func newSim(t *testing.T, cfg simConfig, machines []*simMachine, jobs []*simJob, limits map[string]int) *sim {
+	s := &sim{t: t, cfg: cfg, now: t0, machines: machines, samples: map[string][]Sample{}, limits: limits,
+		served: map[string]float64{}}
+	for _, m := range machines {
+		m.warm = map[string]time.Time{}
+	}
+	for _, j := range jobs {
+		c := *j
+		c.queued, c.left = c.arrive, c.work
+		s.jobs = append(s.jobs, &c)
+	}
+	s.res.waitByPrio = map[int]time.Duration{}
+	return s
+}
+
+func (s *sim) estimate(typ *simType) *Estimate {
+	if !s.cfg.learn {
+		return nil
+	}
+	e, ok := Learn(s.samples[typ.name], 1.2)
+	if !ok {
+		return nil
+	}
+	return &e
+}
+
+// rate is how fast jobs on m progress: 1, or less when their true CPU demand exceeds the budget.
+func (s *sim) rate(m *simMachine) float64 {
+	var demand float64
+	for _, j := range s.jobs {
+		if j.running && j.machine == m.name {
+			demand += j.cpu
+		}
+	}
+	if demand <= m.budget.CPUs {
+		return 1
+	}
+	return m.budget.CPUs / demand
+}
+
+func (s *sim) actualMem(m *simMachine, at time.Time) int64 {
+	var sum int64
+	for _, j := range s.jobs {
+		if j.running && j.machine == m.name {
+			ramp := 0.2 * j.work
+			f := 1.0
+			if el := at.Sub(j.start).Seconds(); el < ramp {
+				f = el / ramp
+			}
+			sum += int64(f * float64(j.peak))
+		}
+	}
+	return sum
+}
+
+func (s *sim) state() *State {
+	st := &State{Now: s.now, Classes: map[string]int{}, Policy: s.cfg.policy}
+	st.Policy.Limits = s.limits
+	var uses []Use
+	for _, m := range s.machines {
+		sm := Machine{Name: m.name, State: Active, Online: true, Budget: m.budget, Warm: map[string]bool{}}
+		for p, at := range m.warm {
+			if s.now.Sub(at) < time.Hour {
+				sm.Warm[p] = true
+			}
+		}
+		for _, j := range s.jobs {
+			if !j.running || j.machine != m.name {
+				continue
+			}
+			r := Running{ID: j.id, Project: j.typ.project, Priority: j.prio, Need: j.need, Class: j.typ.class,
+				Started: j.start, Preemptible: j.typ.preemptible, PreemptFor: j.prFor, Timeout: 4 * time.Hour}
+			if e := s.estimate(j.typ); e != nil {
+				r.Est, r.EstP90 = e.Duration, e.DurationP90
+			}
+			sm.Running = append(sm.Running, r)
+			sm.Used = sm.Used.add(j.need)
+			if j.typ.class != "" {
+				st.Classes[j.typ.class]++
+			}
+			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, Est: r.Est})
+		}
+		if s.cfg.actual {
+			sm.ActualMem = s.actualMem(m, s.now)
+		}
+		// Waiting: the agent polls while its scheduled jobs leave room.
+		sm.Waiting = sm.Used.CPUs < m.budget.CPUs*max(s.cfg.policy.CPUOvercommit, 1)-cpuEpsilon && sm.Used.Mem < m.budget.Mem
+		st.Machines = append(st.Machines, sm)
+	}
+	for _, j := range s.jobs {
+		if j.done {
+			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, End: j.start.Add(time.Duration(j.work * float64(time.Second)))})
+		}
+		if j.running || j.done || j.arrive.After(s.now) {
+			continue
+		}
+		e := s.estimate(j.typ)
+		q := Job{ID: j.id, Priority: j.prio, Seq: j.seq, Need: SchedCost(j.typ.declared, e), Class: j.typ.class,
+			Queued: j.queued, Project: j.typ.project, Fair: j.fair}
+		if e != nil {
+			q.Est, q.EstP90 = e.Duration, e.DurationP90
+		}
+		st.Queue = append(st.Queue, q)
+	}
+	if s.cfg.fair {
+		st.Fair = FairUsage(uses, s.now, time.Hour)
+	}
+	return st
+}
+
+func (s *sim) job(id string) *simJob {
+	for _, j := range s.jobs {
+		if j.id == id {
+			return j
+		}
+	}
+	panic(id)
+}
+
+// advance moves the clock to t, progressing running jobs.
+func (s *sim) advance(t time.Time) {
+	dt := t.Sub(s.now).Seconds()
+	if dt <= 0 {
+		return
+	}
+	rates := map[string]float64{}
+	for _, m := range s.machines {
+		rates[m.name] = s.rate(m)
+	}
+	// Fair share: CPU-seconds served while both requesters have queued work.
+	bothWait := map[string]bool{}
+	for _, j := range s.jobs {
+		if !j.running && !j.done && !j.arrive.After(s.now) {
+			bothWait[j.fair] = true
+		}
+	}
+	for _, j := range s.jobs {
+		if j.running {
+			j.left -= dt * rates[j.machine]
+			if bothWait["a"] && bothWait["b"] {
+				s.served[j.fair] += j.need.CPUs * dt
+			}
+		}
+	}
+	s.now = t
+}
+
+func (s *sim) run() simResult {
+	end := s.now.Add(48 * time.Hour)
+	for s.now.Before(end) {
+		// Finish and stop.
+		for _, j := range s.jobs {
+			if !j.running {
+				continue
+			}
+			switch {
+			case j.left <= 1e-6:
+				j.running, j.done = false, true
+				s.samples[j.typ.name] = append(s.samples[j.typ.name], Sample{PeakMem: j.peak, AvgCPUs: j.cpu, Duration: time.Duration(j.work * float64(time.Second))})
+				if n := len(s.samples[j.typ.name]); n > 20 {
+					s.samples[j.typ.name] = s.samples[j.typ.name][n-20:]
+				}
+			case !j.stopAt.IsZero() && !s.now.Before(j.stopAt):
+				j.running, j.left, j.stopAt, j.prFor, j.queued = false, j.work, time.Time{}, "", s.now
+				j.preempt++
+				s.res.preemptions++
+			}
+		}
+		if !slices.ContainsFunc(s.jobs, func(j *simJob) bool { return !j.done }) {
+			break
+		}
+		// Preemption (the server's 1 s loop).
+		for _, v := range s.state().Preempt() {
+			j := s.job(v.JobID)
+			j.prFor, j.stopAt = v.For, s.now.Add(5*time.Second)
+		}
+		recheck := s.poll()
+		s.check()
+		next := s.now.Add(simTick)
+		for _, j := range s.jobs {
+			if j.arrive.After(s.now) && j.arrive.Before(next) {
+				next = j.arrive
+			}
+			if j.running {
+				fin := s.now.Add(time.Duration(j.left / s.rate(s.machineNamed(j.machine)) * float64(time.Second)))
+				if fin.Before(next) {
+					next = fin
+				}
+				if !j.stopAt.IsZero() && j.stopAt.Before(next) {
+					next = j.stopAt
+				}
+			}
+		}
+		if !recheck.IsZero() && recheck.After(s.now) && recheck.Before(next) {
+			next = recheck
+		}
+		s.advance(next)
+	}
+	return s.result()
+}
+
+func (s *sim) machineNamed(name string) *simMachine {
+	for _, m := range s.machines {
+		if m.name == name {
+			return m
+		}
+	}
+	panic(name)
+}
+
+// poll lets every machine with room take jobs until none takes one. Machines take turns,
+// starting from a different one each round so no machine is always first.
+func (s *sim) poll() time.Time {
+	var recheck time.Time
+	for round := 0; ; round++ {
+		took := false
+		for k := range s.machines {
+			m := s.machines[(k+round)%len(s.machines)]
+			st := s.state()
+			sm := st.machine(m.name)
+			if !sm.Waiting {
+				continue
+			}
+			d := st.Pick(m.name)
+			if !d.Recheck.IsZero() && (recheck.IsZero() || d.Recheck.Before(recheck)) {
+				recheck = d.Recheck
+			}
+			if !d.OK {
+				continue
+			}
+			s.audit(st, sm, d.Job)
+			j := s.job(d.Job.ID)
+			j.running, j.machine, j.need, j.start, j.est = true, m.name, d.Job.Need, s.now, s.estimate(j.typ)
+			if j.first.IsZero() {
+				j.first = s.now
+			}
+			m.warm[j.typ.project] = s.now
+			took = true
+		}
+		if !took {
+			return recheck
+		}
+	}
+}
+
+// audit checks a decision against the invariants before it is applied.
+func (s *sim) audit(st *State, m *Machine, j Job) {
+	// Memory: the scheduled memory, or the actual memory if larger, plus the new job, fits.
+	if max(m.Used.Mem, m.ActualMem)+j.Need.Mem > m.Budget.Mem {
+		s.res.admitOver++
+	}
+	// Priority: a lower tier only when every higher-tier job that fits here is reserved away
+	// by backfill or preemption for a job of at least its priority.
+	for i, h := range st.order {
+		if h.Priority <= j.Priority {
+			break
+		}
+		if st.fits(m, h) && st.classOpen(h.Class) && st.allowed(m, h, i) {
+			s.res.tierViolations++
+		}
+	}
+}
+
+func (s *sim) check() {
+	full := 0
+	for _, j := range s.jobs {
+		if j.running && j.typ.class == "full" {
+			full++
+		}
+	}
+	if lim, ok := s.limits["full"]; ok && full > lim {
+		s.res.classOver++
+	}
+	for _, m := range s.machines {
+		if s.actualMem(m, s.now) > m.budget.Mem {
+			s.res.memOver++
+		}
+	}
+}
+
+func (s *sim) result() simResult {
+	r := s.res
+	var first, last time.Time
+	var waits []float64
+	byPrio := map[int][]float64{}
+	var cpuSec float64
+	for _, j := range s.jobs {
+		if !j.done {
+			s.t.Fatalf("%s: job %s never finished", s.cfg.name, j.id)
+		}
+		fin := j.start.Add(time.Duration(j.work * float64(time.Second)))
+		if first.IsZero() || j.arrive.Before(first) {
+			first = j.arrive
+		}
+		if fin.After(last) {
+			last = fin
+		}
+		w := j.first.Sub(j.arrive).Seconds()
+		waits = append(waits, w)
+		byPrio[j.prio] = append(byPrio[j.prio], w)
+		cpuSec += j.cpu * j.work
+	}
+	r.makespan = last.Sub(first)
+	r.meanWait = secs(mean(waits))
+	r.p95Wait = secs(Percentile(waits, 95))
+	r.maxWait = secs(slices.Max(waits))
+	for p, ws := range byPrio {
+		r.waitByPrio[p] = secs(mean(ws))
+	}
+	var budget float64
+	for _, m := range s.machines {
+		budget += m.budget.CPUs
+	}
+	r.util = cpuSec / (budget * r.makespan.Seconds())
+	if tot := s.served["a"] + s.served["b"]; tot > 0 {
+		r.fairShareB = s.served["b"] / tot
+	}
+	return r
+}
+
+func mean(xs []float64) float64 {
+	var t float64
+	for _, x := range xs {
+		t += x
+	}
+	return t / float64(len(xs))
+}
+
+func secs(f float64) time.Duration { return time.Duration(f * float64(time.Second)).Round(time.Second) }
+
+// ---- workloads ----
+
+func simMachines() []*simMachine {
+	return []*simMachine{
+		{name: "big", budget: res(16, 64)},
+		{name: "mid", budget: res(8, 32)},
+		{name: "small", budget: res(4, 16)},
+	}
+}
+
+// Declared costs are wrong the way they usually are: padded, several times what runs use.
+var simTypes = []*simType{
+	{name: "light", project: "web", declared: res(2, 4), cpu: 0.6, mem: 1.2, dur: 2 * time.Minute},
+	{name: "unit", project: "web", declared: res(4, 8), cpu: 2.2, mem: 2.5, dur: 6 * time.Minute, outlier: 0.05},
+	{name: "memory", project: "data", declared: res(2, 16), cpu: 1.2, mem: 9, dur: 8 * time.Minute},
+	{name: "heavy", project: "data", declared: res(8, 24), cpu: 6, mem: 12, dur: 15 * time.Minute},
+	{name: "full", project: "web", declared: res(12, 40), class: "full", cpu: 10, mem: 26, dur: 25 * time.Minute},
+	{name: "nightly", project: "data", declared: res(6, 12), cpu: 4, mem: 6, dur: 30 * time.Minute, preemptible: true},
+}
+
+func simTypeNamed(name string) *simType {
+	for _, t := range simTypes {
+		if t.name == name {
+			return t
+		}
+	}
+	panic(name)
+}
+
+// mixedWorkload: three requesters burst a mix of jobs; a few urgent jobs arrive later, while
+// preemptible nightly jobs fill the machines. Each run draws its true usage with +-15% noise.
+func mixedWorkload(seed uint64) []*simJob {
+	rng := rand.New(rand.NewPCG(seed, 7))
+	var jobs []*simJob
+	add := func(at time.Duration, typ string, prio int, who string) {
+		t := simTypeNamed(typ)
+		noise := func() float64 { return 0.85 + 0.3*rng.Float64() }
+		peak := t.mem * noise()
+		if rng.Float64() < t.outlier {
+			peak = t.mem * 1.6
+		}
+		j := &simJob{id: fmt.Sprintf("j%03d", len(jobs)+1), seq: int64(len(jobs) + 1), typ: t, prio: prio, fair: who,
+			arrive: t0.Add(at), cpu: min(t.cpu*noise(), t.declared.CPUs), peak: min(int64(peak*gib), t.declared.Mem),
+			work: t.dur.Seconds() * noise()}
+		jobs = append(jobs, j)
+	}
+	mix := []string{"light", "light", "light", "unit", "unit", "unit", "memory", "memory", "heavy"}
+	for i := range 4 {
+		add(time.Duration(i)*20*time.Second, "nightly", 0, "nightly")
+	}
+	for i := range 40 {
+		add(time.Duration(i)*5*time.Second, mix[rng.IntN(len(mix))], 0, "a")
+	}
+	add(time.Minute, "full", 0, "a")
+	for i := range 30 {
+		add(3*time.Minute+time.Duration(i)*5*time.Second, mix[rng.IntN(len(mix))], 0, "b")
+	}
+	add(4*time.Minute, "full", 0, "b")
+	for i := range 20 {
+		add(8*time.Minute+time.Duration(i)*10*time.Second, mix[rng.IntN(len(mix))], 0, "c")
+	}
+	add(9*time.Minute, "full", 0, "c")
+	for i := range 5 {
+		add(20*time.Minute+time.Duration(i)*time.Minute, "unit", 5, "urgent")
+	}
+	add(25*time.Minute, "heavy", 5, "urgent")
+	return jobs
+}
+
+// history runs one wave of each type through a sim so estimates exist before the measured
+// workload, as on a server that has been running for a while.
+func history(s *sim) {
+	for _, t := range simTypes {
+		for range 5 {
+			s.samples[t.name] = append(s.samples[t.name], Sample{PeakMem: int64(t.mem * gib), AvgCPUs: t.cpu, Duration: t.dur})
+		}
+	}
+}
+
+// ---- tests ----
+
+func TestSimulatorMixedWorkload(t *testing.T) {
+	limits := map[string]int{"full": 1}
+	configs := []simConfig{configFIFO, configReserve, configSmart}
+	seeds := []uint64{1, 2, 3, 4, 5}
+	totals := map[string]*simResult{}
+	var table strings.Builder
+	fmt.Fprintf(&table, "\n%-32s %5s %9s %9s %9s %9s %6s %7s %6s %6s %6s\n", "scheduler (seed 1)", "", "makespan", "mean wait", "p95 wait", "max wait", "util", "preempt", "class>", "admit>", "mem>")
+	for _, seed := range seeds {
+		var fifoMax time.Duration
+		for _, cfg := range configs {
+			s := newSim(t, cfg, simMachines(), mixedWorkload(seed), limits)
+			history(s)
+			r := s.run()
+			if seed == 1 {
+				fmt.Fprintf(&table, "%-32s %5s %9s %9s %9s %9s %5.0f%% %7d %6d %6d %6d\n", cfg.name, "", r.makespan.Round(time.Second), r.meanWait, r.p95Wait, r.maxWait,
+					100*r.util, r.preemptions, r.classOver, r.admitOver, r.memOver)
+			}
+			tot := totals[cfg.name]
+			if tot == nil {
+				tot = &simResult{waitByPrio: map[int]time.Duration{}}
+				totals[cfg.name] = tot
+			}
+			tot.makespan += r.makespan / time.Duration(len(seeds))
+			tot.meanWait += r.meanWait / time.Duration(len(seeds))
+			tot.maxWait = max(tot.maxWait, r.maxWait)
+			tot.util += r.util / float64(len(seeds))
+			tot.preemptions += r.preemptions
+			for p, w := range r.waitByPrio {
+				tot.waitByPrio[p] += w / time.Duration(len(seeds))
+			}
+
+			// Invariants, every seed, every scheduler.
+			if r.classOver != 0 {
+				t.Errorf("seed %d %s: class limit exceeded %d times", seed, cfg.name, r.classOver)
+			}
+			if r.tierViolations != 0 {
+				t.Errorf("seed %d %s: %d picks of a lower priority tier while a higher one fit", seed, cfg.name, r.tierViolations)
+			}
+			if r.admitOver != 0 {
+				t.Errorf("seed %d %s: %d admissions over the memory budget", seed, cfg.name, r.admitOver)
+			}
+			if r.memOver != 0 {
+				t.Errorf("seed %d %s: actual memory over a budget at %d event times", seed, cfg.name, r.memOver)
+			}
+			if cfg.name == configFIFO.name {
+				fifoMax = r.maxWait
+			}
+			if cfg.name == configSmart.name && r.maxWait > fifoMax {
+				t.Errorf("seed %d: the longest wait %s is longer than FIFO's %s", seed, r.maxWait, fifoMax)
+			}
+			if cfg.name == configSmart.name && r.waitByPrio[5] >= r.waitByPrio[0] {
+				t.Errorf("seed %d: urgent jobs waited %s, normal %s", seed, r.waitByPrio[5], r.waitByPrio[0])
+			}
+		}
+	}
+	fmt.Fprintf(&table, "%-32s %5s %9s %9s %9s %9s %6s %7s\n", "mean of 5 seeds", "", "makespan", "mean wait", "", "max wait", "util", "preempt")
+	for _, cfg := range configs {
+		r := totals[cfg.name]
+		fmt.Fprintf(&table, "%-32s %5s %9s %9s %9s %9s %5.0f%% %7d   urgent wait %s, normal %s\n", cfg.name, "", r.makespan.Round(time.Second), r.meanWait.Round(time.Second), "",
+			r.maxWait, 100*r.util, r.preemptions, r.waitByPrio[5].Round(time.Second), r.waitByPrio[0].Round(time.Second))
+	}
+	t.Log(table.String())
+
+	smart, fifo, reserve := totals[configSmart.name], totals[configFIFO.name], totals[configReserve.name]
+	for _, base := range []*simResult{fifo, reserve} {
+		if float64(smart.makespan) > 0.85*float64(base.makespan) {
+			t.Errorf("makespan %s is not 15%% better than %s", smart.makespan, base.makespan)
+		}
+		if float64(smart.meanWait) > 0.7*float64(base.meanWait) {
+			t.Errorf("mean wait %s is not 30%% better than %s", smart.meanWait, base.meanWait)
+		}
+	}
+}
+
+// Two requesters, the second bursting just after the first: with fair share the second gets
+// about half the machines while both wait; without it, it waits for the whole first burst.
+func TestSimulatorFairShare(t *testing.T) {
+	typ := &simType{name: "job", project: "p", declared: res(2, 4), cpu: 2, mem: 3, dur: 5 * time.Minute}
+	var jobs []*simJob
+	for i := range 60 {
+		who, at := "a", time.Duration(0)
+		if i >= 30 {
+			who, at = "b", 10*time.Second
+		}
+		jobs = append(jobs, &simJob{id: fmt.Sprintf("j%02d", i), seq: int64(i + 1), typ: typ, fair: who, arrive: t0.Add(at),
+			cpu: 2, peak: 3 * gib, work: 300})
+	}
+	fair := configSmart
+	fifo := configFIFO
+	var line strings.Builder
+	for _, cfg := range []simConfig{fifo, fair} {
+		s := newSim(t, cfg, simMachines(), jobs, nil)
+		r := s.run()
+		fmt.Fprintf(&line, "\n%-20s requester b's share of CPU while both wait: %3.0f%%", cfg.name, 100*r.fairShareB)
+		if cfg.name == fair.name && (r.fairShareB < 0.4 || r.fairShareB > 0.6) {
+			t.Errorf("fair share: b got %.0f%%, want 40-60%%", 100*r.fairShareB)
+		}
+		if cfg.name == fifo.name && r.fairShareB > 0.2 {
+			t.Errorf("fifo: b got %.0f%%", 100*r.fairShareB)
+		}
+	}
+	t.Log(line.String())
+}
+
+// With every feature off, State behaves like the v0.1 first fit: the switches work.
+func TestSimulatorSwitchesOff(t *testing.T) {
+	a := newSim(t, configFIFO, simMachines(), mixedWorkload(9), map[string]int{"full": 1})
+	history(a)
+	ra := a.run()
+	if ra.preemptions != 0 {
+		t.Fatalf("preemption off but %d preemptions", ra.preemptions)
+	}
+	if math.IsNaN(ra.util) || ra.makespan <= 0 {
+		t.Fatalf("result %+v", ra)
+	}
+}
+
+// Classic starvation: a machine-sized job among a steady stream of small ones. First fit keeps
+// the machine partly busy for as long as the stream lasts; the backfill shadow starts the big job
+// as soon as the small jobs running when it arrived have ended.
+func TestSimulatorNoStarvation(t *testing.T) {
+	small := &simType{name: "small", project: "p", declared: res(2, 2), cpu: 2, mem: 1, dur: 3 * time.Minute}
+	big := &simType{name: "big", project: "p", declared: res(8, 8), cpu: 8, mem: 6, dur: 10 * time.Minute}
+	var jobs []*simJob
+	for i := range 240 {
+		jobs = append(jobs, &simJob{id: fmt.Sprintf("s%03d", i), seq: int64(i + 1), typ: small, fair: "a",
+			arrive: t0.Add(time.Duration(i) * 30 * time.Second), cpu: 2, peak: gib, work: 180})
+	}
+	jobs = append(jobs, &simJob{id: "big", seq: 1000, typ: big, fair: "b", arrive: t0.Add(time.Minute), cpu: 8, peak: 6 * gib, work: 600})
+	machines := func() []*simMachine { return []*simMachine{{name: "m", budget: res(8, 16)}} }
+	var line strings.Builder
+	for _, cfg := range []simConfig{configFIFO, configSmart} {
+		s := newSim(t, cfg, machines(), jobs, nil)
+		history(s)
+		s.samples["small"] = []Sample{{PeakMem: gib, AvgCPUs: 2, Duration: 3 * time.Minute}, {PeakMem: gib, AvgCPUs: 2, Duration: 3 * time.Minute}, {PeakMem: gib, AvgCPUs: 2, Duration: 3 * time.Minute}}
+		s.run()
+		b := s.job("big")
+		wait := b.first.Sub(b.arrive)
+		fmt.Fprintf(&line, "\n%-20s the big job waited %s", cfg.name, wait.Round(time.Second))
+		if cfg.name == configSmart.name && wait > 5*time.Minute {
+			t.Errorf("big job waited %s, want <= 5m (the small jobs running when it arrived)", wait)
+		}
+		if cfg.name == configFIFO.name && wait < time.Hour {
+			t.Errorf("first fit should starve the big job for the length of the stream, waited %s", wait)
+		}
+	}
+	t.Log(line.String())
+}
