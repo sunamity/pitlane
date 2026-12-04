@@ -17,17 +17,17 @@ func (s *Syncer) Status(p api.Project) api.VCSStatus {
 	if v == nil {
 		return api.VCSStatus{}
 	}
-	out := api.VCSStatus{Configured: true, Provider: v.Provider, Repo: v.Repo}
+	var out api.VCSStatus
 	s.mu.Lock()
 	if st := s.projects[p.Name]; st != nil && st.repo == v.Repo {
-		out.Connected, out.Detail, out.SyncedAt = st.status.Connected, st.status.Detail, st.status.SyncedAt
-		out.StatusesOnly, out.RateLimitedUntil = st.status.StatusesOnly, st.status.RateLimitedUntil
+		out = st.status
 	} else {
 		out.Detail = "first sync pending"
 	}
 	s.mu.Unlock()
+	out.Configured, out.Provider, out.Repo = true, v.Provider, v.Repo
 	if _, err := s.token(); err != nil {
-		out.Connected, out.Detail = false, err.Error()
+		out.Connected, out.Detail, out.Next = false, err.Error(), tokenNext
 	}
 	return out
 }
@@ -38,7 +38,7 @@ const ExpiryWarning = 14 * 24 * time.Hour
 // probeTimeout bounds doctor's requests to the host.
 const probeTimeout = 10 * time.Second
 
-const tokenNext = "put a fine-grained token in the file serve.yaml's github_token_file names (operations.md, \"GitHub for the Work view\")"
+const tokenNext = "put a read-only fine-grained token in the file serve.yaml's github_token_file names (operations.md, \"GitHub for the Work view\")"
 
 // Doctor checks the token and, for each project with vcs, that its repository and check runs are
 // readable. It returns nothing when no project has vcs and no token file is configured.

@@ -18,6 +18,7 @@ import { Avatar, httpUrl } from "@/components/bits"
 import { EmptyState, LoadError } from "@/components/load-error"
 import { Page } from "@/components/shell"
 import { stateLabel, StatusIcon } from "@/components/status-icon"
+import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Kbd } from "@/components/ui/kbd"
@@ -25,8 +26,9 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
-import { STAGES, type Change, type Checks, type NextRelease, type Stage, type VCSStatus, type WorkItem, type WorkJob } from "@/lib/api/types"
-import { formatAge, formatAgo, formatDateTime, formatDuration, formatUntil, plural, shortSha } from "@/lib/format"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { isActive, type Change, type Checks, type NextRelease, type Stage, type VCSStatus, type WorkItem, type WorkJob } from "@/lib/api/types"
+import { formatAge, formatAgo, formatDateTime, formatDuration, formatUntil, matchesWords, plural, shortSha } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { cn } from "@/lib/utils"
 import { FilterChip } from "@/routes/queue"
@@ -76,30 +78,27 @@ export function StageIcon({ stage, className }: { stage: Stage; className?: stri
   return <StatusIcon state="unknown" className={className} />
 }
 
-const who = (it: WorkItem) => it.agent?.agent || it.agent?.session_title || it.author || ""
+/** Who the item is by, as the row shows it and the Author filter selects it (and `pitlane work`
+ * prints it): the agent of its jobs, else their session, else the PR's author. */
+const who = (it: WorkItem) => it.agent?.agent || it.agent?.session || it.author || ""
 
-function textMatch(it: WorkItem, s: string) {
-  const hay = [it.title, it.branch, it.number ? `#${it.number}` : "", it.author ?? "", it.agent?.agent ?? "", it.agent?.session_title ?? "", it.reason ?? "", ...(it.labels ?? [])]
-    .join(" ")
-    .toLowerCase()
-  return s
-    .toLowerCase()
-    .split(/\s+/)
-    .every((t) => hay.includes(t))
-}
+const textMatch = (it: WorkItem, s: string) =>
+  matchesWords([it.title, it.branch, it.number ? `#${it.number}` : "", it.author ?? "", it.agent?.agent ?? "", it.agent?.session_title ?? "", it.reason ?? "", ...(it.labels ?? [])].join(" "), s)
+
+/** The status glyph of a checks summary. */
+const checksIcon = (state: string) => (state === "failing" ? "failed" : state === "pending" ? "running" : "passed")
 
 // ---- cells ----
 
 function ChecksCell({ checks: c }: { checks?: Checks | null }) {
   if (!c || c.state === "none") return <span className="text-xs text-faint">—</span>
   const total = c.passing + c.failing + c.pending
-  const [state, text] =
-    c.state === "failing" ? (["failed", `${c.failing}/${total}`] as const) : c.state === "pending" ? (["running", `${c.pending}/${total}`] as const) : (["passed", String(total)] as const)
+  const text = c.state === "failing" ? `${c.failing}/${total}` : c.state === "pending" ? `${c.pending}/${total}` : String(total)
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular" data-checks={c.state}>
-          <StatusIcon state={state} size={12} />
+          <StatusIcon state={checksIcon(c.state)} size={12} />
           {text}
         </span>
       </TooltipTrigger>
@@ -114,16 +113,15 @@ function ChecksCell({ checks: c }: { checks?: Checks | null }) {
   )
 }
 
+const REVIEW: Record<string, { label: string; cls: string; tip: string }> = {
+  approved: { label: "Approved", cls: "text-st-passed", tip: "Approved" },
+  changes_requested: { label: "Changes", cls: "text-st-failed", tip: "Changes requested" },
+}
+
 function ReviewBadge({ item: it }: { item: WorkItem }) {
   if (!it.review) return <span className="text-xs text-faint">—</span>
-  const [label, cls] =
-    it.review === "approved" ? ["Approved", "text-st-passed"] : it.review === "changes_requested" ? ["Changes", "text-st-failed"] : ["Review", "text-muted-foreground"]
-  const tip =
-    it.review === "approved"
-      ? "Approved"
-      : it.review === "changes_requested"
-        ? "Changes requested"
-        : `Review requested${(it.reviewers ?? []).length ? ` from ${(it.reviewers ?? []).join(", ")}` : ""}`
+  const reviewers = it.reviewers ?? []
+  const { label, cls, tip } = REVIEW[it.review] ?? { label: "Review", cls: "text-muted-foreground", tip: `Review requested${reviewers.length ? ` from ${reviewers.join(", ")}` : ""}` }
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -137,16 +135,8 @@ function ReviewBadge({ item: it }: { item: WorkItem }) {
   )
 }
 
-/** The job that says most about the item: an active one, else a failed one, else the newest. */
-function leadJob(jobs: WorkJob[]): WorkJob | undefined {
-  const at = (j: WorkJob) => Date.parse(j.finished_at ?? j.started_at ?? j.created_at)
-  return (
-    jobs.find((j) => j.state === "running") ??
-    jobs.find((j) => j.state === "queued") ??
-    jobs.find((j) => ["failed", "error", "lost"].includes(j.state)) ??
-    jobs.slice().sort((a, b) => at(b) - at(a))[0]
-  )
-}
+/** The job that says most about the item, as the server picked it (`lead`). */
+const leadJob = (it: WorkItem) => (it.jobs ?? []).find((j) => j.id === it.lead)
 
 function jobDetail(j: WorkJob, now: number): string {
   if (j.state === "queued") return [j.wait_reason, j.estimated_start ? formatUntil(j.estimated_start, now) : ""].filter(Boolean).join(" · ") || "queued"
@@ -157,8 +147,9 @@ function jobDetail(j: WorkJob, now: number): string {
   return stateLabel(j.state).toLowerCase()
 }
 
-function JobCell({ jobs, now }: { jobs: WorkJob[]; now: number }) {
-  const j = leadJob(jobs)
+function JobCell({ item: it, now }: { item: WorkItem; now: number }) {
+  const jobs = it.jobs ?? []
+  const j = leadJob(it)
   if (!j) return <span className="text-xs text-faint">no job</span>
   return (
     <Tooltip>
@@ -241,10 +232,11 @@ function Title({ item: it }: { item: WorkItem }) {
   )
 }
 
-/** Why the item is in its stage. In the desktop row (`besideJob`) a testing item's reason is left
- * to the job cell, which says the same about its active job. */
+/** Why the item is in its stage. In the desktop row (`besideJob`) a reason that names the lead
+ * job is left to the job cell next to it, which says the same with more detail. */
 function Reason({ item: it, besideJob }: { item: WorkItem; besideJob?: boolean }) {
-  if (besideJob && it.stage === "testing" && (it.jobs ?? []).some((j) => j.state === "queued" || j.state === "running")) return null
+  const lead = leadJob(it)
+  if (besideJob && lead && isActive(lead.state)) return null
   if (it.stage === "released" && it.released_in)
     return (
       <span className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-border px-1.5 font-mono text-2xs text-muted-foreground" data-released={it.released_in}>
@@ -256,20 +248,49 @@ function Reason({ item: it, besideJob }: { item: WorkItem; besideJob?: boolean }
   return it.reason ? <span className="min-w-0 shrink-[1000] truncate text-xs text-muted-foreground">{it.reason}</span> : null
 }
 
-const COLS = "md:grid-cols-[20px_48px_minmax(0,1fr)_minmax(0,176px)_64px_80px_minmax(0,200px)_minmax(0,112px)_36px]"
+const COLS = "grid-cols-[20px_48px_minmax(0,1fr)_minmax(0,176px)_64px_80px_minmax(0,200px)_minmax(0,112px)_36px]"
 
-function Row({ item: it, now }: { item: WorkItem; now: number }) {
-  const jobs = it.jobs ?? []
+/** A row: one line of cells on a wide screen, three short lines on a phone. */
+function Row({ item: it, now, phone }: { item: WorkItem; now: number; phone: boolean }) {
+  const age = <span className="shrink-0 text-xs text-muted-foreground tabular">{formatAge(it.updated_at, now)}</span>
+  if (phone) {
+    const lead = leadJob(it)
+    return (
+      <div role="row" data-work-item={it.key} data-stage={it.stage} className="border-b border-border/60 px-4 py-2 text-sm hover:bg-hover">
+        <div className="flex min-w-0 items-center gap-2">
+          <StageIcon stage={it.stage} />
+          <Title item={it} />
+          <span className="ml-auto">{age}</span>
+        </div>
+        <div className="mt-1 flex min-w-0 items-center gap-2 pl-[22px]">
+          <ItemRef item={it} />
+          <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground">{it.branch}</span>
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            {it.checks && it.checks.state !== "none" && <ChecksCell checks={it.checks} />}
+            {it.review && <ReviewBadge item={it} />}
+            {lead && <StatusIcon state={lead.state} size={12} />}
+          </span>
+        </div>
+        {(it.reason || it.released_in || it.agent) && (
+          <div className="mt-0.5 flex min-w-0 items-center gap-2 pl-[22px]">
+            <Reason item={it} />
+            <span className="ml-auto shrink-0">
+              <Who item={it} />
+            </span>
+          </div>
+        )}
+      </div>
+    )
+  }
   return (
-    <div role="row" data-work-item={it.key} data-stage={it.stage} className={cn("relative border-b border-border/60 px-4 py-2 text-sm hover:bg-hover md:grid md:h-10 md:items-center md:gap-x-3 md:py-0 md:pl-5", COLS)}>
-      {/* desktop cells */}
-      <span role="cell" className="hidden md:flex">
+    <div role="row" data-work-item={it.key} data-stage={it.stage} className={cn("grid h-10 items-center gap-x-3 border-b border-border/60 pr-4 pl-5 text-sm hover:bg-hover", COLS)}>
+      <span role="cell" className="flex">
         <StageIcon stage={it.stage} />
       </span>
-      <span role="cell" className="hidden md:flex">
+      <span role="cell" className="flex">
         <ItemRef item={it} />
       </span>
-      <span role="cell" className="hidden min-w-0 items-baseline gap-2.5 md:flex">
+      <span role="cell" className="flex min-w-0 items-baseline gap-2.5">
         <Title item={it} />
         {(it.labels ?? []).slice(0, 2).map((l) => (
           <span key={l} className="inline-flex h-5 max-w-32 shrink-0 items-center truncate rounded-[5px] border border-border px-1.5 text-2xs text-muted-foreground">
@@ -278,56 +299,30 @@ function Row({ item: it, now }: { item: WorkItem; now: number }) {
         ))}
         <Reason item={it} besideJob />
       </span>
-      <span role="cell" className="hidden min-w-0 items-center gap-1 text-muted-foreground md:flex">
+      <span role="cell" className="flex min-w-0 items-center gap-1 text-muted-foreground">
         <GitBranchIcon className="size-3 shrink-0 text-faint" />
         <span className="truncate font-mono text-2xs" title={it.branch}>
           {it.branch}
         </span>
       </span>
-      <span role="cell" className="hidden md:flex">
+      <span role="cell" className="flex">
         <ChecksCell checks={it.checks} />
       </span>
-      <span role="cell" className="hidden md:flex">
+      <span role="cell" className="flex">
         <ReviewBadge item={it} />
       </span>
-      <span role="cell" className="hidden min-w-0 md:flex">
-        <JobCell jobs={jobs} now={now} />
+      <span role="cell" className="flex min-w-0">
+        <JobCell item={it} now={now} />
       </span>
-      <span role="cell" className="hidden min-w-0 md:flex">
+      <span role="cell" className="flex min-w-0">
         <Who item={it} />
       </span>
-      <span role="cell" className="hidden justify-end text-xs text-muted-foreground tabular md:flex">
+      <span role="cell" className="flex justify-end">
         <Tooltip>
-          <TooltipTrigger asChild>
-            <span>{formatAge(it.updated_at, now)}</span>
-          </TooltipTrigger>
+          <TooltipTrigger asChild>{age}</TooltipTrigger>
           <TooltipContent side="left">Updated {formatDateTime(it.updated_at)}</TooltipContent>
         </Tooltip>
       </span>
-
-      {/* phone: two lines */}
-      <div className="flex min-w-0 items-center gap-2 md:hidden">
-        <StageIcon stage={it.stage} />
-        <Title item={it} />
-        <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular">{formatAge(it.updated_at, now)}</span>
-      </div>
-      <div className="mt-1 flex min-w-0 items-center gap-2 pl-[22px] md:hidden">
-        <ItemRef item={it} />
-        <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground">{it.branch}</span>
-        <span className="ml-auto flex shrink-0 items-center gap-2">
-          {it.checks && it.checks.state !== "none" && <ChecksCell checks={it.checks} />}
-          {it.review && <ReviewBadge item={it} />}
-          {jobs.length > 0 && <StatusIcon state={leadJob(jobs)!.state} size={12} />}
-        </span>
-      </div>
-      {(it.reason || it.released_in || it.agent) && (
-        <div className="mt-0.5 flex min-w-0 items-center gap-2 pl-[22px] md:hidden">
-          <Reason item={it} />
-          <span className="ml-auto shrink-0">
-            <Who item={it} />
-          </span>
-        </div>
-      )}
     </div>
   )
 }
@@ -387,7 +382,7 @@ function ReleaseBar({ r }: { r: NextRelease }) {
           <span className="text-muted-foreground">{r.latest_tag || "none yet"}</span>
           <span className="text-faint">→</span>
           <span className={cn("font-medium", r.next ? "text-foreground" : "text-muted-foreground")} data-next>
-            {r.next || (r.convention === "tags" ? "—" : waiting ? "?" : "nothing to release")}
+            {r.next || r.next_note || "?"}
           </span>
         </span>
         <span className="rounded-[5px] border border-border px-1.5 py-px text-2xs text-muted-foreground">{r.convention}</span>
@@ -408,7 +403,7 @@ function ReleaseBar({ r }: { r: NextRelease }) {
               <GitPullRequestIcon className="size-3.5 shrink-0" />
               <span className="font-mono">#{pr.number}</span>
               <span className="max-w-56 truncate text-foreground/90">{pr.title}</span>
-              {pr.checks && pr.checks !== "none" && <StatusIcon state={pr.checks === "failing" ? "failed" : pr.checks === "pending" ? "running" : "passed"} size={12} />}
+              {pr.checks && pr.checks !== "none" && <StatusIcon state={checksIcon(pr.checks)} size={12} />}
             </a>
           )}
           {latest && (
@@ -498,17 +493,12 @@ function StatusNotice({ status, project }: { status: VCSStatus; project: string 
       </div>
     )
   if (status.connected) return null
-  const noToken = /github_token_file/.test(status.detail ?? "")
   return (
     <div role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b px-4 py-2 text-xs md:px-5" data-vcs-notice="disconnected">
       <TriangleAlertIcon className="size-3.5 text-st-lost" />
       <span className="font-medium text-foreground">GitHub not connected</span>
       <span className="text-muted-foreground">{status.detail}</span>
-      {noToken && (
-        <span className="text-muted-foreground">
-          · set <code className={code}>github_token_file</code> in serve.yaml; until then, Pitlane&apos;s own jobs only.
-        </span>
-      )}
+      <span className="text-muted-foreground">· {status.next ? `${status.next}. ` : ""}Until then, Pitlane&apos;s own jobs only.</span>
     </div>
   )
 }
@@ -551,18 +541,24 @@ export function WorkPage() {
   React.useEffect(() => setText(search.q ?? ""), [search.q])
   useHotkeys([{ keys: "/", handler: () => inputRef.current?.focus() }])
 
-  const stages = work.data?.stages ?? []
-  const all = stages.flatMap((s) => s.items ?? [])
-  const people = [...new Set(all.map(who).filter(Boolean))].sort((a, b) => a.localeCompare(b))
-  const agents = new Set(all.map((it) => it.agent?.agent || it.agent?.session_title).filter(Boolean))
-  const shown = (it: WorkItem) => (!search.who || who(it) === search.who) && (!search.q || textMatch(it, search.q))
-  const counts = Object.fromEntries(stages.map((s) => [s.stage, (s.items ?? []).filter(shown).length]))
-  const visible = stages
-    .filter((s) => !search.stage || s.stage === search.stage)
-    .map((s) => ({ stage: s.stage, items: (s.items ?? []).filter(shown) }))
-    .filter((s) => s.items.length > 0)
+  const phone = useIsMobile()
+
+  // Recomputed when the data or the filters change, not on every tick of the clock.
+  const { stages, people, agents, counts, visible, total } = React.useMemo(() => {
+    const stages = work.data?.stages ?? []
+    const all = stages.flatMap((s) => s.items ?? [])
+    const shown = (it: WorkItem) => (!search.who || who(it) === search.who) && (!search.q || textMatch(it, search.q))
+    const matching = stages.map((s) => ({ stage: s.stage, items: (s.items ?? []).filter(shown) }))
+    return {
+      stages: stages.map((s) => s.stage),
+      people: [...new Set(all.map(who).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
+      agents: new Set(all.map((it) => it.agent?.agent || it.agent?.session).filter(Boolean)),
+      counts: Object.fromEntries(matching.map((s) => [s.stage, s.items.length])),
+      visible: matching.filter((s) => (!search.stage || s.stage === search.stage) && s.items.length > 0),
+      total: matching.reduce((n, s) => n + s.items.length, 0),
+    }
+  }, [work.data, search.who, search.q, search.stage])
   const filtered = !!(search.who || search.q || search.stage)
-  const total = all.filter(shown).length
 
   return (
     <Page crumbs={[{ label: "Work" }]}>
@@ -624,7 +620,7 @@ export function WorkPage() {
             <button type="button" role="tab" aria-selected={!search.stage} onClick={() => set({ stage: undefined })} className={cn("flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs", !search.stage ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-hover")}>
               All <span className="tabular text-muted-foreground">{total}</span>
             </button>
-            {STAGES.map((st) => (
+            {stages.map((st) => (
               <button
                 key={st}
                 type="button"
@@ -657,12 +653,12 @@ export function WorkPage() {
               ))}
             </div>
           ) : visible.length === 0 && filtered ? (
-            <div className="flex flex-col items-center justify-center gap-2 py-24 text-center">
-              <GitPullRequestIcon className="size-6 text-faint" />
-              <p className="text-sm font-medium">Nothing matches these filters</p>
-              <button type="button" className="text-xs text-foreground underline decoration-faint underline-offset-2" onClick={() => navigate({ search: { project: search.project }, replace: true })}>
-                Clear filters
-              </button>
+            <div className="p-4">
+              <EmptyState icon={GitPullRequestIcon} title="Nothing matches these filters">
+                <Button variant="outline" size="sm" onClick={() => navigate({ search: { project: search.project }, replace: true })}>
+                  Clear filters
+                </Button>
+              </EmptyState>
             </div>
           ) : visible.length === 0 ? (
             <div className="p-4">
@@ -681,7 +677,7 @@ export function WorkPage() {
               <div key={s.stage} role="rowgroup" data-stage-group={s.stage}>
                 <StageHeader stage={s.stage} count={s.items.length} />
                 {s.items.map((it) => (
-                  <Row key={it.key} item={it} now={now} />
+                  <Row key={it.key} item={it} now={now} phone={phone} />
                 ))}
               </div>
             ))

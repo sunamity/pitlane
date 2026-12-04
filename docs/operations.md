@@ -287,7 +287,7 @@ The **Work** page (`pitlane work`, `pitlane release next`, `work.list`, `release
    ```
 4. `pitlane doctor` checks the token (present, its expiry), and for each project that its repository and check runs are readable.
 
-The server polls; it takes no webhooks, so it needs only outbound HTTPS to `api.github.com`. It reads open pull requests every minute and closed ones (of the last 14 days) and the release every 5 minutes, and whenever someone opens the Work page (at most every 15 s). Requests are conditional (ETags): an unchanged answer costs nothing of the token's hourly rate limit. Below 50 requests left, or when GitHub asks it to wait, the sync pauses until the limit resets and the page says so. Without a token, or with one GitHub refuses, the page says "GitHub not connected" and shows Pitlane's own jobs.
+The server polls; it takes no webhooks, so it needs only outbound HTTPS to `api.github.com`. It reads open pull requests every minute and closed ones (of the last 14 days) and the release every 5 minutes; opening the Work page refreshes the open pull requests (at most every 15 s), and the rest when it is over a minute old. Requests are conditional (ETags): an unchanged answer costs nothing of the token's hourly rate limit. Below 50 requests left, or when GitHub asks it to wait, the sync pauses until the limit resets and the page says so. Without a token, or with one GitHub refuses, the page says "GitHub not connected" and shows Pitlane's own jobs.
 
 `github_api_url` in serve.yaml replaces `https://api.github.com`: for GitHub Enterprise Server (`https://github.example.com/api/v3`), and for tests against a stand-in.
 

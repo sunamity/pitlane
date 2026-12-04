@@ -27,6 +27,13 @@ export function pl(args: string[], extra: Record<string, string> = {}): string {
   })
 }
 
+/** The job id the CLI printed. */
+export function jobId(out: string): string {
+  const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
+  if (!id) throw new Error(`no job id in: ${out}`)
+  return id
+}
+
 export async function login(page: Page, token: string) {
   await page.goto("/login")
   await page.getByPlaceholder("plt_…").fill(token)

@@ -3,16 +3,12 @@ package store
 import (
 	"cmp"
 	"fmt"
-	"maps"
-	"net/url"
-	"path"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
-	"github.com/sunamity/pitlane/internal/conventional"
+	"github.com/sunamity/pitlane/internal/sched"
 )
 
 // WorkWindow is how long merged and closed pull requests stay in the Work view (and are synced),
@@ -41,15 +37,11 @@ func workJob(j api.Job) api.WorkJob {
 	w := api.WorkJob{ID: j.ID, Seq: j.Seq, Scope: j.Scope, Title: j.Title, State: j.State, Machine: j.Machine,
 		CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, WaitReason: j.WaitReason,
 		EstimatedStart: j.EstimatedStart, EstimatedMachine: j.EstimatedMachine}
-	if j.State == api.StateRunning && j.StartedAt != nil && j.Estimate != nil && j.Estimate.Passed >= 3 && j.Estimate.DurationS > 0 {
+	if j.State == api.StateRunning && j.StartedAt != nil && j.Estimate != nil && j.Estimate.Passed >= sched.MinSamples && j.Estimate.DurationS > 0 {
 		end := j.StartedAt.Add(time.Duration(j.Estimate.DurationS * float64(time.Second)))
 		w.EstimatedEnd = &end
 	}
 	return w
-}
-
-func failedState(s string) bool {
-	return s == api.StateFailed || s == api.StateError || s == api.StateLost
 }
 
 func endedWithoutResult(s string) bool { return s == api.StateCancelled || s == api.StateWithdrawn }
@@ -71,53 +63,67 @@ func latestPerScope(jobs []api.Job) []api.Job {
 	return out
 }
 
-// activity is the latest of a job's created, started and finished times.
-func activity(j api.Job) time.Time {
-	t := j.CreatedAt
-	for _, u := range []*time.Time{j.StartedAt, j.FinishedAt} {
-		if u != nil && u.After(t) {
-			t = *u
-		}
+func activity(j api.Job) time.Time { return api.LatestOf(j.CreatedAt, j.StartedAt, j.FinishedAt) }
+
+// newest is the latest of t and the jobs' activity.
+func newest(t time.Time, jobs []api.Job) time.Time {
+	for _, j := range jobs {
+		t = maxTime(t, activity(j))
 	}
 	return t
 }
 
-// jobsStage classifies the latest jobs of each scope on a head commit: testing while one is
-// active, failed when one failed, ready when all passed, building when there is none (or all
-// were cancelled). The reason names the deciding job.
-func jobsStage(latest []api.Job, sha string) (stage, reason string) {
-	var active, failed []api.Job
-	ran := 0
-	for _, j := range latest {
-		switch {
-		case !api.Final(j.State):
-			active = append(active, j)
-		case failedState(j.State):
-			failed = append(failed, j)
-		}
-		if !endedWithoutResult(j.State) {
-			ran++
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// lead is the job that says most about an item: a running one, else a queued one, else a failed
+// one, else the newest; nil without jobs.
+func lead(latest []api.Job) *api.Job {
+	for _, ok := range []func(api.Job) bool{
+		func(j api.Job) bool { return j.State == api.StateRunning },
+		func(j api.Job) bool { return j.State == api.StateQueued },
+		func(j api.Job) bool { return api.Failed(j.State) },
+	} {
+		for i := range latest {
+			if ok(latest[i]) {
+				return &latest[i]
+			}
 		}
 	}
+	var best *api.Job
+	for i := range latest {
+		if best == nil || activity(latest[i]).After(activity(*best)) {
+			best = &latest[i]
+		}
+	}
+	return best
+}
+
+// jobsStage classifies the latest jobs of each scope on a head commit by their lead job:
+// testing while one is active, failed when one failed, ready when all passed, building when
+// there is none (or all were cancelled). The reason names the lead job.
+func jobsStage(latest []api.Job, sha string) (stage, reason string) {
+	l := lead(latest)
 	switch {
-	case len(active) > 0:
-		j := active[0]
-		r := j.Scope + " " + j.State
-		if j.State == api.StateQueued && j.WaitReason != "" {
-			r += ": " + j.WaitReason
+	case l == nil:
+		return api.StageBuilding, "no Pitlane job for " + sha[:min(7, len(sha))]
+	case !api.Final(l.State):
+		r := l.Scope + " " + l.State
+		if l.State == api.StateQueued && l.WaitReason != "" {
+			r += ": " + l.WaitReason
 		}
 		return api.StageTesting, r
-	case len(failed) > 0:
-		return api.StageFailed, failed[0].Scope + " " + failed[0].State
-	case ran == 0 && len(latest) > 0:
+	case api.Failed(l.State):
+		return api.StageFailed, l.Scope + " " + l.State
+	case !slices.ContainsFunc(latest, func(j api.Job) bool { return !endedWithoutResult(j.State) }):
 		return api.StageBuilding, "jobs cancelled"
-	case ran == 0:
-		return api.StageBuilding, "no Pitlane job for " + shortSHA(sha)
 	}
 	return api.StageReady, ""
 }
-
-func shortSHA(s string) string { return s[:min(7, len(s))] }
 
 // agentOf is the agent session of the newest job with the standard agent labels.
 func agentOf(jobs []api.Job) *api.WorkAgent {
@@ -131,12 +137,16 @@ func agentOf(jobs []api.Job) *api.WorkAgent {
 	return nil
 }
 
-func workJobs(latest []api.Job) []api.WorkJob {
-	out := make([]api.WorkJob, len(latest))
+// item fills an item's jobs from the latest jobs of each scope on its head commit.
+func item(it api.WorkItem, latest []api.Job) api.WorkItem {
+	it.Jobs = make([]api.WorkJob, len(latest))
 	for i, j := range latest {
-		out[i] = workJob(j)
+		it.Jobs[i] = workJob(j)
 	}
-	return out
+	if l := lead(latest); l != nil {
+		it.Lead = l.ID
+	}
+	return it
 }
 
 // prStage adds the pull request's checks and review to the stage of its jobs.
@@ -178,19 +188,27 @@ func prStage(pr api.PullRequest, latest []api.Job) (stage, reason string) {
 // BuildWork joins a project's pull requests with its jobs into stages. prs are the stored pull
 // requests; jobs are the project's jobs of the last WorkWindow and the active ones, newest first,
 // with the queued ones annotated. A pull request's jobs are those on its head commit (from its
-// repository, when the job knows its repo). A branch with jobs and no pull request (other than
-// the default branch) is an item of its own, from the jobs on its newest commit.
+// repository, when the job knows its repo). A branch with jobs and no open pull request (other
+// than the default branch) is an item of its own, from the jobs on its newest commit; its URL is
+// left to the caller, which knows the repository host.
 func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time.Time) []api.WorkStage {
 	repo, defaultBranch := "", ""
 	if vcs != nil {
 		repo, defaultBranch = vcs.Repo, vcs.Branch()
 	}
-	var mine []api.Job
 	bySHA := map[string][]api.Job{}
+	byBranch := map[string][]api.Job{} // newest first
+	var branches []string              // newest activity first
 	for _, j := range jobs {
-		if RepoMatches(j.Repo, repo) {
-			mine = append(mine, j)
-			bySHA[j.Commit] = append(bySHA[j.Commit], j)
+		if !RepoMatches(j.Repo, repo) {
+			continue
+		}
+		bySHA[j.Commit] = append(bySHA[j.Commit], j)
+		if j.Branch != "" {
+			if byBranch[j.Branch] == nil {
+				branches = append(branches, j.Branch)
+			}
+			byBranch[j.Branch] = append(byBranch[j.Branch], j)
 		}
 	}
 	byStage := map[string][]api.WorkItem{}
@@ -199,169 +217,52 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 		if pr.State == api.PRClosed {
 			continue
 		}
-		if pr.State != api.PRMerged {
-			prBranches[pr.HeadRef] = true
-		}
 		var shaJobs []api.Job
 		if pr.State != api.PRMerged {
+			prBranches[pr.HeadRef] = true
 			shaJobs = bySHA[pr.HeadSHA]
 		}
 		latest := latestPerScope(shaJobs)
 		stage, reason := prStage(pr, latest)
 		checks := pr.Checks
-		it := api.WorkItem{Key: fmt.Sprintf("pr:%d", pr.Number), Stage: stage, Reason: reason, Number: pr.Number, Title: pr.Title,
+		it := item(api.WorkItem{Key: fmt.Sprintf("pr:%d", pr.Number), Stage: stage, Reason: reason, Number: pr.Number, Title: pr.Title,
 			Author: pr.Author, URL: pr.URL, Branch: pr.HeadRef, Base: pr.BaseRef, HeadSHA: pr.HeadSHA, State: pr.State,
-			Labels: pr.Labels, Review: pr.Review, Reviewers: pr.Reviewers, Checks: &checks, Jobs: workJobs(latest),
-			Agent: agentOf(shaJobs), MergedAt: pr.MergedAt, ReleasedIn: pr.ReleasedIn, UpdatedAt: pr.UpdatedAt}
-		for _, j := range shaJobs {
-			if t := activity(j); t.After(it.UpdatedAt) {
-				it.UpdatedAt = t
-			}
-		}
+			Labels: pr.Labels, Review: pr.Review, Reviewers: pr.Reviewers, Checks: &checks, Agent: agentOf(shaJobs),
+			MergedAt: pr.MergedAt, ReleasedIn: pr.ReleasedIn, UpdatedAt: newest(pr.UpdatedAt, shaJobs)}, latest)
 		byStage[stage] = append(byStage[stage], it)
 	}
 
 	// Branches with jobs and no open pull request: their newest commit's jobs.
 	cutoff := now.Add(-WorkWindow)
-	seen := map[string]bool{}
-	for _, j := range mine {
-		b := j.Branch
-		if b == "" || seen[b] || prBranches[b] || b == defaultBranch || vcs == nil && (b == "main" || b == "master") {
+	for _, b := range branches {
+		onBranch := byBranch[b]
+		head := onBranch[0]
+		if prBranches[b] || b == defaultBranch || vcs == nil && (b == "main" || b == "master") || activity(head).Before(cutoff) && api.Final(head.State) {
 			continue
 		}
-		seen[b] = true
-		if activity(j).Before(cutoff) && api.Final(j.State) {
-			continue
-		}
-		var onBranch, shaJobs []api.Job
-		for _, k := range mine {
-			if k.Branch == b {
-				onBranch = append(onBranch, k)
-				if k.Commit == j.Commit {
-					shaJobs = append(shaJobs, k)
-				}
+		var shaJobs []api.Job
+		for _, k := range onBranch {
+			if k.Commit == head.Commit {
+				shaJobs = append(shaJobs, k)
 			}
 		}
 		latest := latestPerScope(shaJobs)
-		stage, reason := jobsStage(latest, j.Commit)
-		it := api.WorkItem{Key: "branch:" + b, Stage: stage, Reason: reason, Title: cmp.Or(j.Title, b), Author: j.SubmittedBy,
-			Branch: b, HeadSHA: j.Commit, Jobs: workJobs(latest), Agent: agentOf(onBranch), UpdatedAt: activity(j)}
-		if repo != "" && vcs.Provider == api.VCSGitHub {
-			it.URL = "https://github.com/" + repo + "/tree/" + url.PathEscape(b)
-		}
-		for _, k := range shaJobs {
-			if t := activity(k); t.After(it.UpdatedAt) {
-				it.UpdatedAt = t
-			}
-		}
+		stage, reason := jobsStage(latest, head.Commit)
+		it := item(api.WorkItem{Key: "branch:" + b, Stage: stage, Reason: reason, Title: cmp.Or(head.Title, b), Author: head.SubmittedBy,
+			Branch: b, HeadSHA: head.Commit, Agent: agentOf(onBranch), UpdatedAt: newest(time.Time{}, shaJobs)}, latest)
 		byStage[stage] = append(byStage[stage], it)
 	}
 
 	out := make([]api.WorkStage, len(api.Stages))
 	for i, st := range api.Stages {
 		items := byStage[st]
+		if items == nil {
+			items = []api.WorkItem{}
+		}
 		slices.SortStableFunc(items, func(a, b api.WorkItem) int {
 			return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(b.Number, a.Number), strings.Compare(a.Key, b.Key))
 		})
-		out[i] = api.WorkStage{Stage: st, Items: emptyIfNil(items)}
+		out[i] = api.WorkStage{Stage: st, Items: items}
 	}
 	return out
-}
-
-func emptyIfNil[T any](s []T) []T {
-	if s == nil {
-		return []T{}
-	}
-	return s
-}
-
-// prRef finds "(#12)" at the end of a squash-merge subject.
-var prRef = regexp.MustCompile(`\(#(\d+)\)\s*$`)
-
-// change is a pull request as a release change.
-func change(pr api.PullRequest) api.Change {
-	typ, breaking := conventional.Parse(pr.Title)
-	return api.Change{Type: typ, Breaking: breaking, Number: pr.Number, SHA: pr.MergeSHA, Title: pr.Title, Author: pr.Author, URL: pr.URL}
-}
-
-// NextRelease is the next release of a project from its stored release state and pull requests:
-// the merged pull requests into the default branch not yet released, plus the commits after
-// the latest tag that came from none of them, by conventional type; the next version by the
-// project's convention; and the release tags of the merged pull requests still stored.
-func NextRelease(vcs api.VCSSpec, st api.ReleaseState, prs []api.PullRequest) api.NextRelease {
-	r := api.NextRelease{Convention: vcs.Convention(), LatestTag: st.LatestTag, Current: st.Current, ReleasePR: st.ReleasePR,
-		Capped: st.Capped, Waiting: api.ReleaseGroup{Feat: []api.Change{}, Fix: []api.Change{}, Other: []api.Change{}}, Released: []api.Released{}}
-	var waiting []api.Change
-	listed := map[string]bool{}
-	numbers := map[int]bool{}
-	released := map[string][]api.Change{}
-	for _, pr := range prs {
-		if pr.State != api.PRMerged || pr.BaseRef != vcs.Branch() {
-			continue
-		}
-		numbers[pr.Number] = true
-		if pr.MergeSHA != "" {
-			listed[pr.MergeSHA] = true
-		}
-		if pr.ReleasedIn != "" {
-			released[pr.ReleasedIn] = append(released[pr.ReleasedIn], change(pr))
-			continue
-		}
-		if st.ReleasePR != nil && pr.Number == st.ReleasePR.Number {
-			continue
-		}
-		waiting = append(waiting, change(pr))
-	}
-	for _, c := range st.Commits {
-		if listed[c.SHA] {
-			continue
-		}
-		if m := prRef.FindStringSubmatch(c.Title); m != nil {
-			var n int
-			fmt.Sscan(m[1], &n)
-			if numbers[n] {
-				continue
-			}
-		}
-		waiting = append(waiting, c)
-	}
-	for _, c := range waiting {
-		switch conventional.Group(c.Type) {
-		case "feat":
-			r.Waiting.Feat = append(r.Waiting.Feat, c)
-		case "fix":
-			r.Waiting.Fix = append(r.Waiting.Fix, c)
-		default:
-			r.Waiting.Other = append(r.Waiting.Other, c)
-		}
-	}
-	switch r.Convention {
-	case api.ReleasePlease:
-		if st.ReleasePR != nil {
-			r.Next = st.ReleasePR.Version
-		}
-	case api.ReleaseConventional:
-		r.Next = conventional.Next(st.Current, waiting)
-	}
-	tags := slices.Collect(maps.Keys(released))
-	slices.SortFunc(tags, func(a, b string) int {
-		va, oka := conventional.ParseVersion(a)
-		vb, okb := conventional.ParseVersion(b)
-		if oka && okb {
-			return conventional.Compare(vb, va)
-		}
-		return strings.Compare(b, a)
-	})
-	for _, t := range tags {
-		prs := released[t]
-		slices.SortFunc(prs, func(a, b api.Change) int { return cmp.Compare(b.Number, a.Number) })
-		r.Released = append(r.Released, api.Released{Tag: t, PRs: prs})
-	}
-	return r
-}
-
-// TagMatches reports whether a tag matches a release tag pattern (a path.Match glob).
-func TagMatches(pattern, tag string) bool {
-	ok, err := path.Match(pattern, tag)
-	return ok && err == nil
 }

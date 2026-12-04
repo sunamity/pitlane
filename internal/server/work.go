@@ -2,7 +2,7 @@ package server
 
 import (
 	"github.com/sunamity/pitlane/internal/api"
-	"github.com/sunamity/pitlane/internal/store"
+	"github.com/sunamity/pitlane/internal/vcs"
 )
 
 // workProject is the project a work.list call names, else the first with vcs, else the first.
@@ -15,15 +15,11 @@ func (s *Server) workProject(c *call, name string) (api.Project, error) {
 	if err != nil {
 		return api.Project{}, err
 	}
-	if len(ps) == 0 {
+	p, ok := api.WorkProject(ps)
+	if !ok {
 		return api.Project{}, api.E(api.CodeUnknownProject, "projects.apply", "there are no projects yet")
 	}
-	for _, p := range ps {
-		if p.Spec.VCS != nil {
-			return p, nil
-		}
-	}
-	return ps[0], nil
+	return p, nil
 }
 
 // workList is work.list: the project's pull requests and branches by stage. Reading it asks the
@@ -37,8 +33,15 @@ func (s *Server) workList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.Spec.VCS != nil {
+	if v := p.Spec.VCS; v != nil {
 		s.vcs.Kick(p.Name)
+		for _, st := range stages {
+			for i := range st.Items {
+				if it := &st.Items[i]; it.Number == 0 && it.URL == "" {
+					it.URL = vcs.BranchURL(s.opts.GitHubAPIURL, v.Repo, it.Branch)
+				}
+			}
+		}
 	}
 	return api.Work{Project: p.Name, Status: s.vcs.Status(p), Stages: stages}, nil
 }
@@ -50,19 +53,19 @@ func (s *Server) releasesNext(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var vcs api.VCSSpec
+	var spec api.VCSSpec
 	var rs api.ReleaseState
 	var prs []api.PullRequest
 	if p.Spec.VCS != nil {
-		vcs = *p.Spec.VCS
-		if rs, _, err = s.store.ReleaseState(ctx, org, p.Name, vcs.Repo); err != nil {
+		spec = *p.Spec.VCS
+		if rs, err = s.store.ReleaseState(ctx, org, p.Name, spec.Repo); err != nil {
 			return nil, err
 		}
-		if prs, err = s.store.PullRequests(ctx, org, p.Name, vcs.Repo); err != nil {
+		if prs, err = s.store.PullRequests(ctx, org, p.Name, spec.Repo); err != nil {
 			return nil, err
 		}
 	}
-	r := store.NextRelease(vcs, rs, prs)
+	r := vcs.NextRelease(spec, rs, prs)
 	r.Project, r.Status = p.Name, s.vcs.Status(p)
 	return r, nil
 }

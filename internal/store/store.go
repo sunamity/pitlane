@@ -134,9 +134,9 @@ type Store interface {
 	// never lease polls. Work joins the stored pull requests of the project's vcs.repo with its
 	// jobs of the last WorkWindow and its active jobs (BuildWork). PurgeWork deletes pull
 	// requests closed before closedBefore, and rows not synced since staleBefore.
-	PutWork(ctx context.Context, org, project, repo string, u WorkUpdate) (bool, error)
+	PutWork(ctx context.Context, org, project, repo string, u WorkUpdate) error
 	PullRequests(ctx context.Context, org, project, repo string) ([]api.PullRequest, error)
-	ReleaseState(ctx context.Context, org, project, repo string) (api.ReleaseState, bool, error)
+	ReleaseState(ctx context.Context, org, project, repo string) (api.ReleaseState, error)
 	Work(ctx context.Context, org string, p api.Project) ([]api.WorkStage, error)
 	PurgeWork(ctx context.Context, org string, closedBefore, staleBefore time.Time) (int, error)
 

@@ -74,7 +74,7 @@ func TestReleaseNext(t *testing.T) {
 	}
 	out := ta.out.String()
 	for _, want := range []string{"v1.3.0 → 1.4.0 (release-please)", "release PR #9 chore(main): release 1.4.0 (open)", "feat (1)", "#20 feat(api): export CSV (breaking)",
-		"fix (1)", "abcdef0 fix: typo", "released v1.3.0: 2 pull request(s)"} {
+		"fix (1)", "abcdef012345 fix: typo", "released v1.3.0: 2 pull request(s)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}

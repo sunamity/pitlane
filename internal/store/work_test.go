@@ -147,7 +147,7 @@ func TestBuildWorkBranches(t *testing.T) {
 	stages := BuildWork(vcs, []api.PullRequest{pr(1, 31, api.PROpen)}, jobs, t0)
 	st, it := stageOf(t, stages, "branch:agent/login")
 	if st != api.StageTesting || it.HeadSHA != sha(21) || len(it.Jobs) != 1 || it.Jobs[0].ID != "b1" || it.Agent == nil || it.Agent.SessionTitle != "Login form" ||
-		it.URL != "https://github.com/example-org/app/tree/agent%2Flogin" || it.Author != "ci" {
+		it.Author != "ci" || it.Lead != "b1" {
 		t.Errorf("agent branch: %s %+v", st, it)
 	}
 	if st, _ := stageOf(t, stages, "branch:feature/1"); st != "" {
@@ -173,9 +173,6 @@ func TestBuildWorkBranches(t *testing.T) {
 	if st, _ := stageOf(t, plain, "branch:main"); st != "" {
 		t.Error("without vcs, main is listed")
 	}
-	if _, it := stageOf(t, plain, "branch:fix/typo"); it.URL != "" {
-		t.Error("a branch link without vcs")
-	}
 }
 
 func TestRepoMatches(t *testing.T) {
@@ -192,55 +189,5 @@ func TestRepoMatches(t *testing.T) {
 		if got := RepoMatches(c.job, c.repo); got != c.want {
 			t.Errorf("RepoMatches(%q, %q) = %v", c.job, c.repo, got)
 		}
-	}
-}
-
-func TestNextRelease(t *testing.T) {
-	merged := func(title string, sha string, tag string) func(*api.PullRequest) {
-		return func(p *api.PullRequest) { p.Title, p.MergeSHA, p.ReleasedIn = title, sha, tag }
-	}
-	prs := []api.PullRequest{
-		pr(20, 20, api.PRMerged, merged("feat(api): export CSV", "m20", "")),
-		pr(21, 21, api.PRMerged, merged("fix: empty state", "m21", "")),
-		pr(22, 22, api.PRMerged, merged("docs: readme", "m22", "")),
-		pr(23, 23, api.PRMerged, merged("feat: login", "m23", "v1.3.0")),
-		pr(24, 24, api.PRMerged, merged("fix: crash", "m24", "v1.2.1")),
-		pr(25, 25, api.PRMerged, merged("chore(main): release 1.4.0", "m25", "")), // the release PR itself
-		pr(26, 26, api.PRMerged, merged("feat: on another branch", "m26", ""), func(p *api.PullRequest) { p.BaseRef = "next" }),
-		pr(27, 27, api.PROpen),
-	}
-	st := api.ReleaseState{LatestTag: "v1.3.0", Current: "1.3.0", Commits: []api.Change{
-		{Type: "feat", SHA: "m20", Title: "feat(api): export CSV (#20)"},
-		{Type: "fix", SHA: "x1", Title: "fix: empty state (#21)"}, // squash commit of PR 21 by number
-		{Type: "perf", SHA: "x2", Title: "perf: faster list"},     // a direct commit
-		{Type: "", SHA: "x3", Title: "Update README"},
-	}}
-	conv := api.VCSSpec{Release: &api.ReleaseSpec{Convention: api.ReleaseConventional}}
-	r := NextRelease(conv, st, prs)
-	if r.Next != "1.4.0" || r.Current != "1.3.0" || r.LatestTag != "v1.3.0" || r.Convention != api.ReleaseConventional {
-		t.Fatalf("versions: %+v", r)
-	}
-	if len(r.Waiting.Feat) != 1 || r.Waiting.Feat[0].Number != 20 || len(r.Waiting.Fix) != 1 || r.Waiting.Fix[0].Number != 21 {
-		t.Errorf("waiting feat/fix: %+v", r.Waiting)
-	}
-	// docs PR, the release PR (not excluded without a ReleasePR), perf and README commits
-	if len(r.Waiting.Other) != 4 {
-		t.Errorf("waiting other: %+v", r.Waiting.Other)
-	}
-	if len(r.Released) != 2 || r.Released[0].Tag != "v1.3.0" || r.Released[1].Tag != "v1.2.1" || r.Released[0].PRs[0].Number != 23 {
-		t.Errorf("released: %+v", r.Released)
-	}
-
-	st.ReleasePR = &api.ReleasePR{Number: 25, Title: "chore(main): release 1.4.0", Version: "1.4.0"}
-	rp := NextRelease(api.VCSSpec{Release: &api.ReleaseSpec{Convention: api.ReleasePlease}}, st, prs)
-	if rp.Next != "1.4.0" || len(rp.Waiting.Other) != 3 || rp.ReleasePR == nil {
-		t.Errorf("release-please: %+v", rp)
-	}
-	tags := NextRelease(api.VCSSpec{}, st, prs)
-	if tags.Next != "" || tags.Convention != api.ReleaseTags {
-		t.Errorf("tags: %+v", tags)
-	}
-	if !TagMatches("web-v*", "web-v1.2.0") || TagMatches("v*", "web-v1.2.0") {
-		t.Error("TagMatches")
 	}
 }

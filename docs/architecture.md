@@ -271,7 +271,7 @@ The server reads its token from a file named in serve.yaml (`github_token_file`)
 
 **Sync.** The server sits on a tailnet and takes no inbound webhooks, so it polls, per project with `vcs`, in one background loop:
 
-- open pull requests every 60 s, closed and merged ones of the last 14 days and the release every 5 min, and the whole project when someone reads Work (at most every 15 s), so what people look at is fresh;
+- open pull requests every 60 s, closed and merged ones of the last 14 days and the release every 5 min; reading Work syncs the open pull requests again (at most every 15 s), and the closed ones and the release when they are over a minute old, so what people look at is fresh;
 - every request is conditional: responses are cached with their ETag and asked for again with `If-None-Match`; a 304 costs no rate limit. Reviews are read again only when the pull request's `updated_at` moved;
 - `X-RateLimit-Remaining` below 50, an exhausted limit (403 or 429 with no requests left) or a `Retry-After` stop the sync until the reset; a failure backs off from 5 s to 5 min. A 403 on check runs that is not a rate limit means the token lacks Checks: read: the sync counts commit statuses only, and says so in the status and in `doctor`.
 
@@ -286,7 +286,7 @@ For each pull request it stores the number, title, author, head branch and commi
 - **conventional-commits**: the next version follows from the conventional commit subjects between the latest tag and the default branch (compare, at most 250 commits): a breaking change (`!` or a `BREAKING CHANGE:` footer) bumps the major version, `feat` the minor, `fix` or `perf` the patch; nothing else needs a release. With no tag yet, from the branch's newest 100 commits and 0.0.0.
 - **tags**: the latest tag only.
 
-A merged pull request is **released** once the latest tag contains its merge commit: compare `tag...merge` answers `behind` or `identical`. The answer is recorded (the tag) and not asked again; a merge commit the tag does not contain is checked again only when a newer tag appears (at most 30 comparisons per sync). The changes waiting for the next release are the merged pull requests not yet released plus the commits after the latest tag that came from none of them (by merge commit, or `(#N)` in a squash subject), grouped `feat`, `fix`, `other`.
+A merged pull request is **released** once the latest tag contains its merge commit. When the commits after the tag are all listed (release-please and conventional-commits, up to 250), a merge commit not among them is in the tag; otherwise compare `tag...merge` answers `behind` or `identical` (at most 30 comparisons per sync). The answer is recorded (the tag) and not asked again; a merge commit the tag does not contain is checked again only when a newer tag appears. The changes waiting for the next release are the merged pull requests not yet released plus the commits after the latest tag that came from none of them (by merge commit, or `(#N)` in a squash subject), grouped `feat`, `fix`, `other`.
 
 Everything is stored per project and repository (tables `vcs_prs`, `vcs_release`); a sync that changed something emits `work.updated` (which, unlike other events, wakes no lease poll). Merged and closed pull requests are deleted 14 days after they closed, and what no sync wrote for 7 days with them.
 
@@ -301,9 +301,9 @@ Everything is stored per project and repository (tables `vcs_prs`, `vcs_release`
 | `merged` | merged, not in the latest release tag |
 | `released` | merged and contained in a release tag (the item names it) |
 
-A branch with jobs and no open pull request (an agent's work, say), other than the default branch, is an item too: its newest commit's jobs give it `testing`, `failed`, `ready`, or `building` when they were cancelled. Each item carries the agent session of its jobs' agent labels. Within a stage, items are ordered by their latest activity.
+A branch with jobs and no open pull request (an agent's work, say), other than the default branch, is an item too: its newest commit's jobs give it `testing`, `failed`, `ready`, or `building` when they were cancelled; its link is the branch's page on the host. Each item names its **lead** job (running, else queued, else failed, else the newest), which the reason describes, and carries the agent session of its jobs' agent labels. Within a stage, items are ordered by their latest activity.
 
-`releases.next` (`GET /v1/projects/{project}/release`) returns the current and next version, the release PR, the waiting changes by type and the release tags of the merged pull requests still stored. The **Work** page shows the stages as a list with counts per stage, the next release above it, and filters by author or agent and text; it refreshes on `work.updated` and on job events. `pitlane work` and `pitlane release next` print the same.
+`releases.next` (`GET /v1/projects/{project}/release`) returns the current and next version (or `next_note`: "nothing to release", "no release PR open", "tags only"), the release PR, the waiting changes by type and the release tags of the merged pull requests still stored. The **Work** page shows the stages as a list with counts per stage, the next release above it, and filters by author or agent and text; it refreshes on `work.updated` and on job events. `pitlane work` and `pitlane release next` print the same.
 
 ## 11. Design constraints
 

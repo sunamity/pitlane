@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import type { Page } from "@playwright/test"
 import { expect, test } from "./fixtures"
-import { env, login, pl } from "./pitlane"
+import { env, jobId, login, pl } from "./pitlane"
 
 // The Work view against a real server and agent, with the stand-in GitHub of run.sh
 // (fake-github.mjs): pull requests whose head commits are real Pitlane jobs, release-please's
@@ -26,10 +26,7 @@ function branch(name: string): string {
 
 /** Runs a command on the checked-out commit (a clean tree: the job's commit is HEAD), detached. */
 function run(title: string, cmd: string[], extra: Record<string, string> = {}): string {
-  const out = pl(["run", "--project", "web-e2e", "--scope", "run", "--title", title, "--detach", "--", ...cmd], extra)
-  const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
-  if (!id) throw new Error(`no job id in: ${out}`)
-  return id
+  return jobId(pl(["run", "--project", "web-e2e", "--scope", "run", "--title", title, "--detach", "--", ...cmd], extra))
 }
 
 function waitFinal(id: string) {
@@ -147,9 +144,9 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
   for (const [key, stage] of Object.entries(stages)) await expect(item(key), key).toHaveAttribute("data-stage", stage, { timeout: 30_000 })
   await expect(item("pr:42").locator(`[data-work-job="${runningJob}"]`)).toBeVisible()
   await expect(item("pr:41")).toContainText("Changes")
-  await expect(item("pr:41").locator("[data-checks]:visible")).toHaveAttribute("data-checks", "failing")
-  await expect(item("pr:40").locator("[data-review]:visible")).toHaveAttribute("data-review", "approved")
-  await expect(item("pr:38").locator("[data-released]:visible")).toHaveText("v1.4.0")
+  await expect(item("pr:41").locator("[data-checks]")).toHaveAttribute("data-checks", "failing")
+  await expect(item("pr:40").locator("[data-review]")).toHaveAttribute("data-review", "approved")
+  await expect(item("pr:38").locator("[data-released]")).toHaveText("v1.4.0")
   await expect(item("branch:agent/retry-backoff")).toContainText("coder")
   await expect(item("branch:agent/flaky-test").locator(`[data-work-job="${queuedJob}"]`)).toBeVisible()
   await expect(page.locator('[data-stage-tab="released"]')).toContainText("2")

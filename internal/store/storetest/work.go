@@ -45,11 +45,7 @@ func testWork(t *testing.T, e *env) {
 	before := e.events()
 	sched := e.s.SchedChanges()
 	changes := e.s.Changes()
-	changed, err := e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: prs, Release: &api.ReleaseState{Convention: api.ReleaseConventional, LatestTag: "v1.0.0", Current: "1.0.0"}})
-	e.must(err)
-	if !changed {
-		t.Fatal("first sync is a change")
-	}
+	e.must(e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: prs, Release: &api.ReleaseState{LatestTag: "v1.0.0", Current: "1.0.0"}}))
 	evs := e.events(api.EvWorkUpdated)
 	if len(e.events()) != len(before)+1 || len(evs) != 1 || evs[0].Project != "demo" {
 		t.Fatalf("work.updated: %+v", evs)
@@ -64,9 +60,7 @@ func testWork(t *testing.T, e *env) {
 	default:
 		t.Fatal("work.updated did not wake event streams")
 	}
-	if changed, err := e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: prs[:2]}); err != nil || changed {
-		t.Fatalf("an unchanged sync: %v %v", changed, err)
-	}
+	e.must(e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: prs[:2], Release: &api.ReleaseState{LatestTag: "v1.0.0", Current: "1.0.0"}}))
 	if n := len(e.events(api.EvWorkUpdated)); n != 1 {
 		t.Fatalf("an unchanged sync emitted an event (%d)", n)
 	}
@@ -78,9 +72,15 @@ func testWork(t *testing.T, e *env) {
 	if other, _ := e.s.PullRequests(e.ctx, org, "demo", "example-org/other"); len(other) != 0 {
 		t.Fatal("pull requests of another repo")
 	}
-	rs, ok, err := e.s.ReleaseState(e.ctx, org, "demo", workRepo)
-	if err != nil || !ok || rs.LatestTag != "v1.0.0" {
-		t.Fatalf("release state: %+v %v %v", rs, ok, err)
+	rs, err := e.s.ReleaseState(e.ctx, org, "demo", workRepo)
+	if err != nil || rs.LatestTag != "v1.0.0" {
+		t.Fatalf("release state: %+v %v", rs, err)
+	}
+	// A changed pull request is one change, one event.
+	prs[0].Title = "feat: a, renamed"
+	e.must(e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: prs[:2]}))
+	if evs := e.events(api.EvWorkUpdated); len(evs) != 2 || evs[1].Data["prs"] != float64(1) {
+		t.Fatalf("a changed pull request: %+v", evs)
 	}
 
 	stages, err := e.s.Work(e.ctx, org, p)
@@ -123,7 +123,7 @@ func testWork(t *testing.T, e *env) {
 	if n, err := e.s.PurgeWork(e.ctx, org, time.Time{}, e.clock.Now().Add(-time.Hour)); err != nil || n != 3 {
 		t.Fatalf("purged stale: %d %v", n, err)
 	}
-	if _, ok, _ := e.s.ReleaseState(e.ctx, org, "demo", workRepo); ok {
+	if rs, _ := e.s.ReleaseState(e.ctx, org, "demo", workRepo); rs.LatestTag != "" {
 		t.Fatal("stale release state kept")
 	}
 }

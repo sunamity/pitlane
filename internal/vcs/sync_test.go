@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,9 +26,25 @@ const (
 
 var now0 = time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
 
-type clock struct{ t time.Time }
+// clock is a settable clock; Run reads it from its own goroutine.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
 
-func (c *clock) now() time.Time { return c.t }
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+func (c *clock) add(d time.Duration) { c.set(c.now().Add(d)) }
 
 type env struct {
 	t     *testing.T
@@ -104,12 +121,12 @@ func (e *env) workEvents() int {
 
 func (e *env) release() api.NextRelease {
 	e.t.Helper()
-	rs, _, err := e.st.ReleaseState(e.ctx, api.DefaultOrg, "app", repo)
+	rs, err := e.st.ReleaseState(e.ctx, api.DefaultOrg, "app", repo)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	prs, _ := e.st.PullRequests(e.ctx, api.DefaultOrg, "app", repo)
-	return store.NextRelease(*e.p.Spec.VCS, rs, prs)
+	return NextRelease(*e.p.Spec.VCS, rs, prs)
 }
 
 func at(d time.Duration) *time.Time {
@@ -249,7 +266,7 @@ func TestSyncRateLimit(t *testing.T) {
 	// While blocked, nothing is sent.
 	e.gh.Log()
 	e.gh.Do(func(f *vcstest.Fake) { f.Remaining = 5000 })
-	e.clock.t = now0.Add(5 * time.Minute)
+	e.clock.set(now0.Add(5 * time.Minute))
 	e.s.syncDue(e.ctx)
 	if err := e.sync(); !errors.As(err, &rl) {
 		t.Fatalf("not held back: %v", err)
@@ -258,23 +275,23 @@ func TestSyncRateLimit(t *testing.T) {
 		t.Fatalf("requests while rate limited: %+v", log)
 	}
 	// After the reset it carries on.
-	e.clock.t = reset.Add(time.Second)
+	e.clock.set(reset.Add(time.Second))
 	e.mustSync()
 	if len(e.prs()) != 4 {
 		t.Fatal("not synced after the reset")
 	}
 
 	// Running low (below Reserve) stops the sync until the reset, before the limit is gone.
-	e.gh.Do(func(f *vcstest.Fake) { f.Remaining, f.Reset = Reserve, e.clock.t.Add(time.Hour) })
+	e.gh.Do(func(f *vcstest.Fake) { f.Remaining, f.Reset = Reserve, e.clock.now().Add(time.Hour) })
 	e.gh.Do(func(f *vcstest.Fake) { f.PRs[0].Updated = f.PRs[0].Updated.Add(time.Minute) }) // a change, so a 200 is spent
 	if err := e.sync(); !errors.As(err, &rl) {
 		t.Fatalf("low limit: %v", err)
 	}
 
 	// A secondary rate limit with Retry-After.
-	e.clock.t = e.clock.t.Add(2 * time.Hour)
+	e.clock.add(2 * time.Hour)
 	e.gh.Do(func(f *vcstest.Fake) { f.Remaining, f.RetryAfter = 5000, 90 })
-	if err := e.sync(); !errors.As(err, &rl) || !rl.Until.Equal(e.clock.t.Add(90*time.Second)) {
+	if err := e.sync(); !errors.As(err, &rl) || !rl.Until.Equal(e.clock.now().Add(90*time.Second)) {
 		t.Fatalf("secondary limit: %v", err)
 	}
 }
@@ -314,10 +331,20 @@ func TestSyncReleasePlease(t *testing.T) {
 	e.gh.Do(func(f *vcstest.Fake) {
 		f.PRs = append(f.PRs,
 			vcstest.PR{Number: 9, Title: "chore(main): release 1.4.0", Author: "release-bot", HeadRef: "release-please--branches--main", HeadSHA: sha(9), BaseRef: "main", State: "open", Updated: now0, Labels: []string{"autorelease: pending"}},
+			// Merged before v1.3.0: not among the commits after it, so released, with no compare.
+			vcstest.PR{Number: 8, Title: "fix: old", HeadRef: "fix/old", HeadSHA: sha(8), BaseRef: "main", State: "closed", Updated: now0.Add(-48 * time.Hour), Closed: at(-48 * time.Hour), Merged: at(-48 * time.Hour), MergeSHA: sha(108)},
 		)
 		f.Tags = []string{"web-v9.0.0", "v1.3.0", "v1.2.0", "latest"}
 	})
 	e.mustSync()
+	for _, req := range e.gh.Log() {
+		if strings.Contains(req.Path, "/compare/") && !strings.Contains(req.Path, "...main") {
+			t.Errorf("compared a merge commit though the commits after the tag were listed: %s", req.Path)
+		}
+	}
+	if p := e.prs()[8]; p.ReleasedIn != "v1.3.0" {
+		t.Errorf("pr 8: %+v", p)
+	}
 	r := e.release()
 	if r.ReleasePR == nil || r.ReleasePR.Number != 9 || r.ReleasePR.Version != "1.4.0" || r.Next != "1.4.0" || r.Current != "1.3.0" || r.LatestTag != "v1.3.0" {
 		t.Fatalf("release: %+v %+v", r, r.ReleasePR)
@@ -515,12 +542,19 @@ func TestRunAndKick(t *testing.T) {
 	if e.prs()[1].Title != "feat: login form" {
 		t.Fatal("a kick right after a sync synced again")
 	}
-	// Later, a kick syncs everything: open pull requests and the release.
-	e.clock.t = e.clock.t.Add(kickAfter + time.Second)
+	// Later, a kick syncs the open pull requests; the release waits until the last full sync is
+	// a minute old.
+	e.clock.add(kickAfter + time.Second)
+	e.s.Kick("app")
+	waitFor(t, func() bool { return e.prs()[1].Title == "feat: login form, renamed" })
+	if rs, _ := e.st.ReleaseState(e.ctx, api.DefaultOrg, "app", repo); rs.LatestTag != "v1.3.0" {
+		t.Fatalf("a kick within a minute of the full sync read the release: %+v", rs)
+	}
+	e.clock.add(time.Minute)
 	e.s.Kick("app")
 	waitFor(t, func() bool {
-		rs, _, _ := e.st.ReleaseState(e.ctx, api.DefaultOrg, "app", repo)
-		return e.prs()[1].Title == "feat: login form, renamed" && rs.LatestTag == "v1.4.0"
+		rs, _ := e.st.ReleaseState(e.ctx, api.DefaultOrg, "app", repo)
+		return rs.LatestTag == "v1.4.0"
 	})
 }
 
@@ -550,14 +584,14 @@ func TestParseExpiry(t *testing.T) {
 }
 
 func TestLatestTag(t *testing.T) {
-	tags := []Tag{{Name: "web-v2.0.0"}, {Name: "v1.10.0"}, {Name: "v1.9.0"}, {Name: "v2.0.0-rc.1"}, {Name: "nightly"}}
-	if got := latestTag(tags, "v*"); got == nil || got.Name != "v2.0.0-rc.1" {
-		t.Errorf("v*: %+v", got)
+	tags := []string{"web-v2.0.0", "v1.10.0", "v1.9.0", "v2.0.0-rc.1", "nightly"}
+	if got := latestTag(tags, "v*"); got != "v2.0.0-rc.1" {
+		t.Errorf("v*: %q", got)
 	}
-	if got := latestTag(tags, "web-v*"); got == nil || got.Name != "web-v2.0.0" {
-		t.Errorf("web-v*: %+v", got)
+	if got := latestTag(tags, "web-v*"); got != "web-v2.0.0" {
+		t.Errorf("web-v*: %q", got)
 	}
-	if got := latestTag(tags, "release-*"); got != nil {
-		t.Errorf("no match: %+v", got)
+	if got := latestTag(tags, "release-*"); got != "" {
+		t.Errorf("no match: %q", got)
 	}
 }

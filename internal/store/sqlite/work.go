@@ -14,46 +14,53 @@ import (
 // project and repository: a project whose vcs.repo changes starts afresh, and the old rows age
 // out (PurgeWork).
 
-func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.WorkUpdate) (bool, error) {
-	changed := 0
-	release := false
-	err := s.tx(ctx, func(t *txn) error {
+func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.WorkUpdate) error {
+	return s.tx(ctx, func(t *txn) error {
 		now := ms(t.now)
+		changed := 0
+		numbers := make([]any, 0, len(u.PRs))
 		for _, pr := range u.PRs {
-			body := toJSON(pr)
-			var old string
-			err := t.QueryRowContext(ctx, `SELECT body FROM vcs_prs WHERE org = ? AND project = ? AND repo = ? AND number = ?`,
-				org, project, repo, pr.Number).Scan(&old)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
 			var closed any
 			if pr.ClosedAt != nil {
 				closed = ms(*pr.ClosedAt)
 			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO vcs_prs (org, project, repo, number, state, closed_at, body, synced_at)
+			// Only a changed body is written: an unchanged pull request is no change.
+			res, err := t.ExecContext(ctx, `INSERT INTO vcs_prs (org, project, repo, number, state, closed_at, body, synced_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org, project, repo, number) DO UPDATE SET
-				state = excluded.state, closed_at = excluded.closed_at, body = excluded.body, synced_at = excluded.synced_at`,
-				org, project, repo, pr.Number, pr.State, closed, body, now); err != nil {
+				state = excluded.state, closed_at = excluded.closed_at, body = excluded.body, synced_at = excluded.synced_at
+				WHERE vcs_prs.body IS NOT excluded.body`,
+				org, project, repo, pr.Number, pr.State, closed, toJSON(pr), now)
+			if err != nil {
 				return err
 			}
-			if old != body {
+			if n, _ := res.RowsAffected(); n > 0 {
 				changed++
 			}
+			numbers = append(numbers, pr.Number)
 		}
+		// The rest were seen unchanged: they are still synced (PurgeWork's staleness).
+		if len(numbers) > 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE vcs_prs SET synced_at = ? WHERE org = ? AND project = ? AND repo = ? AND synced_at < ? AND number IN (`+placeholders(len(numbers))+`)`,
+				append([]any{now, org, project, repo, now}, numbers...)...); err != nil {
+				return err
+			}
+		}
+		release := false
 		if u.Release != nil {
-			body := toJSON(u.Release)
-			var old, oldRepo string
-			err := t.QueryRowContext(ctx, `SELECT body, repo FROM vcs_release WHERE org = ? AND project = ?`, org, project).Scan(&old, &oldRepo)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			res, err := t.ExecContext(ctx, `INSERT INTO vcs_release (org, project, repo, body, synced_at) VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT (org, project) DO UPDATE SET repo = excluded.repo, body = excluded.body, synced_at = excluded.synced_at
+				WHERE vcs_release.body IS NOT excluded.body OR vcs_release.repo IS NOT excluded.repo`,
+				org, project, repo, toJSON(u.Release), now)
+			if err != nil {
 				return err
 			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO vcs_release (org, project, repo, body, synced_at) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT (org, project) DO UPDATE SET repo = excluded.repo, body = excluded.body, synced_at = excluded.synced_at`,
-				org, project, repo, body, now); err != nil {
-				return err
+			n, _ := res.RowsAffected()
+			release = n > 0
+			if !release {
+				if _, err := t.ExecContext(ctx, `UPDATE vcs_release SET synced_at = ? WHERE org = ? AND project = ?`, now, org, project); err != nil {
+					return err
+				}
 			}
-			release = old != body || oldRepo != repo
 		}
 		if changed == 0 && !release {
 			return nil
@@ -61,7 +68,6 @@ func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.
 		return t.record(ctx, api.Event{Org: org, Type: api.EvWorkUpdated, Project: project,
 			Data: map[string]any{"repo": repo, "prs": changed, "release": release}})
 	})
-	return changed > 0 || release, err
 }
 
 func (s *Store) PullRequests(ctx context.Context, org, project, repo string) ([]api.PullRequest, error) {
@@ -81,13 +87,13 @@ func (s *Store) PullRequests(ctx context.Context, org, project, repo string) ([]
 	return out, rows.Err()
 }
 
-func (s *Store) ReleaseState(ctx context.Context, org, project, repo string) (api.ReleaseState, bool, error) {
+func (s *Store) ReleaseState(ctx context.Context, org, project, repo string) (api.ReleaseState, error) {
 	var body string
 	err := s.db.QueryRowContext(ctx, `SELECT body FROM vcs_release WHERE org = ? AND project = ? AND repo = ?`, org, project, repo).Scan(&body)
 	if errors.Is(err, sql.ErrNoRows) {
-		return api.ReleaseState{}, false, nil
+		return api.ReleaseState{}, nil
 	}
-	return fromJSON[api.ReleaseState](body), err == nil, err
+	return fromJSON[api.ReleaseState](body), err
 }
 
 // workJobsQuery reads a project's jobs for the Work view: created or finished since the cutoff,

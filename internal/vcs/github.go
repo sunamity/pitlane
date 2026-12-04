@@ -103,10 +103,10 @@ func NewGitHub(apiURL, repo, token string, hc *http.Client, limiter *Limiter, no
 	return &GitHub{api: strings.TrimSuffix(apiURL, "/"), repo: repo, token: token, hc: hc, limiter: limiter, now: now, cache: map[string]cached{}}
 }
 
-// get reads path (under /repos/<repo> when it starts with "/") into out. It returns the response
-// headers, also for a 304 answered from the cache.
-func (g *GitHub) get(ctx context.Context, path string, query url.Values, out any) (http.Header, error) {
-	return g.do(ctx, path, query, out, true)
+// get reads path (under /repos/<repo>) into out, answered from the cache on a 304.
+func (g *GitHub) get(ctx context.Context, path string, query url.Values, out any) error {
+	_, err := g.do(ctx, path, query, out, true)
+	return err
 }
 
 func (g *GitHub) do(ctx context.Context, path string, query url.Values, out any, useCache bool) (http.Header, error) {
@@ -273,7 +273,7 @@ func (g *GitHub) PullRequests(ctx context.Context, open bool, since time.Time) (
 		q.Set("state", "closed")
 	}
 	var prs []ghPR
-	if _, err := g.get(ctx, "/pulls", q, &prs); err != nil {
+	if err := g.get(ctx, "/pulls", q, &prs); err != nil {
 		return nil, err
 	}
 	var out []api.PullRequest
@@ -292,7 +292,7 @@ func (g *GitHub) PullRequests(ctx context.Context, open bool, since time.Time) (
 // PullRequest reads one pull request.
 func (g *GitHub) PullRequest(ctx context.Context, number int) (api.PullRequest, error) {
 	var p ghPR
-	_, err := g.get(ctx, fmt.Sprintf("/pulls/%d", number), nil, &p)
+	err := g.get(ctx, fmt.Sprintf("/pulls/%d", number), nil, &p)
 	return p.pullRequest(), err
 }
 
@@ -304,7 +304,7 @@ func (g *GitHub) Review(ctx context.Context, pr api.PullRequest) (string, error)
 		User  ghUser `json:"user"`
 		State string `json:"state"`
 	}
-	if _, err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews", pr.Number), url.Values{"per_page": {"100"}}, &reviews); err != nil {
+	if err := g.get(ctx, fmt.Sprintf("/pulls/%d/reviews", pr.Number), url.Values{"per_page": {"100"}}, &reviews); err != nil {
 		return "", err
 	}
 	latest := map[string]string{}
@@ -341,7 +341,7 @@ func (g *GitHub) Checks(ctx context.Context, sha string) (api.Checks, error) {
 			Conclusion string `json:"conclusion"`
 		} `json:"check_runs"`
 	}
-	_, err := g.get(ctx, "/commits/"+url.PathEscape(sha)+"/check-runs", url.Values{"per_page": {"100"}}, &runs)
+	err := g.get(ctx, "/commits/"+url.PathEscape(sha)+"/check-runs", url.Values{"per_page": {"100"}}, &runs)
 	switch {
 	case isStatus(err, http.StatusForbidden):
 		c.StatusesOnly = true
@@ -370,7 +370,7 @@ func (g *GitHub) Checks(ctx context.Context, sha string) (api.Checks, error) {
 			State   string `json:"state"`
 		} `json:"statuses"`
 	}
-	if _, err := g.get(ctx, "/commits/"+url.PathEscape(sha)+"/status", url.Values{"per_page": {"100"}}, &status); err != nil {
+	if err := g.get(ctx, "/commits/"+url.PathEscape(sha)+"/status", url.Values{"per_page": {"100"}}, &status); err != nil {
 		return c, err
 	}
 	for _, s := range status.Statuses {
@@ -398,26 +398,18 @@ func (g *GitHub) Checks(ctx context.Context, sha string) (api.Checks, error) {
 
 // ---- tags and commits ----
 
-// Tag is a tag and the commit it points at.
-type Tag struct {
-	Name string
-	SHA  string
-}
-
-// Tags lists the repository's tags (one page of 100: the host lists the newest first).
-func (g *GitHub) Tags(ctx context.Context) ([]Tag, error) {
+// Tags lists the names of the repository's tags (one page of 100: the host lists the newest
+// first).
+func (g *GitHub) Tags(ctx context.Context) ([]string, error) {
 	var tags []struct {
-		Name   string `json:"name"`
-		Commit struct {
-			SHA string `json:"sha"`
-		} `json:"commit"`
+		Name string `json:"name"`
 	}
-	if _, err := g.get(ctx, "/tags", url.Values{"per_page": {"100"}}, &tags); err != nil {
+	if err := g.get(ctx, "/tags", url.Values{"per_page": {"100"}}, &tags); err != nil {
 		return nil, err
 	}
-	out := make([]Tag, len(tags))
+	out := make([]string, len(tags))
 	for i, t := range tags {
-		out[i] = Tag{Name: t.Name, SHA: t.Commit.SHA}
+		out[i] = t.Name
 	}
 	return out, nil
 }
@@ -461,7 +453,7 @@ func (g *GitHub) Compare(ctx context.Context, base, head string) (Comparison, er
 		TotalCommits int        `json:"total_commits"`
 		Commits      []ghCommit `json:"commits"`
 	}
-	if _, err := g.get(ctx, "/compare/"+url.PathEscape(base)+"..."+url.PathEscape(head), nil, &c); err != nil {
+	if err := g.get(ctx, "/compare/"+url.PathEscape(base)+"..."+url.PathEscape(head), nil, &c); err != nil {
 		return Comparison{}, err
 	}
 	out := Comparison{Status: c.Status, Total: c.TotalCommits}
@@ -471,10 +463,22 @@ func (g *GitHub) Compare(ctx context.Context, base, head string) (Comparison, er
 	return out, nil
 }
 
+// Contains reports whether tag contains commit: tag...commit is behind or identical. The answer
+// is asked once per tag, so it is not kept in the ETag cache.
+func (g *GitHub) Contains(ctx context.Context, tag, commit string) (bool, error) {
+	var c struct {
+		Status string `json:"status"`
+	}
+	if _, err := g.do(ctx, "/compare/"+url.PathEscape(tag)+"..."+url.PathEscape(commit), url.Values{"per_page": {"1"}}, &c, false); err != nil {
+		return false, err
+	}
+	return c.Status == "behind" || c.Status == "identical", nil
+}
+
 // Commits lists the newest commits of a branch (one page of 100), oldest first.
 func (g *GitHub) Commits(ctx context.Context, branch string) ([]api.Change, error) {
 	var cs []ghCommit
-	if _, err := g.get(ctx, "/commits", url.Values{"sha": {branch}, "per_page": {"100"}}, &cs); err != nil {
+	if err := g.get(ctx, "/commits", url.Values{"sha": {branch}, "per_page": {"100"}}, &cs); err != nil {
 		return nil, err
 	}
 	out := make([]api.Change, len(cs))

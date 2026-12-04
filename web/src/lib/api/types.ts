@@ -440,8 +440,8 @@ export function scopeAllows(scopes: readonly string[] | null | undefined, need: 
 
 // ---- work (work.list, releases.next) ----
 
-export const STAGES = ["building", "testing", "failed", "ready", "merged", "released"] as const
-export type Stage = (typeof STAGES)[number] | (string & {})
+/** building, testing, failed, ready, merged, released: work.list lists every stage in order. */
+export type Stage = "building" | "testing" | "failed" | "ready" | "merged" | "released" | (string & {})
 
 export interface Checks {
   state: "passing" | "failing" | "pending" | "none" | (string & {})
@@ -480,6 +480,8 @@ export interface WorkItem {
   key: string
   stage: Stage
   reason?: string
+  /** The id of the job that says most about the item (the one `reason` names). */
+  lead?: string
   number?: number
   title: string
   author?: string
@@ -505,6 +507,7 @@ export interface VCSStatus {
   provider?: string
   repo?: string
   detail?: string
+  next?: string
   synced_at?: string | null
   statuses_only?: boolean
   rate_limited_until?: string | null
@@ -541,6 +544,8 @@ export interface NextRelease {
   latest_tag?: string
   current?: string
   next?: string
+  /** Why next is empty: "nothing to release", "no release PR open", "tags only". */
+  next_note?: string
   release_pr?: ReleasePR | null
   waiting: { feat: Change[] | null; fix: Change[] | null; other: Change[] | null }
   capped?: boolean

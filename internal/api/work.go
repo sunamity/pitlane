@@ -162,6 +162,9 @@ type WorkItem struct {
 	Key    string `json:"key"` // "pr:<number>" or "branch:<name>"
 	Stage  string `json:"stage"`
 	Reason string `json:"reason,omitempty"` // why it is in its stage, e.g. "unit failed", "awaiting review"
+	// Lead is the job that says most about the item (the one Reason names when a job decides the
+	// stage): a running one, else a queued one, else a failed one, else the newest.
+	Lead string `json:"lead,omitempty"`
 	// Number is the pull request number; 0 for a branch.
 	Number     int        `json:"number,omitempty"`
 	Title      string     `json:"title"`
@@ -194,8 +197,10 @@ type VCSStatus struct {
 	Connected  bool   `json:"connected"`  // a token is readable and the last sync worked
 	Provider   string `json:"provider,omitempty"`
 	Repo       string `json:"repo,omitempty"`
-	// Detail says what is wrong when not connected, e.g. "no github_token_file in serve.yaml".
+	// Detail says what is wrong when not connected, e.g. "no github_token_file in serve.yaml",
+	// and Next what to do about it.
 	Detail   string     `json:"detail,omitempty"`
+	Next     string     `json:"next,omitempty"`
 	SyncedAt *time.Time `json:"synced_at,omitempty"` // the last successful sync of open pull requests
 	// StatusesOnly: check runs are not readable with this token; only commit statuses count.
 	StatusesOnly bool `json:"statuses_only,omitempty"`
@@ -233,11 +238,9 @@ type Change struct {
 
 // ReleaseState is what the sync stores about a project's releases.
 type ReleaseState struct {
-	Convention string     `json:"convention"`
-	TagPattern string     `json:"tag_pattern"`
-	LatestTag  string     `json:"latest_tag,omitempty"`
-	Current    string     `json:"current,omitempty"` // the latest tag's version
-	ReleasePR  *ReleasePR `json:"release_pr,omitempty"`
+	LatestTag string     `json:"latest_tag,omitempty"`
+	Current   string     `json:"current,omitempty"` // the latest tag's version
+	ReleasePR *ReleasePR `json:"release_pr,omitempty"`
 	// Commits are those on the default branch after the latest tag (all of its history when no
 	// tag matches), oldest first, at most ReleaseCommitsMax.
 	Commits []Change `json:"commits,omitempty"`
@@ -268,7 +271,9 @@ type NextRelease struct {
 	Current    string `json:"current,omitempty"` // the latest tag's version
 	// Next is the next version: the release PR's (release-please) or the one the waiting
 	// changes lead to (conventional-commits); "" when unknown or nothing calls for a release.
-	Next      string     `json:"next,omitempty"`
+	Next string `json:"next,omitempty"`
+	// NextNote says why Next is empty: "nothing to release", "no release PR open" or "tags only".
+	NextNote  string     `json:"next_note,omitempty"`
 	ReleasePR *ReleasePR `json:"release_pr,omitempty"`
 	// Waiting is what the next release would ship: merged pull requests not yet released, and
 	// commits after the latest tag that came from no listed pull request.
@@ -276,6 +281,20 @@ type NextRelease struct {
 	Capped   bool         `json:"capped,omitempty"`
 	Released []Released   `json:"released"` // recent release tags, newest first
 	Status   VCSStatus    `json:"status"`
+}
+
+// WorkProject is the project work.list and releases.next use when none is named: the first
+// with vcs, else the first.
+func WorkProject(ps []Project) (Project, bool) {
+	for _, p := range ps {
+		if p.Spec.VCS != nil {
+			return p, true
+		}
+	}
+	if len(ps) == 0 {
+		return Project{}, false
+	}
+	return ps[0], true
 }
 
 // EvWorkUpdated is emitted when a sync changed a project's stored pull requests or release

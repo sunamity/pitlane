@@ -28,6 +28,22 @@ func Final(state string) bool {
 	return false
 }
 
+// Failed reports whether a final state is a failure: failed, error or lost.
+func Failed(state string) bool {
+	return state == StateFailed || state == StateError || state == StateLost
+}
+
+// LatestOf is the latest of a job's created, started and finished times.
+func LatestOf(created time.Time, started, finished *time.Time) time.Time {
+	t := created
+	for _, u := range []*time.Time{started, finished} {
+		if u != nil && u.After(t) {
+			t = *u
+		}
+	}
+	return t
+}
+
 // Token scopes, lowest first: read (view everything a submit token can view, change nothing),
 // submit, operate, admin; each implies the ones below it. machine stands alone.
 const (

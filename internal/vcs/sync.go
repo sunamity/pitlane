@@ -10,9 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +30,10 @@ type Provider interface {
 	PullRequest(ctx context.Context, number int) (api.PullRequest, error)
 	Review(ctx context.Context, pr api.PullRequest) (string, error)
 	Checks(ctx context.Context, sha string) (api.Checks, error)
-	Tags(ctx context.Context) ([]Tag, error)
+	Tags(ctx context.Context) ([]string, error)
 	Compare(ctx context.Context, base, head string) (Comparison, error)
+	// Contains reports whether tag contains commit (tag...commit is behind or identical).
+	Contains(ctx context.Context, tag, commit string) (bool, error)
 	Commits(ctx context.Context, branch string) ([]api.Change, error)
 	Probe(ctx context.Context, ref string) Probe
 }
@@ -42,7 +44,7 @@ var _ Provider = (*GitHub)(nil)
 type Store interface {
 	Projects(ctx context.Context, org string) ([]api.Project, error)
 	PullRequests(ctx context.Context, org, project, repo string) ([]api.PullRequest, error)
-	PutWork(ctx context.Context, org, project, repo string, u store.WorkUpdate) (bool, error)
+	PutWork(ctx context.Context, org, project, repo string, u store.WorkUpdate) error
 }
 
 // Options configure a Syncer.
@@ -78,9 +80,13 @@ type project struct {
 	nextOpen    time.Time // when open pull requests are due
 	nextClosed  time.Time // when closed ones and the release are due
 	lastTry     time.Time
+	lastFull    time.Time // the last successful full sync
 	failures    int
-	reviews     map[int]review    // by number: the decision at an updated_at
-	checkedTag  map[string]string // merge commit -> the latest tag that did not contain it
+	reviews     map[int]review // open pull requests by number: the decision at an updated_at
+	// notIn holds the merge commits the latest tag (checkedTag) does not contain; it starts
+	// afresh when a new tag appears.
+	checkedTag string
+	notIn      map[string]bool
 }
 
 type review struct {
@@ -132,10 +138,10 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 }
 
-// Kick asks for a full sync of a project soon (open and closed pull requests, the release),
-// unless one was tried within kickAfter or the rate limit holds requests back. The Work view
-// kicks when it is read, so what people look at is at most seconds old; with ETags, a sync that
-// finds nothing new costs no rate limit.
+// Kick asks for a sync of a project's open pull requests soon, and of its closed ones and
+// release too when those are older than OpenEvery, unless a sync was tried within kickAfter or
+// the rate limit holds requests back. The Work view kicks when it is read, so what people look
+// at is at most a minute old; with ETags, a sync that finds nothing new costs no rate limit.
 func (s *Syncer) Kick(name string) {
 	s.mu.Lock()
 	p := s.projects[name]
@@ -144,7 +150,10 @@ func (s *Syncer) Kick(name string) {
 		s.mu.Unlock()
 		return
 	}
-	p.nextOpen, p.nextClosed = time.Time{}, time.Time{}
+	p.nextOpen = time.Time{}
+	if now.Sub(p.lastFull) >= s.o.OpenEvery {
+		p.nextClosed = time.Time{}
+	}
 	s.mu.Unlock()
 	select {
 	case s.kick <- struct{}{}:
@@ -184,7 +193,7 @@ func (s *Syncer) state(p api.Project) *project {
 	defer s.mu.Unlock()
 	st := s.projects[p.Name]
 	if st == nil || st.repo != p.Spec.VCS.Repo {
-		st = &project{repo: p.Spec.VCS.Repo, reviews: map[int]review{}, checkedTag: map[string]string{}}
+		st = &project{repo: p.Spec.VCS.Repo, reviews: map[int]review{}, notIn: map[string]bool{}}
 		s.projects[p.Name] = st
 	}
 	return st
@@ -254,7 +263,7 @@ func (s *Syncer) sync(ctx context.Context, p api.Project, full bool) error {
 		st.status.SyncedAt = &t
 		st.nextOpen = now.Add(s.o.OpenEvery)
 		if full {
-			st.nextClosed = now.Add(s.o.ClosedEvery)
+			st.nextClosed, st.lastFull = now.Add(s.o.ClosedEvery), now
 		}
 	case ctx.Err() != nil:
 		return err
@@ -323,7 +332,23 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 		statusesOnly = statusesOnly || pr.Checks.StatusesOnly
 		update = append(update, pr)
 	}
-	// Stored open pull requests missing from the list were closed or merged: read them.
+	s.mu.Lock()
+	maps.DeleteFunc(st.reviews, func(n int, _ review) bool { return !seen[n] })
+	s.mu.Unlock()
+	if full {
+		closed, err := gh.PullRequests(ctx, false, s.o.Now().Add(-store.WorkWindow))
+		if err != nil {
+			return err
+		}
+		for _, pr := range closed {
+			seen[pr.Number] = true
+			if old, ok := byNumber[pr.Number]; ok {
+				pr.Checks, pr.Review, pr.ReleasedIn = old.Checks, old.Review, old.ReleasedIn
+			}
+			update = append(update, pr)
+		}
+	}
+	// Stored open pull requests in neither list were closed or merged: read them one by one.
 	vanished := 0
 	for _, pr := range stored {
 		if seen[pr.Number] || (pr.State != api.PROpen && pr.State != api.PRDraft) || vanished >= maxVanishedPerSync {
@@ -346,17 +371,6 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 
 	var release *api.ReleaseState
 	if full {
-		since := s.o.Now().Add(-store.WorkWindow)
-		closed, err := gh.PullRequests(ctx, false, since)
-		if err != nil {
-			return err
-		}
-		for _, pr := range closed {
-			if old, ok := byNumber[pr.Number]; ok {
-				pr.Checks, pr.Review, pr.ReleasedIn = old.Checks, old.Review, old.ReleasedIn
-			}
-			update = append(update, pr)
-		}
 		if release, update, err = s.release(ctx, gh, st, spec, open, update, stored); err != nil {
 			return err
 		}
@@ -364,8 +378,7 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 	s.mu.Lock()
 	st.status.StatusesOnly = statusesOnly
 	s.mu.Unlock()
-	_, err = s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release})
-	return err
+	return s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release})
 }
 
 // details adds an open pull request's review decision (read again only when it was updated)
@@ -392,32 +405,37 @@ func (s *Syncer) details(ctx context.Context, gh Provider, st *project, pr api.P
 
 // release reads the latest release tag matching the pattern, the commits after it on the
 // default branch and release-please's release PR. It adds the stored merged pull requests to
-// update and marks those whose merge commit the latest tag contains as released in it.
+// update and marks those whose merge commit the latest tag contains as released in it: a merge
+// commit on the default branch that is not among the commits after the tag is in it; when that
+// list is capped (or not read, convention tags), the host compares tag...merge.
 func (s *Syncer) release(ctx context.Context, gh Provider, st *project, spec api.VCSSpec, open, update, stored []api.PullRequest) (*api.ReleaseState, []api.PullRequest, error) {
-	rs := &api.ReleaseState{Convention: spec.Convention(), TagPattern: spec.TagPattern()}
+	rs := &api.ReleaseState{}
+	conv, pattern := spec.Convention(), spec.TagPattern()
 	tags, err := gh.Tags(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	latest := latestTag(tags, rs.TagPattern)
-	if latest != nil {
-		rs.LatestTag = latest.Name
-		if v, ok := conventional.ParseVersion(latest.Name); ok {
+	latest := latestTag(tags, pattern)
+	if latest != "" {
+		rs.LatestTag = latest
+		if v, ok := conventional.ParseVersion(latest); ok {
 			rs.Current = v.String()
 		}
 	}
-	if rs.Convention == api.ReleasePlease {
-		rs.ReleasePR = releasePR(open, rs.TagPattern)
+	if conv == api.ReleasePlease {
+		rs.ReleasePR = releasePR(open, pattern)
 	}
-	if rs.Convention != api.ReleaseTags {
+	listed := false // rs.Commits are all the commits after the latest tag
+	if conv != api.ReleaseTags {
 		// A default branch that does not exist yet (or an empty repository) has no commits
 		// waiting; that is no reason to fail the sync.
-		if latest != nil {
-			c, err := gh.Compare(ctx, latest.Name, spec.Branch())
+		if latest != "" {
+			c, err := gh.Compare(ctx, latest, spec.Branch())
 			if err != nil && !missing(err) {
 				return nil, nil, err
 			}
 			rs.Commits, rs.Capped = c.Commits, c.Total > len(c.Commits)
+			listed = err == nil && !rs.Capped
 		} else {
 			if rs.Commits, err = gh.Commits(ctx, spec.Branch()); err != nil && !missing(err) {
 				return nil, nil, err
@@ -428,21 +446,29 @@ func (s *Syncer) release(ctx context.Context, gh Provider, st *project, spec api
 			rs.Commits, rs.Capped = rs.Commits[len(rs.Commits)-api.ReleaseCommitsMax:], true
 		}
 	}
-	if latest == nil {
+	if latest == "" {
 		return rs, update, nil
 	}
 
 	// Merged pull requests not yet released: does the latest tag contain the merge commit?
-	idx := map[int]int{}
-	for i, pr := range update {
-		idx[pr.Number] = i
+	have := map[int]bool{}
+	for _, pr := range update {
+		have[pr.Number] = true
 	}
 	for _, pr := range stored {
-		if _, ok := idx[pr.Number]; !ok && pr.State == api.PRMerged {
-			idx[pr.Number] = len(update)
+		if !have[pr.Number] && pr.State == api.PRMerged {
 			update = append(update, pr)
 		}
 	}
+	after := map[string]bool{}
+	for _, c := range rs.Commits {
+		after[c.SHA] = true
+	}
+	s.mu.Lock()
+	if st.checkedTag != latest {
+		st.checkedTag, st.notIn = latest, map[string]bool{}
+	}
+	s.mu.Unlock()
 	compares := 0
 	for i := range update {
 		pr := &update[i]
@@ -450,79 +476,29 @@ func (s *Syncer) release(ctx context.Context, gh Provider, st *project, spec api
 			continue
 		}
 		s.mu.Lock()
-		checked := st.checkedTag[pr.MergeSHA] == latest.Name
+		checked := st.notIn[pr.MergeSHA]
 		s.mu.Unlock()
-		if checked || compares >= maxComparesPerSync {
+		in := false
+		switch {
+		case checked:
 			continue
+		case listed:
+			in = !after[pr.MergeSHA]
+		case compares >= maxComparesPerSync:
+			continue
+		default:
+			compares++
+			if in, err = gh.Contains(ctx, latest, pr.MergeSHA); err != nil && !missing(err) {
+				return nil, nil, err
+			}
 		}
-		compares++
-		c, err := gh.Compare(ctx, latest.Name, pr.MergeSHA)
-		if err != nil && !missing(err) {
-			return nil, nil, err
-		}
-		// The merge commit is in the tag when the tag is behind it or the same commit.
-		if c.Status == "behind" || c.Status == "identical" {
-			pr.ReleasedIn = latest.Name
+		if in {
+			pr.ReleasedIn = latest
 		} else {
 			s.mu.Lock()
-			st.checkedTag[pr.MergeSHA] = latest.Name
+			st.notIn[pr.MergeSHA] = true
 			s.mu.Unlock()
 		}
 	}
 	return rs, update, nil
-}
-
-// latestTag is the highest version among the tags matching pattern; when none has a version,
-// the first matching one (the host lists the newest first).
-func latestTag(tags []Tag, pattern string) *Tag {
-	var best *Tag
-	var bestV conventional.Version
-	bestOK := false
-	for i := range tags {
-		t := &tags[i]
-		if !store.TagMatches(pattern, t.Name) {
-			continue
-		}
-		v, ok := conventional.ParseVersion(t.Name)
-		switch {
-		case best == nil, ok && !bestOK, ok && conventional.Compare(v, bestV) > 0:
-			best, bestV, bestOK = t, v, ok
-		}
-	}
-	return best
-}
-
-// releasePRLabel and releasePRBranch mark release-please's release pull request.
-const (
-	releasePRLabel  = "autorelease: pending"
-	releasePRBranch = "release-please--"
-)
-
-// releasePR finds release-please's open release pull request. With several (a monorepo), it
-// prefers the one of the component the tag pattern names (pattern "web-v*": component web).
-func releasePR(open []api.PullRequest, pattern string) *api.ReleasePR {
-	component := strings.TrimSuffix(strings.TrimSuffix(strings.TrimRight(pattern, "*"), "v"), "-")
-	var found []api.PullRequest
-	for _, pr := range open {
-		if slices.Contains(pr.Labels, releasePRLabel) || strings.HasPrefix(pr.HeadRef, releasePRBranch) {
-			found = append(found, pr)
-		}
-	}
-	if len(found) == 0 {
-		return nil
-	}
-	pick := found[0]
-	if component != "" {
-		for _, pr := range found {
-			if strings.HasSuffix(pr.HeadRef, "--components--"+component) || strings.Contains(pr.Title, " "+component+" ") {
-				pick = pr
-				break
-			}
-		}
-	}
-	r := &api.ReleasePR{Number: pick.Number, Title: pick.Title, URL: pick.URL, State: pick.State, Checks: pick.Checks.State}
-	if v, ok := conventional.ParseVersion(pick.Title); ok {
-		r.Version = v.String()
-	}
-	return r
 }

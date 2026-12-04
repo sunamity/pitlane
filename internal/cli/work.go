@@ -41,7 +41,7 @@ func (a *App) cmdWork(ctx context.Context, args []string) int {
 			}
 			author := it.Author
 			if ag := it.Agent; ag != nil {
-				author = cmp.Or(ag.Agent, ag.Session, author)
+				author = cmp.Or(ag.Agent, ag.Session, author) // as the web UI shows it
 			}
 			var jobs []string
 			for _, j := range it.Jobs {
@@ -127,10 +127,7 @@ func (a *App) releaseNext(ctx context.Context, args []string) int {
 	if !r.Status.Configured {
 		return 0
 	}
-	next := cmp.Or(r.Next, "?")
-	if r.Next == "" && r.Convention != api.ReleaseTags {
-		next = "nothing to release"
-	}
+	next := cmp.Or(r.Next, r.NextNote, "?")
 	fmt.Fprintf(a.Stdout, "%s → %s (%s)\n", cmp.Or(r.LatestTag, "no release yet"), next, r.Convention)
 	if p := r.ReleasePR; p != nil {
 		fmt.Fprintf(a.Stdout, "release PR #%d %s (%s) %s\n", p.Number, p.Title, p.State, p.URL)
@@ -146,7 +143,7 @@ func (a *App) releaseNext(ctx context.Context, args []string) int {
 		for _, ch := range g.changes {
 			ref := "#" + fmt.Sprint(ch.Number)
 			if ch.Number == 0 {
-				ref = ch.SHA[:min(7, len(ch.SHA))]
+				ref = short(ch.SHA)
 			}
 			breaking := ""
 			if ch.Breaking {
@@ -167,19 +164,15 @@ func (a *App) releaseNext(ctx context.Context, args []string) int {
 	return 0
 }
 
-// defaultWorkProject is the first project with vcs, else the first project.
+// defaultWorkProject is the project the server's work.list uses when none is named.
 func defaultWorkProject(ctx context.Context, c *client.Client) (string, error) {
 	var ps []api.Project
 	if err := c.Do(ctx, "projects.list", nil, nil, nil, &ps); err != nil {
 		return "", err
 	}
-	if len(ps) == 0 {
+	p, ok := api.WorkProject(ps)
+	if !ok {
 		return "", api.E(api.CodeUnknownProject, "projects.apply", "there are no projects yet")
 	}
-	for _, p := range ps {
-		if p.Spec.VCS != nil {
-			return p.Name, nil
-		}
-	}
-	return ps[0].Name, nil
+	return p.Name, nil
 }

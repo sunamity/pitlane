@@ -6,16 +6,14 @@ import { join } from "node:path"
 import type { Page } from "@playwright/test"
 import { AccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
-import { env, login, pl } from "./pitlane"
+import { env, jobId, login, pl } from "./pitlane"
 
 /** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
  * work tree changed just before, so it is a new job rather than joining an identical active one. */
 function submit(title: string, description: string, extraEnv: Record<string, string> = {}): string {
   writeFileSync(`${env("PITLANE_E2E_REPO")}/submission.txt`, `${title} ${Date.now()} ${Math.random()}\n`)
   const out = pl(["run", "--project", "web-e2e", "--scope", "stream", "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
-  const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
-  if (!id) throw new Error(`no job id in: ${out}`)
-  return id
+  return jobId(out)
 }
 
 function newToken(scope: string): string {
