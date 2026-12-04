@@ -530,6 +530,10 @@ func testOOMRetry(t *testing.T, e *env) {
 	if got.State != api.StateFailed || got.ExitCode == nil || *got.ExitCode != 137 || got.Reason != "out of memory" || got.OOMRetries != 1 {
 		t.Fatalf("failed at declared: %+v", got)
 	}
+	// The killed attempt left no profile sample behind for the retry that reported none.
+	if p := e.profiles()["unit"]; p.Estimate.Samples != 3 {
+		t.Fatalf("profile samples: %+v", p.Estimate)
+	}
 
 	// A lost lease after an OOM retry: the retried attempt still does not count.
 	e.settings(func(s *api.Settings) { s.MaxAttempts = 2 })

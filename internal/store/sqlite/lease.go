@@ -324,7 +324,9 @@ func (t *txn) oomRequeue(ctx context.Context, j api.Job, actor string) error {
 	if err := t.toQueue(ctx, j.ID); err != nil {
 		return err
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET oom_retries = oom_retries + 1 WHERE id = ?`, j.ID); err != nil {
+	// u_samples = 0: the killed attempt is no profile sample (its peak is the limit it hit), and
+	// a retry that reports no usage must not leave it standing as the job's run.
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET oom_retries = oom_retries + 1, u_samples = 0 WHERE id = ?`, j.ID); err != nil {
 		return err
 	}
 	if err := t.marker(ctx, j.Org, j.ID, "requeued at its declared memory; the attempt does not count"); err != nil {
