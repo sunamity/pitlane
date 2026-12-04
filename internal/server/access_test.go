@@ -28,8 +28,9 @@ func accessHarness(t *testing.T, opts ...func(*proxyauth.CloudflareAccessConfig)
 	t.Helper()
 	iss := accesstest.New(t, accessTeam)
 	cfg := proxyauth.CloudflareAccessConfig{TeamDomain: accessTeam, Audience: accessAud, CertsURL: iss.CertsURL(),
-		ScopeMap: proxyauth.ScopeMap{DefaultScope: "read", Scopes: map[string][]string{
-			"operate": {"alice@example.com"}, "admin": {"owner@example.com"}, "submit": {"testers"}}}}
+		ScopeMap: proxyauth.ScopeMap{DefaultScope: "read", Scopes: map[string]proxyauth.Members{
+			"operate": {Emails: []string{"alice@example.com"}}, "admin": {Emails: []string{"owner@example.com"}},
+			"submit": {Groups: []string{"testers"}}}}}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -218,17 +219,20 @@ func TestUIListenConfig(t *testing.T) {
 		"ui_listen: 100.64.0.1:3391\n": false,
 		"ui_listen: 127.0.0.1\n":       false,
 		"ui_listen: localhost:3391\n":  false,
-		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    default_scope: read\n    scopes:\n      operate: [alice@example.com]\n": true,
-		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n":                                                                                              false,
-		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    default_scope: root\n":                                                  false,
-		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    sopes: {}\n":                                                            false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    default_scope: read\n    scopes:\n      operate: [alice@example.com]\n":                          true,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n":                                                                                                                       false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    default_scope: root\n":                                                                           false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    sopes: {}\n":                                                                                     false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    apply_on_main: true\n    scopes:\n      operate: {emails: [alice@example.com], groups: [ops]}\n": true,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    scopes:\n      operate: {mails: [alice@example.com]}\n":                                          false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    certs_url: http://example.cloudflareaccess.com/certs\n":                                          false,
 	} {
 		os.WriteFile(path, []byte(body), 0o644)
 		cfg, err := LoadConfig(path, true)
 		if (err == nil) != ok {
 			t.Errorf("%q: %v", body, err)
 		}
-		if ok && strings.HasPrefix(body, "auth") && (cfg.Auth.Login() == nil || cfg.Auth.CloudflareAccess.Scopes["operate"][0] != "alice@example.com") {
+		if ok && strings.HasPrefix(body, "auth") && (cfg.Auth.Login() == nil || cfg.Auth.CloudflareAccess.Scopes["operate"].Emails[0] != "alice@example.com") {
 			t.Errorf("%q: %+v", body, cfg.Auth)
 		}
 	}

@@ -3,9 +3,13 @@ package proxyauth
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/sunamity/pitlane/internal/proxyauth/accesstest"
 )
@@ -52,6 +56,28 @@ func TestCloudflareAccessVerify(t *testing.T) {
 	withGroups.Groups = []string{"testers"}
 	if id, _, err := identify(a, iss.Sign(withGroups), ""); err != nil || len(id.Groups) != 1 {
 		t.Fatalf("groups: %+v %v", id, err)
+	}
+	// Groups are read from the custom claim and the top level, tolerantly: a malformed claim is
+	// ignored, never a reason to refuse the assertion.
+	for name, c := range map[string]struct {
+		extra map[string]any
+		want  []string
+	}{
+		"top-level list":  {map[string]any{"groups": []any{"a", 7, "b"}}, []string{"a", "b"}},
+		"top-level one":   {map[string]any{"groups": "a"}, []string{"a"}},
+		"object":          {map[string]any{"groups": map[string]any{"x": 1}}, nil},
+		"number":          {map[string]any{"groups": 42}, nil},
+		"null":            {map[string]any{"groups": nil}, nil},
+		"custom list":     {map[string]any{"custom": map[string]any{"groups": []any{"c", nil}}}, []string{"c"}},
+		"custom string":   {map[string]any{"custom": "not an object"}, nil},
+		"custom no group": {map[string]any{"custom": map[string]any{"dept": "x"}}, nil},
+	} {
+		cl := valid
+		cl.Extra = c.extra
+		id, _, err := identify(a, iss.Sign(cl), "")
+		if err != nil || !slices.Equal(id.Groups, c.want) || id.Email != valid.Email {
+			t.Errorf("%s: %+v %v", name, id, err)
+		}
 	}
 
 	bad := func(name, tok, want string) {
@@ -135,10 +161,34 @@ func TestCloudflareAccessKeyRotation(t *testing.T) {
 	}
 }
 
+func TestScopeMapYAML(t *testing.T) {
+	for body, want := range map[string]map[string]Members{
+		"scopes:\n  operate: {emails: [a@example.com], groups: [ops]}\n": {"operate": {Emails: []string{"a@example.com"}, Groups: []string{"ops"}}},
+		"scopes:\n  operate:\n    groups: [ops]\n":                       {"operate": {Groups: []string{"ops"}}},
+		"scopes:\n  admin: [owner@example.com]\n":                        {"admin": {Emails: []string{"owner@example.com"}}},
+		"scopes:\n  admin:\n":                                            {"admin": {}},
+	} {
+		var m ScopeMap
+		if err := yaml.Unmarshal([]byte(body), &m); err != nil || !reflect.DeepEqual(m.Scopes, want) {
+			t.Errorf("%q: %+v %v", body, m.Scopes, err)
+		}
+	}
+	for _, bad := range []string{
+		"scopes:\n  operate: {email: [a@example.com]}\n",
+		"scopes:\n  operate: a@example.com\n",
+		"scopes:\n  operate: {emails: a@example.com}\n",
+	} {
+		var m ScopeMap
+		if err := yaml.Unmarshal([]byte(bad), &m); err == nil {
+			t.Errorf("%q: %+v", bad, m.Scopes)
+		}
+	}
+}
+
 func TestScopeMap(t *testing.T) {
-	m := ScopeMap{DefaultScope: "read", Scopes: map[string][]string{
-		"operate": {"alice@example.com", "testers"},
-		"admin":   {"Owner@Example.com"},
+	m := ScopeMap{DefaultScope: "read", Scopes: map[string]Members{
+		"operate": {Emails: []string{"alice@example.com"}, Groups: []string{"testers"}},
+		"admin":   {Emails: []string{"Owner@Example.com"}},
 	}}
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
@@ -152,15 +202,18 @@ func TestScopeMap(t *testing.T) {
 		{Identity{Email: "owner@example.com"}, "admin"},
 		{Identity{Email: "carol@example.com", Groups: []string{"Testers"}}, "operate"},
 		{Identity{Email: "owner@example.com", Groups: []string{"testers"}}, "admin"},
+		// An email is not a group, nor a group an email.
+		{Identity{Email: "testers"}, "read"},
+		{Identity{Email: "bob@example.com", Groups: []string{"alice@example.com"}}, "read"},
 	} {
 		if got := m.Scope(c.id); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.id, got, c.want)
 		}
 	}
-	if got := (ScopeMap{Scopes: map[string][]string{"submit": {"alice@example.com"}}}).Scope(Identity{Email: "bob@example.com"}); got != "" {
+	if got := (ScopeMap{Scopes: map[string]Members{"submit": {Emails: []string{"alice@example.com"}}}}).Scope(Identity{Email: "bob@example.com"}); got != "" {
 		t.Errorf("no default: %q", got)
 	}
-	for _, bad := range []ScopeMap{{DefaultScope: "machine"}, {Scopes: map[string][]string{"root": nil}}} {
+	for _, bad := range []ScopeMap{{DefaultScope: "machine"}, {Scopes: map[string]Members{"root": {}}}} {
 		if bad.Validate() == nil {
 			t.Errorf("%+v validated", bad)
 		}

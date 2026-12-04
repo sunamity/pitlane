@@ -132,13 +132,16 @@ func (i *Issuer) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 // Claims describe an assertion. Issuer defaults to https://<team>; nbf is IssuedAt and exp an
-// hour later.
+// hour later. Groups go in the custom claim, where Access puts them when the identity provider's
+// groups are configured as a custom OIDC claim or SAML attribute. Extra sets (or overrides)
+// payload claims as they are, e.g. a malformed groups claim.
 type Claims struct {
 	Email    string
 	Groups   []string
 	Aud      string
 	Issuer   string
 	IssuedAt time.Time
+	Extra    map[string]any
 }
 
 func (c Claims) payload(team string) map[string]any {
@@ -152,7 +155,10 @@ func (c Claims) payload(team string) map[string]any {
 		p["email"] = c.Email
 	}
 	if c.Groups != nil {
-		p["groups"] = c.Groups
+		p["custom"] = map[string]any{"groups": c.Groups}
+	}
+	for k, v := range c.Extra {
+		p[k] = v
 	}
 	return p
 }

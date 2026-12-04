@@ -152,12 +152,51 @@ type jwtHeader struct {
 }
 
 type accessClaims struct {
-	Aud    audience `json:"aud"`
-	Iss    string   `json:"iss"`
-	Exp    *float64 `json:"exp"`
-	Nbf    *float64 `json:"nbf"`
-	Email  string   `json:"email"`
-	Groups []string `json:"groups"`
+	Aud   audience `json:"aud"`
+	Iss   string   `json:"iss"`
+	Exp   *float64 `json:"exp"`
+	Nbf   *float64 `json:"nbf"`
+	Email string   `json:"email"`
+	// Access puts no groups in its assertion by default. When the identity provider's groups are
+	// configured as a custom OIDC claim or SAML attribute, they come in the custom claim, best
+	// effort: Access trims custom claims past about 1 KB, so a person in many groups may get none.
+	// Both are decoded tolerantly: anything but a string or a list of strings is ignored.
+	Groups looseStrings `json:"groups"`
+	Custom customClaim  `json:"custom"`
+}
+
+// customClaim is Access's custom claim; only its groups are read, and nothing in it can fail
+// the decoding.
+type customClaim struct{ Groups looseStrings }
+
+func (c *customClaim) UnmarshalJSON(b []byte) error {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(b, &m) == nil && m["groups"] != nil {
+		return c.Groups.UnmarshalJSON(m["groups"])
+	}
+	return nil
+}
+
+// looseStrings is a string or a list of strings; any other JSON value (or element) is dropped.
+type looseStrings []string
+
+func (l *looseStrings) UnmarshalJSON(b []byte) error {
+	var one string
+	if json.Unmarshal(b, &one) == nil {
+		if one != "" {
+			*l = looseStrings{one}
+		}
+		return nil
+	}
+	var many []any
+	if json.Unmarshal(b, &many) == nil {
+		for _, v := range many {
+			if s, ok := v.(string); ok && s != "" {
+				*l = append(*l, s)
+			}
+		}
+	}
+	return nil
 }
 
 // audience is the aud claim: one string or a list.
@@ -220,7 +259,7 @@ func (a *CloudflareAccess) verify(ctx context.Context, tok string) (Identity, er
 	case c.Email == "":
 		return Identity{}, errors.New("no email: Pitlane needs a person, not a service token")
 	}
-	return Identity{Email: c.Email, Groups: c.Groups}, nil
+	return Identity{Email: c.Email, Groups: slices.Concat(c.Groups, c.Custom.Groups)}, nil
 }
 
 func unix(s float64) time.Time { return time.Unix(0, int64(s*1e9)) }
