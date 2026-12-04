@@ -92,11 +92,50 @@ type Cost struct {
 // Service is a sidecar container started on the job's private network, reachable by its name.
 // Cost limits the service container (class is not allowed); nil means DefaultServiceCost. A
 // service's cost counts toward the job's cost when the scheduler fits the job on a machine.
+// Ready, when set, holds the job container back until the service passes its check. Caches are
+// named volumes mounted into the service container (name -> path); a cache name means the same
+// volume as the project's cache of that name.
 type Service struct {
 	Image   string            `json:"image" yaml:"image"`
 	Env     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Command []string          `json:"command,omitempty" yaml:"command,omitempty"`
 	Cost    *Cost             `json:"cost,omitempty" yaml:"cost,omitempty"`
+	Ready   *Ready            `json:"ready,omitempty" yaml:"ready,omitempty"`
+	Caches  map[string]string `json:"caches,omitempty" yaml:"caches,omitempty"`
+}
+
+// Ready is a service's readiness check. Exactly one of TCP, HTTP and Command is set:
+//   - TCP: a TCP connect to the service's name on this port succeeds;
+//   - HTTP: a GET of this URL from inside the service's network namespace (so localhost is the
+//     service) answers 2xx;
+//   - Command: this command, run in the service container (docker exec), exits 0.
+//
+// The agent checks every Interval (default 1s) until the check passes or Timeout (default 60s)
+// has passed since the service started; then the job ends in state error.
+type Ready struct {
+	TCP      int      `json:"tcp,omitempty" yaml:"tcp,omitempty"`
+	HTTP     string   `json:"http,omitempty" yaml:"http,omitempty"`
+	Command  []string `json:"command,omitempty" yaml:"command,omitempty"`
+	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`   // Go duration, default 60s
+	Interval string   `json:"interval,omitempty" yaml:"interval,omitempty"` // Go duration, default 1s
+}
+
+// Readiness defaults.
+const (
+	DefaultReadyTimeout  = "60s"
+	DefaultReadyInterval = "1s"
+)
+
+// WithDefaults returns a copy of r with Timeout and Interval filled in.
+func (r Ready) WithDefaults() Ready {
+	r.Command = append([]string(nil), r.Command...)
+	if r.Timeout == "" {
+		r.Timeout = DefaultReadyTimeout
+	}
+	if r.Interval == "" {
+		r.Interval = DefaultReadyInterval
+	}
+	return r
 }
 
 // DefaultServiceCost limits a service container that declares no cost.
@@ -117,6 +156,7 @@ type ScopeSpec struct {
 	Requires     []string           `json:"requires,omitempty" yaml:"requires,omitempty"`
 	Services     map[string]Service `json:"services,omitempty" yaml:"services,omitempty"`
 	Env          map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
+	Caches       map[string]string  `json:"caches,omitempty" yaml:"caches,omitempty"`   // added to the project's caches (same name: the scope's path wins)
 	Timeout      string             `json:"timeout,omitempty" yaml:"timeout,omitempty"` // Go duration, default the project's
 	// Preemptible jobs may be stopped and requeued for a higher-priority job (architecture §3).
 	Preemptible bool `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
@@ -126,7 +166,7 @@ type ScopeSpec struct {
 type ProjectSpec struct {
 	Project    string               `json:"project" yaml:"project"`
 	Image      string               `json:"image" yaml:"image"`
-	Caches     map[string]string    `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> path in the job container
+	Caches     map[string]string    `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> absolute path in the job container
 	Env        map[string]string    `json:"env,omitempty" yaml:"env,omitempty"`
 	Setup      []string             `json:"setup,omitempty" yaml:"setup,omitempty"`
 	Timeout    string               `json:"timeout,omitempty" yaml:"timeout,omitempty"`         // default 1h
@@ -266,8 +306,8 @@ type SubmitResult struct {
 // JobSpec is the frozen, resolved description a machine runs.
 type JobSpec struct {
 	Image      string             `json:"image"`
-	Caches     map[string]string  `json:"caches,omitempty"`
-	Env        map[string]string  `json:"env,omitempty"` // project + scope + submit env, merged
+	Caches     map[string]string  `json:"caches,omitempty"` // project + scope caches, merged
+	Env        map[string]string  `json:"env,omitempty"`    // project + scope + submit env, merged
 	Setup      []string           `json:"setup,omitempty"`
 	Command    string             `json:"command"`
 	Services   map[string]Service `json:"services,omitempty"`

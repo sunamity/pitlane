@@ -209,8 +209,8 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	mirrorVol := "pitlane-git-" + sanitize(l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
 	j.persistent = append(j.persistent, mirrorVol)
-	for _, name := range sortedKeys(spec.Caches) {
-		j.persistent = append(j.persistent, "pitlane-cache-"+sanitize(l.Project)+"-"+sanitize(name))
+	for _, name := range cacheNames(spec) {
+		j.persistent = append(j.persistent, j.cacheVolume(name))
 	}
 	a.touchVolumes(j.persistent...) // used now (and again when the job ends)
 	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
@@ -224,13 +224,11 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		{Type: "volume", Source: mirrorVol, Target: pathMirror, ReadOnly: true},
 		{Type: "bind", Source: outDir, Target: pathOut},
 	}
-	for _, name := range sortedKeys(spec.Caches) {
-		vol := "pitlane-cache-" + sanitize(l.Project) + "-" + sanitize(name)
-		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
-			return j.fail(ctx, err)
-		}
-		mounts = append(mounts, docker.Mount{Type: "volume", Source: vol, Target: spec.Caches[name]})
+	cacheMounts, err := j.cacheMounts(ctx, spec.Caches)
+	if err != nil {
+		return j.fail(ctx, err)
 	}
+	mounts = append(mounts, cacheMounts...)
 
 	if err := j.checkout(ctx, mirrorVol, wsVol, uid); err != nil {
 		return j.fail(ctx, err)
@@ -633,15 +631,58 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 	return nil
 }
 
-// startServices creates the job's network and starts each service on it, reachable by its name.
+// cacheVolume is the volume of the project's cache name. Job and service caches share one
+// namespace per project: the same name is the same volume.
+func (j *job) cacheVolume(name string) string {
+	return "pitlane-cache-" + sanitize(j.l.Project) + "-" + sanitize(name)
+}
+
+// cacheNames lists every cache the job and its services mount, sorted, without duplicates.
+func cacheNames(spec api.JobSpec) []string {
+	set := map[string]bool{}
+	for name := range spec.Caches {
+		set[name] = true
+	}
+	for _, svc := range spec.Services {
+		for name := range svc.Caches {
+			set[name] = true
+		}
+	}
+	return sortedKeys(set)
+}
+
+// cacheMounts creates the cache volumes (name -> path) and returns their mounts.
+func (j *job) cacheMounts(ctx context.Context, caches map[string]string) ([]docker.Mount, error) {
+	var mounts []docker.Mount
+	for _, name := range sortedKeys(caches) {
+		vol := j.cacheVolume(name)
+		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
+			return nil, err
+		}
+		mounts = append(mounts, docker.Mount{Type: "volume", Source: vol, Target: caches[name]})
+	}
+	return mounts, nil
+}
+
+// startServices creates the job's network, starts each service on it (reachable by its name), and
+// waits until every service with a readiness check passes it.
 func (j *job) startServices(ctx context.Context, network string) error {
 	a, spec := j.a, j.l.Spec
 	if _, err := a.dk.NetworkCreate(ctx, network, j.labels); err != nil {
 		return fmt.Errorf("create network %s: %w", network, err)
 	}
+	// Pull first, so the services start close together and each readiness timeout measures the
+	// service, not the other services' pulls.
+	for _, name := range sortedKeys(spec.Services) {
+		if err := j.ensureImage(ctx, spec.Services[name].Image); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+	}
+	started := map[string]startedService{}
 	for _, name := range sortedKeys(spec.Services) {
 		svc := spec.Services[name]
-		if err := j.ensureImage(ctx, svc.Image); err != nil {
+		mounts, err := j.cacheMounts(ctx, svc.Caches)
+		if err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
 		var env []string
@@ -659,7 +700,7 @@ func (j *job) startServices(ctx context.Context, network string) error {
 			Cmd:    svc.Command,
 			Env:    env,
 			Labels: j.labels,
-			HostConfig: docker.HostConfig{NetworkMode: network,
+			HostConfig: docker.HostConfig{NetworkMode: network, Mounts: mounts,
 				NanoCPUs: int64(cost.CPUs * 1e9), Memory: hard, MemoryReservation: j.softMem(mem)},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
@@ -676,9 +717,10 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		}
 		j.services[name] = id
 		j.limits = append(j.limits, memLimit{who: "service " + name, id: id, hard: hard, declared: mem})
+		started[name] = startedService{id: id, at: time.Now()}
 		j.logf("service %s up (%s)", name, svc.Image)
 	}
-	return nil
+	return j.waitReady(ctx, network, started)
 }
 
 // softMem is the soft memory reservation of a container whose declared limit is limit: its

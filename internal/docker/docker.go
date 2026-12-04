@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -556,6 +557,61 @@ func (c *Client) ContainerLogs(ctx context.Context, id string, follow bool) (io.
 		return &rawStream{resp.Body}, nil
 	}
 	return resp.Body, nil
+}
+
+// ContainerLogTail returns the last lines of the container's stdout and stderr (not followed;
+// multiplexed unless the container has a TTY; use Demux).
+func (c *Client) ContainerLogTail(ctx context.Context, id string, lines int) (io.ReadCloser, error) {
+	q := url.Values{"stdout": {"1"}, "stderr": {"1"}, "tail": {strconv.Itoa(lines)}}
+	resp, err := c.do(ctx, "GET", "/containers/"+id+"/logs", q, nil)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(resp.Header.Get("Content-Type"), "raw-stream") {
+		return &rawStream{resp.Body}, nil
+	}
+	return resp.Body, nil
+}
+
+// ContainerExec runs cmd in a running container that carries sel's labels (ErrNotOwned
+// otherwise), detached, and polls until it exits; it returns the exit code. Output is discarded.
+// When ctx ends first, it returns ctx's error and the process may keep running in the container
+// (the Engine API cannot kill an exec); it ends with the container.
+func (c *Client) ContainerExec(ctx context.Context, sel Selector, id string, cmd []string) (int, error) {
+	ok, err := c.owned(ctx, sel, "/containers/"+url.PathEscape(id)+"/json", configLabels)
+	if err != nil {
+		return -1, err
+	}
+	if !ok {
+		return -1, &Error{Status: 404, Message: "no such container: " + id}
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := c.call(ctx, "POST", "/containers/"+url.PathEscape(id)+"/exec", nil,
+		map[string]any{"Cmd": cmd, "AttachStdout": false, "AttachStderr": false}, &created); err != nil {
+		return -1, err
+	}
+	if err := c.call(ctx, "POST", "/exec/"+created.ID+"/start", nil, map[string]any{"Detach": true}, nil); err != nil {
+		return -1, err
+	}
+	for {
+		var st struct {
+			Running  bool `json:"Running"`
+			ExitCode *int `json:"ExitCode"`
+		}
+		if err := c.call(ctx, "GET", "/exec/"+created.ID+"/json", nil, nil, &st); err != nil {
+			return -1, err
+		}
+		if !st.Running && st.ExitCode != nil {
+			return *st.ExitCode, nil
+		}
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // rawStream marks a TTY (non-multiplexed) log stream so Demux copies it as is.

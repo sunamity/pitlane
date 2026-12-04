@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -56,14 +57,7 @@ func ValidateSpec(s api.ProjectSpec) error {
 			bad("outputs_max: %v", err)
 		}
 	}
-	for name, path := range s.Caches {
-		if !ValidName(name) {
-			bad("cache name %q is invalid", name)
-		}
-		if !strings.HasPrefix(path, "/") {
-			bad("cache %s: path %q must be absolute", name, path)
-		}
-	}
+	checkCaches(bad, "", s.Caches)
 	if len(s.Scopes) == 0 {
 		bad("at least one scope is required")
 	}
@@ -87,7 +81,9 @@ func ValidateSpec(s api.ProjectSpec) error {
 		if sc.Timeout != "" {
 			checkDuration(bad, "scope "+name+": timeout", sc.Timeout)
 		}
-		for svc, def := range sc.Services {
+		checkCaches(bad, "scope "+name+": ", sc.Caches)
+		for _, svc := range slices.Sorted(maps.Keys(sc.Services)) {
+			def := sc.Services[svc]
 			if !ValidName(svc) {
 				bad("scope %s: service name %q is invalid", name, svc)
 			}
@@ -105,12 +101,64 @@ func ValidateSpec(s api.ProjectSpec) error {
 					bad("scope %s: service %s: cost.class is not allowed on a service (the job's class covers it)", name, svc)
 				}
 			}
+			where := "scope " + name + ": service " + svc + ": "
+			if def.Ready != nil {
+				checkReady(bad, where, *def.Ready)
+			}
+			checkCaches(bad, where, def.Caches)
 		}
 	}
 	if len(errs) > 0 {
 		return api.E(api.CodeInvalidSpec, "fix the spec and apply again", "%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// checkCaches checks cache names and paths. A path may be any absolute path (a home directory, a
+// runtime's download cache, /opt/…) except the root itself.
+func checkCaches(bad func(string, ...any), where string, caches map[string]string) {
+	for _, name := range slices.Sorted(maps.Keys(caches)) {
+		p := caches[name]
+		if !ValidName(name) {
+			bad("%scache name %q is invalid", where, name)
+		}
+		if !strings.HasPrefix(p, "/") || strings.Trim(p, "/") == "" {
+			bad("%scache %s: path %q must be an absolute path other than /", where, name, p)
+		}
+	}
+}
+
+// checkReady checks a service's readiness check: exactly one kind, and sane values.
+func checkReady(bad func(string, ...any), where string, r api.Ready) {
+	kinds := 0
+	if r.TCP != 0 {
+		kinds++
+		if r.TCP < 1 || r.TCP > 65535 {
+			bad("%sready.tcp %d must be a port from 1 to 65535", where, r.TCP)
+		}
+	}
+	if r.HTTP != "" {
+		kinds++
+		u, err := url.Parse(r.HTTP)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			bad("%sready.http %q must be an http:// or https:// URL, like http://localhost:8080/health", where, r.HTTP)
+		}
+	}
+	if len(r.Command) > 0 {
+		kinds++
+		if strings.TrimSpace(r.Command[0]) == "" {
+			bad("%sready.command must start with a program", where)
+		}
+	}
+	if kinds != 1 {
+		bad("%sready needs exactly one of tcp, http or command", where)
+	}
+	if r.Timeout != "" {
+		checkDuration(bad, where+"ready.timeout", r.Timeout)
+	}
+	if r.Interval != "" {
+		checkDuration(bad, where+"ready.interval", r.Interval)
+	}
 }
 
 func checkDuration(bad func(string, ...any), what, v string) {
@@ -173,12 +221,24 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 			svc.Cost = &c
 			svc.Env = maps.Clone(svc.Env)
 			svc.Command = slices.Clone(svc.Command)
+			svc.Caches = maps.Clone(svc.Caches)
+			if svc.Ready != nil { // frozen with its defaults, like the cost
+				r := svc.Ready.WithDefaults()
+				svc.Ready = &r
+			}
 			services[name] = svc
 		}
 	}
+	var caches map[string]string
+	for _, m := range []map[string]string{p.Spec.Caches, sc.Caches} {
+		if len(m) > 0 && caches == nil {
+			caches = map[string]string{}
+		}
+		maps.Copy(caches, m)
+	}
 	spec := api.JobSpec{
 		Image:       p.Spec.Image,
-		Caches:      maps.Clone(p.Spec.Caches),
+		Caches:      caches,
 		Env:         env,
 		Setup:       slices.Clone(p.Spec.Setup),
 		Command:     command,

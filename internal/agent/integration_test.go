@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -270,7 +271,7 @@ func goTool() string {
 	return filepath.Join(runtime.GOROOT(), "bin", "go")
 }
 
-// buildImages builds the helper image (debian + git + a linux build of testdata/helperbin as
+// buildImages builds the helper image (debian + git + curl + a linux build of testdata/helperbin as
 // /usr/local/bin/pitlane) and a non-root job image on top of it. Both are removed at cleanup.
 func buildImages(t *testing.T, dk *docker.Client, sel docker.Selector, arch, suffix string) (helperImg, nonrootImg string) {
 	t.Helper()
@@ -291,7 +292,7 @@ func buildImages(t *testing.T, dk *docker.Client, sel docker.Selector, arch, suf
 		labelArgs = append(labelArgs, "--label", k+"="+v)
 	}
 	os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(`FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY pitlane /usr/local/bin/pitlane
 `), 0o644)
 	run(t, dir, "docker", append(append([]string{"build", "-q", "--label", testLabel + "=1"}, labelArgs...), "-t", helperImg, ".")...)
@@ -309,7 +310,27 @@ func leftovers(ctx context.Context, dk *docker.Client, sel docker.Selector) (cs 
 	return
 }
 
-func TestAgentRunsJobsInDocker(t *testing.T) {
+// dockerHarness is a real agent on the Docker daemon, with a fake server and a one-commit repo.
+// Everything its agent creates is removed when the test ends.
+type dockerHarness struct {
+	t                     *testing.T
+	ctx                   context.Context
+	dk                    *docker.Client
+	mine                  docker.Selector
+	arch, suffix, name    string
+	install               string
+	helperImg, nonrootImg string
+	commit                string
+	fs                    *fakeServer
+	workDir               string
+	a                     *Agent
+	stopAgent             context.CancelFunc
+	runErr                chan error
+}
+
+// newDockerHarness skips without Docker; beforeStart (may be nil) runs before the agent starts.
+func newDockerHarness(t *testing.T, ctx context.Context, prefix string, beforeStart func(h *dockerHarness)) *dockerHarness {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("-short: skipping the Docker integration test")
 	}
@@ -322,8 +343,6 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	if err != nil {
 		t.Skipf("no Docker: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
-	defer cancel()
 	if err := dk.Ping(ctx); err != nil {
 		t.Skipf("no Docker: %v", err)
 	}
@@ -331,30 +350,28 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	arch := docker.GoArch(info.Architecture)
-	suffix := randHex(4)
-	name := "pt-" + suffix
-	install := "inst-" + suffix
-	mine, err := docker.Select(map[string]string{LabelAgent: name, LabelInstall: install})
-	if err != nil {
+	h := &dockerHarness{t: t, ctx: ctx, dk: dk, arch: docker.GoArch(info.Architecture), suffix: randHex(4)}
+	h.name = prefix + "-" + h.suffix
+	h.install = "inst-" + h.suffix
+	if h.mine, err = docker.Select(map[string]string{LabelAgent: h.name, LabelInstall: h.install}); err != nil {
 		t.Fatal(err)
 	}
 	// Whatever happens, remove everything this test's agent created (mirror and cache included).
 	t.Cleanup(func() {
 		bg := context.Background()
-		cs, ns, vs := leftovers(bg, dk, mine)
+		cs, ns, vs := leftovers(bg, dk, h.mine)
 		for _, c := range cs {
-			dk.ContainerRemove(bg, mine, c.ID)
+			dk.ContainerRemove(bg, h.mine, c.ID)
 		}
 		for _, n := range ns {
-			dk.NetworkRemove(bg, mine, n.ID)
+			dk.NetworkRemove(bg, h.mine, n.ID)
 		}
 		for _, v := range vs {
-			removeVolume(bg, dk, mine, v.Name)
+			removeVolume(bg, dk, h.mine, v.Name)
 		}
 	})
 
-	helperImg, nonrootImg := buildImages(t, dk, mine, arch, suffix)
+	h.helperImg, h.nonrootImg = buildImages(t, dk, h.mine, h.arch, h.suffix)
 	if _, err := dk.EnsureImage(ctx, "alpine:3.20", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -365,35 +382,72 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello from repo\n"), 0o644)
 	run(t, repo, "git", "add", ".")
 	run(t, repo, "git", "commit", "-q", "-m", "init")
-	commit := run(t, repo, "git", "rev-parse", "HEAD")
+	h.commit = run(t, repo, "git", "rev-parse", "HEAD")
 
-	// Leftovers from an earlier run of this agent: the startup sweep must remove them.
-	oldLabels := map[string]string{LabelAgent: name, LabelInstall: install, LabelJob: "old-job", testLabel: "1"}
-	if err := dk.VolumeCreate(ctx, "pitlane-ws-old-"+suffix, oldLabels); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := dk.ContainerCreate(ctx, "", docker.ContainerConfig{Image: "alpine:3.20", Cmd: []string{"true"}, Labels: oldLabels}); err != nil {
-		t.Fatal(err)
+	if beforeStart != nil {
+		beforeStart(h)
 	}
 
-	fs := &fakeServer{t: t, repo: repo, project: "proj-" + suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{}}
-	srv := httptest.NewServer(fs.handler())
-	defer srv.Close()
+	h.fs = &fakeServer{t: t, repo: repo, project: "proj-" + h.suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{}}
+	srv := httptest.NewServer(h.fs.handler())
+	t.Cleanup(srv.Close)
 
-	workDir := t.TempDir()
-	a, err := New(&Config{Server: srv.URL, Token: "tok", Name: name, Budget: api.Budget{CPUs: 8, Memory: "8GiB"},
-		Labels: []string{"testbox"}, HelperImage: helperImg, WorkDir: workDir, InstallID: install, PidsLimit: 321})
+	h.workDir = t.TempDir()
+	h.a, err = New(&Config{Server: srv.URL, Token: "tok", Name: h.name, Budget: api.Budget{CPUs: 8, Memory: "8GiB"},
+		Labels: []string{"testbox"}, HelperImage: h.helperImg, WorkDir: h.workDir, InstallID: h.install, PidsLimit: 321})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.extra = map[string]string{testLabel: "1"}
-	a.heartbeat = 200 * time.Millisecond
-	a.statsEvery = 500 * time.Millisecond
-	a.Grace = 2 * time.Second
+	h.a.extra = map[string]string{testLabel: "1"}
+	h.a.heartbeat = 200 * time.Millisecond
+	h.a.statsEvery = 500 * time.Millisecond
+	h.a.Grace = 2 * time.Second
 	runCtx, stopAgent := context.WithCancel(ctx)
-	defer stopAgent()
-	runErr := make(chan error, 1)
-	go func() { runErr <- a.Run(runCtx) }()
+	t.Cleanup(stopAgent)
+	h.stopAgent = stopAgent
+	h.runErr = make(chan error, 1)
+	go func() { h.runErr <- h.a.Run(runCtx) }()
+	return h
+}
+
+// waitReport waits for the job's report.
+func (h *dockerHarness) waitReport(j *fakeJob) *api.Report {
+	h.t.Helper()
+	select {
+	case <-j.reported:
+	case <-time.After(4 * time.Minute):
+		h.fs.mu.Lock()
+		h.t.Fatalf("job %s: no report; log so far:\n%s", j.lease.JobID, j.log)
+	}
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	return j.report
+}
+
+// logOf is the job's log so far.
+func (h *dockerHarness) logOf(j *fakeJob) string {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	return string(j.log)
+}
+
+func TestAgentRunsJobsInDocker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	// Leftovers from an earlier run of this agent: the startup sweep must remove them.
+	h := newDockerHarness(t, ctx, "pt", func(h *dockerHarness) {
+		oldLabels := map[string]string{LabelAgent: h.name, LabelInstall: h.install, LabelJob: "old-job", testLabel: "1"}
+		if err := h.dk.VolumeCreate(ctx, "pitlane-ws-old-"+h.suffix, oldLabels); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.dk.ContainerCreate(ctx, "", docker.ContainerConfig{Image: "alpine:3.20", Cmd: []string{"true"}, Labels: oldLabels}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	dk, mine, fs, a, commit := h.dk, h.mine, h.fs, h.a, h.commit
+	name, suffix, arch, nonrootImg, workDir := h.name, h.suffix, h.arch, h.nonrootImg, h.workDir
+	stopAgent, runErr := h.stopAgent, h.runErr
+	waitReport, logOf := h.waitReport, h.logOf
 
 	small := api.Cost{CPUs: 0.5, Memory: "256MiB"}
 	// A: a service reachable by name, setup, cache, outputs, a failing exit code.
@@ -440,24 +494,6 @@ echo "pids.max=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/p
 mkdir -p /mnt/x && if mount -t tmpfs none /mnt/x 2>/dev/null; then echo mount-ok; else echo mount-refused; fi
 if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refused; fi`,
 		Cost: small, TimeoutSec: 120}, commit, nil)
-
-	waitReport := func(j *fakeJob) *api.Report {
-		t.Helper()
-		select {
-		case <-j.reported:
-		case <-time.After(4 * time.Minute):
-			fs.mu.Lock()
-			t.Fatalf("job %s: no report; log so far:\n%s", j.lease.JobID, j.log)
-		}
-		fs.mu.Lock()
-		defer fs.mu.Unlock()
-		return j.report
-	}
-	logOf := func(j *fakeJob) string {
-		fs.mu.Lock()
-		defer fs.mu.Unlock()
-		return string(j.log)
-	}
 
 	repA := waitReport(jobA)
 	logA := logOf(jobA)
@@ -726,6 +762,162 @@ echo survived`
 		if v.Labels[testLabel] != "1" {
 			t.Errorf("volume %s lacks the test label", v.Name)
 		}
+	}
+}
+
+// slowServer is a service command (alpine, busybox nc) for a tiny HTTP server on port 8080. It
+// starts listening after $LISTEN_AFTER seconds and answers 503 until $HEALTHY_AFTER seconds have
+// passed (counted from the start), then 200 "ok". It serves any number of connections.
+const slowServer = `cat > /h.sh <<'EOS'
+#!/bin/sh
+while IFS= read -r l; do case "$l" in ""|"$(printf '\r')") break ;; esac; done
+if [ -f /tmp/healthy ]; then printf 'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n'
+else printf 'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n'; fi
+EOS
+chmod +x /h.sh
+(sleep "$HEALTHY_AFTER"; touch /tmp/healthy) &
+echo "slow server: listening in $LISTEN_AFTER s"
+sleep "$LISTEN_AFTER"
+exec nc -lk -p 8080 -e /h.sh`
+
+var readyInRE = regexp.MustCompile(`service (\S+) ready in ([0-9.]+m?s)`)
+
+// readyAfter returns how long the job log says a service took to become ready.
+func readyAfter(t *testing.T, log, service string) time.Duration {
+	t.Helper()
+	for _, m := range readyInRE.FindAllStringSubmatch(log, -1) {
+		if m[1] == service {
+			d, err := time.ParseDuration(m[2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+	}
+	t.Fatalf("no ready line for service %s:\n%s", service, log)
+	return 0
+}
+
+// Services that become ready late hold the job container back until their readiness checks
+// pass (tcp by name, http in the service's network namespace, command by exec); a service that
+// never gets ready ends the job in state error with its log. Caches mount anywhere, under /root
+// too, and a service's cache is the project's volume of that name.
+func TestServiceReadiness(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	h := newDockerHarness(t, ctx, "pt-ready", nil)
+	small := api.Cost{CPUs: 0.5, Memory: "256MiB"}
+	slow := func(listenAfter, healthyAfter string, ready api.Ready) api.Service {
+		return api.Service{Image: "alpine:3.20", Command: []string{"sh", "-c", slowServer},
+			Env: map[string]string{"LISTEN_AFTER": listenAfter, "HEALTHY_AFTER": healthyAfter}, Ready: &ready}
+	}
+
+	// A: "web" listens only after 3s (tcp check by its name); "api" listens at once but answers
+	// 503 for 2s (http check must see a 2xx). The job connects once each, with no retry.
+	jobA := h.fs.add("job-a", api.JobSpec{
+		Image:  "alpine:3.20",
+		Caches: map[string]string{"runtime-cache": "/root/.runtime/cache"},
+		Command: `wget -q -O- http://web:8080/ | sed 's/^/web said: /'
+wget -q -O- http://api:8080/ | sed 's/^/api said: /'
+echo downloaded > /root/.runtime/cache/marker`,
+		Services: map[string]api.Service{
+			"web": slow("3", "0", api.Ready{TCP: 8080, Timeout: "30s", Interval: "200ms"}),
+			"api": slow("0", "2", api.Ready{HTTP: "http://localhost:8080/", Timeout: "30s", Interval: "200ms"}),
+		},
+		Cost: small, TimeoutSec: 120,
+	}, h.commit, nil)
+	repA := h.waitReport(jobA)
+	logA := h.logOf(jobA)
+	if repA.State != api.StatePassed {
+		t.Fatalf("A: report %+v\n%s", repA, logA)
+	}
+	for _, want := range []string{"web said: ok", "api said: ok"} {
+		if !strings.Contains(logA, want) {
+			t.Errorf("A: log lacks %q:\n%s", want, logA)
+		}
+	}
+	if d := readyAfter(t, logA, "web"); d < 2500*time.Millisecond {
+		t.Errorf("A: web ready after %s, before it listened (3s)", d)
+	}
+	if d := readyAfter(t, logA, "api"); d < 1500*time.Millisecond {
+		t.Errorf("A: api ready after %s, before it answered 2xx (2s)", d)
+	}
+	if strings.Index(logA, "[pitlane] running:") < strings.LastIndex(logA, "ready in") {
+		t.Errorf("A: the job started before every service was ready:\n%s", logA)
+	}
+
+	// B: a command check (docker exec in the service); the service writes into its cache, which
+	// the job mounts too (same name, same volume); the runtime cache under /root kept A's file.
+	jobB := h.fs.add("job-b", api.JobSpec{
+		Image:  "alpine:3.20",
+		Caches: map[string]string{"runtime-cache": "/root/.runtime/cache", "db-data": "/svc-data"},
+		Command: `echo "runtime cache: $(cat /root/.runtime/cache/marker)"
+echo "service cache: $(cat /svc-data/from-svc)"`,
+		Services: map[string]api.Service{"db": {Image: "alpine:3.20",
+			Command: []string{"sh", "-c", "echo svc > /data/from-svc; sleep 2; touch /tmp/ready; exec sleep 3600"},
+			Caches:  map[string]string{"db-data": "/data"},
+			Ready:   &api.Ready{Command: []string{"test", "-f", "/tmp/ready"}, Interval: "200ms"}}},
+		Cost: small, TimeoutSec: 120,
+	}, h.commit, nil)
+	repB := h.waitReport(jobB)
+	logB := h.logOf(jobB)
+	if repB.State != api.StatePassed {
+		t.Fatalf("B: report %+v\n%s", repB, logB)
+	}
+	for _, want := range []string{"runtime cache: downloaded", "service cache: svc"} {
+		if !strings.Contains(logB, want) {
+			t.Errorf("B: log lacks %q:\n%s", want, logB)
+		}
+	}
+	if d := readyAfter(t, logB, "db"); d < 1500*time.Millisecond {
+		t.Errorf("B: db ready after %s, before its file existed (2s)", d)
+	}
+
+	// C: never ready. The job ends in state error, the job container never starts, and the
+	// service's last log lines are in the job log.
+	jobC := h.fs.add("job-c", api.JobSpec{
+		Image:   "alpine:3.20",
+		Command: "echo should-not-run",
+		Services: map[string]api.Service{"stuck": {Image: "alpine:3.20",
+			Command: []string{"sh", "-c", "for i in $(seq 1 60); do echo stuck-line-$i; done; exec sleep 3600"},
+			Ready:   &api.Ready{TCP: 9999, Timeout: "3s", Interval: "500ms"}}},
+		Cost: small, TimeoutSec: 120,
+	}, h.commit, nil)
+	repC := h.waitReport(jobC)
+	logC := h.logOf(jobC)
+	if repC.State != api.StateError || repC.Reason != "service stuck not ready after 3s" || repC.ExitCode != nil {
+		t.Errorf("C: report %+v\n%s", repC, logC)
+	}
+	for _, want := range []string{"service stuck, last 50 log lines", "stuck-line-60", "stuck-line-11\n"} {
+		if !strings.Contains(logC, want) {
+			t.Errorf("C: log lacks %q:\n%s", want, logC)
+		}
+	}
+	for _, not := range []string{"stuck-line-10\n", "should-not-run", "[pitlane] running:"} {
+		if strings.Contains(logC, not) {
+			t.Errorf("C: log has %q:\n%s", not, logC)
+		}
+	}
+
+	h.stopAgent()
+	select {
+	case err := <-h.runErr:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("Run did not return")
+	}
+	// The readiness helpers went with the jobs; the caches stay.
+	cs, ns, vs := leftovers(ctx, h.dk, h.mine)
+	var vnames []string
+	for _, v := range vs {
+		vnames = append(vnames, v.Name)
+	}
+	sort.Strings(vnames)
+	p := h.fs.project
+	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != "pitlane-cache-"+p+"-db-data,pitlane-cache-"+p+"-runtime-cache,pitlane-git-"+p {
+		t.Errorf("leftovers: %d containers, %d networks, volumes %v", len(cs), len(ns), vnames)
 	}
 }
 

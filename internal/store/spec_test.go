@@ -49,6 +49,108 @@ func TestValidateSpec(t *testing.T) {
 	}
 }
 
+func TestValidateReadyAndCaches(t *testing.T) {
+	ok := validSpec()
+	ok.Caches = map[string]string{"runtime-cache": "/root/.runtime/cache", "build": "/workspace/.build-cache", "venv": "/opt/venv"}
+	ok.Scopes["db"] = api.ScopeSpec{Command: "make db-test", Cost: api.Cost{CPUs: 1, Memory: "1GiB"},
+		Caches: map[string]string{"fixtures": "/root/.cache/fixtures"},
+		Services: map[string]api.Service{
+			"redis": {Image: "redis:7", Ready: &api.Ready{TCP: 6379}},
+			"web":   {Image: "web:1", Ready: &api.Ready{HTTP: "http://localhost:80/health", Timeout: "2m", Interval: "500ms"}},
+			"db": {Image: "db:1", Ready: &api.Ready{Command: []string{"pg_isready", "-U", "postgres"}},
+				Caches: map[string]string{"db-data": "/var/lib/db/data"}},
+		}}
+	if err := ValidateSpec(ok); err != nil {
+		t.Fatalf("valid ready/caches rejected: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		mod  func(*api.ProjectSpec)
+		want string
+	}{
+		"no kind":       {func(s *api.ProjectSpec) { setReady(s, api.Ready{Timeout: "10s"}) }, "exactly one of tcp, http or command"},
+		"two kinds":     {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 1, HTTP: "http://x/"}) }, "exactly one of tcp, http or command"},
+		"port low":      {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: -1}) }, "ready.tcp -1 must be a port"},
+		"port high":     {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 70000}) }, "ready.tcp 70000 must be a port"},
+		"http scheme":   {func(s *api.ProjectSpec) { setReady(s, api.Ready{HTTP: "ftp://localhost/"}) }, "ready.http"},
+		"http no host":  {func(s *api.ProjectSpec) { setReady(s, api.Ready{HTTP: "/health"}) }, "ready.http"},
+		"empty program": {func(s *api.ProjectSpec) { setReady(s, api.Ready{Command: []string{" "}}) }, "ready.command must start"},
+		"timeout":       {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 1, Timeout: "soon"}) }, "ready.timeout"},
+		"interval":      {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 1, Interval: "-1s"}) }, "ready.interval"},
+		"cache rel":     {func(s *api.ProjectSpec) { s.Caches = map[string]string{"c": "root/.cache"} }, "cache c: path"},
+		"cache root":    {func(s *api.ProjectSpec) { s.Caches = map[string]string{"c": "/"} }, "cache c: path"},
+		"cache name":    {func(s *api.ProjectSpec) { s.Caches = map[string]string{"Bad Name": "/x"} }, "cache name"},
+		"scope cache": {func(s *api.ProjectSpec) {
+			sc := s.Scopes["unit"]
+			sc.Caches = map[string]string{"c": "rel"}
+			s.Scopes["unit"] = sc
+		}, "scope unit: cache c: path"},
+		"service cache": {func(s *api.ProjectSpec) {
+			sc := s.Scopes["unit"]
+			sc.Services = map[string]api.Service{"svc": {Image: "x:1", Caches: map[string]string{"d": "data"}}}
+			s.Scopes["unit"] = sc
+		}, "scope unit: service svc: cache d: path"},
+	} {
+		s := validSpec()
+		tc.mod(&s)
+		err := ValidateSpec(s)
+		if !api.IsCode(err, api.CodeInvalidSpec) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want %q, got %v", name, tc.want, err)
+		}
+	}
+}
+
+// setReady gives the unit scope one service with the readiness check r.
+func setReady(s *api.ProjectSpec, r api.Ready) {
+	sc := s.Scopes["unit"]
+	sc.Services = map[string]api.Service{"svc": {Image: "x:1", Ready: &r}}
+	s.Scopes["unit"] = sc
+}
+
+func TestResolveFreezesReadyAndCaches(t *testing.T) {
+	p := api.Project{Name: "example", Spec: validSpec()}
+	p.Spec.Caches = map[string]string{"runtime-cache": "/root/.runtime/cache", "deps": "/root/.deps"}
+	sc := p.Spec.Scopes["unit"]
+	sc.Caches = map[string]string{"deps": "/opt/deps", "extra": "/opt/extra"}
+	sc.Services = map[string]api.Service{
+		"redis": {Image: "redis:7", Ready: &api.Ready{TCP: 6379}},
+		"db":    {Image: "db:1", Ready: &api.Ready{Command: []string{"check"}, Timeout: "5s"}, Caches: map[string]string{"db-data": "/data"}},
+		"plain": {Image: "plain:1"},
+	}
+	p.Spec.Scopes["unit"] = sc
+	spec, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Caches) != 3 || spec.Caches["deps"] != "/opt/deps" || spec.Caches["runtime-cache"] != "/root/.runtime/cache" || spec.Caches["extra"] != "/opt/extra" {
+		t.Errorf("caches merge: %v", spec.Caches)
+	}
+	if r := spec.Services["redis"].Ready; r == nil || r.TCP != 6379 || r.Timeout != "60s" || r.Interval != "1s" {
+		t.Errorf("redis ready not frozen with defaults: %+v", r)
+	}
+	if r := spec.Services["db"].Ready; r == nil || r.Timeout != "5s" || r.Interval != "1s" || spec.Services["db"].Caches["db-data"] != "/data" {
+		t.Errorf("db: %+v", spec.Services["db"])
+	}
+	if spec.Services["plain"].Ready != nil {
+		t.Errorf("a service without ready got one: %+v", spec.Services["plain"].Ready)
+	}
+	// Freezing never writes into the stored project.
+	spec.Services["db"].Ready.Command[0] = "changed"
+	spec.Services["db"].Caches["db-data"] = "/changed"
+	spec.Caches["deps"] = "/changed"
+	if got := p.Spec.Scopes["unit"].Services["db"]; got.Ready.Timeout != "5s" || got.Ready.Interval != "" ||
+		got.Ready.Command[0] != "check" || got.Caches["db-data"] != "/data" {
+		t.Errorf("project spec mutated: %+v", got)
+	}
+	if p.Spec.Caches["deps"] != "/root/.deps" || p.Spec.Scopes["unit"].Caches["deps"] != "/opt/deps" {
+		t.Errorf("project caches mutated: %v %v", p.Spec.Caches, p.Spec.Scopes["unit"].Caches)
+	}
+	// A spec without the new fields renders as before (change detection depends on it).
+	if y := RenderYAML(validSpec()); strings.Contains(y, "ready") || strings.Contains(y, "caches") {
+		t.Errorf("empty fields rendered:\n%s", y)
+	}
+}
+
 func TestResolve(t *testing.T) {
 	p := api.Project{Name: "example", Version: 3, Spec: validSpec()}
 	commit := strings.Repeat("a", 40)

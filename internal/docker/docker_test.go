@@ -294,3 +294,73 @@ func TestDockerLifecycle(t *testing.T) {
 		t.Fatalf("leftovers: %d containers, %d networks, %d volumes", len(cs), len(ns), len(vs))
 	}
 }
+
+func TestDockerExecAndLogTail(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-exec-" + time.Now().Format("150405.000000"),
+		LabelInstall: "test"}
+	sel, err := Select(labels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cs, _ := c.ContainerList(context.Background(), sel)
+		for _, x := range cs {
+			c.ContainerRemove(context.Background(), sel, x.ID)
+		}
+	})
+	const img = "alpine:3.20"
+	if _, err := c.EnsureImage(ctx, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	id, err := c.ContainerCreate(ctx, "", ContainerConfig{
+		Image: img, Entrypoint: []string{}, Labels: labels,
+		Cmd: []string{"sh", "-c", "for i in $(seq 1 100); do echo line$i; done; exec sleep 300"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ContainerStart(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cmd  []string
+		code int
+	}{{[]string{"true"}, 0}, {[]string{"sh", "-c", "sleep 0.3; exit 3"}, 3}} {
+		if code, err := c.ContainerExec(ctx, sel, id, tc.cmd); err != nil || code != tc.code {
+			t.Errorf("exec %v: %d %v, want %d", tc.cmd, code, err, tc.code)
+		}
+	}
+	// A missing program fails at start (an error from the daemon), never as a success.
+	if code, err := c.ContainerExec(ctx, sel, id, []string{"/no/such/program"}); err == nil && code == 0 {
+		t.Error("exec of a missing program succeeded")
+	}
+	// A deadline ends the wait for a long exec.
+	short, scancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	if _, err := c.ContainerExec(short, sel, id, []string{"sleep", "30"}); err == nil {
+		t.Error("exec past its deadline returned no error")
+	}
+	scancel()
+	if _, err := c.ContainerExec(ctx, sel.With(LabelInstall, "other"), id, []string{"true"}); !errors.Is(err, ErrNotOwned) {
+		t.Errorf("exec in a container of another install: %v", err)
+	}
+
+	var out bytes.Buffer
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(out.String(), "line100"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("log tail: %q", out.String())
+		}
+		out.Reset()
+		rc, err := c.ContainerLogTail(ctx, id, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		Demux(rc, &out, &out)
+		rc.Close()
+	}
+	if out.String() != "line98\nline99\nline100\n" {
+		t.Errorf("tail 3: %q", out.String())
+	}
+}
