@@ -274,22 +274,26 @@ func TestInstallLinuxReachableAndRerun(t *testing.T) {
 				t.Fatalf("touched Tailscale or sudo:\n%s", calls)
 			}
 
-			// Again: the binary is current, join keeps the earlier join, nothing restarts.
+			// Again: the binary is current, join keeps the earlier join (it restarts the agent
+			// itself); the installer restarts nothing.
 			code, out = e.install(sh, "--server", e.url, "--code", "plj_y")
 			if code != 0 {
 				t.Fatalf("rerun exit %d:\n%s", code, out)
 			}
 			mustContain(t, "rerun", out, "pitlane is up to date", "Already joined")
-			if strings.Contains(e.calls(), "systemctl") {
-				t.Fatalf("restarted without an upgrade:\n%s", e.calls())
+			mustContain(t, "rerun", e.calls(), "pitlane machine join --server "+e.url+" --code plj_y --skip-if-joined\n")
+			if strings.Contains(e.calls(), "systemctl") || strings.Contains(e.calls(), "launchctl") {
+				t.Fatalf("the installer restarted the agent:\n%s", e.calls())
 			}
-			// An upgrade on an already joined machine restarts the agent.
+			// An upgrade replaces the binary, then joins the same way.
 			os.WriteFile(filepath.Join(e.bin, "pitlane"), []byte("#!/bin/sh\necho old\n"), 0o755)
 			if code, out = e.install(sh, "--server", e.url, "--code", "plj_z"); code != 0 {
 				t.Fatalf("upgrade exit %d:\n%s", code, out)
 			}
-			mustContain(t, "upgrade", e.calls(), "systemctl")
-			mustContain(t, "upgrade", out, "Restarting the agent")
+			if got, _ := os.ReadFile(filepath.Join(e.bin, "pitlane")); string(got) != fakePitlane {
+				t.Fatal("not upgraded")
+			}
+			mustContain(t, "upgrade", out, "Installing pitlane to", "Already joined")
 		})
 	}
 }

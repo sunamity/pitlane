@@ -543,7 +543,6 @@ choose_bin_dir() {
 
 install_binary() {
 	asset=pitlane-$OS-$ARCH
-	UPGRADED=0
 	step "Downloading $asset from the server"
 	if ! dl "$SERVER/dl/$asset" "$TMPD/$asset"; then
 		die "the server has no $asset to download. On the server, run: pitlane release fetch (see docs/operations.md)"
@@ -563,7 +562,6 @@ install_binary() {
 		step "pitlane is up to date: $target"
 		return 0
 	fi
-	[ -f "$target" ] && UPGRADED=1
 	step "Installing pitlane to $BIN_DIR${BIN_WHY:+ ($BIN_WHY)}"
 	if dry; then
 		say "    [dry-run] ${SUDO_BIN:+$SUDO_BIN }install $asset as $target"
@@ -596,26 +594,8 @@ join() {
 	[ -n "$DOCKER_HOST_FLAG" ] && set -- "$@" --docker-host "$DOCKER_HOST_FLAG"
 	[ "$NO_SERVICE" = 1 ] && set -- "$@" --no-service
 	step "Joining: pitlane $*"
-	if dry; then
-		say "    [dry-run] $BIN $*"
-		return 0
-	fi
-	{
-		"$BIN" "$@" </dev/null 2>&1
-		echo $? >"$TMPD/join.rc"
-	} | tee "$TMPD/join.out"
-	[ "$(cat "$TMPD/join.rc")" = 0 ] || die "pitlane machine join failed (see above)"
-	# Already joined and pitlane was upgraded: restart the agent on the new binary.
-	if [ "$UPGRADED" = 1 ] && [ "$NO_SERVICE" = 0 ] && grep -q '^Already joined' "$TMPD/join.out"; then
-		step "Restarting the agent on the new pitlane"
-		if [ "$OS" = darwin ]; then
-			run launchctl kickstart -k "gui/$(id -u)/dev.pitlane.agent" || warn "could not restart the agent"
-		elif [ "$(id -u)" = 0 ]; then
-			run systemctl restart pitlane-agent.service || warn "could not restart the agent"
-		else
-			run systemctl --user restart pitlane-agent.service || warn "could not restart the agent"
-		fi
-	fi
+	# join (re)installs the agent service, which restarts the agent on this binary and config.
+	run "$BIN" "$@" || die "pitlane machine join failed (see above)"
 }
 
 summary() {
