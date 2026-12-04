@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -168,5 +171,65 @@ func TestJoinRequestLimitsAndSetting(t *testing.T) {
 	e, _ = h.fail("POST", "/v1/machines/requests", "", joinAsk("off"), api.CodeJoinRequestsOff)
 	if !strings.Contains(e.Next, "invite") {
 		t.Fatalf("next: %+v", e)
+	}
+}
+
+// Join requests are public operations of the main listener: the tunnel's listener (ui_listen)
+// does not serve them, while admins there still list, approve and reject.
+func TestJoinRequestsNotOnUIListener(t *testing.T) {
+	h := newHarness(t)
+	ui := httptest.NewServer(h.srv.UIHandler())
+	t.Cleanup(ui.Close)
+	body, _ := json.Marshal(joinAsk("tunnel"))
+	resp, err := http.Post(ui.URL+"/v1/machines/requests", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	h.wantError("machines.request on ui_listen", resp, data, api.CodeNotFound)
+
+	r := h.ask("box") // on the main listener
+	req, _ := http.NewRequest("GET", ui.URL+"/v1/machines/requests/"+r.ID+"?wait_ms=0", nil)
+	req.Header.Set(api.HeaderRequestSecret, r.Secret)
+	resp, data = h.send(req)
+	h.wantError("machines.request_status on ui_listen", resp, data, api.CodeNotFound)
+
+	var reqs []api.MachineRequest
+	h.call("GET", "/v1/machines/requests", h.admin, nil, &reqs)
+	if len(reqs) != 1 || reqs[0].Name != "box" {
+		t.Fatalf("only the main listener's request is stored: %+v", reqs)
+	}
+	req, _ = http.NewRequest("GET", ui.URL+"/v1/machines/requests", nil)
+	req.Header.Set("Authorization", "Bearer "+h.admin)
+	if resp, data = h.send(req); resp.StatusCode != 200 || !strings.Contains(string(data), r.Verify) {
+		t.Fatalf("machines.requests on ui_listen: %d %s", resp.StatusCode, data)
+	}
+}
+
+// Below admin, join request events hide the verification code and the source address.
+func TestJoinRequestEventsRedacted(t *testing.T) {
+	h := newHarness(t)
+	r := h.ask("box")
+	h.call("POST", "/v1/machines/requests/"+r.ID+"/reject", h.admin, nil, &api.MachineRequest{})
+	types := "?types=machine.requested,machine.rejected"
+	for _, tc := range []struct {
+		scope  string
+		hidden bool
+	}{{api.ScopeRead, true}, {api.ScopeSubmit, true}, {api.ScopeOperate, true}, {api.ScopeAdmin, false}} {
+		tok := h.token("ev-"+tc.scope, tc.scope)
+		var evs []api.Event
+		h.call("GET", "/v1/events/list"+types, tok, nil, &evs)
+		if len(evs) != 2 {
+			t.Fatalf("%s: events %+v", tc.scope, evs)
+		}
+		ch, _ := openStreamAs(t, h, tok, types, "")
+		streamed := []api.Event{next(t, ch).ev, next(t, ch).ev}
+		for _, ev := range append(evs, streamed...) {
+			want := map[bool][2]any{true: {api.Redacted, api.Redacted}, false: {r.Verify, "127.0.0.1"}}[tc.hidden]
+			if ev.Data["verify"] != want[0] || ev.Data["source"] != want[1] || ev.Data["name"] != "box" {
+				t.Fatalf("%s sees %s: %+v", tc.scope, ev.Type, ev.Data)
+			}
+		}
 	}
 }

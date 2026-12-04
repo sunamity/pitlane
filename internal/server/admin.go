@@ -248,10 +248,16 @@ func (s *Server) eventsList(c *call) (any, error) {
 	}
 	limit = min(max(limit, 1), 1000)
 	q := store.EventQuery{Since: since, Types: list(c, "types"), Job: c.r.URL.Query().Get("job"), Limit: int(limit)}
+	var evs []api.Event
 	if newest, _ := strconv.ParseBool(c.r.URL.Query().Get("newest")); newest {
-		return s.store.LatestEvents(c.r.Context(), c.org(), q)
+		evs, err = s.store.LatestEvents(c.r.Context(), c.org(), q)
+	} else {
+		evs, err = s.store.Events(c.r.Context(), c.org(), q)
 	}
-	return s.store.Events(c.r.Context(), c.org(), q)
+	for i := range evs {
+		evs[i] = api.RedactEvent(evs[i], c.p.Scopes)
+	}
+	return evs, err
 }
 
 func (s *Server) usageReport(c *call) (any, error) {

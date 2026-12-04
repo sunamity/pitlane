@@ -186,10 +186,9 @@ func (s *Server) machinesJoin(c *call) (any, error) {
 // maxAsk caps the body of an unauthenticated join request.
 const maxAsk = 16 << 10
 
-// machinesRequest records a join request from a machine without a code (no token). Requests are
-// accepted on the main listener only: when serve.yaml gains a separate UI listener (ui_listen),
-// refuse them here for connections that came in on it (mark the listener in
-// http.Server.ConnContext and check it on c.r.Context()).
+// machinesRequest records a join request from a machine without a code (no token). Like every
+// public operation but logging in, it is served on the main listener only: UIHandler does not
+// route it (nor machines.request_status), so a request through the tunnel gets not_found.
 func (s *Server) machinesRequest(c *call) (any, error) {
 	var req api.JoinAsk
 	if err := decode(c, &req, maxAsk); err != nil {
