@@ -53,3 +53,16 @@ func TestCheck(t *testing.T) {
 }
 
 func first(b []byte, _ string) []byte { return b }
+
+// Without a tag (a release's base image tar), any one image passes, whatever its names.
+func TestCheckAnyName(t *testing.T) {
+	b, id := imagetartest.Tar([]string{"pitlane-base:v1.2.3"}, "docker.io/library/pitlane-base:v1.2.3", 10)
+	info, err := imagetar.Check(bytes.NewReader(b), "", 0)
+	if err != nil || !info.Matches(id) {
+		t.Fatalf("%+v %v", info, err)
+	}
+	two, _ := imagetartest.Tar([]string{"a:1", "b:2"}, "", 10)
+	if _, err := imagetar.Check(bytes.NewReader(two), "", 0); err != nil {
+		t.Fatalf("one image with two tags: %v", err)
+	}
+}

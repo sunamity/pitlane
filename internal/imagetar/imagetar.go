@@ -35,7 +35,9 @@ type Info struct {
 //   - a symlink's target stays inside the tar (relative, never above its root);
 //   - the entries' sizes add up to at most maxSize (0: no limit);
 //   - manifest.json describes exactly one image, tagged exactly tag, and every other name the
-//     tar carries (the OCI index's names, the legacy repositories file) is tag too.
+//     tar carries (the OCI index's names, the legacy repositories file) is tag too. With tag ""
+//     only one image is required, whatever its name (a release's base image tar, already
+//     verified against the release signature).
 func Check(r io.Reader, tag string, maxSize int64) (Info, error) {
 	tr := tar.NewReader(r)
 	meta := map[string][]byte{}
@@ -115,7 +117,7 @@ func checkNames(meta map[string][]byte, tag string) ([]string, error) {
 	if err := json.Unmarshal(b, &manifest); err != nil {
 		return nil, fmt.Errorf("manifest.json: %w", err)
 	}
-	if len(manifest) != 1 || !slices.Equal(manifest[0].RepoTags, []string{tag}) {
+	if len(manifest) != 1 || (tag != "" && !slices.Equal(manifest[0].RepoTags, []string{tag})) {
 		var got []string
 		for _, m := range manifest {
 			got = append(got, m.RepoTags...)
@@ -140,18 +142,20 @@ func checkNames(meta map[string][]byte, tag string) ([]string, error) {
 			return nil, fmt.Errorf("index.json: %w", err)
 		}
 		for _, m := range index.Manifests {
-			if n, ok := m.Annotations["io.containerd.image.name"]; ok && n != tag {
-				return nil, fmt.Errorf("index.json names image %q, want %s", n, tag)
-			}
-			if n, ok := m.Annotations["org.opencontainers.image.ref.name"]; ok && n != ref && n != tag {
-				return nil, fmt.Errorf("index.json names reference %q, want %s", n, ref)
+			if tag != "" {
+				if n, ok := m.Annotations["io.containerd.image.name"]; ok && n != tag {
+					return nil, fmt.Errorf("index.json names image %q, want %s", n, tag)
+				}
+				if n, ok := m.Annotations["org.opencontainers.image.ref.name"]; ok && n != ref && n != tag {
+					return nil, fmt.Errorf("index.json names reference %q, want %s", n, ref)
+				}
 			}
 			if d, ok := strings.CutPrefix(m.Digest, "sha256:"); ok && isHex64(d) {
 				ids = append(ids, m.Digest)
 			}
 		}
 	}
-	if b, ok := meta["repositories"]; ok {
+	if b, ok := meta["repositories"]; ok && tag != "" {
 		var repos map[string]map[string]string
 		if err := json.Unmarshal(b, &repos); err != nil {
 			return nil, fmt.Errorf("repositories: %w", err)
