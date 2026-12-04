@@ -193,6 +193,24 @@ func TestKeysTrustCeiling(t *testing.T) {
 	}
 }
 
+// A server nobody used for a day refreshes its keys on the next request, without an alarm.
+func TestKeysIdleDay(t *testing.T) {
+	iss, a, c, logs := keysSetup(t)
+	valid := func() string {
+		return iss.Sign(accesstest.Claims{Email: "alice@example.com", Aud: aud, IssuedAt: c.Now()})
+	}
+	if _, _, err := identify(a, valid(), ""); err != nil {
+		t.Fatal(err)
+	}
+	c.Add(25 * time.Hour)
+	if _, _, err := identify(a, valid(), ""); err != nil {
+		t.Fatalf("after an idle day: %v", err)
+	}
+	if strings.Contains(logs.String(), "refusing") || iss.Fetches() != 2 {
+		t.Fatalf("fetches %d, logs:\n%s", iss.Fetches(), logs)
+	}
+}
+
 func TestCertsURL(t *testing.T) {
 	for u, ok := range map[string]bool{
 		"https://example.cloudflareaccess.com/cdn-cgi/access/certs": true,

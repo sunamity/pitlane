@@ -102,7 +102,7 @@ type CloudflareAccess struct {
 	triedAt   time.Time                 // when the last fetch began, successful or not
 	fetching  chan struct{}             // closed when the running fetch ends; nil when none runs
 	fetchErr  error                     // the last fetch's error
-	untrusted bool                      // the keys passed keysMaxTrust (logged once)
+	untrusted bool                      // a fetch past keysMaxTrust failed (logged once until one succeeds)
 }
 
 // NewCloudflareAccess returns a verifier. The keys are fetched on first use. now is the clock
@@ -306,11 +306,7 @@ func (a *CloudflareAccess) cached(kid string) (*rsa.PublicKey, error) {
 	}
 	age := a.now().Sub(a.fetchedAt)
 	if age > keysMaxTrust {
-		if !a.untrusted {
-			a.untrusted = true
-			a.log.Error("Cloudflare Access: refusing every assertion: the signing keys could not be refreshed for over 24h",
-				"certs_url", a.certsURL, "fetched_at", a.fetchedAt, "err", a.fetchErr)
-		}
+		// A fetch (started by key) may still bring them back: refused only if it fails.
 		return nil, fmt.Errorf("the signing keys were last fetched %s ago; refusing them until a refresh succeeds", age.Truncate(time.Minute))
 	}
 	k, ok := a.keys[kid]
@@ -351,6 +347,11 @@ func (a *CloudflareAccess) startFetch() chan struct{} {
 			a.untrusted = false
 		} else {
 			a.log.Warn("Cloudflare Access: fetching the signing keys failed", "certs_url", a.certsURL, "err", err)
+			if a.keys != nil && now.Sub(a.fetchedAt) > keysMaxTrust && !a.untrusted {
+				a.untrusted = true
+				a.log.Error("Cloudflare Access: refusing every assertion: the signing keys could not be refreshed for over 24h",
+					"certs_url", a.certsURL, "fetched_at", a.fetchedAt, "err", err)
+			}
 		}
 		a.fetching = nil
 		close(done)
