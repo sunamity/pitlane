@@ -386,7 +386,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	default:
 		j.logf("exit code %d (%s)", code, dur)
 		rep.State = api.StateFailed
-		if k, ok := j.oomKilled(bg); ok {
+		if k, ok := j.oomKilled(bg, code); ok {
 			who := ""
 			if k.who != "" {
 				who = k.who + ": "
@@ -710,16 +710,33 @@ func (j *job) hardMem(declared int64) int64 {
 }
 
 // oomKilled reports the first of the job's containers (the job container first) the kernel
-// killed a process of for memory, if any.
-func (j *job) oomKilled(ctx context.Context) (memLimit, bool) {
-	for _, k := range j.limits {
-		st, err := j.a.dk.ContainerInspectState(ctx, k.id)
-		if err != nil {
-			j.logf("inspect %s: %v", cmp.Or(k.who, "job container"), err)
-			continue
+// killed a process of for memory, if any. The runtime records an OOM kill from an event that can
+// arrive just after the container exits, so a SIGKILL exit (137) is checked again for a moment
+// before it counts as an ordinary failure.
+func (j *job) oomKilled(ctx context.Context, code int) (memLimit, bool) {
+	tries := 1
+	if code == oomExit {
+		tries = 10
+	}
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return memLimit{}, false
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
-		if st.OOMKilled {
-			return k, true
+		for _, k := range j.limits {
+			st, err := j.a.dk.ContainerInspectState(ctx, k.id)
+			if err != nil {
+				if i == 0 {
+					j.logf("inspect %s: %v", cmp.Or(k.who, "job container"), err)
+				}
+				continue
+			}
+			if st.OOMKilled {
+				return k, true
+			}
 		}
 	}
 	return memLimit{}, false
