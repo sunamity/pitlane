@@ -9,8 +9,15 @@
 #   E2E_IMAGE               base/helper image (default pitlane-base:e2e); built unless
 #   E2E_SKIP_IMAGE_BUILD=1  is set
 #   PW_CHROMIUM             a Chromium binary to use instead of Playwright's own download
-#   DOCKER_HOST, TMPDIR     as for test/e2e/e2e.sh: the agent bind-mounts job dirs from TMPDIR
+#   DOCKER_HOST             the Docker daemon to use (the docker CLI and the agent both honour it); required
+#   E2E_ALLOW_DEFAULT_DOCKER  1 to use the default daemon instead (CI runners only)
+#   TMPDIR                  as for test/e2e/e2e.sh: the agent bind-mounts job dirs from it
 set -euo pipefail
+
+if [[ -z ${DOCKER_HOST:-} && ${E2E_ALLOW_DEFAULT_DOCKER:-} != 1 ]]; then
+  echo "web e2e: set DOCKER_HOST to a dedicated daemon, or E2E_ALLOW_DEFAULT_DOCKER=1 on a throwaway machine such as CI" >&2
+  exit 2
+fi
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 WEB=$ROOT/web

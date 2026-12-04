@@ -94,6 +94,8 @@ jobs:
       - run: npm ci && npx playwright install --with-deps chromium
         working-directory: web
       - name: web UI end-to-end (server + agent + Docker + Playwright)
+        env:
+          E2E_ALLOW_DEFAULT_DOCKER: "1" # a throwaway runner
         run: web/e2e/run.sh
 
   e2e:
