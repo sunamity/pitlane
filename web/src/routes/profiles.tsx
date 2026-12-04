@@ -59,7 +59,7 @@ function Row({ p, window }: { p: Profile; window?: number }) {
       <td>
         <span className="flex gap-4">
           <Share learned={e.cpus} declared={p.declared.cpus}>
-            {e.cpus.toFixed(2)} CPU
+            {formatCpus(e.cpus)} CPU
           </Share>
           <Share learned={e.memory} declared={p.declared.memory}>
             {formatBytes(e.memory)}
@@ -74,7 +74,7 @@ function Row({ p, window }: { p: Profile; window?: number }) {
           {formatCpus(p.sched_cost.cpus)} CPU · {formatBytes(p.sched_cost.memory)}
         </span>
         {!p.active && <span className="ml-1.5 text-2xs text-muted-foreground">declared, {e.passed} of 3 passed runs</span>}
-        {padded && <span className="ml-1.5 rounded-[4px] bg-st-lost/12 px-1 text-2xs text-st-lost">over 2× declared</span>}
+        {padded && <span className="ml-1.5 rounded-[4px] bg-st-lost/12 px-1 text-2xs text-st-lost">declared over 2× measured</span>}
       </td>
     </tr>
   )

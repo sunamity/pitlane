@@ -69,7 +69,7 @@ function CostTable({ job: j }: { job: Job }) {
         <div key={r.k} className="grid grid-cols-[minmax(0,1fr)_52px_64px] items-baseline gap-2 border-b px-2.5 py-1.5 last:border-b-0">
           <span className="min-w-0">
             <span className={cn("block", r.strong ? "font-medium text-foreground" : "text-foreground/85")}>{r.k}</span>
-            {(r.note || r.time) && <span className="block truncate text-2xs text-muted-foreground">{[r.note, r.time].filter(Boolean).join(" · ")}</span>}
+            {(r.note || r.time) && <span className="block text-2xs text-muted-foreground">{[r.note, r.time].filter(Boolean).join(" · ")}</span>}
           </span>
           <span className={cn("text-right tabular", r.strong && "font-medium")}>{r.cpu}</span>
           <span className={cn("text-right tabular", r.strong && "font-medium")}>{r.mem}</span>
@@ -458,11 +458,11 @@ function Spec({ job: j }: { job: Job }) {
 function SidePanel({ job, now }: { job: Job; now: number }) {
   return (
     <div>
-      <Section title="Details">
-        <Details job={job} now={now} />
-      </Section>
       <Section title="Cost">
         <CostTable job={job} />
+      </Section>
+      <Section title="Details">
+        <Details job={job} now={now} />
       </Section>
       <Section title="Attempts">
         <Attempts job={job} now={now} />

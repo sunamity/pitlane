@@ -47,8 +47,11 @@ export function formatGiB(n: number): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
+/** CPUs: 2, 1.5, 0.25, "<0.01" for a measured trickle. */
 export function formatCpus(n: number): string {
-  return Number.isInteger(n) ? String(n) : n.toFixed(1)
+  if (Number.isInteger(n)) return String(n)
+  if (n < 0.01) return "<0.01"
+  return String(Number(n.toFixed(n < 1 ? 2 : 1)))
 }
 
 export const shortSha = (sha: string) => sha.slice(0, 7)
