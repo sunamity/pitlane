@@ -182,7 +182,12 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 				cf.Visit(func(f *flag.Flag) {
 					switch f.Name {
 					case "name":
-						old.Name = *name
+						// The server knows this machine by its joined name, and the agent labels its
+						// containers and volumes with it; renaming here would orphan them.
+						if *name != m.Name {
+							fmt.Fprintf(a.Stderr, "warning: keeping the joined name %q (--name %q ignored; `pitlane machine leave` and re-join to rename)\n", m.Name, *name)
+						}
+						return
 					case "cpus":
 						old.Budget.CPUs = *cpus
 					case "memory":

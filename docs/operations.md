@@ -142,7 +142,7 @@ A brand-new machine cannot fetch `install.sh` before it reaches the server, so t
 
 Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not downloaded again. `machine join --skip-if-joined` asks the server whether it still accepts the machine's agent token (`GET /v1/machine`, which changes nothing):
 
-- **Accepted:** the join is kept and the code is not used. The agent config takes the server URL as given and the options passed (`--name`, `--cpus`, `--memory`, `--label`, `--docker-host`, `--helper-image`). The machine's name on the server stays; `--name` only renames it in `agent.yaml`, and leftovers labelled with the old name are no longer swept by the agent.
+- **Accepted:** the join is kept and the code is not used. The agent config takes the server URL as given and the options passed (`--cpus`, `--memory`, `--label`, `--docker-host`, `--helper-image`). The machine keeps its joined name: a different `--name` is ignored with a warning (to rename, `pitlane machine leave` and join again).
 - **Rejected** (the machine was removed, or this is another server): the machine joins again with the code and keeps its `install_id`.
 - **The server does not answer:** join fails and changes nothing.
 
