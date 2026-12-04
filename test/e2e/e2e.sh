@@ -280,6 +280,14 @@ ok "jobs --label filter and exit_code"
 expect 0 events pl events --json
 contains events job.finished
 
+# The scheduler's view: learned profiles (e2e jobs are too short to measure, so possibly none
+# yet) and the scheduling cost on every job.
+expect 0 profiles pl profiles --json
+python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if isinstance(d, list) else "profiles: not a list")' <"$LOGS/profiles.out"
+python3 -c "$JOBS_PY"'
+sys.exit(0 if all(j.get("sched_cost") for j in jobs if j["state"] != "queued") else "a started job has no sched_cost")' <"$LOGS/jobs.out"
+ok "profiles and scheduling costs"
+
 # Drive `pitlane mcp` like a real client: keep stdin open until each response has arrived.
 timeout 60 python3 - "$PL" "$E2E_HOME" >"$LOGS/mcp.out" 2>&1 <<'EOF' || die "MCP handshake: $(cat "$LOGS/mcp.out")"
 import json, os, subprocess, sys
