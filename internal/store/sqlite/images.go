@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -21,18 +22,21 @@ import (
 
 // imageCols are the columns scanImage reads; holder_expires is the holder job's lease expiry
 // (0 when the job no longer holds that lease).
-const imageCols = `project, key, platform, tag, size, sha256, built_by, built_job, built_at, created_at, last_used,
+const imageCols = `project, key, platform, tag, size, sha256, built_by, built_job, built_at, created_at, last_used, image_ids, file,
 	lease_machine, COALESCE((SELECT j.lease_expires FROM jobs j WHERE j.id = images.lease_job AND j.state = 'running'
 		AND j.machine = images.lease_machine AND j.lease_id = images.lease_id), 0)`
 
 func scanImage(sc interface{ Scan(...any) error }, now time.Time) (api.Image, error) {
 	var im api.Image
 	var builtAt, created, used, holderExpires int64
-	var leaseMachine string
+	var leaseMachine, ids string
 	err := sc.Scan(&im.Project, &im.Key, &im.Platform, &im.Tag, &im.Size, &im.SHA256, &im.BuiltBy, &im.BuiltJob,
-		&builtAt, &created, &used, &leaseMachine, &holderExpires)
+		&builtAt, &created, &used, &ids, &im.File, &leaseMachine, &holderExpires)
 	if err != nil {
 		return im, err
+	}
+	if ids != "" {
+		im.ImageIDs = strings.Split(ids, ",")
 	}
 	im.CreatedAt, im.LastUsed = fromMs(created), fromMs(used)
 	switch {
@@ -143,7 +147,7 @@ func (s *Store) ReleaseImage(ctx context.Context, org, key, platform, machine, j
 	})
 }
 
-func (s *Store) ImageBuilt(ctx context.Context, org, key, platform, machine, job string, size int64, sum string) (api.Image, error) {
+func (s *Store) ImageBuilt(ctx context.Context, org, key, platform, machine, job string, up store.Upload) (api.Image, error) {
 	var im api.Image
 	err := s.tx(ctx, func(t *txn) error {
 		ok, err := t.holds(ctx, org, key, platform, machine, job)
@@ -153,9 +157,9 @@ func (s *Store) ImageBuilt(ctx context.Context, org, key, platform, machine, job
 		if !ok {
 			return api.E(api.CodeConflict, "machine.image_lease", "%s does not hold the build lease of image %s on %s (its job ended or lost its lease)", machine, key, platform)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE images SET size = ?, sha256 = ?, built_by = ?, built_job = ?, built_at = ?,
-			last_used = ?, lease_machine = '', lease_job = '', lease_id = '' WHERE org = ? AND key = ? AND platform = ?`,
-			size, sum, machine, job, ms(t.now), ms(t.now), org, key, platform); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE images SET size = ?, sha256 = ?, image_ids = ?, file = ?, built_by = ?, built_job = ?,
+			built_at = ?, last_used = ?, lease_machine = '', lease_job = '', lease_id = '' WHERE org = ? AND key = ? AND platform = ?`,
+			up.Size, up.SHA256, strings.Join(up.ImageIDs, ","), up.File, machine, job, ms(t.now), ms(t.now), org, key, platform); err != nil {
 			return err
 		}
 		if im, err = getImage(ctx, t, t.now, org, key, platform); err != nil {
@@ -211,7 +215,7 @@ func (s *Store) DeleteImages(ctx context.Context, org, key, platform, actor stri
 			return err
 		}
 		for _, im := range out {
-			if _, err := t.ExecContext(ctx, `UPDATE images SET size = 0, sha256 = '', built_by = '', built_job = '', built_at = 0
+			if _, err := t.ExecContext(ctx, `UPDATE images SET size = 0, sha256 = '', image_ids = '', file = '', built_by = '', built_job = '', built_at = 0
 				WHERE org = ? AND key = ? AND platform = ?`, org, im.Key, im.Platform); err != nil {
 				return err
 			}

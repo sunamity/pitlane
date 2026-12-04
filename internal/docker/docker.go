@@ -651,22 +651,76 @@ type ImageInspect struct {
 // ImageInspect returns the image, or an error satisfying IsNotFound.
 func (c *Client) ImageInspect(ctx context.Context, ref string) (ImageInspect, error) {
 	var out ImageInspect
-	err := c.call(ctx, "GET", "/images/"+ref+"/json", nil, nil, &out)
+	err := c.call(ctx, "GET", imagePath(ref)+"/json", nil, nil, &out)
 	return out, err
 }
 
 // ImageRemove removes an image by reference, only if it carries sel's labels (used by tests;
 // the agent never removes images).
 func (c *Client) ImageRemove(ctx context.Context, sel Selector, ref string) error {
-	ok, err := c.owned(ctx, sel, "/images/"+ref+"/json", configLabels)
+	ok, err := c.owned(ctx, sel, imagePath(ref)+"/json", configLabels)
 	if err != nil || !ok {
 		return err
 	}
-	err = c.call(ctx, "DELETE", "/images/"+ref, url.Values{"force": {"1"}}, nil, nil)
+	err = c.call(ctx, "DELETE", imagePath(ref), url.Values{"force": {"1"}}, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
 	return err
+}
+
+// OwnedImagePrefix is the namespace of the images Pitlane builds and loads (api.ImageRegistry):
+// a tag in it is Pitlane's by its name, whichever machine's labels the image carries (a loaded
+// image carries its builder's).
+const OwnedImagePrefix = "pitlane.local/"
+
+// ownedTag reports whether ref is a tag in Pitlane's own namespace (and sel a valid selector).
+func ownedTag(sel Selector, ref string) bool {
+	return sel.valid() && strings.HasPrefix(ref, OwnedImagePrefix) && !strings.ContainsAny(ref, "@ ")
+}
+
+// ImageUntag removes the tag ref, which must lie in Pitlane's namespace (ErrNotOwned
+// otherwise), and the image when no other tag or container holds it. Missing is not an error.
+func (c *Client) ImageUntag(ctx context.Context, sel Selector, ref string) error {
+	if !ownedTag(sel, ref) {
+		return ErrNotOwned
+	}
+	err := c.call(ctx, "DELETE", imagePath(ref), url.Values{"noprune": {"0"}}, nil, nil)
+	if IsNotFound(err) || IsConflict(err) { // in use by a container: it stays, untagged later
+		return nil
+	}
+	return err
+}
+
+// OwnedImageTags lists the tags in Pitlane's namespace (OwnedImagePrefix) of the images that
+// carry the label of a Pitlane build (labelKey, e.g. dev.pitlane.image), whoever built them.
+func (c *Client) OwnedImageTags(ctx context.Context, labelKey string) ([]string, error) {
+	f, _ := json.Marshal(map[string][]string{"label": {labelKey}})
+	var out []struct {
+		RepoTags []string `json:"RepoTags"`
+	}
+	if err := c.call(ctx, "GET", "/images/json", url.Values{"filters": {string(f)}}, nil, &out); err != nil {
+		return nil, err
+	}
+	var tags []string
+	for _, im := range out {
+		for _, t := range im.RepoTags {
+			if strings.HasPrefix(t, OwnedImagePrefix) {
+				tags = append(tags, t)
+			}
+		}
+	}
+	return tags, nil
+}
+
+// imagePath is /images/<ref> with each path segment of ref escaped (the daemon's route takes the
+// slashes of a repository name as they are).
+func imagePath(ref string) string {
+	parts := strings.Split(ref, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return "/images/" + strings.Join(parts, "/")
 }
 
 // ---- networks ----

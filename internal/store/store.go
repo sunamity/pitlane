@@ -113,7 +113,7 @@ type Store interface {
 	ReleaseImage(ctx context.Context, org, key, platform, machine, job string) error
 	// ImageBuilt records the upload of the lease holder (conflict when it no longer holds the
 	// lease) and emits image.built.
-	ImageBuilt(ctx context.Context, org, key, platform, machine, job string, size int64, sha256 string) (api.Image, error)
+	ImageBuilt(ctx context.Context, org, key, platform, machine, job string, up Upload) (api.Image, error)
 	// ImageLoaded records that machine's job downloaded the image and emits image.loaded.
 	ImageLoaded(ctx context.Context, org, key, platform, machine, job string) error
 	// Images lists the images of a project (all for ""), by project and most recently used first.
@@ -202,6 +202,15 @@ type Store interface {
 type Claimed struct {
 	Lease   *api.Lease
 	Recheck time.Time
+}
+
+// Upload is a stored image upload: its size, sha256, image IDs (imagetar.Info.IDs) and the
+// file it is stored in (unique per upload, so a late upload never replaces a newer one).
+type Upload struct {
+	Size     int64
+	SHA256   string
+	ImageIDs []string
+	File     string
 }
 
 // Touch is what a lease poll tells about the machine. Zero fields are left unchanged.

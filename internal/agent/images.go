@@ -4,18 +4,23 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/docker"
+	"github.com/sunamity/pitlane/internal/imagetar"
 )
 
 // Images built from the repository (architecture §4, Images): a job whose spec carries an
@@ -42,7 +47,9 @@ func (j *job) imageQuery() url.Values {
 }
 
 // ensureBuilt makes the image of build b present on this machine and says where it came from.
-// One job at a time per image on this machine: a second job of the project finds it present.
+// The server's record of the image is the truth: a local copy is used only while the server
+// has the image built and the copy's ID is one of its image IDs; any other copy is removed and
+// the image loaded (or built) again. One job at a time per image on this machine.
 func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) (*api.JobImage, error) {
 	a, platform := j.a, j.a.platform
 	key, tag := b.Keys[platform], b.Tag(platform)
@@ -55,24 +62,42 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 
 	waiting := ""
 	for {
-		if ok, err := a.dk.ImageExists(ctx, tag); err != nil {
-			return nil, fmt.Errorf("inspect image %s: %w", tag, err)
-		} else if ok {
-			if waiting == "" {
-				j.logf("image %s is on this machine", tag)
+		info, err := j.imageInfo(ctx, key)
+		if err != nil && !isCode(err, api.CodeNotFound) {
+			return nil, err
+		}
+		built := err == nil && info.State == api.ImageBuilt
+		if local, err := a.dk.ImageInspect(ctx, tag); err == nil {
+			if built && slices.Contains(info.ImageIDs, local.ID) {
+				a.touchImages(tag)
+				if waiting == "" {
+					j.logf("image %s is on this machine", tag)
+				}
+				return &api.JobImage{Tag: tag, Source: api.ImageSourceLocal}, nil
 			}
-			return &api.JobImage{Tag: tag, Source: api.ImageSourceLocal}, nil
+			why := "the server no longer has it"
+			if built {
+				why = "it is not the image the server has (another ID)"
+			}
+			j.logf("removing this machine's copy of %s: %s", tag, why)
+			if err := a.dk.ImageUntag(ctx, a.owned(), tag); err != nil {
+				return nil, fmt.Errorf("remove image %s: %w", tag, err)
+			}
+		} else if !docker.IsNotFound(err) {
+			return nil, fmt.Errorf("inspect image %s: %w", tag, err)
 		}
 		wait := time.Duration(0)
 		if waiting != "" {
 			wait = imageWait
 		}
-		im, err := j.loadImage(ctx, key, tag, wait)
-		if err == nil {
-			return im, nil
-		}
-		if !isCode(err, api.CodeNotFound) {
-			return nil, err
+		if built || waiting != "" {
+			im, err := j.loadImage(ctx, key, tag, wait)
+			if err == nil {
+				return im, nil
+			}
+			if !isCode(err, api.CodeNotFound) {
+				return nil, err
+			}
 		}
 		lease, err := j.leaseImage(ctx, key)
 		switch {
@@ -97,9 +122,56 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 	}
 }
 
+// imageInfo is the image as the server knows it (machine.image_info); not_found when the server
+// has no record of it.
+func (j *job) imageInfo(ctx context.Context, key string) (api.Image, error) {
+	var im api.Image
+	resp, err := j.a.mc.do(ctx, "GET", imagePath(key, j.a.platform, "info"), j.imageQuery(), nil, "")
+	if err != nil {
+		if revoked(err) {
+			j.cancel(errStale)
+			return im, errStale
+		}
+		return im, err
+	}
+	defer resp.Body.Close()
+	return im, json.NewDecoder(resp.Body).Decode(&im)
+}
+
+// downloadError is a failed or corrupt download: worth another attempt.
+type downloadError struct{ err error }
+
+func (e downloadError) Error() string { return e.err.Error() }
+func (e downloadError) Unwrap() error { return e.err }
+
+// loadAttempts is how often a download is tried before the job fails.
+const loadAttempts = 3
+
 // loadImage downloads the image from the server (waiting up to wait while another machine
-// builds it) and loads it into the container runtime, streamed. Code not_found: not built yet.
+// builds it), checks it and loads it. A download that breaks off or arrives corrupt is tried
+// again (loadAttempts in all, with a pause between). Code not_found: not built yet.
 func (j *job) loadImage(ctx context.Context, key, tag string, wait time.Duration) (*api.JobImage, error) {
+	for attempt := 1; ; attempt++ {
+		im, err := j.loadOnce(ctx, key, tag, wait)
+		var de downloadError
+		if err == nil || !errors.As(err, &de) || attempt == loadAttempts || ctx.Err() != nil {
+			return im, err
+		}
+		j.logf("downloading %s failed (attempt %d of %d): %v; trying again", tag, attempt, loadAttempts, err)
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(time.Duration(attempt) * 2 * time.Second):
+		}
+		wait = 0
+	}
+}
+
+// loadOnce downloads the image into a file of the work dir, verifying its sha256 as it streams,
+// checks the tar (imagetar: one image with exactly the tag, nothing outside it, at most
+// image_max when extracted) and that it is the image the server describes, then loads it and
+// checks the runtime now holds exactly that image under the tag.
+func (j *job) loadOnce(ctx context.Context, key, tag string, wait time.Duration) (*api.JobImage, error) {
 	a := j.a
 	q := j.imageQuery()
 	if wait > 0 {
@@ -111,18 +183,60 @@ func (j *job) loadImage(ctx context.Context, key, tag string, wait time.Duration
 			j.cancel(errStale)
 			return nil, errStale
 		}
+		if _, isAPI := asAPIError(err); !isAPI {
+			return nil, downloadError{err}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	t := time.Now()
 	builtBy := resp.Header.Get("X-Pitlane-Image-Built-By")
+	ids := strings.Split(resp.Header.Get("X-Pitlane-Image-Id"), ",")
+	wantSum := resp.Header.Get("X-Pitlane-Image-Sha256")
+	maxSize, _ := strconv.ParseInt(resp.Header.Get("X-Pitlane-Image-Max"), 10, 64)
 	j.logf("loading image %s from the server (%s, built on %s)", tag, api.FormatSize(resp.ContentLength), builtBy)
-	if _, err := a.dk.ImageLoad(ctx, resp.Body); err != nil {
+
+	f, err := os.CreateTemp(a.cfg.WorkDir, "image-*.tar")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	sum := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, sum), resp.Body)
+	switch {
+	case err != nil:
+		return nil, downloadError{fmt.Errorf("download %s: %w", tag, err)}
+	case resp.ContentLength >= 0 && n != resp.ContentLength:
+		return nil, downloadError{fmt.Errorf("download %s: %d of %d bytes", tag, n, resp.ContentLength)}
+	case wantSum == "" || hex.EncodeToString(sum.Sum(nil)) != wantSum:
+		return nil, downloadError{fmt.Errorf("download %s: its sha256 is not the server's %q", tag, wantSum)}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	info, err := imagetar.Check(f, tag, maxSize)
+	if err != nil {
+		return nil, fmt.Errorf("the server's image %s does not pass the check: %w", tag, err)
+	}
+	if !slices.ContainsFunc(ids, info.Matches) {
+		return nil, fmt.Errorf("the server's image %s holds %v, not the image it describes (%v)", tag, info.IDs, ids)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	names, err := a.dk.ImageLoad(ctx, f)
+	if err != nil {
 		return nil, fmt.Errorf("load image %s: %w", tag, err)
 	}
-	if ok, err := a.dk.ImageExists(ctx, tag); err != nil || !ok {
-		return nil, fmt.Errorf("load image %s: the server's image did not provide the tag (%v)", tag, err)
+	if !slices.Equal(names, []string{tag}) {
+		return nil, fmt.Errorf("load image %s: docker loaded %v", tag, names)
 	}
+	if ii, err := a.dk.ImageInspect(ctx, tag); err != nil || !slices.Contains(ids, ii.ID) {
+		a.dk.ImageUntag(context.WithoutCancel(ctx), a.owned(), tag)
+		return nil, fmt.Errorf("load image %s: the runtime holds %s, not %v (%v)", tag, ii.ID, ids, err)
+	}
+	a.touchImages(tag)
 	j.logf("loaded %s in %s", tag, time.Since(t).Round(100*time.Millisecond))
 	return &api.JobImage{Tag: tag, Source: api.ImageSourceLoaded, BuiltBy: builtBy}, nil
 }
@@ -212,6 +326,7 @@ func (j *job) buildImage(ctx context.Context, b *api.ImageBuild, key, tag, wsVol
 		return nil, fmt.Errorf("build image %s: %w", tag, err)
 	}
 	j.logf("built %s in %s", tag, took)
+	a.touchImages(tag)
 	img := &api.JobImage{Tag: tag, Source: api.ImageSourceBuilt, BuiltBy: a.cfg.Name, BuildMs: time.Since(t).Milliseconds()}
 
 	// Upload it for the other machines. A failed upload does not fail the job: it runs with

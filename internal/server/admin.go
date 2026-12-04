@@ -51,6 +51,7 @@ func (s *Server) handlers() map[string]handler {
 		"machine.bundle":          s.machineBundle,
 		"machine.report":          s.machineReport,
 		"machine.image_get":       s.machineImageGet,
+		"machine.image_info":      s.machineImageInfo,
 		"machine.image_lease":     s.machineImageLease,
 		"machine.image_release":   s.machineImageRelease,
 		"machine.image_put":       s.machineImagePut,

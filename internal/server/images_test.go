@@ -1,18 +1,17 @@
 package server
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,39 +19,14 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/gitrelay/gittest"
+	"github.com/sunamity/pitlane/internal/imagetar/imagetartest"
 )
 
-// imageTar builds a docker-save style tar: manifest.json naming tags, an OCI index naming
-// indexName (none when ""), a legacy repositories file and a blob of pad random bytes.
+// imageTar builds a docker-save style tar of one image (imagetartest.Tar).
 func imageTar(t *testing.T, tags []string, indexName string, pad int) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	add := func(name string, b []byte) {
-		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(b)), Typeflag: tar.TypeReg}); err != nil {
-			t.Fatal(err)
-		}
-		tw.Write(b)
-	}
-	blob := make([]byte, pad)
-	rand.Read(blob)
-	sum := sha256.Sum256(blob)
-	tw.WriteHeader(&tar.Header{Name: "blobs/", Mode: 0o755, Typeflag: tar.TypeDir})
-	add("blobs/"+hex.EncodeToString(sum[:]), blob)
-	m, _ := json.Marshal([]map[string]any{{"Config": "blobs/x", "RepoTags": tags, "Layers": []string{}}})
-	add("manifest.json", m)
-	if indexName != "" {
-		ix, _ := json.Marshal(map[string]any{"schemaVersion": 2, "manifests": []map[string]any{{"annotations": map[string]string{
-			"io.containerd.image.name": indexName, "org.opencontainers.image.ref.name": indexName[strings.LastIndex(indexName, ":")+1:]}}}})
-		add("index.json", ix)
-	}
-	if len(tags) > 0 {
-		repo, ref, _ := strings.Cut(tags[0], ":")
-		r, _ := json.Marshal(map[string]map[string]string{repo: {ref: "x"}})
-		add("repositories", r)
-	}
-	tw.Close()
-	return buf.Bytes()
+	b, _ := imagetartest.Tar(tags, indexName, pad)
+	return b
 }
 
 // buildProject applies project "app" that builds from ci/Dockerfile and uploads a commit with
@@ -129,7 +103,7 @@ func TestImageBuildSingleFlight(t *testing.T) {
 	}
 
 	// B waits; A's upload wakes it with the image.
-	good := imageTar(t, []string{tag}, tag, 4096)
+	good, goodID := imagetartest.Tar([]string{tag}, tag, 4096)
 	got := make(chan []byte, 1)
 	go func() {
 		resp, body := h.do("GET", imagePath(lb, "")+"&wait_ms=10000", tokB, nil)
@@ -148,6 +122,8 @@ func TestImageBuildSingleFlight(t *testing.T) {
 		"two tags":      imageTar(t, []string{tag, "alpine:latest"}, "", 10),
 		"index renames": imageTar(t, []string{tag}, "docker.io/library/alpine:latest", 10),
 		"no manifest":   imageTar(t, nil, "", 10),
+		"symlink bypass": first(imagetartest.Tar([]string{tag}, "", 10, imagetartest.Entry{Name: "d", Link: "."},
+			imagetartest.Entry{Name: "d/manifest.json", Body: []byte(`[{"RepoTags":["alpine:latest"]}]`)})),
 	} {
 		e, _ := h.fail("PUT", imagePath(la, ""), tokA, bad, api.CodeBadRequest)
 		if !strings.Contains(e.Message, tag) && name != "not a tar" {
@@ -173,28 +149,49 @@ func TestImageBuildSingleFlight(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the waiter was not woken by the upload")
 	}
-	if _, err := os.Stat(filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key, "linux-amd64.tar")); err != nil {
-		t.Fatalf("stored file: %v", err)
+	if !slices.Contains(built.ImageIDs, goodID) {
+		t.Fatalf("image IDs %v lack the config digest %s", built.ImageIDs, goodID)
 	}
-	if _, err := os.Stat(filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key, "linux-amd64.json")); err != nil {
+	keyDir := filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key)
+	storedFile := func() string { // the file name is server-internal: read it from the store
+		im, _ := h.srv.store.Image(context.Background(), api.DefaultOrg, key, "linux/amd64")
+		return im.File
+	}
+	built.File = storedFile()
+	stored := filepath.Join(keyDir, built.File)
+	if _, err := os.Stat(stored); err != nil || !strings.HasPrefix(built.File, "linux-amd64-") {
+		t.Fatalf("stored file %q: %v", built.File, err)
+	}
+	if _, err := os.Stat(strings.TrimSuffix(stored, ".tar") + ".json"); err != nil {
 		t.Fatalf("stored metadata: %v", err)
+	}
+	// What a machine checks its copy against: the IDs and the sha256, also on the download.
+	var info api.Image
+	h.call("GET", imagePath(lb, "/info"), tokB, nil, &info)
+	if info.State != api.ImageBuilt || !slices.Equal(info.ImageIDs, built.ImageIDs) || info.SHA256 != built.SHA256 {
+		t.Fatalf("info: %+v", info)
+	}
+	resp, _ := h.do("GET", imagePath(lb, ""), tokB, nil)
+	if resp.Header.Get("X-Pitlane-Image-Id") != strings.Join(built.ImageIDs, ",") || resp.Header.Get("X-Pitlane-Image-Sha256") != built.SHA256 ||
+		resp.Header.Get("X-Pitlane-Image-Max") != strconv.FormatInt(8<<30, 10) {
+		t.Fatalf("download headers: %v", resp.Header)
 	}
 	h.fail("POST", imagePath(lb, "/lease"), tokB, nil, api.CodeConflict) // built: nothing to lease
 
 	var evs []api.Event
 	h.call("GET", "/v1/events/list?types=image.built,image.loaded", h.admin, nil, &evs)
-	if len(evs) != 2 || evs[0].Type != api.EvImageBuilt || evs[0].Machine != "a" || evs[1].Type != api.EvImageLoaded || evs[1].Machine != "b" || evs[1].JobID != lb.JobID {
+	if len(evs) != 3 || evs[0].Type != api.EvImageBuilt || evs[0].Machine != "a" || evs[1].Type != api.EvImageLoaded || evs[1].Machine != "b" || evs[1].JobID != lb.JobID {
 		t.Fatalf("events: %+v", evs)
 	}
 
 	// A recorded image whose file is gone (a data dir restored without images/) is forgotten,
 	// so a machine builds it again instead of being told it is already built.
-	stored := filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key, "linux-amd64.tar")
 	saved, _ := os.ReadFile(stored)
 	os.Remove(stored)
 	h.fail("GET", imagePath(lb, ""), tokB, nil, api.CodeNotFound)
 	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
 	h.call("PUT", imagePath(lb, ""), tokB, saved, &built)
+	stored = filepath.Join(keyDir, storedFile())
 
 	// Admin deletes it: missing again, file gone.
 	var removed []api.Image
@@ -203,7 +200,7 @@ func TestImageBuildSingleFlight(t *testing.T) {
 		t.Fatalf("delete: %+v", removed)
 	}
 	h.fail("GET", imagePath(lb, ""), tokB, nil, api.CodeNotFound)
-	if _, err := os.Stat(filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key, "linux-amd64.tar")); !os.IsNotExist(err) {
+	if _, err := os.Stat(stored); !os.IsNotExist(err) {
 		t.Fatalf("file after delete: %v", err)
 	}
 }
@@ -371,11 +368,6 @@ func TestImageRetention(t *testing.T) {
 	now := time.Now()
 	clock.Set(now)
 	recent := submit("app", 10)
-	ims, _ := h.srv.store.Images(ctx, org, "")
-	for _, im := range ims {
-		os.MkdirAll(filepath.Dir(h.srv.imageFile(org, im)), 0o750)
-		os.WriteFile(h.srv.imageFile(org, im), []byte("x"), 0o640)
-	}
 
 	// image_retention 0 keeps everything.
 	h.call("PUT", "/v1/settings", h.admin, api.Settings{ImageRetention: "0"}, &api.Settings{})
@@ -388,7 +380,7 @@ func TestImageRetention(t *testing.T) {
 	h.call("PUT", "/v1/settings", h.admin, api.Settings{}, &api.Settings{})
 	h.srv.retain(ctx, now)
 	left := map[string]bool{}
-	ims, _ = h.srv.store.Images(ctx, org, "")
+	ims, _ := h.srv.store.Images(ctx, org, "")
 	for _, im := range ims {
 		left[im.Key] = true
 	}
@@ -404,9 +396,6 @@ func TestImageRetention(t *testing.T) {
 			t.Errorf("key %s removed", k)
 		}
 	}
-	if _, err := os.Stat(h.srv.imageFile(org, api.Image{Project: "app", Key: builds[0]["linux/amd64"], Platform: "linux/amd64"})); !os.IsNotExist(err) {
-		t.Errorf("file of a removed image: %v", err)
-	}
 	var doc api.Doctor
 	h.call("GET", "/v1/doctor", h.admin, nil, &doc)
 	found := false
@@ -415,5 +404,43 @@ func TestImageRetention(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("doctor has no images check: %+v", doc.Checks)
+	}
+}
+
+func first(b []byte, _ string) []byte { return b }
+
+// A machine whose job lost the build lease cannot store its image over a newer one: its upload
+// is refused, and the stored image and its file stay as they are.
+func TestImageStalePut(t *testing.T) {
+	h := newHarness(t)
+	commit := h.buildProject()
+	_, tokA := h.joinMachine("a")
+	_, tokB := h.joinMachine("b")
+	la := h.leasedBuildJob(commit, tokA)
+	lb := h.leasedBuildJob(commit, tokB)
+	tag := la.Spec.ImageBuild.Tag("linux/amd64")
+	h.call("POST", imagePath(la, "/lease"), tokA, nil, &api.ImageLease{})
+	// A's job ends (its build lease with it); B builds and stores its image.
+	h.call("POST", "/v1/jobs/"+la.JobID+"/attempt/report?lease="+la.LeaseID, tokA, api.Report{State: api.StateError, Reason: "x"}, nil)
+	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	newer := imageTar(t, []string{tag}, "", 100)
+	var built api.Image
+	h.call("PUT", imagePath(lb, ""), tokB, newer, &built)
+	// A's late upload: refused (its job's lease is gone, and with it the build lease).
+	stale := imageTar(t, []string{tag}, "", 100)
+	resp, _ := h.do("PUT", imagePath(la, ""), tokA, stale)
+	if resp.StatusCode < 400 {
+		t.Fatalf("stale upload accepted: %d", resp.StatusCode)
+	}
+	dir := filepath.Join(h.srv.opts.DataDir, "images", "default", "app", built.Key)
+	im, _ := h.srv.store.Image(context.Background(), api.DefaultOrg, built.Key, "linux/amd64")
+	built.File = im.File
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 2 { // the stored tar and its .json
+		t.Fatalf("files after a stale upload: %v", ents)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, built.File))
+	if !bytes.Equal(got, newer) {
+		t.Fatal("the stored image changed")
 	}
 }

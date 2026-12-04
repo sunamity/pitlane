@@ -120,19 +120,25 @@ const (
 // the keys it needs (state missing); a machine builds and uploads it (built); machines that lack
 // it load it from the server.
 type Image struct {
-	Project    string     `json:"project"`
-	Key        string     `json:"key"`
-	Platform   string     `json:"platform"`
-	Tag        string     `json:"tag"`
-	State      string     `json:"state"`                 // built | building | missing
-	BuildingOn string     `json:"building_on,omitempty"` // the machine holding the build lease
-	Size       int64      `json:"size,omitempty"`        // bytes of the stored docker-save tar
-	SHA256     string     `json:"sha256,omitempty"`      // of the stored tar
-	BuiltBy    string     `json:"built_by,omitempty"`    // machine
-	BuiltJob   string     `json:"built_job,omitempty"`   // the job whose machine built it
-	BuiltAt    *time.Time `json:"built_at,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"` // first asked for
-	LastUsed   time.Time  `json:"last_used"`  // last submitted, built or loaded
+	Project    string `json:"project"`
+	Key        string `json:"key"`
+	Platform   string `json:"platform"`
+	Tag        string `json:"tag"`
+	State      string `json:"state"`                 // built | building | missing
+	BuildingOn string `json:"building_on,omitempty"` // the machine holding the build lease
+	Size       int64  `json:"size,omitempty"`        // bytes of the stored docker-save tar
+	SHA256     string `json:"sha256,omitempty"`      // of the stored tar
+	// ImageIDs identify the stored image: its config digest (the image ID of Docker's image
+	// store), then its OCI manifest digests (the ID with the containerd image store). A machine
+	// uses a local copy of the tag only when its ID is one of them.
+	ImageIDs []string `json:"image_ids,omitempty"`
+	// File is the stored tar's name in the key's directory (server-internal).
+	File      string     `json:"-"`
+	BuiltBy   string     `json:"built_by,omitempty"`  // machine
+	BuiltJob  string     `json:"built_job,omitempty"` // the job whose machine built it
+	BuiltAt   *time.Time `json:"built_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"` // first asked for
+	LastUsed  time.Time  `json:"last_used"`  // last submitted, built or loaded
 }
 
 // ImageLease is a granted build lease (machine.image_lease): this machine builds the image and

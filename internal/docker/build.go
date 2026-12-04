@@ -100,7 +100,7 @@ func (c *Client) ImageBuild(ctx context.Context, buildContext io.Reader, o Build
 
 // ImageSave streams `docker save` of one image (GET /images/{name}/get).
 func (c *Client) ImageSave(ctx context.Context, ref string) (io.ReadCloser, error) {
-	resp, err := c.do(ctx, "GET", "/images/"+ref+"/get", nil, nil)
+	resp, err := c.do(ctx, "GET", imagePath(ref)+"/get", nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func (c *Client) ImageLoad(ctx context.Context, r io.Reader) ([]string, error) {
 // ImageTag gives an image another name (POST /images/{name}/tag).
 func (c *Client) ImageTag(ctx context.Context, src, target string) error {
 	repo, tag := SplitRef(target)
-	return c.call(ctx, "POST", "/images/"+src+"/tag", url.Values{"repo": {repo}, "tag": {tag}}, nil, nil)
+	return c.call(ctx, "POST", imagePath(src)+"/tag", url.Values{"repo": {repo}, "tag": {tag}}, nil, nil)
 }
 
 // ContainerArchive streams a tar of path in a container's file system, mounts included; the
