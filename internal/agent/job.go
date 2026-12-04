@@ -237,7 +237,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 			Init:        &init,
 		},
 	}
-	id, err := a.dk.ContainerCreate(ctx, "pitlane-"+sanitize(l.JobID), cfg)
+	id, err := a.createContainer(ctx, "pitlane-"+sanitize(l.JobID), cfg)
 	if err != nil {
 		return j.fail(ctx, fmt.Errorf("create job container: %w", err))
 	}
@@ -573,12 +573,18 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		for _, k := range sortedKeys(svc.Env) {
 			env = append(env, k+"="+svc.Env[k])
 		}
-		id, err := a.dk.ContainerCreate(ctx, "pitlane-"+sanitize(j.l.JobID)+"-"+sanitize(name), docker.ContainerConfig{
-			Image:      svc.Image,
-			Cmd:        svc.Command,
-			Env:        env,
-			Labels:     j.labels,
-			HostConfig: docker.HostConfig{NetworkMode: network},
+		cost := svc.EffectiveCost()
+		mem, err := api.ParseSize(cost.Memory)
+		if err != nil {
+			return fmt.Errorf("service %s: cost.memory: %w", name, err)
+		}
+		id, err := a.createContainer(ctx, "pitlane-"+sanitize(j.l.JobID)+"-"+sanitize(name), docker.ContainerConfig{
+			Image:  svc.Image,
+			Cmd:    svc.Command,
+			Env:    env,
+			Labels: j.labels,
+			HostConfig: docker.HostConfig{NetworkMode: network,
+				NanoCPUs: int64(cost.CPUs * 1e9), Memory: mem},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
 			}},
@@ -597,19 +603,18 @@ func (j *job) startServices(ctx context.Context, network string) error {
 // cleanup removes everything labelled with this job (containers, network, workspace volume) and
 // the job directory. Mirror and cache volumes carry no job label and stay.
 func (j *job) cleanup(ctx context.Context) {
-	j.a.removeLabelled(ctx, map[string]string{LabelAgent: j.a.cfg.Name, LabelJob: j.l.JobID},
-		func(map[string]string) bool { return true })
+	j.a.removeLabelled(ctx, j.a.owned().With(LabelJob, j.l.JobID), func(map[string]string) bool { return true })
 	j.a.removeDir(ctx, j.dir)
 }
 
 // runCapture runs a short-lived container to completion and returns its stdout+stderr and exit code.
 func (a *Agent) runCapture(ctx context.Context, cfg docker.ContainerConfig) (string, int, error) {
-	id, err := a.dk.ContainerCreate(ctx, "", cfg)
+	id, err := a.createContainer(ctx, "", cfg)
 	if err != nil {
 		return "", -1, err
 	}
 	bg := context.WithoutCancel(ctx)
-	defer a.dk.ContainerRemove(bg, id)
+	defer a.dk.ContainerRemove(bg, a.owned(), id)
 	if err := a.dk.ContainerStart(ctx, id); err != nil {
 		return "", -1, err
 	}

@@ -187,13 +187,118 @@ func (c *Client) call(ctx context.Context, method, path string, q url.Values, bo
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func labelFilter(labels map[string]string) url.Values {
-	var ls []string
+// Labels every Pitlane-owned object carries; a Selector requires both.
+const (
+	LabelAgent   = "dev.pitlane.agent"   // the machine agent's name
+	LabelInstall = "dev.pitlane.install" // the agent install's random id (agent config install_id)
+)
+
+// Selector is a label filter that can only name objects Pitlane created: it always includes a
+// non-empty LabelAgent and LabelInstall. Every list and remove call takes one, and a remove first
+// checks the object's labels, so this client cannot list or delete anything else, whatever id or
+// name it is given (docs/architecture.md §8).
+type Selector struct{ labels map[string]string }
+
+// ErrNotOwned is returned by a remove call whose object does not carry the selector's labels.
+var ErrNotOwned = errors.New("docker: refusing to remove an object without the Pitlane labels of this agent")
+
+// Select builds a Selector from labels, which must include non-empty LabelAgent and LabelInstall.
+func Select(labels map[string]string) (Selector, error) {
+	if labels[LabelAgent] == "" || labels[LabelInstall] == "" {
+		return Selector{}, fmt.Errorf("docker: a selector needs %s and %s labels (got %v)", LabelAgent, LabelInstall, labels)
+	}
+	m := make(map[string]string, len(labels))
 	for k, v := range labels {
+		m[k] = v
+	}
+	return Selector{labels: m}, nil
+}
+
+// With returns a narrower selector that also requires k=v.
+func (s Selector) With(k, v string) Selector {
+	m := make(map[string]string, len(s.labels)+1)
+	for kk, vv := range s.labels {
+		m[kk] = vv
+	}
+	m[k] = v
+	return Selector{labels: m}
+}
+
+// Labels returns a copy of the selector's labels.
+func (s Selector) Labels() map[string]string {
+	m := make(map[string]string, len(s.labels))
+	for k, v := range s.labels {
+		m[k] = v
+	}
+	return m
+}
+
+func (s Selector) valid() bool { return s.labels[LabelAgent] != "" && s.labels[LabelInstall] != "" }
+
+// Matches reports whether an object's labels carry every label of the selector.
+func (s Selector) Matches(labels map[string]string) bool {
+	if !s.valid() {
+		return false
+	}
+	for k, v := range s.labels {
+		if got, ok := labels[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (s Selector) filter() (url.Values, error) {
+	if !s.valid() {
+		return nil, ErrNotOwned
+	}
+	var ls []string
+	for k, v := range s.labels {
 		ls = append(ls, k+"="+v)
 	}
 	f, _ := json.Marshal(map[string][]string{"label": ls})
-	return url.Values{"filters": {string(f)}}
+	return url.Values{"filters": {string(f)}}, nil
+}
+
+// owned inspects an object (GET path) and reports whether it exists and carries sel's labels.
+func (c *Client) owned(ctx context.Context, sel Selector, path string, labels func(body []byte) map[string]string) (bool, error) {
+	if !sel.valid() {
+		return false, ErrNotOwned
+	}
+	resp, err := c.do(ctx, "GET", path, nil, nil)
+	if IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return false, err
+	}
+	if !sel.Matches(labels(b)) {
+		return false, ErrNotOwned
+	}
+	return true, nil
+}
+
+func configLabels(b []byte) map[string]string {
+	var v struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	json.Unmarshal(b, &v)
+	return v.Config.Labels
+}
+
+func topLabels(b []byte) map[string]string {
+	var v struct {
+		Labels map[string]string `json:"Labels"`
+	}
+	json.Unmarshal(b, &v)
+	return v.Labels
 }
 
 // ---- system ----
@@ -237,11 +342,15 @@ type Mount struct {
 }
 
 type HostConfig struct {
-	Mounts      []Mount `json:"Mounts,omitempty"`
-	NanoCPUs    int64   `json:"NanoCpus,omitempty"`
-	Memory      int64   `json:"Memory,omitempty"`
-	NetworkMode string  `json:"NetworkMode,omitempty"`
-	Init        *bool   `json:"Init,omitempty"`
+	Mounts      []Mount  `json:"Mounts,omitempty"`
+	NanoCPUs    int64    `json:"NanoCpus,omitempty"`
+	Memory      int64    `json:"Memory,omitempty"`
+	NetworkMode string   `json:"NetworkMode,omitempty"`
+	Init        *bool    `json:"Init,omitempty"`
+	PidsLimit   *int64   `json:"PidsLimit,omitempty"`
+	CapDrop     []string `json:"CapDrop,omitempty"`
+	CapAdd      []string `json:"CapAdd,omitempty"`
+	SecurityOpt []string `json:"SecurityOpt,omitempty"`
 }
 
 type EndpointSettings struct {
@@ -321,9 +430,14 @@ func (c *Client) ContainerStop(ctx context.Context, id string, grace time.Durati
 	return err
 }
 
-// ContainerRemove force-removes a container and its anonymous volumes. Missing is not an error.
-func (c *Client) ContainerRemove(ctx context.Context, id string) error {
-	err := c.call(ctx, "DELETE", "/containers/"+id, url.Values{"force": {"1"}, "v": {"1"}}, nil, nil)
+// ContainerRemove force-removes a container and its anonymous volumes, only if it carries sel's
+// labels (ErrNotOwned otherwise). Missing is not an error.
+func (c *Client) ContainerRemove(ctx context.Context, sel Selector, id string) error {
+	ok, err := c.owned(ctx, sel, "/containers/"+url.PathEscape(id)+"/json", configLabels)
+	if err != nil || !ok {
+		return err
+	}
+	err = c.call(ctx, "DELETE", "/containers/"+url.PathEscape(id), url.Values{"force": {"1"}, "v": {"1"}}, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -343,13 +457,29 @@ type Container struct {
 	Labels map[string]string `json:"Labels"`
 }
 
-// ContainerList lists all containers (running or not) carrying every given label.
-func (c *Client) ContainerList(ctx context.Context, labels map[string]string) ([]Container, error) {
-	q := labelFilter(labels)
+// ContainerList lists all containers (running or not) carrying every label of sel.
+func (c *Client) ContainerList(ctx context.Context, sel Selector) ([]Container, error) {
+	q, err := sel.filter()
+	if err != nil {
+		return nil, err
+	}
 	q.Set("all", "1")
 	var out []Container
-	err := c.call(ctx, "GET", "/containers/json", q, nil, &out)
-	return out, err
+	if err := c.call(ctx, "GET", "/containers/json", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return keep(out, sel, func(x Container) map[string]string { return x.Labels }), nil
+}
+
+// keep drops list entries without sel's labels (the daemon filtered already; this is a guard).
+func keep[T any](xs []T, sel Selector, labels func(T) map[string]string) []T {
+	out := xs[:0]
+	for _, x := range xs {
+		if sel.Matches(labels(x)) {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // ContainerLogs returns the container's stdout and stderr stream (multiplexed unless the container
@@ -390,9 +520,14 @@ func (c *Client) ImageInspect(ctx context.Context, ref string) (ImageInspect, er
 	return out, err
 }
 
-// ImageRemove removes an image by reference (used by tests).
-func (c *Client) ImageRemove(ctx context.Context, ref string) error {
-	err := c.call(ctx, "DELETE", "/images/"+ref, url.Values{"force": {"1"}}, nil, nil)
+// ImageRemove removes an image by reference, only if it carries sel's labels (used by tests;
+// the agent never removes images).
+func (c *Client) ImageRemove(ctx context.Context, sel Selector, ref string) error {
+	ok, err := c.owned(ctx, sel, "/images/"+ref+"/json", configLabels)
+	if err != nil || !ok {
+		return err
+	}
+	err = c.call(ctx, "DELETE", "/images/"+ref, url.Values{"force": {"1"}}, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
@@ -418,18 +553,30 @@ func (c *Client) NetworkCreate(ctx context.Context, name string, labels map[stri
 	return out.ID, err
 }
 
-func (c *Client) NetworkRemove(ctx context.Context, id string) error {
-	err := c.call(ctx, "DELETE", "/networks/"+id, nil, nil, nil)
+// NetworkRemove removes a network, only if it carries sel's labels. Missing is not an error.
+func (c *Client) NetworkRemove(ctx context.Context, sel Selector, id string) error {
+	ok, err := c.owned(ctx, sel, "/networks/"+url.PathEscape(id), topLabels)
+	if err != nil || !ok {
+		return err
+	}
+	err = c.call(ctx, "DELETE", "/networks/"+url.PathEscape(id), nil, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
 	return err
 }
 
-func (c *Client) NetworkList(ctx context.Context, labels map[string]string) ([]Network, error) {
+// NetworkList lists the networks carrying every label of sel.
+func (c *Client) NetworkList(ctx context.Context, sel Selector) ([]Network, error) {
+	q, err := sel.filter()
+	if err != nil {
+		return nil, err
+	}
 	var out []Network
-	err := c.call(ctx, "GET", "/networks", labelFilter(labels), nil, &out)
-	return out, err
+	if err := c.call(ctx, "GET", "/networks", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return keep(out, sel, func(x Network) map[string]string { return x.Labels }), nil
 }
 
 // ---- volumes ----
@@ -446,18 +593,30 @@ func (c *Client) VolumeCreate(ctx context.Context, name string, labels map[strin
 	}, nil)
 }
 
-func (c *Client) VolumeRemove(ctx context.Context, name string) error {
-	err := c.call(ctx, "DELETE", "/volumes/"+name, url.Values{"force": {"1"}}, nil, nil)
+// VolumeRemove removes a volume, only if it carries sel's labels. Missing is not an error.
+func (c *Client) VolumeRemove(ctx context.Context, sel Selector, name string) error {
+	ok, err := c.owned(ctx, sel, "/volumes/"+url.PathEscape(name), topLabels)
+	if err != nil || !ok {
+		return err
+	}
+	err = c.call(ctx, "DELETE", "/volumes/"+url.PathEscape(name), url.Values{"force": {"1"}}, nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}
 	return err
 }
 
-func (c *Client) VolumeList(ctx context.Context, labels map[string]string) ([]Volume, error) {
+// VolumeList lists the volumes carrying every label of sel.
+func (c *Client) VolumeList(ctx context.Context, sel Selector) ([]Volume, error) {
+	q, err := sel.filter()
+	if err != nil {
+		return nil, err
+	}
 	var out struct {
 		Volumes []Volume `json:"Volumes"`
 	}
-	err := c.call(ctx, "GET", "/volumes", labelFilter(labels), nil, &out)
-	return out.Volumes, err
+	if err := c.call(ctx, "GET", "/volumes", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return keep(out.Volumes, sel, func(x Volume) map[string]string { return x.Labels }), nil
 }

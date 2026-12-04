@@ -50,7 +50,7 @@ States: `queued → running → passed | failed | cancelled | error`, plus `with
 
 Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a long poll, so it gets a job within milliseconds) only while it has free capacity. The server hands it the highest-priority, oldest job that:
 
-1. fits the agent's free budget (`cpus`, `memory`);
+1. fits the agent's free budget (`cpus`, `memory`). A job's cost is its scope's `cost` **plus the cost of each of its services** (default 0.5 cpus / 512 MiB per service), frozen at submit;
 2. has `requires` labels the machine has;
 3. respects the global **class limits** (e.g. `full: 1`: at most one full suite at a time anywhere, whichever machine runs it).
 
@@ -61,12 +61,14 @@ So a bigger machine runs more jobs at once, a busy machine stops asking, and add
 For each job the agent:
 
 1. fetches the commit from `pitlane serve` as a **git bundle**, excluding the commits the machine already has. Machines need no repository credentials and no git on the host. The machine's mirror (`pitlane-git-<project>` volume) and the job's workspace (`pitlane-ws-<job>` volume) are **container volumes**, filled by a short-lived helper container from `pitlane-base`. The code never sits on the host filesystem, so macOS and Linux share one code path, with no case-insensitive or slow bind-mounted checkouts.
-2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services;
+2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services. Each is limited to its own `cost` (default 0.5 cpus / 512 MiB);
 3. starts a **fresh job container** from the project image with `--cpus`/`--memory` from the job's cost. It mounts the workspace volume at `/workspace` and the project's cache volumes. The container runs the setup steps and then the command with `sh`, under the container runtime's own init (`--init`), which reaps processes and forwards signals. The image needs nothing except a POSIX shell.
 4. streams the log to the server, which doubles as the heartbeat, and stops everything on cancellation or timeout. The agent holds at most 8 MiB of log the server has not accepted yet; beyond that it drops the oldest unsent bytes and puts one `[pitlane] dropped N bytes of log` line in their place;
 5. collects the files the job wrote to `$PITLANE_OUT` (size-capped), reports the exit code, and removes the containers, the network and the workspace volume.
 
-Every container, network and volume the agent creates carries the labels `dev.pitlane.job` and `dev.pitlane.agent`. When the agent starts, it removes any left over from jobs it no longer holds. A machine whose lease was taken away (`409`) kills the job's containers at once.
+Every container, network and volume the agent creates carries the labels `dev.pitlane.agent` (the machine name), `dev.pitlane.install` (a random id generated at join and kept in the agent config as `install_id`) and, for per-job objects, `dev.pitlane.job`. When the agent starts, it removes any left over from jobs it no longer holds, selecting by name **and** install id: resources from before install ids existed (no `dev.pitlane.install` label) are never touched and can be removed by hand. A machine whose lease was taken away (`409`), whose token is rejected, or that has gone a full lease TTL without a successful heartbeat kills the job's containers at once.
+
+**Container hardening.** Job, service and helper containers all get a process limit (`pids_limit`, default 4096, in the agent config), `no-new-privileges`, and only these capabilities (all others dropped): `CHOWN`, `DAC_OVERRIDE`, `FOWNER` (a root process may own, read and write files it did not create: package installs, fixtures, the helper's chown of the workspace), `SETUID`, `SETGID` (images that drop to another user: gosu, su-exec, database entrypoints), `KILL` (signal another user's processes) and `NET_BIND_SERVICE` (ports below 1024). So a job cannot `mount`, create device nodes or open raw sockets, and `sudo` inside a job does not gain privileges.
 
 **Images.** `ghcr.io/sunamity/pitlane-base` is a minimal Debian with git, a shell, CA certificates and the linux `pitlane` binary (the helper). A project image is any image with a POSIX shell (`FROM pitlane-base`, or `FROM node`, `FROM python`…). Images are pulled once and cached per machine.
 
@@ -91,8 +93,8 @@ scopes:
   integration:
     command: ./scripts/check.sh --integration
     cost: { cpus: 4, memory: 12GiB }
-    services:
-      redis: { image: redis:7, env: { } }
+    services:                # each service's cost counts toward the job's (default 0.5 cpus / 512MiB)
+      redis: { image: redis:7, env: { }, cost: { cpus: 1, memory: 1GiB } }
   full:
     command: ./scripts/check.sh --full
     cost: { cpus: 6, memory: 24GiB, class: full }
@@ -142,7 +144,8 @@ Recipes in the guide (generic, no product names):
 - Tokens are random, stored as SHA-256 hashes, scoped and revocable. Machine tokens come from one-time join codes.
 - The network layer (WireGuard via Tailscale) provides encryption and machine identity; Pitlane adds per-client authorization on top.
 - Job containers run the project's code with the project's privileges. A machine should only join a server whose projects it trusts. Containers get no host socket, and service containers are reachable only from the job's network.
-- **The agent only touches its own resources.** Every container, network and volume it creates carries `dev.pitlane.*` labels. Every list or delete it performs is filtered by those labels, and it never prunes. A test fails if any runtime delete call lacks the label filter.
+- **The agent only touches its own resources.** Every container, network and volume it creates carries `dev.pitlane.agent` and `dev.pitlane.install` labels. Its Docker client cannot list or delete without a selector holding both labels, and every delete first inspects the object and refuses one that lacks them. It never prunes. Tests fail if a list or delete request leaves without both labels, if a delete path skips the ownership check, or if agent code creates a container or a selector outside the two guarded functions.
+- **Job network access.** Job and service containers run on a Docker bridge network, so they can reach whatever the machine can: the LAN, the tailnet, and the Pitlane server itself. They hold no Pitlane token, but a job can probe or call anything else on those networks. Firewall the machine (or the container runtime's bridge) if jobs must not reach them. An isolated network with egress control is future work.
 - **Isolated runtime (v0.2).** `pitlane machine join --isolated` gives Pitlane a container runtime of its own: a rootless Docker daemon on Linux, a separate VM (an OrbStack machine or Colima) on macOS. Even a bug in Pitlane then cannot reach other projects' containers or volumes on a shared development machine. This is the default for machines that also run other work.
 - No secrets in configs: secrets a job needs are references to `secrets` on the server, delivered only to the leased job. This lands after v0.1; v0.1 jobs get no secrets.
 

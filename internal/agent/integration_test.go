@@ -263,7 +263,7 @@ func goTool() string {
 
 // buildImages builds the helper image (debian + git + a linux build of testdata/helperbin as
 // /usr/local/bin/pitlane) and a non-root job image on top of it. Both are removed at cleanup.
-func buildImages(t *testing.T, dk *docker.Client, arch, suffix string) (helperImg, nonrootImg string) {
+func buildImages(t *testing.T, dk *docker.Client, sel docker.Selector, arch, suffix string) (helperImg, nonrootImg string) {
 	t.Helper()
 	dir := t.TempDir()
 	build := exec.Command(goTool(), "build", "-o", filepath.Join(dir, "pitlane"), "./testdata/helperbin")
@@ -274,25 +274,29 @@ func buildImages(t *testing.T, dk *docker.Client, arch, suffix string) (helperIm
 	helperImg = "pitlane-test-helper:" + suffix
 	nonrootImg = "pitlane-test-nonroot:" + suffix
 	t.Cleanup(func() {
-		dk.ImageRemove(context.Background(), nonrootImg)
-		dk.ImageRemove(context.Background(), helperImg)
+		dk.ImageRemove(context.Background(), sel, nonrootImg)
+		dk.ImageRemove(context.Background(), sel, helperImg)
 	})
+	var labelArgs []string // the images carry the test agent's labels, so ImageRemove may remove them
+	for k, v := range sel.Labels() {
+		labelArgs = append(labelArgs, "--label", k+"="+v)
+	}
 	os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(`FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY pitlane /usr/local/bin/pitlane
 `), 0o644)
-	run(t, dir, "docker", "build", "-q", "--label", testLabel+"=1", "-t", helperImg, ".")
+	run(t, dir, "docker", append(append([]string{"build", "-q", "--label", testLabel + "=1"}, labelArgs...), "-t", helperImg, ".")...)
 	dir2 := t.TempDir()
 	os.WriteFile(filepath.Join(dir2, "Dockerfile"), []byte("FROM "+helperImg+"\nRUN useradd -m -u 1234 tester\nUSER tester\n"), 0o644)
-	run(t, dir2, "docker", "build", "-q", "--label", testLabel+"=1", "-t", nonrootImg, ".")
+	run(t, dir2, "docker", append(append([]string{"build", "-q", "--label", testLabel + "=1"}, labelArgs...), "-t", nonrootImg, ".")...)
 	return helperImg, nonrootImg
 }
 
 // leftovers lists everything still carrying the labels.
-func leftovers(ctx context.Context, dk *docker.Client, labels map[string]string) (cs []docker.Container, ns []docker.Network, vs []docker.Volume) {
-	cs, _ = dk.ContainerList(ctx, labels)
-	ns, _ = dk.NetworkList(ctx, labels)
-	vs, _ = dk.VolumeList(ctx, labels)
+func leftovers(ctx context.Context, dk *docker.Client, sel docker.Selector) (cs []docker.Container, ns []docker.Network, vs []docker.Volume) {
+	cs, _ = dk.ContainerList(ctx, sel)
+	ns, _ = dk.NetworkList(ctx, sel)
+	vs, _ = dk.VolumeList(ctx, sel)
 	return
 }
 
@@ -321,23 +325,27 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	arch := docker.GoArch(info.Architecture)
 	suffix := randHex(4)
 	name := "pt-" + suffix
-	mine := map[string]string{LabelAgent: name}
+	install := "inst-" + suffix
+	mine, err := docker.Select(map[string]string{LabelAgent: name, LabelInstall: install})
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Whatever happens, remove everything this test's agent created (mirror and cache included).
 	t.Cleanup(func() {
 		bg := context.Background()
 		cs, ns, vs := leftovers(bg, dk, mine)
 		for _, c := range cs {
-			dk.ContainerRemove(bg, c.ID)
+			dk.ContainerRemove(bg, mine, c.ID)
 		}
 		for _, n := range ns {
-			dk.NetworkRemove(bg, n.ID)
+			dk.NetworkRemove(bg, mine, n.ID)
 		}
 		for _, v := range vs {
-			removeVolume(bg, dk, v.Name)
+			removeVolume(bg, dk, mine, v.Name)
 		}
 	})
 
-	helperImg, nonrootImg := buildImages(t, dk, arch, suffix)
+	helperImg, nonrootImg := buildImages(t, dk, mine, arch, suffix)
 	if _, err := dk.EnsureImage(ctx, "alpine:3.20", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +359,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	commit := run(t, repo, "git", "rev-parse", "HEAD")
 
 	// Leftovers from an earlier run of this agent: the startup sweep must remove them.
-	oldLabels := map[string]string{LabelAgent: name, LabelJob: "old-job", testLabel: "1"}
+	oldLabels := map[string]string{LabelAgent: name, LabelInstall: install, LabelJob: "old-job", testLabel: "1"}
 	if err := dk.VolumeCreate(ctx, "pitlane-ws-old-"+suffix, oldLabels); err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +373,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 
 	workDir := t.TempDir()
 	a, err := New(&Config{Server: srv.URL, Token: "tok", Name: name, Budget: api.Budget{CPUs: 8, Memory: "8GiB"},
-		Labels: []string{"testbox"}, HelperImage: helperImg, WorkDir: workDir})
+		Labels: []string{"testbox"}, HelperImage: helperImg, WorkDir: workDir, InstallID: install, PidsLimit: 321})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +401,8 @@ head -c 3000 /dev/zero > "$PITLANE_OUT/zz-too-big.bin"
 echo to-stderr >&2
 exit 3`,
 		Services: map[string]api.Service{"echo": {Image: "alpine:3.20",
-			Command: []string{"sh", "-c", "while true; do echo pong | nc -l -p 7000; done"}}},
+			// The reply carries the service's memory limit: the default service cost (512MiB).
+			Command: []string{"sh", "-c", `while true; do echo "pong $(cat /sys/fs/cgroup/memory.max)" | nc -l -p 7000; done`}}},
 		Cost: small, TimeoutSec: 120, OutputsMax: 2048,
 	}, commit, nil)
 	// B: cancelled by the server while running.
@@ -411,6 +420,15 @@ git log --format=%s -1
 git status --short && echo git-ok
 touch new-file && echo ws-writable
 echo e > "$PITLANE_OUT/e.txt"`,
+		Cost: small, TimeoutSec: 120}, commit, nil)
+
+	// H: the job runs hardened: only the agent's capability set (bounding set 0x4eb: CHOWN,
+	// DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID, NET_BIND_SERVICE), no-new-privileges, the
+	// configured pids limit; mount and mknod fail even as root.
+	jobH := fs.add("job-h", api.JobSpec{Image: "alpine:3.20", Command: `grep -E '^(CapBnd|CapEff|NoNewPrivs)' /proc/self/status
+echo "pids.max=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids/pids.max)"
+mkdir -p /mnt/x && if mount -t tmpfs none /mnt/x 2>/dev/null; then echo mount-ok; else echo mount-refused; fi
+if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refused; fi`,
 		Cost: small, TimeoutSec: 120}, commit, nil)
 
 	waitReport := func(j *fakeJob) *api.Report {
@@ -437,7 +455,7 @@ echo e > "$PITLANE_OUT/e.txt"`,
 		t.Errorf("A: report %+v\n%s", repA, logA)
 	}
 	for _, want := range []string{"hello from repo", "setup ran", "FOO=bar GREETING=hi CI=true job=job-a",
-		"service said: pong", "to-stderr", "[pitlane] service echo up", "[pitlane] exit code 3",
+		"service said: pong 536870912", "to-stderr", "[pitlane] service echo up", "[pitlane] exit code 3",
 		"zz-too-big.bin skipped: outputs_max"} {
 		if !strings.Contains(logA, want) {
 			t.Errorf("A: log lacks %q:\n%s", want, logA)
@@ -468,8 +486,20 @@ echo e > "$PITLANE_OUT/e.txt"`,
 		}
 	}
 
+	repH := waitReport(jobH)
+	logH := logOf(jobH)
+	if repH.State != api.StatePassed {
+		t.Errorf("H: report %+v\n%s", repH, logH)
+	}
+	for _, want := range []string{"CapBnd:\t00000000000004eb", "CapEff:\t00000000000004eb", "NoNewPrivs:\t1",
+		"pids.max=321", "mount-refused", "mknod-refused"} {
+		if !strings.Contains(logH, want) {
+			t.Errorf("H: log lacks %q:\n%s", want, logH)
+		}
+	}
+
 	// C: its containers disappear without a report.
-	cLabels := map[string]string{LabelAgent: name, LabelJob: "job-c"}
+	cLabels := mine.With(LabelJob, "job-c")
 	deadline := time.Now().Add(time.Minute)
 	for {
 		fs.mu.Lock()
@@ -632,6 +662,14 @@ func TestMainStartsAndStops(t *testing.T) {
 	defer mu.Unlock()
 	if len(polls) < 2 || polls[0].Version != Version || polls[0].Budget.Memory != "1GiB" {
 		t.Fatalf("polls: %+v", polls)
+	}
+	// A config written before install ids existed gets one, saved before anything was created.
+	saved, err := LoadConfig(path)
+	if err != nil || len(saved.InstallID) != 16 || saved.Token != "tok" {
+		t.Fatalf("install_id not persisted: %+v %v", saved, err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), "pids_limit") {
+		t.Fatalf("defaults were written into the config:\n%s", raw)
 	}
 	// An invalid config is refused before anything runs.
 	os.WriteFile(path, []byte("server: x\n"), 0o600)

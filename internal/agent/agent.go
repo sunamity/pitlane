@@ -26,7 +26,8 @@ var Version = "dev"
 
 // Labels on every container, network and volume the agent creates.
 const (
-	LabelAgent   = "dev.pitlane.agent"
+	LabelAgent   = docker.LabelAgent
+	LabelInstall = docker.LabelInstall
 	LabelJob     = "dev.pitlane.job"
 	LabelProject = "dev.pitlane.project"
 	LabelMirror  = "dev.pitlane.mirror"
@@ -51,6 +52,12 @@ func Main(ctx context.Context, args []string) error {
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("%s: %w", *cfgPath, err)
+	}
+	if cfg.InstallID == "" {
+		// Persist it before anything is created, so the next start finds this run's leftovers.
+		if cfg.InstallID, err = EnsureInstallID(*cfgPath); err != nil {
+			return fmt.Errorf("%s: saving install_id: %w", *cfgPath, err)
+		}
 	}
 	a, err := New(cfg)
 	if err != nil {
@@ -117,8 +124,12 @@ func New(cfg *Config) (*Agent, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.HelperImage == "" || cfg.WorkDir == "" {
+	if cfg.HelperImage == "" || cfg.WorkDir == "" || cfg.PidsLimit == 0 || cfg.VolumeRetention == "" {
 		cfg.applyDefaults()
+	}
+	if cfg.InstallID == "" {
+		// Main persists one first; an id that only lives in memory still keeps this run apart.
+		cfg.InstallID = NewInstallID()
 	}
 	mem, _ := api.ParseSize(cfg.Budget.Memory)
 	dk, err := docker.New(cfg.DockerHost)
@@ -279,15 +290,15 @@ func (a *Agent) signal() {
 	}
 }
 
-// hasCapacity reports whether running jobs leave some cpu and memory unused.
+// hasCapacity reports whether running jobs (with their services) leave some cpu and memory unused.
 func (a *Agent) hasCapacity() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var cpus float64
 	var mem int64
 	for _, rj := range a.running {
-		cpus += rj.lease.Spec.Cost.CPUs
-		m, _ := api.ParseSize(rj.lease.Spec.Cost.Memory)
+		c, m := rj.lease.Spec.Total() // the job and its services, as the server counts them
+		cpus += c
 		mem += m
 	}
 	return cpus < a.cfg.Budget.CPUs && mem < a.budgetMem
@@ -334,17 +345,62 @@ func (a *Agent) lockFor(m map[string]*sync.Mutex, key string) *sync.Mutex {
 
 // baseLabels are the labels on everything this agent creates.
 func (a *Agent) baseLabels() map[string]string {
-	m := map[string]string{LabelAgent: a.cfg.Name}
+	m := map[string]string{LabelAgent: a.cfg.Name, LabelInstall: a.cfg.InstallID}
 	for k, v := range a.extra {
 		m[k] = v
 	}
 	return m
 }
 
+// owned selects what this install of this agent created: its name and its install id. It is the
+// only place the agent builds a docker.Selector (a test checks), so every list and remove the
+// agent performs is filtered by both labels.
+func (a *Agent) owned() docker.Selector {
+	sel, err := docker.Select(map[string]string{LabelAgent: a.cfg.Name, LabelInstall: a.cfg.InstallID})
+	if err != nil {
+		panic(err) // New guarantees a name and an install id
+	}
+	return sel
+}
+
+// Container hardening for every container the agent creates (job, service, helper). Docker's
+// default set is cut down to what common test workloads need:
+//   - CHOWN, DAC_OVERRIDE, FOWNER: a root process may own, read and write files it did not
+//     create (package installs, fixture setup, the helper's chown of the workspace);
+//   - SETUID, SETGID: images that drop to another user (gosu, su-exec, postgres and redis
+//     entrypoints);
+//   - KILL: signal processes of another user in the container (test runners, service
+//     entrypoints);
+//   - NET_BIND_SERVICE: services listening on ports below 1024.
+//
+// Dropped from Docker's default: MKNOD, NET_RAW (raw sockets; ping keeps working through the
+// unprivileged ICMP sockets Docker enables), SETPCAP, SETFCAP, FSETID, SYS_CHROOT and AUDIT_WRITE. no-new-privileges stops setuid binaries (sudo) from gaining
+// privileges.
+var containerCaps = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"}
+
+// createContainer creates every container of the agent: it stamps the agent's labels and the
+// hardening (pids limit, capabilities, no-new-privileges) so no call site can skip them.
+func (a *Agent) createContainer(ctx context.Context, name string, cfg docker.ContainerConfig) (string, error) {
+	labels := a.baseLabels()
+	for k, v := range cfg.Labels {
+		if _, base := labels[k]; !base {
+			labels[k] = v
+		}
+	}
+	cfg.Labels = labels
+	pids := a.cfg.PidsLimit
+	cfg.HostConfig.PidsLimit = &pids
+	cfg.HostConfig.CapDrop = []string{"ALL"}
+	cfg.HostConfig.CapAdd = append([]string(nil), containerCaps...)
+	cfg.HostConfig.SecurityOpt = []string{"no-new-privileges"}
+	return a.dk.ContainerCreate(ctx, name, cfg)
+}
+
 // sweep removes containers, networks and volumes this agent left behind (at startup it holds no
 // jobs, so that is all of them), keeping the mirror and cache volumes, and the old job directories.
+// It only sees objects with this agent's name and install id.
 func (a *Agent) sweep(ctx context.Context) {
-	n := a.removeLabelled(ctx, map[string]string{LabelAgent: a.cfg.Name}, func(l map[string]string) bool {
+	n := a.removeLabelled(ctx, a.owned(), func(l map[string]string) bool {
 		return l[LabelMirror] != "1" && l[LabelCache] != "1"
 	})
 	if n > 0 {
@@ -356,46 +412,46 @@ func (a *Agent) sweep(ctx context.Context) {
 	}
 }
 
-// removeLabelled removes the containers, then networks, then volumes carrying labels for which
-// keep-filter del returns true. It returns how many it removed.
-func (a *Agent) removeLabelled(ctx context.Context, labels map[string]string, del func(map[string]string) bool) int {
+// removeLabelled removes the containers, then networks, then volumes that sel selects and for
+// which del returns true. It returns how many it removed.
+func (a *Agent) removeLabelled(ctx context.Context, sel docker.Selector, del func(map[string]string) bool) int {
 	n := 0
-	if cs, err := a.dk.ContainerList(ctx, labels); err != nil {
+	if cs, err := a.dk.ContainerList(ctx, sel); err != nil {
 		a.logf("cleanup: list containers: %v", err)
 	} else {
 		for _, c := range cs {
 			if !del(c.Labels) {
 				continue
 			}
-			if err := a.dk.ContainerRemove(ctx, c.ID); err != nil {
+			if err := a.dk.ContainerRemove(ctx, sel, c.ID); err != nil {
 				a.logf("cleanup: remove container %.12s: %v", c.ID, err)
 			} else {
 				n++
 			}
 		}
 	}
-	if ns, err := a.dk.NetworkList(ctx, labels); err != nil {
+	if ns, err := a.dk.NetworkList(ctx, sel); err != nil {
 		a.logf("cleanup: list networks: %v", err)
 	} else {
 		for _, nw := range ns {
 			if !del(nw.Labels) {
 				continue
 			}
-			if err := a.dk.NetworkRemove(ctx, nw.ID); err != nil {
+			if err := a.dk.NetworkRemove(ctx, sel, nw.ID); err != nil {
 				a.logf("cleanup: remove network %s: %v", nw.Name, err)
 			} else {
 				n++
 			}
 		}
 	}
-	if vs, err := a.dk.VolumeList(ctx, labels); err != nil {
+	if vs, err := a.dk.VolumeList(ctx, sel); err != nil {
 		a.logf("cleanup: list volumes: %v", err)
 	} else {
 		for _, v := range vs {
 			if !del(v.Labels) {
 				continue
 			}
-			if err := removeVolume(ctx, a.dk, v.Name); err != nil {
+			if err := removeVolume(ctx, a.dk, sel, v.Name); err != nil {
 				a.logf("cleanup: remove volume %s: %v", v.Name, err)
 			} else {
 				n++
@@ -406,10 +462,10 @@ func (a *Agent) removeLabelled(ctx context.Context, labels map[string]string, de
 }
 
 // removeVolume retries briefly: a just-removed container can hold a volume for a moment.
-func removeVolume(ctx context.Context, dk *docker.Client, name string) error {
+func removeVolume(ctx context.Context, dk *docker.Client, sel docker.Selector, name string) error {
 	var err error
 	for i := 0; i < 10; i++ {
-		if err = dk.VolumeRemove(ctx, name); err == nil || !docker.IsConflict(err) {
+		if err = dk.VolumeRemove(ctx, sel, name); err == nil || !docker.IsConflict(err) {
 			return err
 		}
 		select {
@@ -433,7 +489,6 @@ func (a *Agent) removeDir(ctx context.Context, dir string) {
 		Entrypoint: []string{},
 		Cmd:        []string{"rm", "-rf", "/d/" + base},
 		User:       "0",
-		Labels:     a.baseLabels(),
 		HostConfig: docker.HostConfig{Mounts: []docker.Mount{{Type: "bind", Source: parent, Target: "/d"}}},
 	})
 	if err == nil {

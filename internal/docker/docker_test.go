@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -140,19 +141,24 @@ func TestDockerLifecycle(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	labels := map[string]string{"dev.pitlane.test": "1", "dev.pitlane.agent": "docker-test-" + time.Now().Format("150405.000000")}
+	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-test-" + time.Now().Format("150405.000000"),
+		LabelInstall: "test"}
+	sel, err := Select(labels)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cleanup := func() {
-		cs, _ := c.ContainerList(context.Background(), labels)
+		cs, _ := c.ContainerList(context.Background(), sel)
 		for _, x := range cs {
-			c.ContainerRemove(context.Background(), x.ID)
+			c.ContainerRemove(context.Background(), sel, x.ID)
 		}
-		ns, _ := c.NetworkList(context.Background(), labels)
+		ns, _ := c.NetworkList(context.Background(), sel)
 		for _, x := range ns {
-			c.NetworkRemove(context.Background(), x.ID)
+			c.NetworkRemove(context.Background(), sel, x.ID)
 		}
-		vs, _ := c.VolumeList(context.Background(), labels)
+		vs, _ := c.VolumeList(context.Background(), sel)
 		for _, x := range vs {
-			c.VolumeRemove(context.Background(), x.Name)
+			c.VolumeRemove(context.Background(), sel, x.Name)
 		}
 	}
 	t.Cleanup(cleanup)
@@ -215,35 +221,43 @@ func TestDockerLifecycle(t *testing.T) {
 		t.Fatalf("logs: stdout %q stderr %q", out.String(), errb.String())
 	}
 
-	cs, err := c.ContainerList(ctx, labels)
+	cs, err := c.ContainerList(ctx, sel)
 	if err != nil || len(cs) != 1 || cs[0].ID != id {
 		t.Fatalf("list: %+v %v", cs, err)
 	}
 	if err := c.ContainerKill(ctx, id, "KILL"); err != nil { // exited: not an error
 		t.Fatalf("kill exited: %v", err)
 	}
-	if err := c.ContainerRemove(ctx, id); err != nil {
+	// Another install of the same agent name owns nothing here.
+	other := sel.With(LabelInstall, "other")
+	if err := c.ContainerRemove(ctx, other, id); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("remove with another install's selector: %v", err)
+	}
+	if err := c.VolumeRemove(ctx, other, vol); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("volume remove with another install's selector: %v", err)
+	}
+	if err := c.ContainerRemove(ctx, sel, id); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ContainerRemove(ctx, id); err != nil { // gone: not an error
+	if err := c.ContainerRemove(ctx, sel, id); err != nil { // gone: not an error
 		t.Fatalf("remove twice: %v", err)
 	}
-	if err := c.NetworkRemove(ctx, netID); err != nil {
+	if err := c.NetworkRemove(ctx, sel, netID); err != nil {
 		t.Fatal(err)
 	}
-	if vs, _ := c.VolumeList(ctx, labels); len(vs) != 1 {
+	if vs, _ := c.VolumeList(ctx, sel); len(vs) != 1 {
 		t.Fatalf("volumes: %+v", vs)
 	}
-	if err := c.VolumeRemove(ctx, vol); err != nil {
+	if err := c.VolumeRemove(ctx, sel, vol); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.ImageInspect(ctx, "pitlane-test-no-such-image:never"); !IsNotFound(err) {
 		t.Fatalf("missing image: %v", err)
 	}
 	cleanup()
-	cs, _ = c.ContainerList(ctx, labels)
-	ns, _ := c.NetworkList(ctx, labels)
-	vs, _ := c.VolumeList(ctx, labels)
+	cs, _ = c.ContainerList(ctx, sel)
+	ns, _ := c.NetworkList(ctx, sel)
+	vs, _ := c.VolumeList(ctx, sel)
 	if len(cs)+len(ns)+len(vs) != 0 {
 		t.Fatalf("leftovers: %d containers, %d networks, %d volumes", len(cs), len(ns), len(vs))
 	}

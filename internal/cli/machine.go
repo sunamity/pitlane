@@ -173,6 +173,12 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 		cfg.Labels = labels.vals
 	}
 	path := a.Env.AgentConfigPath()
+	// Keep the install id of an earlier join on this machine: the agent only cleans up what
+	// carries its install id, so a new one would orphan the earlier install's leftovers.
+	cfg.InstallID = agent.NewInstallID()
+	if old, err := agent.LoadConfig(path); err == nil && old.InstallID != "" {
+		cfg.InstallID = old.InstallID
+	}
 	if err := cfg.Save(path); err != nil {
 		return a.fail(cf.c, err)
 	}

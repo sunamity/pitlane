@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +21,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/docker"
 )
 
 func TestLogBufferPendingAck(t *testing.T) {
@@ -593,4 +597,77 @@ func TestLogBufferWriteDuringPost(t *testing.T) {
 		len(droppedRE.FindAllString(got, -1)) != 1 {
 		t.Fatalf("server log:\n%s", got)
 	}
+}
+
+// Source guard (architecture §8): in the agent's code, containers are created only through
+// createContainer (labels and hardening stamped), and Docker selectors are built only in owned
+// (agent name + install id), so every list and remove is filtered by both labels.
+func TestDockerCallSitesAreGuarded(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range pkgs {
+		for fname, f := range pkg.Files {
+			for _, d := range f.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					switch sel.Sel.Name {
+					case "ContainerCreate":
+						if fn.Name.Name != "createContainer" {
+							t.Errorf("%s: %s calls ContainerCreate directly; use createContainer", fname, fn.Name.Name)
+						}
+					case "Select":
+						if x, ok := sel.X.(*ast.Ident); ok && x.Name == "docker" && fn.Name.Name != "owned" {
+							t.Errorf("%s: %s builds a docker.Selector; use a.owned()", fname, fn.Name.Name)
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+}
+
+func TestCreateContainerStampsHardening(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		w.Write([]byte(`{"Id":"c1"}`))
+	}))
+	defer srv.Close()
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "m1", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.createContainer(context.Background(), "", dockerConfigWithLabel(LabelAgent, "spoofed")); err != nil {
+		t.Fatal(err)
+	}
+	hc := got["HostConfig"].(map[string]any)
+	labels := got["Labels"].(map[string]any)
+	if hc["PidsLimit"] != float64(DefaultPidsLimit) || fmt.Sprint(hc["CapDrop"]) != "[ALL]" ||
+		fmt.Sprint(hc["CapAdd"]) != "[CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE]" ||
+		fmt.Sprint(hc["SecurityOpt"]) != "[no-new-privileges]" {
+		t.Fatalf("host config %v", hc)
+	}
+	if labels[LabelAgent] != "m1" || labels[LabelInstall] != "i1" || labels["x"] != "y" {
+		t.Fatalf("labels %v: the agent's own labels must win", labels)
+	}
+}
+
+func dockerConfigWithLabel(k, v string) docker.ContainerConfig {
+	return docker.ContainerConfig{Image: "x", Labels: map[string]string{k: v, "x": "y"}}
 }
