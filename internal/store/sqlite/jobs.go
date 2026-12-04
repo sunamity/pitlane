@@ -30,9 +30,6 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 		return j, err
 	}
 	j.CancelReq, j.PreemptReq = stop == sched.StopCancel, stop == sched.StopPreempt
-	if j.State != api.StateRunning {
-		j.Phase = "" // the last attempt's, kept on the row
-	}
 	if schedCPUs > 0 {
 		j.SchedCost = &api.Resources{CPUs: schedCPUs, Memory: schedMem}
 	}
@@ -458,7 +455,7 @@ func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, re
 		return err
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = ?, exit_code = ?, reason = ?, finished_at = ?,
-		lease_id = '', lease_expires = 0 WHERE id = ?`, state, exitArg, reason, ms(t.now), j.ID); err != nil {
+		lease_id = '', lease_expires = 0, phase = '' WHERE id = ?`, state, exitArg, reason, ms(t.now), j.ID); err != nil {
 		return err
 	}
 	msg := state

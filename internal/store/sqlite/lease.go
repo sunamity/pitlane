@@ -104,7 +104,7 @@ func (t *txn) fence(ctx context.Context, org, machine, id, lease string) (leased
 	return l, t.seen(ctx, org, machine)
 }
 
-func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64) (api.LogReply, error) {
+func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64, phase string) (api.LogReply, error) {
 	var reply api.LogReply
 	err := s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
@@ -131,8 +131,17 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 			q, args = q+`, mem_now = ?`, append(args, mem)
 			t.sched = t.sched || mem > l.held
 		}
+		newPhase := phase != "" && phase != l.job.Phase
+		if newPhase {
+			q, args = q+`, phase = ?`, append(args, phase)
+		}
 		if _, err := t.ExecContext(ctx, q+` WHERE id = ?`, append(args, id)...); err != nil {
 			return err
+		}
+		if newPhase {
+			if err := t.emit(ctx, jobEvent(api.EvJobPhase, "", l.job, map[string]any{"phase": phase, "attempt": l.job.Attempt})); err != nil {
+				return err
+			}
 		}
 		// A retry may resend bytes the server already holds; keep only the new suffix. Bytes
 		// over log_max still count as accepted, so the machine's offsets keep moving.
@@ -147,19 +156,6 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 		return nil
 	})
 	return reply, err
-}
-
-func (s *Store) SetPhase(ctx context.Context, org, machine, id, lease, phase string) error {
-	return s.tx(ctx, func(t *txn) error {
-		l, err := t.fence(ctx, org, machine, id, lease)
-		if err != nil || l.job.Phase == phase {
-			return err
-		}
-		if _, err := t.ExecContext(ctx, `UPDATE jobs SET phase = ? WHERE id = ?`, phase, id); err != nil {
-			return err
-		}
-		return t.emit(ctx, jobEvent(api.EvJobPhase, "", l.job, map[string]any{"phase": phase, "attempt": l.job.Attempt}))
-	})
 }
 
 func (s *Store) LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error) {
@@ -355,7 +351,7 @@ func (t *txn) toQueue(ctx context.Context, id string) error {
 	}
 	_, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
 		started_at = NULL, attempt_bytes = 0, queued_at = ?, stop = '', stop_for = '', stop_sent = 0, sched_cpus = 0, sched_mem = 0,
-		mem_now = 0 WHERE id = ?`, ms(t.now), id)
+		mem_now = 0, phase = '' WHERE id = ?`, ms(t.now), id)
 	return err
 }
 

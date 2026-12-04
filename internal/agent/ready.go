@@ -71,14 +71,6 @@ type errServices []*errNotReady
 
 func (e errServices) Error() string { return e[0].Error() }
 
-func (e errServices) Unwrap() []error {
-	errs := make([]error, len(e))
-	for i, nr := range e {
-		errs[i] = nr
-	}
-	return errs
-}
-
 // The TCP and HTTP probes run in a helper container (it has bash, curl and coreutils). Values
 // come in as arguments, never pasted into the scripts. On failure each prints one line saying
 // why, which becomes the check's last result.
@@ -104,7 +96,7 @@ exit 1`
 type check struct {
 	name              string
 	svc               startedService
-	ready             api.Ready // with its defaults
+	timeoutText       string // its ready.timeout as written, for the reason
 	timeout, interval time.Duration
 	container         string                   // where the probe runs
 	cmd               func(limit int) []string // the probe for one attempt of at most limit seconds
@@ -153,7 +145,7 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 			continue
 		}
 		r := spec.Services[name].Ready.WithDefaults()
-		c := check{name: name, svc: started[name], ready: r}
+		c := check{name: name, svc: started[name], timeoutText: r.Timeout}
 		c.timeout, c.interval = readyDurations(r)
 		switch {
 		case r.TCP != 0:
@@ -253,66 +245,53 @@ type probeResult struct {
 // only once it has returned.
 func (j *job) awaitReady(ctx context.Context, c check) error {
 	exited := j.watchExit(ctx, c.svc.id)
-	deadline := c.svc.at.Add(c.timeout)
+	deadline := time.NewTimer(time.Until(c.svc.at.Add(c.timeout)))
+	defer deadline.Stop()
 	var (
 		pending chan probeResult // the outstanding probe, if any
 		limit   time.Duration    // its limit
 		ends    <-chan time.Time // when it counts as failed
-		last    string
+		next    <-chan time.Time // the end of the pause before the next probe
+		last    string           // the last probe's result
 	)
-	// got takes a probe's result; true when the service is ready.
-	got := func(r probeResult) bool {
-		pending, ends = nil, nil
-		if r.ok {
-			j.logf("service %s ready in %s", c.name, time.Since(c.svc.at).Round(100*time.Millisecond))
-			return true
+	start := func() {
+		limit = min(time.Until(c.svc.at.Add(c.timeout)), maxProbe)
+		if limit <= 0 {
+			return // the deadline ends the wait
 		}
-		last = r.detail
-		return false
+		ch := make(chan probeResult, 1)
+		go func() { ch <- j.probe(ctx, c, limit) }()
+		pending, ends = ch, time.After(limit+probeGrace)
 	}
+	start()
 	for {
-		if pending == nil {
-			left := time.Until(deadline)
-			if left <= 0 {
-				return &errNotReady{service: c.name, timeout: c.ready.Timeout, last: last}
-			}
-			limit = min(left, maxProbe)
-			ch := make(chan probeResult, 1)
-			go func() { ch <- j.probe(ctx, c, limit) }()
-			pending, ends = ch, time.After(limit+probeGrace)
-		}
-		// The attempt: its result, or its end while it still runs.
 		select {
 		case r := <-pending:
-			if got(r) {
+			if r.ok {
+				j.logf("service %s ready in %s", c.name, time.Since(c.svc.at).Round(100*time.Millisecond))
 				return nil
 			}
-		case <-ends:
-			ends = nil
-			last = fmt.Sprintf("did not finish within %s", limit.Round(time.Second))
-		case code := <-exited:
-			return &errNotReady{service: c.name, exited: true, exitCode: code}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if time.Until(deadline) <= 0 {
-			return &errNotReady{service: c.name, timeout: c.ready.Timeout, last: last}
-		}
-		// The pause before the next attempt; a probe still running may return meanwhile.
-		select {
-		case r := <-pending:
-			if got(r) {
-				return nil
+			pending, ends, last = nil, nil, r.detail
+			if next == nil {
+				next = time.After(c.interval)
 			}
-			continue
-		case <-time.After(min(c.interval, time.Until(deadline))):
+		case <-ends: // still running: failed, and no new probe until it returns
+			ends, last = nil, fmt.Sprintf("did not finish within %s", limit.Round(time.Second))
+			next = time.After(c.interval)
+		case <-next:
+			next = nil
+			if pending == nil {
+				start()
+			}
 		case code := <-exited:
 			return &errNotReady{service: c.name, exited: true, exitCode: code}
+		case <-deadline.C:
+			if pending != nil && last == "" {
+				last = fmt.Sprintf("did not finish within %s", limit.Round(time.Second))
+			}
+			return &errNotReady{service: c.name, timeout: c.timeoutText, last: last}
 		case <-ctx.Done():
 			return ctx.Err()
-		}
-		if pending != nil && time.Until(deadline) <= 0 {
-			return &errNotReady{service: c.name, timeout: c.ready.Timeout, last: last}
 		}
 	}
 }

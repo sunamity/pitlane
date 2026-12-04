@@ -216,25 +216,31 @@ func (j *job) execute(ctx context.Context) *api.Report {
 
 	mirrorVol := volumeName("pitlane-git-", j.org(), l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
-	caches := jobCacheSet(spec)
+	// A shared cache is kept (and pruned when unused); a per-job one carries the job's label, so
+	// cleanup removes it with the workspace.
+	type cacheVol struct {
+		name, vol string
+		perJob    bool
+	}
+	var cacheVols []cacheVol
 	j.persistent = []string{mirrorVol}
-	for _, name := range sortedKeys(caches) {
-		if !caches[name].PerJob {
-			j.persistent = append(j.persistent, j.cacheVolume(name, false))
+	for name, c := range jobCacheSet(spec) {
+		cv := cacheVol{name, j.cacheVolume(name, c.PerJob), c.PerJob}
+		cacheVols = append(cacheVols, cv)
+		if !c.PerJob {
+			j.persistent = append(j.persistent, cv.vol)
 		}
 	}
 	a.touchVolumes(j.persistent...) // used now (and again when the job ends)
 	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
 		return j.fail(ctx, err)
 	}
-	for _, name := range sortedKeys(caches) {
-		// A shared cache is kept (and pruned when unused); a per-job one carries the job's label,
-		// so cleanup removes it with the workspace.
-		labels := map[string]string{LabelCacheName: name}
-		if !caches[name].PerJob {
+	for _, cv := range cacheVols {
+		labels := map[string]string{LabelCacheName: cv.name}
+		if !cv.perJob {
 			labels[LabelCache] = "1"
 		}
-		if err := j.volume(ctx, j.cacheVolume(name, caches[name].PerJob), labels, caches[name].PerJob); err != nil {
+		if err := j.volume(ctx, cv.vol, labels, cv.perJob); err != nil {
 			return j.fail(ctx, err)
 		}
 	}
@@ -678,13 +684,11 @@ func (j *job) cacheVolume(name string, perJob bool) string {
 // name is per-job everywhere in the job or nowhere).
 func jobCacheSet(spec api.JobSpec) map[string]api.Cache {
 	set := maps.Clone(spec.Caches)
+	if set == nil {
+		set = map[string]api.Cache{}
+	}
 	for _, svc := range spec.Services {
-		for name, c := range svc.Caches {
-			if set == nil {
-				set = map[string]api.Cache{}
-			}
-			set[name] = c
-		}
+		maps.Copy(set, svc.Caches)
 	}
 	return set
 }
@@ -785,28 +789,36 @@ func (j *job) hardMem(declared int64) int64 {
 // serviceOOM is the report of a job whose services exited before they were ready because the
 // kernel killed one for memory: below its declared limit, the server runs the job again at its
 // declared memory (oom), as for a job container killed there; at its declared limit, the job
-// ends in error, the reason saying so. nil when no exited service was killed for memory.
+// ends in error, the reason saying so. nil when no service was killed for memory.
 func (j *job) serviceOOM(ctx context.Context, err error) *api.Report {
 	var nrs errServices
 	if !errors.As(err, &nrs) || ctx.Err() != nil {
 		return nil
 	}
+	// One pass over every container (only services run yet), re-checked for a moment when a
+	// service that exited was SIGKILLed.
+	code, exited := 0, false
 	for _, nr := range nrs {
-		if !nr.exited {
-			continue
+		if nr.exited {
+			if !exited || nr.exitCode == oomExit {
+				code = nr.exitCode
+			}
+			exited = true
 		}
-		k, ok := j.oomKilled(ctx, nr.exitCode)
-		if !ok {
-			continue
-		}
-		if k.hard >= k.declared {
-			j.logf("%s: out of memory at %s, its declared limit", k.who, api.FormatMem(k.hard))
-			return &api.Report{State: api.StateError, Reason: k.who + " out of memory"}
-		}
-		j.logf("%s: out of memory at %s; retrying with %s", k.who, api.FormatMem(k.hard), api.FormatMem(k.declared))
-		return &api.Report{State: api.StateOOM, Reason: "out of memory"}
 	}
-	return nil
+	if !exited {
+		return nil
+	}
+	k, ok := j.oomKilled(ctx, code)
+	switch {
+	case !ok:
+		return nil
+	case k.hard >= k.declared:
+		j.logf("%s: out of memory at %s, its declared limit", k.who, api.FormatMem(k.hard))
+		return &api.Report{State: api.StateError, Reason: k.who + " out of memory"}
+	}
+	j.logf("%s: out of memory at %s; retrying with %s", k.who, api.FormatMem(k.hard), api.FormatMem(k.declared))
+	return &api.Report{State: api.StateOOM, Reason: "out of memory"}
 }
 
 // oomKilled reports the first of the job's containers (the job container first) the kernel

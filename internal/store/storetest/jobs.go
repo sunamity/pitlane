@@ -144,7 +144,7 @@ func testCancel(t *testing.T, e *env) {
 	if j := e.job(r.ID); j.State != api.StateRunning || !j.CancelReq {
 		t.Fatalf("running job: %+v", j)
 	}
-	reply, err := e.s.AppendLog(e.ctx, org, m, r.ID, l.LeaseID, 0, nil, 0)
+	reply, err := e.s.AppendLog(e.ctx, org, m, r.ID, l.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	if !reply.Cancel {
 		t.Fatal("heartbeat must carry the cancel flag")

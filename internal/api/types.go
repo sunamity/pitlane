@@ -545,8 +545,8 @@ const (
 	PhaseRunning  = "running"  // the command runs
 )
 
-// ValidPhase reports whether p is a phase a machine may report.
-func ValidPhase(p string) bool { return p == PhaseSetup || p == PhaseServices || p == PhaseRunning }
+// Phases lists the phases a machine may report, in order.
+var Phases = []string{PhaseSetup, PhaseServices, PhaseRunning}
 
 // LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem=&phase= (raw body; empty = plain
 // heartbeat). mem is the memory the job's containers use now: the server counts a running job

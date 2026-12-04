@@ -87,11 +87,11 @@ function CostTable({ job: j }: { job: Job }) {
 /**
  * What a running attempt does before its command, from the phase its machine reports with each
  * heartbeat: setting up (images, checkout), or starting its services and waiting for their
- * readiness checks. Nothing once the command runs, or from machines that do not report a phase.
+ * readiness checks. Only shown in those two phases; the page cannot tell which services already
+ * passed their check, so it names every one that has a check.
  */
 function SetupLine({ job: j }: { job: Job }) {
   if (j.phase === "setup") return <span data-setup>Setting up · the command has not started</span>
-  if (j.phase !== "services") return null
   const checked = Object.entries(j.spec.services ?? {})
     .filter(([, s]) => s.ready)
     .map(([name]) => name)

@@ -117,11 +117,10 @@ func ValidateSpec(s api.ProjectSpec) error {
 	return nil
 }
 
-// checkCaches checks cache names and paths, and that no two caches of one container share a
-// path. A path may be any clean absolute path (a home directory, a runtime's download cache,
-// /opt/…) except the root, the kernel's filesystems and the agent's own mounts.
+// checkCaches checks cache names and paths. A path may be any clean absolute path (a home
+// directory, a runtime's download cache, /opt/…) except the root, the kernel's filesystems and
+// the agent's own mounts. checkJobCaches checks what each container mounts as a whole.
 func checkCaches(bad func(string, ...any), where string, caches map[string]api.Cache) {
-	at := map[string]string{} // path -> cache name
 	for _, name := range slices.Sorted(maps.Keys(caches)) {
 		p := caches[name].Path
 		if !ValidName(name) {
@@ -132,11 +131,19 @@ func checkCaches(bad func(string, ...any), where string, caches map[string]api.C
 			bad("%scache %s: path %q must be a clean absolute path other than /, like /root/.cache/deps", where, name, p)
 		case reservedPath(p) != "":
 			bad("%scache %s: path %q is under %s, which a cache cannot replace", where, name, p, reservedPath(p))
-		case at[p] != "":
-			bad("%scaches %s and %s have the same path %q", where, at[p], name, p)
-		default:
-			at[p] = name
 		}
+	}
+}
+
+// samePath reports two caches of one container at one path.
+func samePath(bad func(string, ...any), where string, caches map[string]api.Cache) {
+	at := map[string]string{} // path -> cache name
+	for _, name := range slices.Sorted(maps.Keys(caches)) {
+		p := caches[name].Path
+		if other := at[p]; other != "" {
+			bad("%scaches %s and %s have the same path %q", where, other, name, p)
+		}
+		at[p] = name
 	}
 }
 
@@ -164,16 +171,13 @@ func jobCaches(p api.ProjectSpec, sc api.ScopeSpec) map[string]api.Cache {
 	return caches
 }
 
-// checkJobCaches checks a job's merged caches: no two share a path in the job container, and a
-// cache name is per-job everywhere in the job or nowhere (one name is one volume in a job).
+// checkJobCaches checks what a job's containers mount: no two caches of the job container (the
+// project's and the scope's, merged) or of one service share a path, and a cache name is per-job
+// everywhere in the job or nowhere (one name is one volume in a job).
 func checkJobCaches(bad func(string, ...any), where string, caches map[string]api.Cache, services map[string]api.Service) {
-	at := map[string]string{}
-	for _, name := range slices.Sorted(maps.Keys(caches)) {
-		p := caches[name].Path
-		if other := at[p]; other != "" {
-			bad("%scaches %s and %s have the same path %q in the job container", where, other, name, p)
-		}
-		at[p] = name
+	samePath(bad, where+"job container: ", caches)
+	for _, svc := range slices.Sorted(maps.Keys(services)) {
+		samePath(bad, where+"service "+svc+": ", services[svc].Caches)
 	}
 	perJob := map[string]bool{}
 	for name, c := range caches {
@@ -299,7 +303,7 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 			svc.Env = maps.Clone(svc.Env)
 			svc.Command = slices.Clone(svc.Command)
 			svc.Caches = maps.Clone(svc.Caches)
-			if svc.Ready != nil { // frozen with its defaults, like the cost, and within the job's timeout
+			if svc.Ready != nil { // frozen with its defaults, like the cost, and within the job's timeout (checked at apply since this version)
 				r := svc.Ready.WithDefaults()
 				if d, err := time.ParseDuration(r.Timeout); err != nil || d > timeout {
 					r.Timeout = timeout.String()
@@ -309,7 +313,7 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 			services[name] = svc
 		}
 	}
-	// The merge can make two caches share a path, or mix per-job and shared under one name.
+	// Checked at apply too; again here for projects applied before those checks existed.
 	caches := jobCaches(p.Spec, sc)
 	var errs []string
 	checkJobCaches(func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }, "", caches, sc.Services)

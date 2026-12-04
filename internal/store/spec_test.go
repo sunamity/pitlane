@@ -89,18 +89,18 @@ func TestValidateReadyAndCaches(t *testing.T) {
 		"cache ws":      {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/workspace/.cache"}} }, "is under /workspace"},
 		"cache out":     {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/pitlane/out"}} }, "is under /pitlane"},
 		"cache dup": {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"a": {Path: "/c"}, "b": {Path: "/c"}} },
-			`caches a and b have the same path "/c"`},
+			`scope unit: job container: caches a and b have the same path "/c"`},
 		"merged dup": {func(s *api.ProjectSpec) {
 			s.Caches = map[string]api.Cache{"a": {Path: "/c"}}
 			sc := s.Scopes["unit"]
 			sc.Caches = map[string]api.Cache{"b": {Path: "/c"}}
 			s.Scopes["unit"] = sc
-		}, `scope unit: caches a and b have the same path "/c" in the job container`},
+		}, `scope unit: job container: caches a and b have the same path "/c"`},
 		"service dup": {func(s *api.ProjectSpec) {
 			sc := s.Scopes["unit"]
 			sc.Services = map[string]api.Service{"svc": {Image: "x:1", Caches: map[string]api.Cache{"a": {Path: "/d"}, "b": {Path: "/d"}}}}
 			s.Scopes["unit"] = sc
-		}, `service svc: caches a and b have the same path "/d"`},
+		}, `scope unit: service svc: caches a and b have the same path "/d"`},
 		"per_job mixed": {func(s *api.ProjectSpec) {
 			s.Caches = map[string]api.Cache{"data": {Path: "/data"}}
 			sc := s.Scopes["unit"]
