@@ -310,9 +310,9 @@ func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash, tokenHash 
 		if err != nil {
 			return err
 		}
-		out = api.JoinRequestStatus{State: r.State, Verify: r.Verify}
 		switch r.State {
 		case api.RequestPending:
+			out = api.JoinRequestStatus{State: r.State, Verify: r.Verify}
 			return nil
 		case api.RequestRejected:
 			return api.E(api.CodeJoinRejected, "ask the server's admin", "join request %s was rejected by %s", r.Verify, r.DecidedBy)
@@ -331,7 +331,7 @@ func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash, tokenHash 
 		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = 'joined', name = ? WHERE id = ?`, m.Name, r.ID); err != nil {
 			return err
 		}
-		out.State, out.Machine = api.RequestJoined, &m
+		out = api.JoinRequestStatus{State: api.RequestJoined, Verify: r.Verify, Machine: &m}
 		return nil
 	})
 	return out, err

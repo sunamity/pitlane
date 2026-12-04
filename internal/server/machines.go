@@ -183,6 +183,81 @@ func (s *Server) machinesJoin(c *call) (any, error) {
 	return api.JoinResult{Machine: m, Token: token}, nil
 }
 
+// maxAsk caps the body of an unauthenticated join request.
+const maxAsk = 16 << 10
+
+// machinesRequest records a join request from a machine without a code (no token). Requests are
+// accepted on the main listener only: when serve.yaml gains a separate UI listener (ui_listen),
+// refuse them here for connections that came in on it (mark the listener in
+// http.Server.ConnContext and check it on c.r.Context()).
+func (s *Server) machinesRequest(c *call) (any, error) {
+	var req api.JoinAsk
+	if err := decode(c, &req, maxAsk); err != nil {
+		return nil, err
+	}
+	secret := newSecret("plr_")
+	r, err := s.store.RequestJoin(c.r.Context(), c.org(), req, sourceAddr(c.r), hashSecret(secret))
+	if err != nil {
+		return nil, err
+	}
+	s.log.Info("join request", "verify", r.Verify, "name", r.Name, "platform", r.Platform, "source", r.Source)
+	return api.JoinAskResult{ID: r.ID, Secret: secret, Verify: r.Verify, ExpiresAt: r.ExpiresAt}, nil
+}
+
+// sourceAddr is the address a request came from: the peer, never a forwarded-for header.
+func sourceAddr(r *http.Request) string {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	return r.RemoteAddr
+}
+
+// machinesRequestStatus long-polls a join request until it is decided. The first answer after
+// an approval creates the machine and carries its token; the token is minted here so that it is
+// never stored.
+func (s *Server) machinesRequestStatus(c *call) (any, error) {
+	secret := strings.TrimSpace(c.r.Header.Get(api.HeaderRequestSecret))
+	if secret == "" {
+		return nil, api.E(api.CodeUnauthorized, "send the request secret in "+api.HeaderRequestSecret, "missing join request secret")
+	}
+	wait, err := waitParam(c)
+	if err != nil {
+		return nil, err
+	}
+	ctx, id := c.r.Context(), c.r.PathValue("id")
+	var out api.JoinRequestStatus
+	err = s.poll(ctx, wait, func() (bool, error) {
+		token := newSecret("plm_")
+		st, err := s.store.CollectJoin(ctx, c.org(), id, hashSecret(secret), hashSecret(token))
+		if st.State == api.RequestJoined {
+			st.Token = token
+			s.log.Info("machine joined", "machine", st.Machine.Name, "platform", st.Machine.Platform, "verify", st.Verify)
+		}
+		out = st
+		return st.State != api.RequestPending, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Server) machinesRequests(c *call) (any, error) {
+	return s.store.JoinRequests(c.r.Context(), c.org())
+}
+
+func (s *Server) machinesApprove(c *call) (any, error) {
+	var req api.ApproveRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	return s.store.ApproveJoin(c.r.Context(), c.org(), c.r.PathValue("ref"), req, c.p.Name)
+}
+
+func (s *Server) machinesReject(c *call) (any, error) {
+	return s.store.RejectJoin(c.r.Context(), c.org(), c.r.PathValue("ref"), c.p.Name)
+}
+
 func (s *Server) machineState(state string) handler {
 	return func(c *call) (any, error) {
 		return s.store.SetMachineState(c.r.Context(), c.org(), c.r.PathValue("name"), state, c.p.Name)
