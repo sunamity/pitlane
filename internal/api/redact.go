@@ -62,3 +62,23 @@ func RedactJob(j Job) Job {
 	}
 	return j
 }
+
+// joinRequestEvents carry a join request's verification code and source address, which only
+// admins (who approve requests) see.
+var joinRequestEvents = map[string]bool{EvMachineRequested: true, EvMachineApproved: true, EvMachineRejected: true}
+
+// RedactEvent returns the event as a caller with scopes sees it: below admin, a join request
+// event's verification code and source address are replaced by Redacted. The event passed in
+// is not changed.
+func RedactEvent(ev Event, scopes []string) Event {
+	if !joinRequestEvents[ev.Type] || ScopeAllows(scopes, ScopeAdmin) {
+		return ev
+	}
+	ev.Data = maps.Clone(ev.Data)
+	for _, k := range []string{"verify", "source"} {
+		if _, ok := ev.Data[k]; ok {
+			ev.Data[k] = Redacted
+		}
+	}
+	return ev
+}

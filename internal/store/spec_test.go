@@ -131,11 +131,11 @@ func TestNormalizeSettings(t *testing.T) {
 	if _, err := NormalizeSettings(api.Settings{Limits: map[string]int{"full": -1}}); err == nil {
 		t.Error("negative limit accepted")
 	}
-	if s.StarveAfter != "10m" || s.CPUOvercommit != 1.25 || s.PackWindow != 8 || s.ProfileWindow != DefaultProfileWindow || s.Backfill != "on" {
+	if s.StarveAfter != "10m" || s.CPUOvercommit != 1.25 || s.PackWindow != 8 || s.ProfileWindow != DefaultProfileWindow || s.Backfill != "on" || s.JoinRequests != "on" {
 		t.Errorf("scheduling defaults: %+v", s)
 	}
 	for _, bad := range []api.Settings{{StarveAfter: "-1m"}, {LeaseTTL: "0"}, {Retention: "10m"}, {ProfileWindow: -2},
-		{CPUOvercommit: 0.5}, {PackWindow: 101}, {MemoryHeadroom: 11}, {Backfill: "maybe"}, {MaxAttempts: -1}} {
+		{CPUOvercommit: 0.5}, {PackWindow: 101}, {MemoryHeadroom: 11}, {Backfill: "maybe"}, {JoinRequests: "yes"}, {MaxAttempts: -1}} {
 		if _, err := NormalizeSettings(bad); err == nil {
 			t.Errorf("accepted %+v", bad)
 		}

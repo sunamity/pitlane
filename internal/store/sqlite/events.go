@@ -10,10 +10,17 @@ import (
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-// emit appends an event in the transaction and marks it as a change.
+// emit appends an event in the transaction and marks it as a change the scheduler decides on:
+// a job, machine, project, settings or token change.
 func (t *txn) emit(ctx context.Context, ev api.Event) error {
+	t.sched = true
+	return t.record(ctx, ev)
+}
+
+// record appends an event in the transaction and marks it as a change, but not one the
+// scheduler decides on (join requests): lease polls are not woken.
+func (t *txn) record(ctx context.Context, ev api.Event) error {
 	t.changed = true
-	t.sched = true // every event is a job, machine, project, settings or token change
 	if ev.Labels == nil {
 		ev.Labels = map[string]string{}
 	}

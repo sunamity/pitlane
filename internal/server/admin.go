@@ -12,52 +12,58 @@ import (
 
 func (s *Server) handlers() map[string]handler {
 	h := map[string]handler{
-		"health":               s.health,
-		"install.script":       s.installScript,
-		"downloads.get":        s.downloadsGet,
-		"session.me":           s.sessionMe,
-		"session.get":          s.sessionGet,
-		"session.create":       s.sessionCreate,
-		"session.delete":       s.sessionDelete,
-		"schema":               s.schema,
-		"doctor":               s.doctor,
-		"jobs.submit":          s.submit,
-		"jobs.list":            s.jobsList,
-		"jobs.stats":           s.jobsStats,
-		"agents.list":          s.agentsList,
-		"jobs.get":             s.jobsGet,
-		"jobs.wait":            s.jobsWait,
-		"jobs.cancel":          s.jobsCancel,
-		"jobs.cancel_matching": s.jobsCancelMatching,
-		"jobs.withdraw":        s.jobsWithdraw,
-		"jobs.prioritize":      s.jobsPrioritize,
-		"logs.get":             s.logsGet,
-		"outputs.get":          s.outputsGet,
-		"git.negotiate":        s.gitNegotiate,
-		"git.upload":           s.gitUpload,
-		"machines.list":        s.machinesList,
-		"machines.invite":      s.machinesInvite,
-		"machines.join":        s.machinesJoin,
-		"machines.remove":      s.machinesRemove,
-		"machine.self":         s.machineSelf,
-		"machine.lease":        s.lease,
-		"machine.log":          s.machineLog,
-		"machine.bundle":       s.machineBundle,
-		"machine.report":       s.machineReport,
-		"projects.list":        s.projectsList,
-		"projects.get":         s.projectsGet,
-		"projects.apply":       s.projectsApply,
-		"projects.history":     s.projectsHistory,
-		"projects.rollback":    s.projectsRollback,
-		"settings.get":         s.settingsGet,
-		"settings.put":         s.settingsPut,
-		"tokens.create":        s.tokensCreate,
-		"tokens.list":          s.tokensList,
-		"tokens.revoke":        s.tokensRevoke,
-		"events.watch":         s.eventsWatch,
-		"events.list":          s.eventsList,
-		"usage.report":         s.usageReport,
-		"profiles.list":        s.profilesList,
+		"health":                  s.health,
+		"install.script":          s.installScript,
+		"downloads.get":           s.downloadsGet,
+		"session.me":              s.sessionMe,
+		"session.get":             s.sessionGet,
+		"session.create":          s.sessionCreate,
+		"session.delete":          s.sessionDelete,
+		"schema":                  s.schema,
+		"doctor":                  s.doctor,
+		"jobs.submit":             s.submit,
+		"jobs.list":               s.jobsList,
+		"jobs.stats":              s.jobsStats,
+		"agents.list":             s.agentsList,
+		"jobs.get":                s.jobsGet,
+		"jobs.wait":               s.jobsWait,
+		"jobs.cancel":             s.jobsCancel,
+		"jobs.cancel_matching":    s.jobsCancelMatching,
+		"jobs.withdraw":           s.jobsWithdraw,
+		"jobs.prioritize":         s.jobsPrioritize,
+		"logs.get":                s.logsGet,
+		"outputs.get":             s.outputsGet,
+		"git.negotiate":           s.gitNegotiate,
+		"git.upload":              s.gitUpload,
+		"machines.list":           s.machinesList,
+		"machines.invite":         s.machinesInvite,
+		"machines.join":           s.machinesJoin,
+		"machines.remove":         s.machinesRemove,
+		"machines.request":        s.machinesRequest,
+		"machines.request_status": s.machinesRequestStatus,
+		"machines.requests":       s.machinesRequests,
+		"machines.approve":        s.machinesApprove,
+		"machines.reject":         s.machinesReject,
+		"machines.reject_source":  s.machinesRejectSource,
+		"machine.self":            s.machineSelf,
+		"machine.lease":           s.lease,
+		"machine.log":             s.machineLog,
+		"machine.bundle":          s.machineBundle,
+		"machine.report":          s.machineReport,
+		"projects.list":           s.projectsList,
+		"projects.get":            s.projectsGet,
+		"projects.apply":          s.projectsApply,
+		"projects.history":        s.projectsHistory,
+		"projects.rollback":       s.projectsRollback,
+		"settings.get":            s.settingsGet,
+		"settings.put":            s.settingsPut,
+		"tokens.create":           s.tokensCreate,
+		"tokens.list":             s.tokensList,
+		"tokens.revoke":           s.tokensRevoke,
+		"events.watch":            s.eventsWatch,
+		"events.list":             s.eventsList,
+		"usage.report":            s.usageReport,
+		"profiles.list":           s.profilesList,
 	}
 	for name, state := range machineStates {
 		h[name] = s.machineState(state)
@@ -243,10 +249,16 @@ func (s *Server) eventsList(c *call) (any, error) {
 	}
 	limit = min(max(limit, 1), 1000)
 	q := store.EventQuery{Since: since, Types: list(c, "types"), Job: c.r.URL.Query().Get("job"), Limit: int(limit)}
+	var evs []api.Event
 	if newest, _ := strconv.ParseBool(c.r.URL.Query().Get("newest")); newest {
-		return s.store.LatestEvents(c.r.Context(), c.org(), q)
+		evs, err = s.store.LatestEvents(c.r.Context(), c.org(), q)
+	} else {
+		evs, err = s.store.Events(c.r.Context(), c.org(), q)
 	}
-	return s.store.Events(c.r.Context(), c.org(), q)
+	for i := range evs {
+		evs[i] = api.RedactEvent(evs[i], c.p.Scopes)
+	}
+	return evs, err
 }
 
 func (s *Server) usageReport(c *call) (any, error) {

@@ -50,7 +50,7 @@ func (s *Server) eventsWatch(c *call) (any, error) {
 			return written, nil // the stream is open; the client reconnects with Last-Event-ID
 		}
 		for _, ev := range evs {
-			data, _ := json.Marshal(ev)
+			data, _ := json.Marshal(api.RedactEvent(ev, c.p.Scopes))
 			if _, err := fmt.Fprintf(c.w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, data); err != nil {
 				return written, nil
 			}

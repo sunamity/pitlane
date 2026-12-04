@@ -158,7 +158,7 @@ A brand-new machine cannot fetch `install.sh` before it reaches the server, so t
 4. starts OrbStack (or Docker Desktop, Docker, or Podman's socket) and waits until it answers;
 5. waits for `<server>/healthz`, and says what to check if the server does not answer (share link, tailnet, address);
 6. downloads `SHA256SUMS` and `SHA256SUMS.sig` from the server and verifies the signature with the release key it carries (see Trust); it refuses unsigned or badly signed files. If the installed pitlane matches `SHA256SUMS`, it is kept; otherwise it downloads `pitlane-<os>-<arch>` and verifies the checksum. It installs to `/usr/local/bin/pitlane` (with `sudo` if needed), or to `~/.local/bin` without write access or sudo, and says which;
-7. runs `pitlane machine join --skip-if-joined` with `--name`, `--cpus`, `--memory`, `--label` and `--no-service` passed through, and the container runtime it checked as `--docker-host`, then `pitlane doctor`, and prints a summary.
+7. runs `pitlane machine join --skip-if-joined` with `--name`, `--cpus`, `--memory`, `--label`, `--wait` and `--no-service` passed through, and the container runtime it checked as `--docker-host`, then `pitlane doctor`, and prints a summary. Without a join code, join asks for approval instead (see **Join with approval** below).
 
 Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not downloaded again. `machine join --skip-if-joined` asks the server whether it still accepts the machine's agent token (`GET /v1/machine`, which changes nothing):
 
@@ -169,6 +169,39 @@ Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not d
 Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and pulls the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them. The server keeps listing the machine (offline, its token still valid) until an admin runs `pitlane machine remove <name>`; `uninstall.sh` says so, and when an admin token for the machine's own server is at hand it offers to run it (`--yes` runs it without asking). It only uses a token with the server it belongs to: `PITLANE_TOKEN` when `PITLANE_SERVER` is the machine's server, the `pitlane login` config when its server is, or, on the server host, `admin.token` over loopback when `public_url` is the machine's server.
 
 `machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
+
+### Join with approval
+
+A machine can also join without a code: an admin approves it once it has asked. Run the install command without `PITLANE_JOIN_CODE` (or `pitlane machine join --server URL` without `--code`):
+
+```sh
+curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- --server http://pitlane.example.ts.net:7420
+```
+
+The machine makes its own machine token, keeps it, and sends a join request (no token needed) with its name, budget, labels, platform, version, `install_id` and the token's SHA-256 hash; then it shows a verification code:
+
+```
+Waiting for approval… verification code KITE-4821
+
+  Approve it in Pitlane (Machines → Pending) or with `pitlane machine approve KITE-4821`.
+```
+
+**On your computer** (admin token), the request shows its code without the digits (`KITE-····`): only the machine shows them. Read them off the machine, or have its owner read them to you, then approve with the whole code, or reject:
+
+```sh
+pitlane machine requests                       # pending requests: KITE-····, name, platform, budget, labels, source address, age
+pitlane machine approve KITE-4821              # the code only, as read off the machine; --name, --cpus, --memory, --label override what it asked for
+pitlane machine reject KITE-4821               # or the request id
+pitlane machine reject --source 100.64.0.7     # every undecided request from one address
+```
+
+In the web UI, admins see the same requests on the Machines page under **Pending**: the verification code in large type, the requested name, platform, budget, labels, source address and age, with **Approve** and **Reject**, and a menu to reject every request from that address. A request whose name a machine already has, or another request asks for, is flagged. Approving asks for the four digits of the code as the machine shows them (and optionally a name, CPUs, memory and labels); the page sends the code as typed, so it cannot approve on its own. The list updates live.
+
+Approve only with a code you read off the machine itself, or that its owner read to you; the list, the events and the API never show the digits. The digits are a check against mistakes and against approving on a page's or an agent's say-so, not a secret: there are 10,000 of them and approving has no attempt limit, so the admin token is what keeps others out. The request's name, platform, version and labels come from whoever asked and prove nothing; for an agent using MCP, `machines_requests` marks them untrusted and `machines_approve` takes only a verification code (request ids are refused).
+
+The machine long-polls its request (up to `--wait`, default 30 minutes) with a secret only it holds. On approval its next poll creates the machine record exactly as an invite join does (same name rules: a taken name gets `-2`; same `machine.joined` event), with the token whose hash the request carried: the server never sees the token. Later polls answer joined again until the request expires, so a machine whose answer got lost (it slept, the network dropped) simply asks again. A request is polled at most twice at once (a newer poll ends the oldest), and the server holds at most 100 such polls. The machine then writes `agent.yaml` with the name, budget and labels the server approved, installs the service and pulls the helper image, as after an invite. A rejected or expired request fails the join, and nothing is written. Re-running the installer on a machine that has joined makes no request (`--skip-if-joined`); a new request from the same address with the same name (or install id) replaces its pending one, so stopping and re-running the installer leaves one request.
+
+Limits: requests expire after 24 hours and are then deleted; at most 20 wait at once, at most 2 of them from one source address, and one address may ask 3 times at once, then 5 times an hour. Past that the server answers `busy`, before it reads the request. Every field a request carries has a strict format (name, platform like `darwin/arm64`, version `v1.2.3`, `dev` or a commit, labels like machine names, a size like `16GiB`); anything else is refused. The source address is the TCP peer of the request, so **do not put a reverse proxy in front of the main listener**: every request would come from the proxy's address and share its limits (`ui_listen`, which serves no join requests, is the place for a proxy). Every step is an event with its actor: `machine.requested`, `machine.approved`, `machine.rejected`, then `machine.joined`. To accept only invites, turn requests off: `pitlane settings set --join-requests off` (they are then refused with `join_requests_disabled`). Anyone who reaches the server can ask to join, so approve only codes you can match with the machine in front of you or its owner.
 
 **Private images.** The helper image `ghcr.io/sunamity/pitlane-base` and project images may be private. Right after joining, `machine join` pulls the helper image the way the agent does. If the registry refuses, it prints the fix and still completes the join:
 

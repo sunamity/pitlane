@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { AddMachineDialog } from "@/components/add-machine-dialog"
+import { PendingRequests } from "@/components/pending-requests"
 import { EmptyState, LoadError } from "@/components/load-error"
 import { LabelChip, Labels, useCopy } from "@/components/bits"
 import { Page } from "@/components/shell"
@@ -306,6 +307,7 @@ export function MachinesPage() {
             <PlusIcon /> Add machine
           </Button>}
         </div>
+        {can("admin") && <PendingRequests now={now} machines={ms.map((m) => m.name)} />}
         <div className="grid gap-3">
           {machines.isError ? (
             <LoadError error={machines.error} what="machines" />
@@ -321,7 +323,7 @@ export function MachinesPage() {
                   <PlusIcon /> Add a machine
                 </Button>
               ) : (
-                <p className="text-xs text-muted-foreground">Ask an admin for a join code.</p>
+                <p className="text-xs text-muted-foreground">Ask an admin for a join code, or to approve your machine's join request.</p>
               )}
             </EmptyState>
           ) : (

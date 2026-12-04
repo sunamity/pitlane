@@ -289,6 +289,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.Backfill == "" {
 		s.Backfill = "on"
 	}
+	if s.JoinRequests == "" {
+		s.JoinRequests = "on"
+	}
 	var errs []string
 	if s.MemoryLimitFactor == nil { // absent takes the default; 0 is a value (declared limits)
 		f := api.DefaultMemoryLimitFactor
@@ -324,6 +327,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if s.Backfill != "on" && s.Backfill != "off" {
 		errs = append(errs, fmt.Sprintf("backfill %q must be on or off", s.Backfill))
+	}
+	if s.JoinRequests != "on" && s.JoinRequests != "off" {
+		errs = append(errs, fmt.Sprintf("join_requests %q must be on or off", s.JoinRequests))
 	}
 	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
 		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))

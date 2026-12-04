@@ -223,6 +223,10 @@ type Settings struct {
 	// Backfill limits backfill on the machine a waiting big job will use to jobs predicted to
 	// end before it can start. Default "on"; "off" falls back to the reserve_after rule only.
 	Backfill string `json:"backfill"`
+
+	// JoinRequests lets a machine without a join code ask to join, for an admin to approve
+	// (machines.request). Default "on"; "off" refuses such requests (join_requests_disabled).
+	JoinRequests string `json:"join_requests"`
 }
 
 // ---- jobs ----

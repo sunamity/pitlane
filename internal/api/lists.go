@@ -7,7 +7,7 @@ package api
 var EventTypes = []string{
 	EvJobQueued, EvJobStarted, EvJobRequeued, EvJobFinished, EvJobCancelRequested, EvJobPrioritized,
 	EvMachineJoined, EvMachineInvited, EvMachineState, EvMachineRemoved, EvProjectApplied, EvSettingsChanged,
-	EvTokenCreated, EvTokenRevoked, EvJobPreempted,
+	EvTokenCreated, EvTokenRevoked, EvJobPreempted, EvMachineRequested, EvMachineApproved, EvMachineRejected,
 }
 
 // ErrorCodes lists every stable error code.
@@ -15,6 +15,7 @@ var ErrorCodes = []string{
 	CodeBadRequest, CodeUnauthorized, CodeForbidden, CodeNotFound, CodeUnknownProject, CodeUnknownScope,
 	CodeCommandRefused, CodeCommitMissing, CodeNoIdleMachine, CodeNoCapacity, CodeStaleLease, CodeNotQueued,
 	CodeNotWithdrawable, CodeInvalidSpec, CodeInviteInvalid, CodeConflict, CodeBusy, CodeInternal,
+	CodeJoinRequestsOff, CodeJoinRejected, CodeJoinExpired, CodeSuperseded,
 }
 
 // StatusOf returns the HTTP status for an error code (500 for unknown codes).

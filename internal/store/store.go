@@ -107,6 +107,21 @@ type Store interface {
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 
+	// Join requests (approve-on-join). RequestJoin records a request from a machine without a
+	// code (CheckJoinAsk): source is the address it came from, secretHash the hash of the secret
+	// it polls with. It refuses when settings join_requests is off and answers busy past the
+	// limits below; a refused request writes nothing. It purges expired requests. CollectJoin answers the machine's poll: the first poll after an approval creates
+	// the machine with the token hash the request carried, as Join does, and later polls answer
+	// joined again while that token exists. ApproveJoin takes the verification code only;
+	// ref (reject) is a request id or its verification code, in any case.
+	RequestJoin(ctx context.Context, org string, req api.JoinAsk, source, secretHash string) (api.MachineRequest, error)
+	CollectJoin(ctx context.Context, org, id, secretHash string) (api.JoinRequestStatus, error)
+	JoinRequests(ctx context.Context, org string) ([]api.MachineRequest, error) // pending ones, oldest first, codes masked (api.MaskVerify)
+	ApproveJoin(ctx context.Context, org, code string, o api.ApproveRequest, actor string) (api.MachineRequest, error)
+	RejectJoin(ctx context.Context, org, ref, actor string) (api.MachineRequest, error)
+	// RejectJoinSource rejects every undecided request from source and returns them.
+	RejectJoinSource(ctx context.Context, org, source, actor string) ([]api.MachineRequest, error)
+
 	// Retention. Purge deletes jobs that ended before `before` (row, outputs, log, request ids)
 	// and returns how many. Commits returns, per project, the commits of every job still stored
 	// (active or retained), which the git mirrors must keep.
@@ -173,6 +188,19 @@ type Session struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 }
+
+// Join request limits: requests expire (and are then purged) after JoinRequestTTL; at most
+// MaxPendingJoinRequests wait at once, MaxPendingJoinRequestsPerSource of them from one source
+// address, and one address makes at most MaxJoinRequestsPerSource per JoinRequestWindow. A
+// request carries at most MaxJoinAskLabels labels.
+const (
+	JoinRequestTTL                  = 24 * time.Hour
+	MaxPendingJoinRequests          = 20
+	MaxPendingJoinRequestsPerSource = 2
+	MaxJoinRequestsPerSource        = 5
+	JoinRequestWindow               = time.Hour
+	MaxJoinAskLabels                = 32
+)
 
 // OnlineWindow is how recently a machine must have called in to count as online.
 const OnlineWindow = 2 * time.Minute
