@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/server"
@@ -84,6 +86,7 @@ status)
     "Ephemeral": true'
 	printf '{\n  "BackendState": "%s",\n  "Self": {\n    "HostName": "box"%s\n  },\n  "Peer": {}\n}\n' "$state" "$eph" ;;
 up)
+	[ -n "${STUB_TS_UP_FAIL:-}" ] && { echo "backend error: invalid key: unable to validate API key" >&2; exit 1; }
 	for a in "$@"; do
 		case $a in --auth-key=file:*) cp "${a#--auth-key=file:}" "$STUB_STATE/authkey" ;; esac
 	done
@@ -94,15 +97,16 @@ esac`,
 
 // Real tools the installer needs besides the stubs.
 var basics = []string{"sh", "curl", "sed", "awk", "grep", "head", "id", "mktemp", "rm", "chmod", "cp", "mv", "mkdir",
-	"dirname", "sleep", "cat", "tee", "sha256sum", "shasum", "perl", "printf", "env"}
+	"dirname", "sleep", "cat", "date", "sha256sum", "shasum", "perl", "printf", "env"}
 
 type env struct {
 	t                                 *testing.T
 	url                               string
 	dir, bin, apps, state, log, stubs string
 	vars                              map[string]string
-	gate                              atomic.Bool // healthz answers only once state/server-up exists
-	tamper                            atomic.Bool // SHA256SUMS does not match
+	gate                              atomic.Bool  // healthz answers only once state/server-up exists
+	tamper                            atomic.Bool  // SHA256SUMS does not match
+	binaryGets                        atomic.Int32 // GET /dl/pitlane-*
 }
 
 func newEnv(t *testing.T, osName, arch string) *env {
@@ -160,6 +164,9 @@ func newEnv(t *testing.T, osName, arch string) *env {
 		if r.URL.Path == "/healthz" && e.gate.Load() && !e.exists("server-up") {
 			http.Error(w, "unreachable", http.StatusServiceUnavailable)
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/dl/pitlane-") {
+			e.binaryGets.Add(1)
 		}
 		if r.URL.Path == "/dl/SHA256SUMS" && e.tamper.Load() {
 			io.WriteString(w, strings.Repeat("0", 64)+"  pitlane-"+osName+"-"+arch+"\n")
@@ -281,6 +288,9 @@ func TestInstallLinuxReachableAndRerun(t *testing.T) {
 				t.Fatalf("rerun exit %d:\n%s", code, out)
 			}
 			mustContain(t, "rerun", out, "pitlane is up to date", "Already joined")
+			if n := e.binaryGets.Load(); n != 1 {
+				t.Fatalf("the binary was downloaded %d times; the rerun needs only SHA256SUMS", n)
+			}
 			mustContain(t, "rerun", e.calls(), "pitlane machine join --server "+e.url+" --code plj_y --skip-if-joined\n")
 			if strings.Contains(e.calls(), "systemctl") || strings.Contains(e.calls(), "launchctl") {
 				t.Fatalf("the installer restarted the agent:\n%s", e.calls())
@@ -326,8 +336,11 @@ func TestInstallMacFreshWithBrew(t *testing.T) {
 			mustContain(t, "calls", calls,
 				"brew install --cask tailscale-app\n", "brew install --cask orbstack\n", "open -a Tailscale\n",
 				"open "+link+"\n", "open -a OrbStack\n", "pitlane machine join --server "+e.url+" --code plj_x --skip-if-joined\n")
-			if !strings.Contains(calls, "tailscale up --auth-key=file:") || strings.Contains(calls, "sudo") {
+			if strings.Count(calls, "tailscale up --auth-key=file:") != 1 || strings.Contains(calls, "sudo") {
 				t.Fatalf("tailscale up:\n%s", calls)
+			}
+			if strings.Contains(strings.ReplaceAll(calls, "tailscale status --json --peers=false", ""), "tailscale status") {
+				t.Fatalf("tailscale status without --json --peers=false:\n%s", calls)
 			}
 			if strings.Contains(out, key) || strings.Contains(calls, key) {
 				t.Fatal("the auth key was shown")
@@ -402,6 +415,48 @@ func TestInstallServerUnreachableAfterTailscale(t *testing.T) {
 		"ask the server's admin for", "a Tailscale share link to the server machine, open it, accept, then re-run", "does not answer")
 	if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil {
 		t.Fatal("installed without a server")
+	}
+}
+
+// A refused auth key fails at once, after one try, with Tailscale's answer.
+func TestInstallAuthKeyRefused(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	e.gate.Store(true)
+	e.tailscaleOnPath()
+	e.touch("docker-up")
+	e.vars["STUB_TS_UP_FAIL"] = "1"
+	e.vars["PITLANE_INSTALL_TIMEOUT"] = "30"
+	start := time.Now()
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--ts-authkey", "tskey-auth-x")
+	if code != 1 || time.Since(start) > 20*time.Second {
+		t.Fatalf("exit %d after %v:\n%s", code, time.Since(start), out)
+	}
+	mustContain(t, "output", out, "invalid key", "tailscale up with the auth key failed")
+	if n := strings.Count(e.calls(), "tailscale up"); n != 1 {
+		t.Fatalf("tailscale up ran %d times:\n%s", n, e.calls())
+	}
+}
+
+// The socket the installer verified is the agent's --docker-host.
+func TestInstallPassesVerifiedSocket(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	sock := filepath.Join(e.dir, "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skip(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "OK") })}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	e.vars["PITLANE_INSTALL_SOCKETS"] = filepath.Join(e.dir, "missing.sock") + ":" + sock
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "output", out, "Container runtime: Docker API at "+sock)
+	mustContain(t, "calls", e.calls(), "--docker-host unix://"+sock+" --no-service\n")
+	if strings.Contains(e.calls(), "docker info") {
+		t.Fatalf("docker info although a socket answered:\n%s", e.calls())
 	}
 }
 

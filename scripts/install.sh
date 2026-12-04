@@ -10,8 +10,8 @@
 # safe. Run with --help for the options.
 #
 # For tests only: PITLANE_BIN_DIR (install directory), PITLANE_APPS_DIR (instead of
-# /Applications), PITLANE_INSTALL_SOCKETS (colon-separated Docker sockets to try instead of the
-# usual ones), PITLANE_INSTALL_POLL and PITLANE_INSTALL_TIMEOUT (seconds).
+# /Applications), PITLANE_INSTALL_SOCKETS (colon-separated Docker sockets to try instead of
+# DEFAULT_SOCKETS), PITLANE_INSTALL_POLL and PITLANE_INSTALL_TIMEOUT (seconds).
 
 set -u
 
@@ -89,24 +89,40 @@ confirm() {
 	return 1
 }
 
-# wait_for WHAT SECONDS COMMAND... polls COMMAND until it succeeds or SECONDS pass.
+# wait_for WHAT SECONDS COMMAND... polls COMMAND until it succeeds or SECONDS have passed.
 wait_for() {
 	wf_what=$1
 	wf_max=${PITLANE_INSTALL_TIMEOUT:-$2}
 	shift 2
-	wf_waited=0
+	wf_end=$(($(date +%s) + wf_max))
+	wf_say=0
 	while ! "$@"; do
-		[ "$wf_waited" -ge "$wf_max" ] && return 1
-		if [ $((wf_waited % 30)) -eq 0 ]; then
-			say "    waiting for $wf_what (up to $((wf_max / 60)) min) ..."
+		wf_now=$(date +%s)
+		[ "$wf_now" -ge "$wf_end" ] && return 1
+		if [ "$wf_now" -ge "$wf_say" ]; then
+			say "    waiting for $wf_what (up to $(((wf_end - wf_now + 59) / 60)) min) ..."
+			wf_say=$((wf_now + 30))
 		fi
 		sleep "$POLL"
-		wf_waited=$((wf_waited + POLL))
 	done
 }
 
+# with_timeout SECONDS COMMAND... runs COMMAND and stops it after SECONDS: with timeout(1),
+# or, on macOS, which has none, with perl's alarm (it survives the exec). Without either it
+# runs without a limit.
+with_timeout() {
+	if have timeout; then
+		timeout "$@"
+	elif have perl; then
+		perl -e 'alarm shift; exec @ARGV or exit 127' "$@"
+	else
+		shift
+		"$@"
+	fi
+}
+
 need_value() {
-	[ "$2" -ge 2 ] || die "$1 needs a value (see --help)"
+	[ $# -ge 2 ] || die "$1 needs a value (see --help)"
 }
 
 parse_args() {
@@ -114,24 +130,31 @@ parse_args() {
 	YES=0 NO_SERVICE=0 DRY_RUN=0
 	while [ $# -gt 0 ]; do
 		case $1 in
-		--server | --code | --name | --cpus | --memory | --label | --ts-authkey | --share-link)
-			need_value "$1" $#
-			set_opt "$1" "$2"
-			shift 2
-			;;
-		--server=* | --code=* | --name=* | --cpus=* | --memory=* | --label=* | --ts-authkey=* | --share-link=*)
-			set_opt "${1%%=*}" "${1#*=}"
+		--*=*) # --opt=value is --opt value
+			po_opt=${1%%=*} po_val=${1#*=}
 			shift
+			set -- "$po_opt" "$po_val" "$@"
 			;;
-		--yes | -y) YES=1 && shift ;;
-		--no-service) NO_SERVICE=1 && shift ;;
-		--dry-run) DRY_RUN=1 && shift ;;
+		esac
+		case $1 in
+		--server) need_value "$@" && SERVER=$2 && shift ;;
+		--code) need_value "$@" && CODE=$2 && shift ;;
+		--name) need_value "$@" && NAME=$2 && shift ;;
+		--cpus) need_value "$@" && CPUS=$2 && shift ;;
+		--memory) need_value "$@" && MEMORY=$2 && shift ;;
+		--label) need_value "$@" && LABELS=${LABELS:+$LABELS,}$2 && shift ;;
+		--ts-authkey) need_value "$@" && TS_AUTHKEY=$2 && shift ;;
+		--share-link) need_value "$@" && SHARE_LINK=$2 && shift ;;
+		--yes | -y) YES=1 ;;
+		--no-service) NO_SERVICE=1 ;;
+		--dry-run) DRY_RUN=1 ;;
 		-h | --help)
 			usage
 			exit 0
 			;;
 		*) die "unknown option: $1 (see --help)" ;;
 		esac
+		shift
 	done
 	[ -n "$SERVER" ] || die "--server is required (see --help)"
 	[ -n "$CODE" ] || die "--code is required: get one with \`pitlane machine invite\` (see --help)"
@@ -149,19 +172,6 @@ parse_args() {
 	case $SHARE_LINK in
 	'' | https://*) ;;
 	*) die "--share-link must be an https:// URL" ;;
-	esac
-}
-
-set_opt() {
-	case $1 in
-	--server) SERVER=$2 ;;
-	--code) CODE=$2 ;;
-	--name) NAME=$2 ;;
-	--cpus) CPUS=$2 ;;
-	--memory) MEMORY=$2 ;;
-	--label) LABELS=${LABELS:+$LABELS,}$2 ;;
-	--ts-authkey) TS_AUTHKEY=$2 ;;
-	--share-link) SHARE_LINK=$2 ;;
 	esac
 }
 
@@ -188,6 +198,11 @@ detect_platform() {
 	export PATH
 	POLL=${PITLANE_INSTALL_POLL:-5}
 	[ "$POLL" -ge 1 ] 2>/dev/null || POLL=1
+	# The Docker API sockets to try, in order (OrbStack, Docker Desktop, Docker Engine, Podman).
+	DEFAULT_SOCKETS="${HOME:-/nonexistent}/.orbstack/run/docker.sock:${HOME:-/nonexistent}/.docker/run/docker.sock:/var/run/docker.sock"
+	DEFAULT_SOCKETS="$DEFAULT_SOCKETS:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock:/run/podman/podman.sock"
+	SOCKETS=${PITLANE_INSTALL_SOCKETS-$DEFAULT_SOCKETS}
+	RUNTIME='' DOCKER_HOST_FLAG=''
 }
 
 # ---- server ----
@@ -203,17 +218,20 @@ server_help() {
 	say "  - Check the address: \`pitlane machine invite\` prints the server's URL (serve.yaml public_url)."
 }
 
+# wait_server waits until the server answers. A dry run ends here if it does not: there is
+# nothing to download.
 wait_server() {
 	if server_ok; then
 		step "Server $SERVER answers"
 		return 0
 	fi
-	if dry; then
-		server_help
-		say "    [dry-run] would wait for $SERVER/healthz"
-		return 1
-	fi
 	server_help
+	if dry; then
+		say "    [dry-run] would wait for $SERVER/healthz"
+		say "    [dry-run] would download SHA256SUMS and pitlane-$OS-$ARCH from $SERVER/dl/, verify, install and join"
+		step "Dry run done: nothing was changed."
+		exit 0
+	fi
 	wait_secs=120
 	[ -n "$SHARE_LINK" ] && wait_secs=600
 	wait_for "$SERVER/healthz" "$wait_secs" server_ok || die "the server $SERVER does not answer; fix the above, then re-run this command (it is safe to re-run)"
@@ -236,20 +254,22 @@ tailscale_installed() {
 	[ -n "$TS" ] || { [ "$OS" = darwin ] && [ -d "$APPS/Tailscale.app" ]; }
 }
 
-ts_state() {
-	"$TS" status --json </dev/null 2>/dev/null |
-		sed -n 's/^[[:space:]]*"BackendState":[[:space:]]*"\([A-Za-z]*\)".*/\1/p' | head -n 1
+# ts_status reads `tailscale status` of this node into TS_JSON and its backend state into
+# TS_STATE (empty when the backend does not answer).
+ts_status() {
+	TS_JSON=$("$TS" status --json --peers=false </dev/null 2>/dev/null)
+	TS_STATE=$(printf '%s\n' "$TS_JSON" | sed -n 's/^[[:space:]]*"BackendState":[[:space:]]*"\([A-Za-z]*\)".*/\1/p' | head -n 1)
 }
 
-ts_running() { [ "$(ts_state)" = Running ]; }
+ts_running() {
+	ts_status
+	[ "$TS_STATE" = Running ]
+}
 
 # ts_ready: the Tailscale backend answers (in any state); the macOS app takes a moment to start.
-ts_ready() { [ -n "$(ts_state)" ]; }
-
-# ts_up_key tries one sign-in with the auth key file; the backend may still be starting.
-ts_up_key() {
-	ts up --auth-key="file:$keyfile" --timeout=30s >"$TMPD/tsup.out" 2>&1
-	ts_running
+ts_ready() {
+	ts_status
+	[ -n "$TS_STATE" ]
 }
 
 # ts runs the Tailscale CLI; on Linux it needs root to change settings.
@@ -261,9 +281,9 @@ ts() {
 	fi
 }
 
+# warn_ephemeral: best effort, an Ephemeral flag in the Self block of the last ts_status.
 warn_ephemeral() {
-	# Best effort: look for an Ephemeral flag in the Self block of `tailscale status --json`.
-	if "$TS" status --json </dev/null 2>/dev/null |
+	if printf '%s\n' "$TS_JSON" |
 		awk '/^  "Self": \{/ { s = 1 } s && /^  \}/ { s = 0 } s' | grep -q '"Ephemeral":[[:space:]]*true'; then
 		warn "this machine joined Tailscale as an ephemeral node: it is removed whenever it goes offline (sleep), so it would come back under a new name. Sign in again with a reusable, non-ephemeral auth key: $TS logout, then re-run with --ts-authkey KEY."
 	fi
@@ -295,11 +315,13 @@ setup_tailscale() {
 		if dry; then
 			say "    [dry-run] $TS up --auth-key=file:<temporary file holding the key>"
 		else
+			wait_for "the Tailscale service to start" 60 ts_ready || die "Tailscale does not answer; check \`$TS status\`, then re-run"
 			keyfile=$TMPD/tskey
 			(umask 077 && printf '%s\n' "$TS_AUTHKEY" >"$keyfile")
-			if ! wait_for "Tailscale to sign in with the key" 180 ts_up_key; then
+			if ! ts up --auth-key="file:$keyfile" --timeout=60s >"$TMPD/tsup.out" 2>&1; then
+				rm -f "$keyfile"
 				sed 's/^/    /' "$TMPD/tsup.out" >&2
-				warn "tailscale up with the auth key failed; is the key valid, reusable and from your own tailnet?"
+				die "tailscale up with the auth key failed; is the key valid, reusable, non-ephemeral and from your own tailnet?"
 			fi
 			rm -f "$keyfile"
 		fi
@@ -336,42 +358,32 @@ open_share_link() {
 # sock_ok SOCKET: does a Docker API answer on this unix socket?
 sock_ok() { [ -S "$1" ] && curl -fsS --max-time 5 --unix-socket "$1" -o /dev/null http://localhost/_ping </dev/null 2>/dev/null; }
 
-# runtime_ok finds a container runtime that answers. It sets RUNTIME (for people) and
-# DOCKER_HOST_FLAG when the agent would not find the socket by itself (Podman, a context).
+# runtime_ok finds a container runtime that answers: $DOCKER_HOST, then SOCKETS, then the
+# docker CLI (contexts). It sets RUNTIME (for people) and DOCKER_HOST_FLAG, the address the
+# agent is given so it uses the runtime checked here. A runtime that answered once is kept.
 runtime_ok() {
-	RUNTIME='' DOCKER_HOST_FLAG=''
-	home=${HOME:-/nonexistent}
+	[ -n "$RUNTIME" ] && return 0
 	dh=${DOCKER_HOST:-}
-	if [ -n "${PITLANE_INSTALL_SOCKETS+set}" ]; then
-		socks=$PITLANE_INSTALL_SOCKETS
-	else
-		socks="${dh#unix://}:$home/.orbstack/run/docker.sock:$home/.docker/run/docker.sock:/var/run/docker.sock"
-		socks="$socks:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock:/run/podman/podman.sock"
-	fi
 	old_ifs=$IFS
 	IFS=:
-	for s in $socks; do
+	for s in ${dh#unix://}:$SOCKETS; do
 		IFS=$old_ifs
 		case $s in
 		'' | *://*) continue ;;
 		esac
 		if sock_ok "$s"; then
-			RUNTIME="Docker API at $s"
-			case $s in
-			"$home/.orbstack/run/docker.sock" | "$home/.docker/run/docker.sock" | /var/run/docker.sock) ;;
-			*) DOCKER_HOST_FLAG=unix://$s ;;
-			esac
+			RUNTIME="Docker API at $s" DOCKER_HOST_FLAG=unix://$s
 			return 0
 		fi
 	done
 	IFS=$old_ifs
-	if have docker && docker info >/dev/null 2>&1 </dev/null; then
-		RUNTIME="docker info"
-		host=$dh
-		[ -n "$host" ] || host=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null </dev/null || true)
-		case $host in
-		unix://"$home"/.orbstack/run/docker.sock | unix://"$home"/.docker/run/docker.sock | unix:///var/run/docker.sock | '') ;;
-		*) DOCKER_HOST_FLAG=$host ;;
+	if have docker && with_timeout 20 docker info >/dev/null 2>&1 </dev/null; then
+		RUNTIME="docker info" DOCKER_HOST_FLAG=$dh
+		[ -n "$DOCKER_HOST_FLAG" ] ||
+			DOCKER_HOST_FLAG=$(with_timeout 10 docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null </dev/null) || DOCKER_HOST_FLAG=
+		case $DOCKER_HOST_FLAG in
+		unix://* | tcp://*) ;;
+		*) DOCKER_HOST_FLAG= ;; # the agent cannot use it (ssh://, npipe://); it discovers its own
 		esac
 		return 0
 	fi
@@ -541,20 +553,13 @@ choose_bin_dir() {
 	fi
 }
 
+# install_binary installs pitlane-$OS-$ARCH from the server unless the installed pitlane
+# already matches the server's SHA256SUMS.
 install_binary() {
 	asset=pitlane-$OS-$ARCH
-	step "Downloading $asset from the server"
-	if ! dl "$SERVER/dl/$asset" "$TMPD/$asset"; then
-		die "the server has no $asset to download. On the server, run: pitlane release fetch (see docs/operations.md)"
-	fi
-	dl "$SERVER/dl/SHA256SUMS" "$TMPD/SHA256SUMS" || die "the server has no SHA256SUMS; on the server, run: pitlane release fetch"
+	dl "$SERVER/dl/SHA256SUMS" "$TMPD/SHA256SUMS" || die "the server has no SHA256SUMS. On the server, run: pitlane release fetch (see docs/operations.md)"
 	want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$TMPD/SHA256SUMS")
 	[ -n "$want" ] || die "SHA256SUMS on the server has no line for $asset; not installing"
-	got=$(sha256_of "$TMPD/$asset")
-	[ "$got" = "$want" ] || die "checksum mismatch for $asset (SHA256SUMS: $want, downloaded: $got); not installing"
-	say "    checksum verified"
-	chmod 0755 "$TMPD/$asset"
-
 	choose_bin_dir
 	target=$BIN_DIR/pitlane
 	BIN=$target
@@ -562,6 +567,13 @@ install_binary() {
 		step "pitlane is up to date: $target"
 		return 0
 	fi
+
+	step "Downloading $asset from the server"
+	dl "$SERVER/dl/$asset" "$TMPD/$asset" || die "the server has no $asset to download. On the server, run: pitlane release fetch (see docs/operations.md)"
+	got=$(sha256_of "$TMPD/$asset")
+	[ "$got" = "$want" ] || die "checksum mismatch for $asset (SHA256SUMS: $want, downloaded: $got); not installing"
+	say "    checksum verified"
+	chmod 0755 "$TMPD/$asset"
 	step "Installing pitlane to $BIN_DIR${BIN_WHY:+ ($BIN_WHY)}"
 	if dry; then
 		say "    [dry-run] ${SUDO_BIN:+$SUDO_BIN }install $asset as $target"
@@ -650,12 +662,7 @@ main() {
 		open_share_link
 	fi
 	setup_runtime
-	if ! wait_server; then
-		# Only in a dry run: nothing to download without the server.
-		say "    [dry-run] would download pitlane-$OS-$ARCH and SHA256SUMS from $SERVER/dl/, verify, install and join"
-		step "Dry run done: nothing was changed."
-		return 0
-	fi
+	wait_server
 	install_binary
 	join
 	summary
