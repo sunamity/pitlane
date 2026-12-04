@@ -231,25 +231,30 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := t.QueryContext(ctx, `SELECT id FROM jobs WHERE org = ? AND state = 'running' AND lease_expires < ? ORDER BY seq`, org, ms(t.now))
+		rows, err := t.QueryContext(ctx, `SELECT id, stop_sent FROM jobs WHERE org = ? AND state = 'running' AND lease_expires < ?
+			ORDER BY seq`, org, ms(t.now))
 		if err != nil {
 			return err
 		}
-		var ids []string
+		type expired struct {
+			id   string
+			sent bool // a preemption was delivered
+		}
+		var ids []expired
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var e expired
+			if err := rows.Scan(&e.id, &e.sent); err != nil {
 				rows.Close()
 				return err
 			}
-			ids = append(ids, id)
+			ids = append(ids, e)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		for _, id := range ids {
-			j, err := getJob(ctx, t, org, id)
+		for _, e := range ids {
+			j, err := getJob(ctx, t, org, e.id)
 			if err != nil {
 				return err
 			}
@@ -257,7 +262,9 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 			switch {
 			case j.CancelReq:
 				err = t.finish(ctx, j, api.StateCancelled, nil, j.Reason+" ("+j.Machine+" stopped responding)", "")
-			case j.PreemptReq:
+			case j.PreemptReq && e.sent:
+				// The machine was told to stop it: the attempt ends for the preemption, not for
+				// the lost lease. A request never delivered did not stop it: it counts.
 				err = t.preempted(ctx, j, j.Machine+" lost the lease while stopping", "")
 			case j.Attempt-j.Preemptions < st.MaxAttempts:
 				err = t.requeue(ctx, j, j.Machine+" lost the lease", "")

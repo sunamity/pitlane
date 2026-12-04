@@ -215,7 +215,7 @@ func testPreemption(t *testing.T, e *env) {
 	}
 
 	// The requeued victim runs again; max_attempts 1 still allows it, since preemptions do not
-	// count. A lease lost while stopping for preemption requeues it the same way.
+	// count. A lease lost after the stop was delivered requeues it the same way.
 	e.must(e.s.Report(e.ctx, org, m, old.ID, lOld.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
 	l := e.claim(m)
 	if l == nil || l.JobID != young.ID || l.Attempt != 2 {
@@ -227,6 +227,9 @@ func testPreemption(t *testing.T, e *env) {
 	e.must(err)
 	if n, _ := e.s.Preempt(e.ctx, org); n != 1 {
 		t.Fatalf("second preemption: %d", n)
+	}
+	if r, err := e.s.AppendLog(e.ctx, org, m, young.ID, l.LeaseID, 0, nil, 0); err != nil || !r.Preempt {
+		t.Fatalf("delivered: %+v %v", r, err)
 	}
 	e.clock.Advance(20 * time.Second)
 	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0)
@@ -424,6 +427,51 @@ func testStopRequest(t *testing.T, e *env) {
 	e.must(e.s.Report(e.ctx, org, m, v.ID, lv.LeaseID, api.Report{State: api.StatePreempted}))
 	if j := e.job(v.ID); j.State != api.StateQueued || j.Preemptions != 1 || j.PreemptReq {
 		t.Fatalf("requeued: %+v", j)
+	}
+}
+
+// A lease lost while a preemption was requested but not yet delivered: the machine was never
+// told to stop, so the attempt counts against max_attempts like any lost lease.
+func testReapUndeliveredPreempt(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.PreemptAfter = "2m"; s.MaxAttempts = 2 })
+	m := e.join("m", 2, "8GiB")
+	v := e.submit("unit", func(s *store.Submission) { s.Request.Preemptible = true })
+	lv := e.claim(m)
+	urgent := e.submit("unit", prio(5))
+	e.clock.Advance(3 * time.Minute)
+	if _, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := e.s.Preempt(e.ctx, org); n != 1 || !e.job(v.ID).PreemptReq {
+		t.Fatal("preemption requested")
+	}
+	e.clock.Advance(time.Minute) // no heartbeat: the request is never delivered
+	if n, err := e.s.Reap(e.ctx, org); err != nil || n != 1 {
+		t.Fatalf("reap: %d %v", n, err)
+	}
+	j := e.job(v.ID)
+	if j.State != api.StateQueued || j.Preemptions != 0 || j.Attempt != 1 || j.PreemptReq {
+		t.Fatalf("requeued as a lost lease: %+v", j)
+	}
+	if evs := e.events(api.EvJobPreempted); len(evs) != 0 {
+		t.Fatalf("no job.preempted: %+v", evs)
+	}
+	// Its second attempt (the urgent job runs first) loses its lease too: max_attempts 2 is used up.
+	lu := e.claim(m)
+	if lu == nil || lu.JobID != urgent.ID {
+		t.Fatalf("the urgent job runs: %+v", lu)
+	}
+	e.must(e.s.Report(e.ctx, org, m, urgent.ID, lu.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
+	if l := e.claim(m); l == nil || l.JobID != v.ID || l.Attempt != 2 {
+		t.Fatalf("second attempt: %+v", l)
+	}
+	e.clock.Advance(time.Minute)
+	if _, err := e.s.Reap(e.ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	if j := e.job(v.ID); j.State != api.StateLost {
+		t.Fatalf("attempt 2 of 2 lost: %+v", j)
 	}
 }
 

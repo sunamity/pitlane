@@ -74,6 +74,7 @@ func Run(t *testing.T, open Factory) {
 		{"FairShare", testFairShareStore},
 		{"SchedChanges", testSchedChanges},
 		{"StopRequest", testStopRequest},
+		{"ReapUndeliveredPreempt", testReapUndeliveredPreempt},
 		{"SnapshotCache", testSnapshotCache},
 		{"PreemptAfterOffline", testPreemptAfterOffline},
 	}
