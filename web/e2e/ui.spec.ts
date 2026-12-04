@@ -344,12 +344,15 @@ test("a machine without a join code asks to join; the admin approves it under Pe
   try {
     const code = () => /verification code ([A-Z]+-\d{4})/.exec(out)?.[1] ?? ""
     await expect.poll(code, { timeout: 30_000 }).not.toBe("")
+    const [word, digits] = code().split("-")
+    const masked = (c: string) => `${c.split("-")[0]}-····` // what admins see: the digits only on the machine
 
     // It shows up live, with the code the machine printed, and the admin approves with a label.
-    const row = page.locator(`[data-join-request="${code()}"]`)
+    const row = page.locator(`[data-join-request="${masked(code())}"]`)
     await expect(row).toContainText(name)
     await expect(row).toContainText("127.0.0.1")
-    await expect(row.getByLabel(`Verification code ${code()}`)).toBeVisible()
+    await expect(row.getByLabel(`Verification code ${masked(code())}`)).toBeVisible()
+    await expect(page.locator("body")).not.toContainText(code())
     await expect(row.locator("[data-source]")).toContainText("127.0.0.1")
 
     // A second request for the name of a machine that exists is flagged.
@@ -364,7 +367,7 @@ test("a machine without a join code asks to join; the admin approves it under Pe
     })
     expect(clash.status(), await clash.text()).toBe(200)
     const clashCode = (await clash.json()).verify as string
-    const clashRow = page.locator(`[data-join-request="${clashCode}"]`)
+    const clashRow = page.locator(`[data-join-request="${masked(clashCode)}"]`)
     await expect(clashRow.locator("[data-name-clash]")).toHaveText("name already in use")
 
     // Approving needs the digits the machine shows: wrong ones are refused by the server.
@@ -373,7 +376,6 @@ test("a machine without a join code asks to join; the admin approves it under Pe
     await expect(dialog).toContainText(`Approve ${name}`)
     const approve = dialog.getByRole("button", { name: "Approve", exact: true })
     await expect(approve).toBeDisabled()
-    const [word, digits] = [code().slice(0, code().lastIndexOf("-")), code().slice(code().lastIndexOf("-") + 1)]
     await dialog.getByLabel(`Digits after ${word}-`).fill(digits === "0000" ? "0001" : "0000")
     await approve.click()
     await expect(dialog.getByRole("alert")).toContainText("Check the code on the machine")
@@ -388,7 +390,7 @@ test("a machine without a join code asks to join; the admin approves it under Pe
     expect(readFileSync(`${home}/.config/pitlane/agent.yaml`, "utf8")).toContain("- approved")
 
     // Reject all from the address: the undecided request goes; the joined machine stays.
-    await clashRow.getByRole("button", { name: `More for ${clashCode}` }).click()
+    await clashRow.getByRole("button", { name: `More for ${masked(clashCode)}` }).click()
     await page.getByRole("menuitem", { name: /Reject all from 127\.0\.0\.1/ }).click()
     await expect(clashRow).toHaveCount(0)
     await expect(page.getByRole("heading", { name: /^Pending/ })).toHaveCount(0)

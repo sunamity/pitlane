@@ -133,13 +133,6 @@ func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.M
 	return v.export(s.now()), nil
 }
 
-func validBudget(b api.Budget) error {
-	if mem, err := api.ParseSize(b.Memory); b.CPUs <= 0 || err != nil || mem <= 0 {
-		return api.E(api.CodeBadRequest, "", "budget needs cpus > 0 and a memory size like 16GiB (got %v cpus, %q)", b.CPUs, b.Memory)
-	}
-	return nil
-}
-
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
 	labels = emptyIfNil(labels)
 	return s.tx(ctx, func(t *txn) error {
@@ -157,7 +150,7 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 	if err != nil {
 		return api.Machine{}, err
 	}
-	if err := validBudget(req.Budget); err != nil {
+	if err := store.ValidBudget(req.Budget); err != nil {
 		return api.Machine{}, err
 	}
 	var out api.Machine
@@ -231,7 +224,7 @@ func (t *txn) freeMachineName(ctx context.Context, org, name string) (string, er
 
 func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Touch) error {
 	if tm.Budget != (api.Budget{}) {
-		if err := validBudget(tm.Budget); err != nil {
+		if err := store.ValidBudget(tm.Budget); err != nil {
 			return err
 		}
 	}

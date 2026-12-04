@@ -6,6 +6,7 @@ import (
 	"encoding/base32"
 	"encoding/hex"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -105,9 +106,9 @@ type JoinAskResult struct {
 // MachineRequest is a join request as admins see it (machines.requests).
 type MachineRequest struct {
 	ID        string    `json:"id"`
-	Verify    string    `json:"verify"`
-	State     string    `json:"state"` // pending | approved | joined | rejected | expired | replaced
-	Name      string    `json:"name"`  // the name it will join under (an approval may change it)
+	Verify    string    `json:"verify"` // with its digits hidden (MaskVerify), except in the approver's own answer
+	State     string    `json:"state"`  // pending | approved | joined | rejected | expired | replaced
+	Name      string    `json:"name"`   // the name it will join under (an approval may change it)
 	Budget    Budget    `json:"budget"`
 	Labels    []string  `json:"labels"`
 	Platform  string    `json:"platform"`
@@ -134,6 +135,18 @@ type JoinRequestStatus struct {
 	State   string   `json:"state"` // pending | joined
 	Verify  string   `json:"verify"`
 	Machine *Machine `json:"machine,omitempty"`
+}
+
+// VerifyMask hides the digits of a verification code wherever admins and their agents read it
+// (KITE-····): only the joining machine shows them, so approving needs them from a person there.
+const VerifyMask = "····"
+
+// MaskVerify returns code with its digits hidden.
+func MaskVerify(code string) string {
+	if i := strings.LastIndexByte(code, '-'); i >= 0 {
+		return code[:i+1] + VerifyMask
+	}
+	return VerifyMask
 }
 
 // RejectSourceRequest rejects every undecided join request from one source address.

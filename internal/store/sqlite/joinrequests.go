@@ -78,19 +78,17 @@ func admit(ctx context.Context, q querier, now time.Time, org string, req api.Jo
 	if st.JoinRequests == "off" {
 		return api.E(api.CodeJoinRequestsOff, "ask an admin for an invite (pitlane machine invite)", "this server takes no join requests (settings join_requests: off)")
 	}
-	live := ms(now)
+	// A pending request this one replaces does not count against it.
 	var hour, pending, fromSource int
 	var hashUsed bool
 	if err := q.QueryRowContext(ctx, `SELECT
 		COUNT(*) FILTER (WHERE source = ? AND created_at > ?),
-		COUNT(*) FILTER (WHERE state = 'pending' AND expires_at > ? AND NOT (`+replaces+`)),
-		COUNT(*) FILTER (WHERE state = 'pending' AND expires_at > ? AND source = ? AND NOT (`+replaces+`)),
-		EXISTS (SELECT 1 FROM tokens WHERE hash = ?) OR COUNT(*) FILTER (WHERE token_hash = ?) > 0
-		FROM join_requests WHERE org = ?`,
-		source, ms(now.Add(-store.JoinRequestWindow)),
-		live, source, req.Name, req.InstallID,
-		live, source, source, req.Name, req.InstallID,
-		req.TokenHash, req.TokenHash, org).Scan(&hour, &pending, &fromSource, &hashUsed); err != nil {
+		COUNT(*) FILTER (WHERE stays),
+		COUNT(*) FILTER (WHERE stays AND source = ?),
+		COUNT(*) FILTER (WHERE token_hash = ?) > 0 OR EXISTS (SELECT 1 FROM tokens WHERE hash = ?)
+		FROM (SELECT *, state = 'pending' AND expires_at > ? AND NOT (`+replaces+`) AS stays FROM join_requests WHERE org = ?)`,
+		source, ms(now.Add(-store.JoinRequestWindow)), source, req.TokenHash, req.TokenHash,
+		ms(now), source, req.Name, req.InstallID, org).Scan(&hour, &pending, &fromSource, &hashUsed); err != nil {
 		return err
 	}
 	switch {
@@ -166,11 +164,15 @@ func (t *txn) freeVerify(ctx context.Context, org string) (string, error) {
 // emitRequest records a join request event, which changes nothing the scheduler decides on.
 func (t *txn) emitRequest(ctx context.Context, org, typ, actor string, r api.MachineRequest) error {
 	return t.record(ctx, api.Event{Org: org, Type: typ, Actor: actor, Data: map[string]any{
-		"request": r.ID, "verify": r.Verify, "name": r.Name, "platform": r.Platform, "source": r.Source}})
+		"request": r.ID, "verify": api.MaskVerify(r.Verify), "name": r.Name, "platform": r.Platform, "source": r.Source}})
 }
 
 func (s *Store) JoinRequests(ctx context.Context, org string) ([]api.MachineRequest, error) {
-	return s.joinRequests(ctx, s.db, s.now(), `org = ? AND state = 'pending' AND expires_at > ?`, org, ms(s.now()))
+	rs, err := s.joinRequests(ctx, s.db, s.now(), `org = ? AND state = 'pending' AND expires_at > ?`, org, ms(s.now()))
+	for i := range rs {
+		rs[i].Verify = api.MaskVerify(rs[i].Verify)
+	}
+	return rs, err
 }
 
 // joinRequests reads the requests matching where, oldest first.
@@ -191,18 +193,9 @@ func (s *Store) joinRequests(ctx context.Context, q querier, now time.Time, wher
 	return out, rows.Err()
 }
 
-// decide loads the live request for an admin decision: by verification code, or (byID) also by
-// request id.
-func (t *txn) decide(ctx context.Context, org, ref string, byID bool) (api.MachineRequest, error) {
-	code, isCode := store.Verify(ref)
-	if !isCode && !byID {
-		return api.MachineRequest{}, api.E(api.CodeBadRequest, "approve the code the machine shows, as a person read it off its screen",
-			"approve takes a verification code like KITE-4821, not %.40q", ref)
-	}
-	id := ref
-	if !byID {
-		id = ""
-	}
+// decide loads the live request with the id or the verification code (either may be empty)
+// for an admin decision; ref names it in the error.
+func (t *txn) decide(ctx context.Context, org, id, code, ref string) (api.MachineRequest, error) {
 	r, err := scanJoinRequest(t.QueryRowContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests
 		WHERE org = ? AND (id = ? OR verify = ?) AND state != 'replaced'`, org, id, code), t.now)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -212,9 +205,14 @@ func (t *txn) decide(ctx context.Context, org, ref string, byID bool) (api.Machi
 }
 
 func (s *Store) ApproveJoin(ctx context.Context, org, code string, o api.ApproveRequest, actor string) (api.MachineRequest, error) {
+	verify, ok := store.Verify(code)
+	if !ok {
+		return api.MachineRequest{}, api.E(api.CodeBadRequest, "approve the code the machine shows, as a person read it off its screen",
+			"approve takes a verification code like KITE-4821, not %.40q", code)
+	}
 	var out api.MachineRequest
 	err := s.tx(ctx, func(t *txn) error {
-		r, err := t.decide(ctx, org, code, false)
+		r, err := t.decide(ctx, org, "", verify, code)
 		if err != nil {
 			return err
 		}
@@ -236,7 +234,7 @@ func (s *Store) ApproveJoin(ctx context.Context, org, code string, o api.Approve
 			return err
 		}
 		if o.Labels != nil {
-			if err := store.CheckLabels("labels", o.Labels); err != nil {
+			if err := store.CheckLabels(o.Labels); err != nil {
 				return err
 			}
 			r.Labels = o.Labels
@@ -263,15 +261,16 @@ func undecided(r api.MachineRequest) error {
 	case api.RequestPending:
 		return nil
 	case api.RequestExpired:
-		return api.E(api.CodeJoinExpired, askAgain, "join request %s expired", r.Verify)
+		return api.E(api.CodeJoinExpired, askAgain, "join request %s expired", api.MaskVerify(r.Verify))
 	}
-	return api.E(api.CodeConflict, "machines.requests", "join request %s is %s already", r.Verify, r.State)
+	return api.E(api.CodeConflict, "machines.requests", "join request %s is %s already", api.MaskVerify(r.Verify), r.State)
 }
 
 func (s *Store) RejectJoin(ctx context.Context, org, ref, actor string) (api.MachineRequest, error) {
 	var out api.MachineRequest
 	err := s.tx(ctx, func(t *txn) error {
-		r, err := t.decide(ctx, org, ref, true)
+		code, _ := store.Verify(ref)
+		r, err := t.decide(ctx, org, ref, code, ref)
 		if err != nil {
 			return err
 		}
@@ -286,7 +285,7 @@ func (s *Store) RejectJoin(ctx context.Context, org, ref, actor string) (api.Mac
 }
 
 func (t *txn) reject(ctx context.Context, org string, r api.MachineRequest, actor string) (api.MachineRequest, error) {
-	r.State, r.DecidedBy = api.RequestRejected, actor
+	r.State, r.DecidedBy, r.Verify = api.RequestRejected, actor, api.MaskVerify(r.Verify)
 	if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, decided_by = ? WHERE id = ?`, r.State, actor, r.ID); err != nil {
 		return r, err
 	}
@@ -368,13 +367,15 @@ func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash string) (ap
 	var out api.JoinRequestStatus
 	err = s.tx(ctx, func(t *txn) error {
 		r, tokenHash, err := pollable(ctx, t, t.now, org, id, secretHash) // again: another poll may have collected it
-		switch {
-		case err != nil:
+		if err != nil {
 			return err
-		case r.State == api.RequestJoined:
+		}
+		switch r.State {
+		case api.RequestJoined:
 			out, err = s.joined(ctx, t, org, r, tokenHash)
 			return err
-		case r.State != api.RequestApproved: // rejected meanwhile is an error above; this is unreachable
+		case api.RequestApproved: // below
+		default:
 			return api.E(api.CodeConflict, "", "join request %s is %s", r.Verify, r.State)
 		}
 		m, err := t.addMachine(ctx, org, api.JoinRequest{Name: r.Name, Budget: r.Budget, Labels: r.Labels,

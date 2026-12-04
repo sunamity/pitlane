@@ -5,7 +5,6 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base32"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -122,7 +121,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
-		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill),
+		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls)}
 	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
 	if err != nil {
@@ -264,7 +263,7 @@ func (s *Server) EnsureAdminToken(ctx context.Context) (bool, error) {
 	name := "admin"
 	secret, err := s.CreateToken(ctx, name, api.ScopeAdmin)
 	if api.IsCode(err, api.CodeConflict) {
-		name = "admin-" + randomString(6)
+		name = "admin-" + api.NewSecret("")[:10]
 		secret, err = s.CreateToken(ctx, name, api.ScopeAdmin)
 	}
 	if err != nil {
@@ -355,14 +354,6 @@ func (s *Server) pollUntil(ctx context.Context, wait time.Duration, changes func
 			recheckTimer.Stop()
 		}
 	}
-}
-
-var secretEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
-
-func randomString(nBytes int) string {
-	b := make([]byte, nBytes)
-	rand.Read(b) // never returns an error: crypto/rand crashes the program instead (Go 1.24+)
-	return secretEncoding.EncodeToString(b)
 }
 
 // newSecret returns prefix + 160 random bits.

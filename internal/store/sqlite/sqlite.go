@@ -37,7 +37,7 @@ type Store struct {
 	notify      *store.Notifier // every change
 	schedNotify *store.Notifier // scheduling changes
 
-	writes atomic.Int64 // write transactions begun (WriteTransactions)
+	writes atomic.Int64 // write transactions begun, for tests of what does not take the write lock
 
 	mu    sync.Mutex
 	gen   uint64                 // scheduling changes so far; cached snapshots are valid for one
@@ -255,10 +255,6 @@ type txn struct {
 	sched   bool // a change the scheduler decides on: drops cached snapshots, wakes lease polls
 	learned bool // measured usage or settings changed: drops cached estimates too
 }
-
-// WriteTransactions counts the write transactions begun so far, for tests of what does not take
-// the write lock.
-func (s *Store) WriteTransactions() int64 { return s.writes.Load() }
 
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
 	s.writes.Add(1)

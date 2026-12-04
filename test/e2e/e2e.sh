@@ -231,15 +231,16 @@ env -u PITLANE_SERVER -u PITLANE_TOKEN -u PITLANE_JOIN_CODE HOME="$REQ_HOME" XDG
   timeout "$STEP_TIMEOUT" "$PL" machine join --server "$URL" --name "$REQ_MACHINE" --cpus 1 --memory 1GiB \
   --label asked --no-service --helper-image "$IMAGE" --wait 3m >"$LOGS/join-req.out" 2>"$LOGS/join-req.err" &
 REQ_PID=$!
-pending_verify() {
+request_listed() {
   pl machine requests --json | python3 -c 'import json, sys
-rs = [r for r in json.load(sys.stdin) if r["name"] == sys.argv[1]]
-print(rs[0]["verify"] if rs else "")' "$REQ_MACHINE"
+sys.exit(0 if any(r["name"] == sys.argv[1] and r["verify"].endswith("-····") for r in json.load(sys.stdin)) else 1)' "$REQ_MACHINE"
 }
-request_listed() { [[ -n $(pending_verify) ]]; }
-wait_for "join request listed" 60 request_listed
-VERIFY=$(pending_verify)
-contains join-req "verification code $VERIFY"
+wait_for "join request listed, its code without the digits" 60 request_listed
+# The admin gets the whole code from the machine itself, as a person would read it off its screen.
+shown_code() { grep -o 'verification code [A-Z]*-[0-9]\{4\}' "$LOGS/join-req.out" | head -n 1 | cut -d' ' -f3; }
+code_shown() { [[ -n $(shown_code) ]]; }
+wait_for "the machine shows its verification code" 30 code_shown
+VERIFY=$(shown_code)
 expect 0 approve pl machine approve "$VERIFY" --label approved
 contains approve "Approved $VERIFY"
 got=0

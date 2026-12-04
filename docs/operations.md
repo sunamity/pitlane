@@ -186,10 +186,10 @@ Waiting for approval… verification code KITE-4821
   Approve it in Pitlane (Machines → Pending) or with `pitlane machine approve KITE-4821`.
 ```
 
-**On your computer** (admin token), check that the code matches what the machine shows, then approve or reject it:
+**On your computer** (admin token), the request shows its code without the digits (`KITE-····`): only the machine shows them. Read them off the machine, or have its owner read them to you, then approve with the whole code, or reject:
 
 ```sh
-pitlane machine requests                       # pending requests: code, name, platform, budget, labels, source address, age
+pitlane machine requests                       # pending requests: KITE-····, name, platform, budget, labels, source address, age
 pitlane machine approve KITE-4821              # the code only, as read off the machine; --name, --cpus, --memory, --label override what it asked for
 pitlane machine reject KITE-4821               # or the request id
 pitlane machine reject --source 100.64.0.7     # every undecided request from one address
@@ -197,7 +197,7 @@ pitlane machine reject --source 100.64.0.7     # every undecided request from on
 
 In the web UI, admins see the same requests on the Machines page under **Pending**: the verification code in large type, the requested name, platform, budget, labels, source address and age, with **Approve** and **Reject**, and a menu to reject every request from that address. A request whose name a machine already has, or another request asks for, is flagged. Approving asks for the four digits of the code as the machine shows them (and optionally a name, CPUs, memory and labels); the page sends the code as typed, so it cannot approve on its own. The list updates live.
 
-Approve only a code you read off the machine itself, or that its owner read to you. The request's name, platform, version and labels come from whoever asked and prove nothing; for an agent using MCP, `machines_requests` marks them untrusted and `machines_approve` takes only a verification code (request ids are refused).
+Approve only with a code you read off the machine itself, or that its owner read to you; the list, the events and the API never show the digits. The request's name, platform, version and labels come from whoever asked and prove nothing; for an agent using MCP, `machines_requests` marks them untrusted and `machines_approve` takes only a verification code (request ids are refused).
 
 The machine long-polls its request (up to `--wait`, default 30 minutes) with a secret only it holds. On approval its next poll creates the machine record exactly as an invite join does (same name rules: a taken name gets `-2`; same `machine.joined` event), with the token whose hash the request carried: the server never sees the token. Later polls answer joined again until the request expires, so a machine whose answer got lost (it slept, the network dropped) simply asks again. A request is polled at most twice at once (a newer poll ends the oldest), and the server holds at most 100 such polls. The machine then writes `agent.yaml` with the name, budget and labels the server approved, installs the service and pulls the helper image, as after an invite. A rejected or expired request fails the join, and nothing is written. Re-running the installer on a machine that has joined makes no request (`--skip-if-joined`); a new request from the same address with the same name (or install id) replaces its pending one, so stopping and re-running the installer leaves one request.
 

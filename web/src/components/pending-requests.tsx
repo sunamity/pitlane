@@ -1,6 +1,6 @@
-// Join requests from machines without a join code (admin only). Approving needs the digits of
-// the verification code the machine prints, typed by the admin: the code goes to the server, which
-// refuses anything else. Live: every machine.* event refreshes the list.
+// Join requests from machines without a join code (admin only). The server shows their
+// verification codes without the digits (KITE-····); only the machine shows them, so approving
+// needs a person to read them off it. Live: every machine.* event refreshes the list.
 import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { BanIcon, LaptopIcon, MoreHorizontalIcon, ServerIcon, TriangleAlertIcon } from "lucide-react"
@@ -18,12 +18,6 @@ import type { MachineRequest } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { formatAgo, formatCpus, plural } from "@/lib/format"
 
-/** KITE-4821 → ["KITE", "4821"]. */
-function splitCode(code: string): [string, string] {
-  const i = code.lastIndexOf("-")
-  return [code.slice(0, i), code.slice(i + 1)]
-}
-
 function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenChange: (o: boolean) => void }) {
   const qc = useQueryClient()
   const [digits, setDigits] = React.useState("")
@@ -31,7 +25,8 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
   const [cpus, setCpus] = React.useState("")
   const [memory, setMemory] = React.useState("")
   const [labels, setLabels] = React.useState("")
-  const word = r ? splitCode(r.verify)[0] : ""
+  const word = r?.verify.split("-")[0] ?? ""
+  const ready = digits.length === 4
   const approve = useMutation({
     // The code as the admin typed it, not the one on screen: a wrong code is refused by the server.
     mutationFn: () =>
@@ -71,7 +66,7 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
             className="contents"
             onSubmit={(e) => {
               e.preventDefault()
-              if (digits.length === 4) approve.mutate()
+              if (ready) approve.mutate()
             }}
           >
             <div className="grid grid-cols-2 gap-3 px-5 py-4 sm:grid-cols-[1fr_88px_104px]">
@@ -90,7 +85,7 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
                     className="h-9 w-24 font-mono text-lg font-semibold tracking-widest tabular"
                   />
                 </span>
-                <span className="text-2xs text-muted-foreground">From the machine, not from this page: it proves you are approving the machine in front of you.</span>
+                <span className="text-2xs text-muted-foreground">Only the machine shows them: ask whoever is at it, or read them off its screen.</span>
               </label>
               <Field label="Name" hint="Taken names get -2, -3…" className="col-span-2 sm:col-span-3">
                 <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={r.name} className="h-8 text-sm" />
@@ -108,9 +103,7 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
                 <p role="alert" className="col-span-2 rounded-md border border-st-failed/30 bg-st-failed/8 px-2.5 py-1.5 text-xs text-pretty text-foreground/90 sm:col-span-3">
                   {approve.error instanceof ApiError && approve.error.code === "not_found"
                     ? `No pending request has the code ${word}-${digits}. Check the code on the machine.`
-                    : approve.error instanceof ApiError
-                      ? approve.error.message
-                      : String(approve.error)}
+                    : approve.error.message}
                 </p>
               )}
             </div>
@@ -118,7 +111,7 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
               <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
                 Cancel
               </Button>
-              <Button type="submit" size="sm" disabled={digits.length !== 4 || approve.isPending}>
+              <Button type="submit" size="sm" disabled={!ready || approve.isPending}>
                 Approve
               </Button>
             </DialogFooter>

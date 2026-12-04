@@ -18,12 +18,6 @@ var (
 	verifyRE    = regexp.MustCompile(`^[A-Z]+-[0-9]{4}$`)
 )
 
-// ValidLabel reports whether s is a valid machine label: the name rule (mac, arm64, gpu).
-func ValidLabel(s string) bool { return ValidName(s) }
-
-// ValidMemory reports whether s is a memory size in the plain form budgets use (16GiB, 512MiB).
-func ValidMemory(s string) bool { return memoryRE.MatchString(s) }
-
 // Verify normalizes a verification code (any case, spaces around); ok is false when it is not
 // one (a request id, for instance).
 func Verify(s string) (string, bool) {
@@ -35,33 +29,42 @@ func Verify(s string) (string, bool) {
 func MachineName(raw string) (string, error) {
 	name := strings.ToLower(strings.TrimSpace(raw))
 	if !ValidName(name) {
-		return "", api.E(api.CodeBadRequest, "", "name %q must match ^[a-z0-9][a-z0-9-_.]{0,62}$", raw)
+		return "", api.E(api.CodeBadRequest, "", "name %.64q must match %s", raw, nameRE)
 	}
 	return name, nil
 }
 
-// CheckLabels checks machine labels (field names them in the error).
-func CheckLabels(field string, labels []string) error {
+// CheckLabels checks machine labels: the name rule (mac, arm64, gpu), at most MaxJoinAskLabels.
+func CheckLabels(labels []string) error {
 	if len(labels) > MaxJoinAskLabels {
-		return api.E(api.CodeBadRequest, "", "%s: at most %d labels", field, MaxJoinAskLabels)
+		return api.E(api.CodeBadRequest, "", "labels: at most %d", MaxJoinAskLabels)
 	}
 	for _, l := range labels {
-		if !ValidLabel(l) {
-			return api.E(api.CodeBadRequest, "", "%s: label %.64q must match %s", field, l, nameRE)
+		if !ValidName(l) {
+			return api.E(api.CodeBadRequest, "", "labels: %.64q must match %s", l, nameRE)
 		}
 	}
 	return nil
 }
 
-// CheckBudget checks a budget given in a join request or an approval.
-func CheckBudget(b api.Budget) error {
-	if b.CPUs <= 0 || b.CPUs > 4096 {
+// ValidBudget checks a machine budget: cpus > 0 and a memory size above 0.
+func ValidBudget(b api.Budget) error {
+	if b.CPUs <= 0 {
 		return api.E(api.CodeBadRequest, "", "budget.cpus %v must be > 0", b.CPUs)
 	}
-	if !ValidMemory(b.Memory) {
-		return api.E(api.CodeBadRequest, "", "budget.memory %.64q must be a size like 16GiB or 512MiB", b.Memory)
+	if mem, err := api.ParseSize(b.Memory); err != nil || mem <= 0 {
+		return api.E(api.CodeBadRequest, "", "budget.memory %.64q must be a size like 16GiB", b.Memory)
 	}
 	return nil
+}
+
+// CheckBudget is ValidBudget with the memory in the plain form (16GiB, 512MiB), for budgets a
+// join request or an approval gives.
+func CheckBudget(b api.Budget) error {
+	if !memoryRE.MatchString(b.Memory) {
+		return api.E(api.CodeBadRequest, "", "budget.memory %.64q must be a size like 16GiB or 512MiB", b.Memory)
+	}
+	return ValidBudget(b)
 }
 
 // CheckJoinAsk normalizes and checks a join request; the error names the offending field.
@@ -74,7 +77,7 @@ func CheckJoinAsk(req api.JoinAsk) (api.JoinAsk, error) {
 	if err := CheckBudget(req.Budget); err != nil {
 		return req, err
 	}
-	if err := CheckLabels("labels", req.Labels); err != nil {
+	if err := CheckLabels(req.Labels); err != nil {
 		return req, err
 	}
 	for _, f := range []struct {

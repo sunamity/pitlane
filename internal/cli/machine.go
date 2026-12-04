@@ -356,7 +356,7 @@ func (a *App) requestJoin(ctx context.Context, c common, cl *client.Client, ask 
 	}
 	fmt.Fprintf(w, "\nWaiting for approval… verification code %s\n\n", r.Verify)
 	fmt.Fprintf(w, "  Approve it in Pitlane (Machines → Pending) or with `pitlane machine approve %s`.\n", r.Verify)
-	fmt.Fprintf(w, "  Check that the admin sees the same code. Waiting up to %s.\n\n", wait)
+	fmt.Fprintf(w, "  The admin sees only %s: give them the whole code. Waiting up to %s.\n\n", api.MaskVerify(r.Verify), wait)
 	deadline := time.Now().Add(wait)
 	failures := 0
 	for {
@@ -390,7 +390,7 @@ func (a *App) requestJoin(ctx context.Context, c common, cl *client.Client, ask 
 }
 
 func (a *App) machineRequests(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine requests", "(pending join requests; approve with `pitlane machine approve CODE`)")
+	cf := a.newFlags("machine requests", "(pending join requests, codes without their digits; approve with `pitlane machine approve CODE`, the full code read off the machine)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
@@ -461,26 +461,32 @@ func (a *App) machineReject(ctx context.Context, args []string) int {
 	if !ok {
 		return code
 	}
-	if (*source == "") == (len(pos) != 1) || len(pos) > 1 {
+	want := 1 // a request, or with --source none
+	if *source != "" {
+		want = 0
+	}
+	if len(pos) != want {
 		return a.usageErr(cf, "give a request (its code or id) or --source ADDR")
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
+	// --json prints what the operation returns: the request, or the list for --source.
 	var rs []api.MachineRequest
+	var out any = &rs
 	if *source != "" {
 		err = c.Do(ctx, "machines.reject_source", nil, nil, api.RejectSourceRequest{Source: *source}, &rs)
 	} else {
 		var r api.MachineRequest
 		err = c.Do(ctx, "machines.reject", map[string]string{"ref": pos[0]}, nil, nil, &r)
-		rs = []api.MachineRequest{r}
+		rs, out = []api.MachineRequest{r}, r
 	}
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	if cf.c.json {
-		a.printJSON(rs)
+		a.printJSON(out)
 		return 0
 	}
 	if len(rs) == 0 {

@@ -55,7 +55,8 @@ func testJoinRequests(t *testing.T, e *env) {
 		r.Source != "100.64.0.7" || !r.ExpiresAt.Equal(e.clock.Now().Add(store.JoinRequestTTL)) {
 		t.Fatalf("request: %+v", r)
 	}
-	if ps := e.pending(); len(ps) != 1 || ps[0].ID != r.ID || ps[0].InstallID != installID("Laptop") {
+	// Admins read the code without its digits: only the machine shows them.
+	if ps := e.pending(); len(ps) != 1 || ps[0].ID != r.ID || ps[0].InstallID != installID("Laptop") || ps[0].Verify != api.MaskVerify(r.Verify) {
 		t.Fatalf("pending: %+v", ps)
 	}
 
@@ -175,7 +176,7 @@ func testJoinRequests(t *testing.T, e *env) {
 		if len(evs) != n {
 			t.Fatalf("%s: %d events, want %d", typ, len(evs), n)
 		}
-		if typ == api.EvMachineApproved && (evs[0].Actor != "admin" || evs[0].Data["verify"] != r.Verify) {
+		if typ == api.EvMachineApproved && (evs[0].Actor != "admin" || evs[0].Data["verify"] != api.MaskVerify(r.Verify)) {
 			t.Fatalf("approved event: %+v", evs[0])
 		}
 	}

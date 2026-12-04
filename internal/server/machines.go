@@ -196,7 +196,7 @@ const maxAsk = 16 << 10
 // so a flood from one address costs neither. The store applies the per-hour and pending limits.
 func (s *Server) machinesRequest(c *call) (any, error) {
 	source := sourceAddr(c.r)
-	if !s.joinBuckets.take(source, s.now()) {
+	if !s.joinBuckets.take(bucketKey(source), s.now()) {
 		return nil, api.E(api.CodeBusy, "retry in a few minutes, or ask an admin for an invite (pitlane machine invite)",
 			"%s asked to join too often: at most %d at once, then %d an hour", source, joinBurst, int(time.Hour/joinRefill))
 	}
@@ -241,9 +241,8 @@ func (s *Server) machinesRequestStatus(c *call) (any, error) {
 		return nil, err
 	}
 	id, secretHash := c.r.PathValue("id"), hashSecret(secret)
-	ctx, cancel := context.WithCancelCause(c.r.Context())
-	defer cancel(nil)
-	defer s.joinPolls.add(id+" "+secretHash, cancel)()
+	ctx, done := s.joinPolls.add(c.r.Context(), id+" "+secretHash)
+	defer done()
 	var out api.JoinRequestStatus
 	err = s.poll(ctx, wait, func() (bool, error) {
 		st, err := s.store.CollectJoin(ctx, c.org(), id, secretHash)
