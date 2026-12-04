@@ -6,30 +6,7 @@ import { join } from "node:path"
 import type { Page } from "@playwright/test"
 import { AccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
-
-const env = (k: string) => {
-  const v = process.env[k]
-  if (!v) throw new Error(`${k} is not set: run web/e2e/run.sh`)
-  return v
-}
-
-/** Runs the pitlane CLI against the test server with the admin token (extra: more environment). */
-function pl(args: string[], extra: Record<string, string> = {}): string {
-  const agentEnv = { PITLANE_AGENT: "", PITLANE_SESSION: "", PITLANE_SESSION_TITLE: "", PITLANE_MODEL: "", PITLANE_LINK: "" }
-  return execFileSync(env("PITLANE_E2E_BIN"), args, {
-    cwd: env("PITLANE_E2E_REPO"),
-    env: {
-      ...process.env,
-      ...agentEnv,
-      HOME: env("PITLANE_E2E_HOME"),
-      XDG_CONFIG_HOME: `${env("PITLANE_E2E_HOME")}/.config`,
-      PITLANE_SERVER: env("PITLANE_E2E_URL"),
-      PITLANE_TOKEN: env("PITLANE_E2E_ADMIN"),
-      ...extra,
-    },
-    encoding: "utf8",
-  })
-}
+import { env, login, pl } from "./pitlane"
 
 /** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
  * work tree changed just before, so it is a new job rather than joining an identical active one. */
@@ -48,12 +25,6 @@ function newToken(scope: string): string {
   return token
 }
 
-async function login(page: Page, token: string) {
-  await page.goto("/login")
-  await page.getByPlaceholder("plt_…").fill(token)
-  await page.getByRole("button", { name: "Log in" }).click()
-  await expect(page).toHaveURL(/\/$/)
-}
 
 test("log in, follow a job's live log, cancel it, add a machine", async ({ page }) => {
   // A deep link while logged out goes to the login page and comes back after logging in.

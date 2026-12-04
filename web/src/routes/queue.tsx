@@ -67,7 +67,7 @@ function textMatch(j: Job, s: string) {
 
 // ---- filter bar ----
 
-function FilterChip({ icon: Icon, label, value, children, onClear }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void }) {
+export function FilterChip({ icon: Icon, label, value, children, onClear }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void }) {
   return (
     <div className={cn("flex h-7 items-center rounded-md border text-xs transition-colors", value ? "border-border bg-subtle" : "border-dashed border-border")}>
       <DropdownMenu>

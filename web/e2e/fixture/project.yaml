@@ -12,3 +12,11 @@ scopes:
   run:
     allow_command: true
     cost: { cpus: 1, memory: 256MiB }
+# The Work view: pull requests of a stand-in GitHub (e2e/fake-github.mjs).
+vcs:
+  provider: github
+  repo: example-org/web-e2e
+  default_branch: main
+  release:
+    convention: release-please
+    tag_pattern: "v*"

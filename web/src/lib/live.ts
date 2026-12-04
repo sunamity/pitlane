@@ -12,12 +12,14 @@ function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
     if (ev.job_id) keys.push(["job", ev.job_id])
     // Machines change when a job takes or frees room; agent sessions when a job comes or goes.
     if (["job.started", "job.finished", "job.requeued", "job.preempted"].includes(t)) keys.push(["machines"])
-    if (["job.queued", "job.started", "job.finished", "job.requeued"].includes(t)) keys.push(["agents"])
+    // Agent sessions and work items change when a job comes, starts or ends.
+    if (["job.queued", "job.started", "job.finished", "job.requeued", "job.preempted"].includes(t)) keys.push(["agents"], ["work"])
     if (t === "job.finished") keys.push(["profiles"])
     return keys
   }
   if (t.startsWith("machine.")) return [["machines"], ["events"], ["jobs"]]
-  if (t === "project.applied") return [["projects"], ["events"]]
+  if (t === "project.applied") return [["projects"], ["events"], ["work"], ["release"]]
+  if (t === "work.updated") return [["work"], ["release"], ["events"]]
   if (t === "settings.changed") return [["settings"], ["events"], ["jobs"], ["profiles"]]
   if (t.startsWith("token.")) return [["tokens"], ["events"], ["session"]]
   return [["events"]]

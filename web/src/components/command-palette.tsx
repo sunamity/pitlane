@@ -10,6 +10,7 @@ import {
   CopyIcon,
   FolderGit2Icon,
   GaugeIcon,
+  GitPullRequestIcon,
   KeyRoundIcon,
   ListIcon,
   MonitorIcon,
@@ -138,6 +139,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             <Group heading="Navigate">
               <Item onSelect={() => go("/")} value="Go to queue">
                 <ListIcon /> Go to Queue <Keys keys={["G", "Q"]} />
+              </Item>
+              <Item onSelect={() => go("/work")} value="Go to work pull requests branches release">
+                <GitPullRequestIcon /> Go to Work <Keys keys={["G", "W"]} />
               </Item>
               <Item onSelect={() => go("/agents")} value="Go to agents sessions">
                 <BotIcon /> Go to Agents <Keys keys={["G", "A"]} />

@@ -35,6 +35,7 @@ LOGS=$TMP/logs
 REPO=$TMP/repo
 SERVER_PID=
 AGENT_PID=
+GITHUB_PID=
 mkdir -p "$TMP/bin" "$HOME_DIR" "$LOGS"
 PLENV=(env -u PITLANE_SERVER -u PITLANE_TOKEN HOME="$HOME_DIR" XDG_CONFIG_HOME="$HOME_DIR/.config")
 pl() { "${PLENV[@]}" "$PL" "$@"; }
@@ -66,12 +67,13 @@ cleanup() {
   local status=$?
   set +e
   if ((status != 0)); then
-    for f in server agent; do
+    for f in server agent github; do
       [[ -f $LOGS/$f.log ]] && { printf '\n----- %s.log -----\n' "$f" >&2; tail -n 60 "$LOGS/$f.log" >&2; }
     done
   fi
   stop "$AGENT_PID"
   stop "$SERVER_PID"
+  stop "$GITHUB_PID"
   # Only what this run's agent created: selected by its exact label.
   local label=label=dev.pitlane.agent=$MACHINE
   docker ps -aq --filter "$label" | xargs -r docker rm -f >/dev/null
@@ -100,6 +102,15 @@ URL=http://127.0.0.1:$PORT
 UI_PORT=$(free_port)
 JWKS_PORT=$(free_port)
 ACCESS_AUD=pitlane-web-e2e
+# The Work view reads a stand-in GitHub (e2e/fake-github.mjs) with a throwaway token; the spec sets
+# the repository's pull requests, checks and tags through it.
+GITHUB_PORT=$(free_port)
+GITHUB_REPO=example-org/web-e2e
+GITHUB_TOKEN=e2e-not-a-real-token-$RANDOM
+printf '%s\n' "$GITHUB_TOKEN" >"$TMP/github.token"
+node "$WEB/e2e/fake-github.mjs" "$GITHUB_PORT" "$GITHUB_REPO" "$GITHUB_TOKEN" >"$LOGS/github.log" 2>&1 &
+GITHUB_PID=$!
+wait_for "fake GitHub" 10 curl -sS "http://127.0.0.1:$GITHUB_PORT/" -o /dev/null
 cat >"$TMP/serve.yaml" <<EOF
 listen: 127.0.0.1
 port: $PORT
@@ -114,6 +125,8 @@ auth:
     scopes:
       operate:
         emails: [operator@example.com]
+github_token_file: $TMP/github.token
+github_api_url: http://127.0.0.1:$GITHUB_PORT
 EOF
 "${PLENV[@]}" "$PL" serve --config "$TMP/serve.yaml" >"$LOGS/server.log" 2>&1 &
 SERVER_PID=$!
@@ -137,7 +150,7 @@ wait_for "machine online" 60 machine_online
 
 mkdir -p "$REPO"
 cp -R "$FIXTURE/repo/." "$REPO/"
-git -C "$REPO" init -q
+git -C "$REPO" init -q -b main
 git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid add -A
 git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm fixture
 
@@ -145,12 +158,13 @@ export PITLANE_E2E_URL=$URL PITLANE_E2E_ADMIN=$ADMIN PITLANE_E2E_BIN=$PL PITLANE
 export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE PITLANE_E2E_IMAGE=$IMAGE
 export PITLANE_E2E_UI_URL=http://127.0.0.1:$UI_PORT PITLANE_E2E_JWKS_PORT=$JWKS_PORT PITLANE_E2E_ACCESS_AUD=$ACCESS_AUD
 export PITLANE_E2E_ACCESS_KEY=$TMP/access-key.pem # the stand-in Access team's key, for the whole run
+export PITLANE_E2E_GITHUB_URL=http://127.0.0.1:$GITHUB_PORT PITLANE_E2E_GITHUB_TOKEN=$GITHUB_TOKEN
 if [[ ${WEB_E2E_HOLD:-} == 1 ]]; then
   log "holding: $URL (admin token in $DATA/admin.token); Ctrl-C to stop"
-  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q PITLANE_E2E_ACCESS_KEY=%q\n' \
-    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" "$PITLANE_E2E_ACCESS_KEY" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
-  while alive "$SERVER_PID" && alive "$AGENT_PID"; do sleep 2; done
-  die "server or agent exited"
+  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q PITLANE_E2E_ACCESS_KEY=%q PITLANE_E2E_GITHUB_URL=%q PITLANE_E2E_GITHUB_TOKEN=%q\n' \
+    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" "$PITLANE_E2E_ACCESS_KEY" "$PITLANE_E2E_GITHUB_URL" "$GITHUB_TOKEN" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
+  while alive "$SERVER_PID" && alive "$AGENT_PID" && alive "$GITHUB_PID"; do sleep 2; done
+  die "server, agent or fake GitHub exited"
 fi
 
 log "playwright"

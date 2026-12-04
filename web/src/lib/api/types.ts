@@ -48,6 +48,15 @@ export interface ProjectSpec {
   timeout?: string
   outputs_max?: string
   scopes: Record<string, ScopeSpec> | null
+  vcs?: VCSSpec | null
+}
+
+/** ProjectSpec.vcs: the project's repository host, for the Work view. */
+export interface VCSSpec {
+  provider: string
+  repo: string
+  default_branch?: string
+  release?: { convention: string; tag_pattern?: string } | null
 }
 
 export interface Project {
@@ -323,6 +332,7 @@ export const EVENT_TYPES = [
   "settings.changed",
   "token.created",
   "token.revoked",
+  "work.updated",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
 
@@ -426,4 +436,114 @@ export function scopeAllows(scopes: readonly string[] | null | undefined, need: 
   if (!need) return true
   const rank = (s: string) => (PERSON_SCOPES as readonly string[]).indexOf(s)
   return (scopes ?? []).some((s) => s === need || (rank(need) >= 0 && rank(s) >= rank(need)))
+}
+
+// ---- work (work.list, releases.next) ----
+
+export const STAGES = ["building", "testing", "failed", "ready", "merged", "released"] as const
+export type Stage = (typeof STAGES)[number] | (string & {})
+
+export interface Checks {
+  state: "passing" | "failing" | "pending" | "none" | (string & {})
+  passing: number
+  failing: number
+  pending: number
+  failed?: string[] | null
+  statuses_only?: boolean
+}
+
+export interface WorkJob {
+  id: string
+  seq: number
+  scope: string
+  title?: string
+  state: JobState
+  machine?: string
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  wait_reason?: string
+  estimated_start?: string | null
+  estimated_machine?: string
+  estimated_end?: string | null
+}
+
+export interface WorkAgent {
+  agent?: string
+  session?: string
+  session_title?: string
+  model?: string
+  link?: string
+}
+
+export interface WorkItem {
+  key: string
+  stage: Stage
+  reason?: string
+  number?: number
+  title: string
+  author?: string
+  url?: string
+  branch: string
+  base?: string
+  head_sha: string
+  state?: string
+  labels?: string[] | null
+  review?: "approved" | "changes_requested" | "review_required" | (string & {})
+  reviewers?: string[] | null
+  checks?: Checks | null
+  jobs: WorkJob[] | null
+  agent?: WorkAgent | null
+  merged_at?: string | null
+  released_in?: string
+  updated_at: string
+}
+
+export interface VCSStatus {
+  configured: boolean
+  connected: boolean
+  provider?: string
+  repo?: string
+  detail?: string
+  synced_at?: string | null
+  statuses_only?: boolean
+  rate_limited_until?: string | null
+}
+
+export interface Work {
+  project: string
+  status: VCSStatus
+  stages: { stage: Stage; items: WorkItem[] | null }[] | null
+}
+
+export interface ReleasePR {
+  number: number
+  title: string
+  url: string
+  state: string
+  version?: string
+  checks?: string
+}
+
+export interface Change {
+  type: string
+  breaking?: boolean
+  number?: number
+  sha?: string
+  title: string
+  author?: string
+  url?: string
+}
+
+export interface NextRelease {
+  project: string
+  convention: string
+  latest_tag?: string
+  current?: string
+  next?: string
+  release_pr?: ReleasePR | null
+  waiting: { feat: Change[] | null; fix: Change[] | null; other: Change[] | null }
+  capped?: boolean
+  released: { tag: string; prs: Change[] | null }[] | null
+  status: VCSStatus
 }
