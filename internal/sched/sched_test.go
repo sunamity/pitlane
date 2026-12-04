@@ -562,6 +562,52 @@ func TestPreemptOverBudget(t *testing.T) {
 	}
 }
 
+// Preemptions on one machine for two queued jobs: the room is kept for the first in serving
+// order, whatever order the victims are listed in, and the second waits until it starts.
+func TestPreemptTwoOnOneMachine(t *testing.T) {
+	p := plain
+	p.PreemptAfter = 2 * time.Minute
+	h1 := qj("h1", 9, 1, res(4, 4))
+	mid := qj("mid", 7, 2, res(2, 2))
+	h2 := qj("h2", 5, 3, res(2, 2))
+	for _, j := range []*Job{&h1, &mid, &h2} {
+		j.Queued = t0.Add(-3 * time.Minute)
+	}
+	m := mach("m", 8, 32)
+	m.Running = []Running{ // h2's victim is listed last, so it must not overwrite h1's
+		{ID: "v1", Need: res(4, 8), Mem: 8 * gib, Started: t0.Add(-time.Minute), Stop: Stop{Reason: StopPreempt, For: "h1"}},
+		{ID: "v2", Need: res(1, 4), Mem: 4 * gib, Started: t0.Add(-time.Minute), Stop: Stop{Reason: StopPreempt, For: "h2"}},
+		{ID: "spare", Need: res(1, 1), Mem: gib, Started: t0.Add(-time.Minute), Preemptible: true},
+	}
+	m.Used = res(6, 13)
+	s := state(p, []Machine{m}, h1, mid, h2)
+	// h1 does not fit yet; mid and h2 would. Neither takes the room being made for h1.
+	if got := pickID(t, s, "m"); got != "" {
+		t.Fatalf("picked %s from the room kept for h1", got)
+	}
+	w := s.Explain()
+	if w["mid"].Reason != "held for #1" || w["h2"].Reason != "held for #1" {
+		t.Fatalf("explain: mid %+v, h2 %+v", w["mid"], w["h2"])
+	}
+	if vs := s.Preempt(); len(vs) != 0 {
+		t.Fatalf("both already have room being made: %+v", vs)
+	}
+	// Once h1 has started, the room is kept for h2: a job ahead of it in serving order may still
+	// take it, one behind it may not.
+	m.Running[0] = Running{ID: "h1", Priority: 9, Need: res(4, 4), Mem: 4 * gib, Started: t0}
+	m.Used = res(6, 9)
+	low := qj("low", 0, 4, res(1, 1))
+	if got := pickID(t, state(p, []Machine{m}, mid, h2, low), "m"); got != "mid" {
+		t.Fatalf("mid is ahead of h2: got %q", got)
+	}
+	if got := pickID(t, state(p, []Machine{m}, low), "m"); got != "low" {
+		t.Fatalf("h2 has started: got %q", got)
+	}
+	if w := state(p, []Machine{m}, h2, low).Explain()["low"]; w.Reason != "held for #3" {
+		t.Fatalf("low waits for h2: %+v", w)
+	}
+}
+
 func TestExplain(t *testing.T) {
 	m1 := busy(mach("m1", 8, 32, "linux"), "r1", res(6, 8), t0, 3*time.Minute)
 	arm := qj("arm", 0, 1, res(1, 1))

@@ -163,7 +163,11 @@ type State struct {
 	shadow   *Shadow           //
 	onlyFit  map[string]string // job id -> the one machine that could ever fit it
 	onlyOn   map[string][]Job  // machine -> the queued jobs only it could ever fit
-	served   map[string]string // machine -> the queued job its preempted jobs make room for
+	// served is, per machine, the queued job the room its preempted jobs make is kept for: the
+	// first in serving order when they make room for several (the others wait until it starts).
+	// making is every queued job some preemption is making room for.
+	served map[string]string
+	making map[string]bool
 }
 
 // Decision is what a polling machine gets.
@@ -245,10 +249,15 @@ func (s *State) prepare() {
 			s.onlyOn[only] = append(s.onlyOn[only], j)
 		}
 	}
-	s.served = map[string]string{}
+	s.served, s.making = map[string]string{}, map[string]bool{}
 	for _, m := range s.Machines {
 		for _, r := range m.Running {
-			if _, queued := s.pos[r.Stop.For]; r.Stop.Reason == StopPreempt && queued {
+			i, queued := s.pos[r.Stop.For]
+			if r.Stop.Reason != StopPreempt || !queued {
+				continue
+			}
+			s.making[r.Stop.For] = true
+			if h, ok := s.served[m.Name]; !ok || i < s.pos[h] {
 				s.served[m.Name] = r.Stop.For
 			}
 		}

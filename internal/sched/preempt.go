@@ -27,14 +27,10 @@ func (s *State) Preempt() []Victim {
 	if after <= 0 {
 		return nil
 	}
-	served := map[string]bool{} // queued jobs room is already being made for
-	for _, h := range s.served {
-		served[h] = true
-	}
 	taken := map[string]bool{}
 	var out []Victim
 	for _, h := range s.order {
-		if served[h.ID] || s.Now.Sub(h.Queued) < after || !s.NeedsRoom(h.ID) {
+		if s.making[h.ID] || s.Now.Sub(h.Queued) < after || !s.NeedsRoom(h.ID) {
 			continue
 		}
 		if at, ok := s.roomSoonest(h); ok && at.Sub(s.Now) <= after {
