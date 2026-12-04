@@ -122,6 +122,34 @@ type Checks struct {
 	Truncated bool `json:"truncated,omitempty"`
 }
 
+// Fail counts a failing check, keeping the names of the first five.
+func (c *Checks) Fail(name string) {
+	c.Failing++
+	if len(c.Failed) < 5 {
+		c.Failed = append(c.Failed, name)
+	}
+}
+
+// Summarize sets State from the counts: failing if one fails, else pending if one is pending
+// or some were left unread (Truncated: never passing), else passing, else none. Every provider
+// counts; this decides.
+func (c *Checks) Summarize() {
+	switch {
+	case c.Failing > 0:
+		c.State = ChecksFailing
+	case c.Pending > 0 || c.Truncated:
+		c.State = ChecksPending
+	case c.Passing > 0:
+		c.State = ChecksPassing
+	default:
+		c.State = ChecksNone
+	}
+}
+
+// Tracks reports whether a merged pull request counts for releases: it was merged into the
+// default branch, which releases are cut from.
+func (v VCSSpec) Tracks(pr PullRequest) bool { return pr.BaseRef == v.Branch() }
+
 // PullRequest is the server's copy of a pull request.
 type PullRequest struct {
 	Number    int        `json:"number"`

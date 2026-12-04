@@ -19,7 +19,7 @@ func (s *Server) workProject(c *call, name string) (api.Project, error) {
 		return api.Project{}, err
 	}
 	// The default is among the projects this caller may see.
-	if visible := slices.DeleteFunc(slices.Clone(ps), func(p api.Project) bool { return workHidden(c, p) != nil }); len(visible) > 0 {
+	if visible := slices.DeleteFunc(slices.Clone(ps), func(p api.Project) bool { return !workVisible(c, p) }); len(visible) > 0 {
 		ps = visible
 	}
 	p, ok := api.WorkProject(ps)
@@ -33,11 +33,16 @@ func (s *Server) workProject(c *call, name string) (api.Project, error) {
 // pull requests of a private repository are not for every read login. A project without vcs
 // shows only Pitlane's own jobs, which read sees anyway.
 func workHidden(c *call, p api.Project) error {
-	if v := p.Spec.VCS; v != nil && !api.ScopeAllows(c.p.Scopes, v.ExposeScope()) {
-		return api.E(api.CodeForbidden, "ask an admin to set vcs.expose: read in project "+p.Name,
-			"the pull requests of project %s are visible to %s and above; %s has %s", p.Name, v.ExposeScope(), c.p.Name, strings.Join(c.p.Scopes, ","))
+	if workVisible(c, p) {
+		return nil
 	}
-	return nil
+	scope := p.Spec.VCS.ExposeScope()
+	return api.E(api.CodeForbidden, "ask an admin to set vcs.expose: read in project "+p.Name,
+		"the pull requests of project %s are visible to %s and above; %s has %s", p.Name, scope, c.p.Name, strings.Join(c.p.Scopes, ","))
+}
+
+func workVisible(c *call, p api.Project) bool {
+	return p.Spec.VCS == nil || api.ScopeAllows(c.p.Scopes, p.Spec.VCS.ExposeScope())
 }
 
 // workList is work.list: the project's pull requests and branches by stage. Reading it asks the

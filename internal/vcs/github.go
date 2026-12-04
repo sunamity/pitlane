@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -87,8 +88,6 @@ type GitHub struct {
 	limiter          *Limiter
 	now              func() time.Time
 
-	maxBody int64 // DefaultMaxBody; tests lower it
-
 	mu     sync.Mutex
 	cache  map[string]cached
 	pruned time.Time
@@ -108,17 +107,43 @@ const (
 	cacheIdle = 30 * time.Minute
 )
 
-// DefaultMaxBody is the largest response body read; a larger one is an error, never truncated.
-const DefaultMaxBody = 16 << 20
+// Limits of what is read (variables for tests): a response body over maxBody is an error,
+// never truncated; a list longer than maxPages pages of 100 is truncated, and says so.
+var (
+	maxBody  int64 = 16 << 20
+	maxPages       = 10
+)
 
-// maxPages caps the pages of one list read (100 items each). A list that has more is
-// truncated, and says so. A variable for tests.
-var maxPages = 10
+// MaxListed is how many items of a list the sync reads.
+func MaxListed() int { return maxPages * 100 }
+
+// ValidAPIURL accepts an absolute https URL without credentials, query or fragment: the sync
+// sends its token there. Plain http only to a loopback address, for tests.
+func ValidAPIURL(raw string) error {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return err
+	case u.Host == "" || !u.IsAbs():
+		return errors.New("want an absolute URL such as https://github.example.com/api/v3")
+	case u.User != nil:
+		return errors.New("must not carry credentials")
+	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		return errors.New("must have no query or fragment")
+	case u.Scheme == "https":
+		return nil
+	case u.Scheme == "http":
+		if ip, err := netip.ParseAddr(u.Hostname()); err == nil && ip.Unmap().IsLoopback() || u.Hostname() == "localhost" {
+			return nil
+		}
+		return errors.New("http only to a loopback address (tests); use https")
+	}
+	return errors.New("want https")
+}
 
 // NewGitHub returns a client of repo (owner/name) at apiURL with token.
 func NewGitHub(apiURL, repo, token string, hc *http.Client, limiter *Limiter, now func() time.Time) *GitHub {
-	return &GitHub{api: strings.TrimSuffix(apiURL, "/"), repo: repo, token: token, hc: hc, limiter: limiter, now: now,
-		cache: map[string]cached{}, maxBody: DefaultMaxBody}
+	return &GitHub{api: strings.TrimSuffix(apiURL, "/"), repo: repo, token: token, hc: hc, limiter: limiter, now: now, cache: map[string]cached{}}
 }
 
 // get reads path (under /repos/<repo>) into out, answered from the cache on a 304.
@@ -127,26 +152,23 @@ func (g *GitHub) get(ctx context.Context, path string, query url.Values, out any
 	return err
 }
 
-// pages reads a paginated list: page 1, 2, … while the answer's Link header names a next page,
-// at most maxPages; each page's body goes to each, which may stop early (more false). It
+// pagesOf reads a paginated list: page 1, 2, … while the answer's Link header names a next
+// page, at most maxPages; each decoded page goes to each, which may stop early (false). It
 // reports whether the cap left pages unread.
-func (g *GitHub) pages(ctx context.Context, path string, query url.Values, each func(body []byte) (more bool, err error)) (truncated bool, err error) {
-	q := url.Values{}
-	for k, v := range query {
-		q[k] = v
+func pagesOf[P any](ctx context.Context, g *GitHub, path string, query url.Values, each func(P) (more bool)) (truncated bool, err error) {
+	q := maps.Clone(query)
+	if q == nil {
+		q = url.Values{}
 	}
 	q.Set("per_page", "100")
 	for page := 1; ; page++ {
 		q.Set("page", strconv.Itoa(page))
-		var body json.RawMessage
-		next, err := g.do(ctx, path, q, &body, true)
+		var p P
+		next, err := g.do(ctx, path, q, &p, true)
 		if err != nil {
 			return false, err
 		}
-		more, err := each(body)
-		switch {
-		case err != nil:
-			return false, err
+		switch more := each(p); {
 		case !next || !more:
 			return false, nil
 		case page == maxPages:
@@ -192,12 +214,12 @@ func (g *GitHub) request(ctx context.Context, path string, query url.Values, out
 		return nil, false, err
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, g.maxBody+1))
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
 	if err != nil {
 		return nil, false, err
 	}
-	if int64(len(body)) > g.maxBody {
-		return res.Header, false, fmt.Errorf("GET %s: response too large (over %s)", path, api.FormatMem(g.maxBody))
+	if int64(len(body)) > maxBody {
+		return res.Header, false, fmt.Errorf("GET %s: response too large (over %s)", path, api.FormatMem(maxBody))
 	}
 	g.rate(res)
 	next := strings.Contains(res.Header.Get("Link"), `rel="next"`)
@@ -227,7 +249,7 @@ func (g *GitHub) remember(u string, c cached, now time.Time) {
 	if len(g.cache) >= cacheMax || now.Sub(g.pruned) > cacheIdle {
 		maps.DeleteFunc(g.cache, func(_ string, e cached) bool { return now.Sub(e.used) > cacheIdle })
 		g.pruned = now
-		if len(g.cache) >= cacheMax {
+		if len(g.cache) >= cacheMax*3/4 { // not worth scanning again at the next insert
 			clear(g.cache)
 		}
 	}
@@ -344,21 +366,17 @@ func (g *GitHub) PullRequests(ctx context.Context, open bool, since time.Time) (
 	if !open {
 		q.Set("state", "closed")
 	}
-	truncated, err = g.pages(ctx, "/pulls", q, func(body []byte) (bool, error) {
-		var prs []ghPR
-		if err := json.Unmarshal(body, &prs); err != nil {
-			return false, err
-		}
+	truncated, err = pagesOf(ctx, g, "/pulls", q, func(prs []ghPR) bool {
 		for _, p := range prs {
 			if !open && p.UpdatedAt.Before(since) {
-				return false, nil // sorted by update: the rest are older
+				return false // sorted by update: the rest are older
 			}
 			if !open && (p.ClosedAt == nil || p.ClosedAt.Before(since)) {
 				continue
 			}
 			out = append(out, p.pullRequest())
 		}
-		return true, nil
+		return true
 	})
 	return out, truncated, err
 }
@@ -375,21 +393,18 @@ func (g *GitHub) PullRequest(ctx context.Context, number int) (api.PullRequest, 
 // either, review_required while reviewers are requested.
 func (g *GitHub) Review(ctx context.Context, pr api.PullRequest) (string, error) {
 	latest := map[string]string{}
-	_, err := g.pages(ctx, fmt.Sprintf("/pulls/%d/reviews", pr.Number), nil, func(body []byte) (bool, error) {
-		var reviews []struct {
-			User  ghUser `json:"user"`
-			State string `json:"state"`
-		}
-		if err := json.Unmarshal(body, &reviews); err != nil {
-			return false, err
-		}
+	type review struct {
+		User  ghUser `json:"user"`
+		State string `json:"state"`
+	}
+	_, err := pagesOf(ctx, g, fmt.Sprintf("/pulls/%d/reviews", pr.Number), nil, func(reviews []review) bool {
 		for _, r := range reviews { // oldest first
 			switch r.State {
 			case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
 				latest[r.User.Login] = r.State
 			}
 		}
-		return true, nil
+		return true
 	})
 	if err != nil {
 		return "", err
@@ -410,43 +425,33 @@ func (g *GitHub) Review(ctx context.Context, pr api.PullRequest) (string, error)
 	return "", nil
 }
 
-// Checks summarises the check runs and commit statuses on a commit, paging through both. A
-// check run passes when it completed as success, neutral or skipped, fails when it completed
-// otherwise (failure, timed_out, cancelled, action_required, startup_failure, stale), and is
-// pending until it completes; a status passes on success, is pending on pending, else fails.
-// When the token may not read check runs (403, no Checks permission), it counts commit statuses
-// only and says so. When more checks exist than maxPages pages, the summary is never passing:
-// failing if a read one fails, else pending, with Truncated set.
+// Checks counts the check runs and commit statuses on a commit, paging through both, and
+// summarises them (api.Checks.Summarize). A check run passes when it completed as success,
+// neutral or skipped, fails when it completed otherwise (failure, timed_out, cancelled,
+// action_required, startup_failure, stale), and is pending until it completes; a status passes
+// on success, is pending on pending, else fails. When the token may not read check runs (403,
+// no Checks permission), it counts commit statuses only and says so.
 func (g *GitHub) Checks(ctx context.Context, sha string) (api.Checks, error) {
 	var c api.Checks
-	fail := func(name string) {
-		c.Failing++
-		if len(c.Failed) < 5 {
-			c.Failed = append(c.Failed, name)
-		}
+	type checkRuns struct {
+		CheckRuns []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
 	}
-	runsCut, err := g.pages(ctx, "/commits/"+url.PathEscape(sha)+"/check-runs", nil, func(body []byte) (bool, error) {
-		var runs struct {
-			CheckRuns []struct {
-				Name       string `json:"name"`
-				Status     string `json:"status"`
-				Conclusion string `json:"conclusion"`
-			} `json:"check_runs"`
-		}
-		if err := json.Unmarshal(body, &runs); err != nil {
-			return false, err
-		}
-		for _, r := range runs.CheckRuns {
+	runsCut, err := pagesOf(ctx, g, "/commits/"+url.PathEscape(sha)+"/check-runs", nil, func(page checkRuns) bool {
+		for _, r := range page.CheckRuns {
 			switch {
 			case r.Status != "completed":
 				c.Pending++
 			case r.Conclusion == "success" || r.Conclusion == "neutral" || r.Conclusion == "skipped":
 				c.Passing++
 			default:
-				fail(r.Name)
+				c.Fail(r.Name)
 			}
 		}
-		return true, nil
+		return true
 	})
 	switch {
 	case isStatus(err, http.StatusForbidden):
@@ -454,42 +459,30 @@ func (g *GitHub) Checks(ctx context.Context, sha string) (api.Checks, error) {
 	case err != nil:
 		return c, err
 	}
-	statusCut, err := g.pages(ctx, "/commits/"+url.PathEscape(sha)+"/status", nil, func(body []byte) (bool, error) {
-		var status struct {
-			Statuses []struct {
-				Context string `json:"context"`
-				State   string `json:"state"`
-			} `json:"statuses"`
-		}
-		if err := json.Unmarshal(body, &status); err != nil {
-			return false, err
-		}
-		for _, s := range status.Statuses {
-			switch s.State {
+	type statuses struct {
+		Statuses []struct {
+			Context string `json:"context"`
+			State   string `json:"state"`
+		} `json:"statuses"`
+	}
+	statusCut, err := pagesOf(ctx, g, "/commits/"+url.PathEscape(sha)+"/status", nil, func(page statuses) bool {
+		for _, st := range page.Statuses {
+			switch st.State {
 			case "success":
 				c.Passing++
 			case "pending":
 				c.Pending++
 			default:
-				fail(s.Context)
+				c.Fail(st.Context)
 			}
 		}
-		return true, nil
+		return true
 	})
 	if err != nil {
 		return c, err
 	}
 	c.Truncated = runsCut || statusCut
-	switch {
-	case c.Failing > 0:
-		c.State = api.ChecksFailing
-	case c.Pending > 0 || c.Truncated:
-		c.State = api.ChecksPending
-	case c.Passing > 0:
-		c.State = api.ChecksPassing
-	default:
-		c.State = api.ChecksNone
-	}
+	c.Summarize()
 	return c, nil
 }
 

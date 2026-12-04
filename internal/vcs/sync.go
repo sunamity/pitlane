@@ -222,23 +222,23 @@ func (s *Syncer) token() (string, error) {
 	if s.o.TokenFile == "" {
 		return "", errNoTokenFile
 	}
+	// The *os.PathError of these names the file; its inner error does not.
+	unreadable := func(err error) error { return fmt.Errorf("cannot read github_token_file: %v", errors.Unwrap(err)) }
 	f, err := os.Open(s.o.TokenFile)
 	if err != nil {
-		var pe *os.PathError
-		if errors.As(err, &pe) {
-			return "", fmt.Errorf("cannot read github_token_file: %v", pe.Err)
-		}
-		return "", errors.New("cannot read github_token_file")
+		return "", unreadable(err)
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil {
-		return "", errors.New("cannot read github_token_file")
-	} else if err := checkTokenFile(fi); err != nil {
+	fi, err := f.Stat()
+	if err != nil {
+		return "", unreadable(err)
+	}
+	if err := checkTokenFile(fi); err != nil {
 		return "", err
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
 	if err != nil {
-		return "", errors.New("cannot read github_token_file")
+		return "", unreadable(err)
 	}
 	tok := strings.TrimSpace(string(b))
 	if tok == "" {
@@ -330,6 +330,9 @@ func maxTime(a, b time.Time) time.Time {
 
 func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full bool) error {
 	spec := *p.Spec.VCS
+	if err := ValidAPIURL(s.o.APIURL); err != nil {
+		return fmt.Errorf("github_api_url: %w", err) // never send the token there
+	}
 	token, err := s.token()
 	if err != nil {
 		return err
@@ -344,15 +347,30 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 		byNumber[pr.Number] = pr
 	}
 
-	open, truncated, err := gh.PullRequests(ctx, true, time.Time{})
-	if err != nil {
+	// Rate limited halfway, what was read so far is stored all the same; the pull requests whose
+	// details were not read keep what was stored of their checks and review.
+	update, release, err := s.read(ctx, gh, st, spec, full, stored, byNumber)
+	var rl *RateLimitError
+	if err != nil && !errors.As(err, &rl) {
 		return err
 	}
+	if perr := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release}); perr != nil {
+		return perr
+	}
+	return err
+}
+
+// read reads what a sync stores: the open pull requests with their details, and with full the
+// closed ones and the release; stored open pull requests missing from both lists are read one
+// by one. On an error it returns what it read so far.
+func (s *Syncer) read(ctx context.Context, gh Provider, st *project, spec api.VCSSpec, full bool, stored []api.PullRequest,
+	byNumber map[int]api.PullRequest) (update []api.PullRequest, release *api.ReleaseState, err error) {
+	open, truncated, err := gh.PullRequests(ctx, true, time.Time{})
+	if err != nil {
+		return nil, nil, err
+	}
 	statusesOnly := false
-	var update []api.PullRequest
 	seen := map[int]bool{}
-	// Rate limited halfway, the pull requests read so far are stored all the same: the rest
-	// keep what was stored of their checks and review until the limit resets.
 	var limited error
 	for i, pr := range open {
 		seen[pr.Number] = true
@@ -361,7 +379,7 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 			if pr, err = s.details(ctx, gh, st, pr); errors.As(err, &rl) {
 				limited = err
 			} else if err != nil {
-				return err
+				return update, nil, err
 			}
 		}
 		if limited != nil {
@@ -377,15 +395,12 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 	st.status.StatusesOnly = statusesOnly
 	s.mu.Unlock()
 	if limited != nil {
-		if err := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update}); err != nil {
-			return err
-		}
-		return limited
+		return update, nil, limited
 	}
 	if full {
 		closed, cut, err := gh.PullRequests(ctx, false, s.o.Now().Add(-store.WorkWindow))
 		if err != nil {
-			return err
+			return update, nil, err
 		}
 		truncated = truncated || cut
 		for _, pr := range closed {
@@ -416,19 +431,20 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 			t := s.o.Now()
 			now.ClosedAt = &t
 		case err != nil:
-			return err
+			return update, nil, err
 		}
 		now.Checks, now.Review = pr.Checks, pr.Review
 		update = append(update, now)
 	}
 
-	var release *api.ReleaseState
 	if full {
-		if release, update, err = s.release(ctx, gh, st, spec, open, update, stored); err != nil {
-			return err
+		rs, withMerged, err := s.release(ctx, gh, st, spec, open, update, stored)
+		if err != nil {
+			return update, nil, err
 		}
+		return withMerged, rs, nil
 	}
-	return s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release})
+	return update, nil, nil
 }
 
 // details adds an open pull request's review decision (read again only when it was updated)
@@ -522,7 +538,7 @@ func (s *Syncer) release(ctx context.Context, gh Provider, st *project, spec api
 	compares := 0
 	for i := range update {
 		pr := &update[i]
-		if pr.State != api.PRMerged || pr.ReleasedIn != "" || pr.MergeSHA == "" || pr.BaseRef != spec.Branch() {
+		if pr.State != api.PRMerged || pr.ReleasedIn != "" || pr.MergeSHA == "" || !spec.Tracks(*pr) {
 			continue
 		}
 		s.mu.Lock()

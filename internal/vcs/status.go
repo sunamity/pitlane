@@ -32,6 +32,14 @@ func (s *Syncer) Status(p api.Project) api.VCSStatus {
 	return out
 }
 
+// truncated reports whether the project's last sync left pull requests unread.
+func (s *Syncer) truncated(project string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.projects[project]
+	return st != nil && st.status.Truncated
+}
+
 // ExpiryWarning is how close to its expiry doctor warns about the token.
 const ExpiryWarning = 14 * 24 * time.Hour
 
@@ -90,9 +98,9 @@ func (s *Syncer) Doctor(ctx context.Context, projects []api.Project, full bool) 
 				Next: "grant the token Checks: read"})
 		case pr.Checks != nil:
 			checks = append(checks, api.Check{Name: name, OK: true, Warn: true, Detail: fmt.Sprintf("%s readable; reading check runs: %v", v.Repo, pr.Checks)})
-		case s.Status(p).Truncated:
+		case s.truncated(p.Name):
 			checks = append(checks, api.Check{Name: name, OK: true, Warn: true,
-				Detail: v.Repo + " has more open or recently closed pull requests than the sync reads (1000); the Work view shows the most recently updated"})
+				Detail: fmt.Sprintf("%s has more open or recently closed pull requests than the sync reads (%d); the Work view shows the most recently updated", v.Repo, MaxListed())})
 		default:
 			checks = append(checks, api.Check{Name: name, OK: true, Detail: v.Repo + " readable, check runs readable"})
 		}

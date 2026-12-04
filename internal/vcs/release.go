@@ -61,8 +61,13 @@ func releasePR(open []api.PullRequest, pattern string) *api.ReleasePR {
 		if !slices.Contains(pr.Labels, releasePRLabel) && !strings.HasPrefix(pr.HeadRef, releasePRBranch) {
 			continue
 		}
-		_, of, isComponent := strings.Cut(pr.HeadRef, "--components--")
-		if component == "" && !isComponent || component != "" && (of == component || !isComponent && strings.Contains(" "+pr.Title+" ", " "+component+" ")) {
+		ours := false
+		if _, of, isComponent := strings.Cut(pr.HeadRef, "--components--"); isComponent {
+			ours = component != "" && of == component
+		} else {
+			ours = component == "" || strings.Contains(" "+pr.Title+" ", " "+component+" ")
+		}
+		if ours {
 			pick = &open[i]
 			break
 		}
@@ -103,7 +108,7 @@ func NextRelease(vcs api.VCSSpec, st api.ReleaseState, prs []api.PullRequest) ap
 	byNumber := map[int]int{} // pull request -> the same
 	released := map[string][]api.Change{}
 	for _, pr := range prs {
-		if pr.State != api.PRMerged || pr.BaseRef != vcs.Branch() {
+		if pr.State != api.PRMerged || !vcs.Tracks(pr) {
 			continue
 		}
 		at := -1

@@ -210,11 +210,13 @@ func TestHugeBody(t *testing.T) {
 		f.PRs = []vcstest.PR{{Number: 1, Title: strings.Repeat("x", 4096), HeadRef: "a", HeadSHA: sha(1), BaseRef: "main", State: "open", Updated: now0}}
 	})
 	g := NewGitHub(gh.URL, repo, token, http.DefaultClient, &Limiter{}, time.Now)
-	g.maxBody = 1024
+	defer func(n int64) { maxBody = n }(maxBody)
+	old := maxBody
+	maxBody = 1024
 	if _, _, err := g.PullRequests(context.Background(), true, time.Time{}); err == nil || !strings.Contains(err.Error(), "response too large") {
 		t.Fatalf("huge body: %v", err)
 	}
-	g.maxBody = DefaultMaxBody
+	maxBody = old
 	if prs, _, err := g.PullRequests(context.Background(), true, time.Time{}); err != nil || len(prs) != 1 {
 		t.Fatalf("under the limit: %v %d", err, len(prs))
 	}

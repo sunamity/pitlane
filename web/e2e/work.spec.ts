@@ -138,7 +138,7 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
 
   // Each pull request is in its stage, joined with its head commit's jobs.
   const stages: Record<string, string> = {
-    "pr:45": "testing", "pr:42": "testing", "pr:41": "failed", "pr:40": "ready", "pr:43": "building", "pr:44": "building",
+    "pr:45": "testing", "pr:42": "testing", "pr:41": "failed", "pr:40": "ready", "pr:43": "building", "pr:44": "ready",
     "pr:39": "merged", "pr:38": "released", "pr:37": "released", "branch:agent/retry-backoff": "ready", "branch:agent/flaky-test": "testing",
   }
   for (const [key, stage] of Object.entries(stages)) await expect(item(key), key).toHaveAttribute("data-stage", stage, { timeout: 30_000 })

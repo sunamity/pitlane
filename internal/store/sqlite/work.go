@@ -1,11 +1,9 @@
 package sqlite
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -106,12 +104,14 @@ const workJobsQuery = `SELECT ` + jobCols + ` FROM jobs
 	OR (org = ?1 AND state IN ('queued', 'running') AND project = ?3)
 	ORDER BY seq DESC LIMIT ?4`
 
-// workHeadJobsQuery reads the jobs on given commits (the open pull requests' heads), however
-// old: a pull request untouched for weeks still shows its passing jobs. ?3 is a JSON array of
-// commits; the jobs_commit index answers it.
-const workHeadJobsQuery = `SELECT ` + jobCols + ` FROM jobs
-	WHERE org = ?1 AND commit_sha IN (SELECT value FROM json_each(?3)) AND project = ?2
-	ORDER BY seq DESC LIMIT ?4`
+// workHeadJobsQuery reads the jobs on given commits (the open pull requests' heads) that
+// workJobsQuery does not: ended before its cutoff ?3. A pull request untouched for weeks still
+// shows its passing jobs. ?4 is a JSON array of commits; the jobs_commit index answers it (named,
+// since the planner would otherwise take the created_at range, most of the history).
+const workHeadJobsQuery = `SELECT ` + jobCols + ` FROM jobs INDEXED BY jobs_commit
+	WHERE org = ?1 AND commit_sha IN (SELECT value FROM json_each(?4)) AND project = ?2
+	AND created_at < ?3 AND finished_at < ?3
+	ORDER BY seq DESC LIMIT ?5`
 
 // workMaxJobs caps the jobs the Work view joins, per query.
 const workMaxJobs = 2000
@@ -125,7 +125,8 @@ func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.Work
 		}
 	}
 	now := s.now()
-	jobs, err := s.workJobs(ctx, workJobsQuery, org, ms(now.Add(-store.WorkWindow)), p.Name, workMaxJobs)
+	cutoff := ms(now.Add(-store.WorkWindow))
+	jobs, err := s.workJobs(ctx, workJobsQuery, org, cutoff, p.Name, workMaxJobs)
 	if err != nil {
 		return nil, err
 	}
@@ -136,20 +137,12 @@ func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.Work
 		}
 	}
 	if len(heads) > 0 {
-		old, err := s.workJobs(ctx, workHeadJobsQuery, org, p.Name, toJSON(heads), workMaxJobs)
+		old, err := s.workJobs(ctx, workHeadJobsQuery, org, p.Name, cutoff, toJSON(heads), workMaxJobs)
 		if err != nil {
 			return nil, err
 		}
-		seen := map[string]bool{}
-		for _, j := range jobs {
-			seen[j.ID] = true
-		}
-		for _, j := range old {
-			if !seen[j.ID] {
-				jobs = append(jobs, j)
-			}
-		}
-		slices.SortFunc(jobs, func(a, b api.Job) int { return cmp.Compare(b.Seq, a.Seq) })
+		// Disjoint from jobs, and all older: newest first still.
+		jobs = append(jobs, old...)
 	}
 	var active []api.Job
 	var at []int

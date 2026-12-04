@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/sunamity/pitlane/internal/proxyauth"
+	"github.com/sunamity/pitlane/internal/vcs"
 )
 
 // DefaultConfigPath is where Main looks for serve.yaml.
@@ -137,35 +137,11 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 		}
 	}
 	if cfg.GitHubAPIURL != "" {
-		if err := validAPIURL(cfg.GitHubAPIURL); err != nil {
+		if err := vcs.ValidAPIURL(cfg.GitHubAPIURL); err != nil {
 			return cfg, fmt.Errorf("%s: github_api_url %q: %w", path, cfg.GitHubAPIURL, err)
 		}
 	}
 	return cfg, nil
-}
-
-// validAPIURL accepts an absolute https URL without credentials, query or fragment (the server
-// sends its token there); plain http only to a loopback address, for tests.
-func validAPIURL(raw string) error {
-	u, err := url.Parse(raw)
-	switch {
-	case err != nil:
-		return err
-	case u.Host == "" || !u.IsAbs():
-		return errors.New("want an absolute URL such as https://github.example.com/api/v3")
-	case u.User != nil:
-		return errors.New("must not carry credentials")
-	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
-		return errors.New("must have no query or fragment")
-	case u.Scheme == "https":
-		return nil
-	case u.Scheme == "http":
-		if ip, err := netip.ParseAddr(u.Hostname()); (err == nil && ip.IsLoopback()) || u.Hostname() == "localhost" {
-			return nil
-		}
-		return errors.New("http only to a loopback address (tests); use https")
-	}
-	return errors.New("want https")
 }
 
 var (

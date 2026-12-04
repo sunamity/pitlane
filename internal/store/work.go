@@ -152,12 +152,11 @@ func item(it api.WorkItem, latest []api.Job) api.WorkItem {
 // prStage adds the pull request's checks and review to the stage of its jobs. A pull request
 // with no Pitlane job on its head commit is staged by its checks and review alone ("checks
 // only"), and stays building while it has no checks either. A pull request merged into another
-// branch than the default one is merged, with no release tracking: releases are cut from the
-// default branch.
-func prStage(pr api.PullRequest, latest []api.Job, defaultBranch string) (stage, reason string) {
+// branch than the default one is merged, with no release tracking (api.VCSSpec.Tracks).
+func prStage(pr api.PullRequest, latest []api.Job, vcs *api.VCSSpec) (stage, reason string) {
 	if pr.State == api.PRMerged {
 		switch {
-		case defaultBranch != "" && pr.BaseRef != defaultBranch:
+		case vcs != nil && !vcs.Tracks(pr):
 			return api.StageMerged, "merged into " + pr.BaseRef
 		case pr.ReleasedIn != "":
 			return api.StageReleased, pr.ReleasedIn
@@ -165,16 +164,19 @@ func prStage(pr api.PullRequest, latest []api.Job, defaultBranch string) (stage,
 		return api.StageMerged, "awaiting release"
 	}
 	c := pr.Checks
-	stage, reason = jobsStage(latest, pr.HeadSHA)
-	prefix := ""
-	if len(latest) == 0 {
-		if c.State == api.ChecksNone || c.State == "" {
-			return stage, reason
-		}
-		prefix, reason = "checks only: ", "checks only"
+	noJobs := len(latest) == 0
+	if noJobs && (c.State == api.ChecksNone || c.State == "") {
+		return jobsStage(latest, pr.HeadSHA)
 	}
+	checksOnly := func(r string) string {
+		if noJobs {
+			return "checks only: " + r
+		}
+		return r
+	}
+	stage, reason = jobsStage(latest, pr.HeadSHA)
 	switch {
-	case stage == api.StageTesting || stage == api.StageFailed:
+	case !noJobs && (stage == api.StageTesting || stage == api.StageFailed):
 		return stage, reason
 	case c.State == api.ChecksFailing:
 		r := fmt.Sprintf("%d check(s) failing", c.Failing)
@@ -184,19 +186,21 @@ func prStage(pr api.PullRequest, latest []api.Job, defaultBranch string) (stage,
 				r += fmt.Sprintf(" (+%d)", c.Failing-1)
 			}
 		}
-		return api.StageFailed, prefix + r
-	case stage == api.StageBuilding && prefix == "":
+		return api.StageFailed, checksOnly(r)
+	case !noJobs && stage == api.StageBuilding: // all cancelled
 		return stage, reason
 	case c.State == api.ChecksPending:
-		return api.StageTesting, prefix + "checks pending"
+		return api.StageTesting, checksOnly("checks pending")
 	case pr.Review == api.ReviewChangesRequested:
 		return api.StageBuilding, "changes requested"
 	case pr.Review == api.ReviewRequired:
 		return api.StageBuilding, "awaiting review"
 	case pr.State == api.PRDraft:
 		return api.StageBuilding, "draft"
+	case noJobs:
+		return api.StageReady, "checks only"
 	}
-	return api.StageReady, reason
+	return api.StageReady, ""
 }
 
 // BuildWork joins a project's pull requests with its jobs into stages. prs are the stored pull
@@ -229,19 +233,18 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 	prBranches := map[string]bool{} // open pull requests' branches
 	prHeads := map[string]string{}  // merged and closed pull requests' branches: their last head commit
 	for _, pr := range prs {
-		if pr.State == api.PRClosed {
-			prHeads[pr.HeadRef] = pr.HeadSHA
-			continue
-		}
 		var shaJobs []api.Job
-		if pr.State == api.PRMerged {
+		if pr.State == api.PRClosed || pr.State == api.PRMerged {
 			prHeads[pr.HeadRef] = pr.HeadSHA
 		} else {
 			prBranches[pr.HeadRef] = true
 			shaJobs = bySHA[pr.HeadSHA]
 		}
+		if pr.State == api.PRClosed {
+			continue
+		}
 		latest := latestPerScope(shaJobs)
-		stage, reason := prStage(pr, latest, defaultBranch)
+		stage, reason := prStage(pr, latest, vcs)
 		checks := pr.Checks
 		it := item(api.WorkItem{Key: fmt.Sprintf("pr:%d", pr.Number), Stage: stage, Reason: reason, Number: pr.Number, Title: pr.Title,
 			Author: pr.Author, URL: pr.URL, Branch: pr.HeadRef, Base: pr.BaseRef, HeadSHA: pr.HeadSHA, State: pr.State,

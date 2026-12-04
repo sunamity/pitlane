@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,11 +120,7 @@ func TestWorkList(t *testing.T) {
 	}
 	var adminDoc api.Doctor
 	h.call("GET", "/v1/doctor", h.admin, nil, &adminDoc)
-	named := false
-	for _, c := range adminDoc.Checks {
-		named = named || c.Name == "github token" && strings.Contains(c.Detail, "github.token")
-	}
-	if !named {
+	if !slices.ContainsFunc(adminDoc.Checks, func(c api.Check) bool { return c.Name == "github token" && strings.Contains(c.Detail, "github.token") }) {
 		t.Errorf("doctor does not name the token file to admin: %+v", adminDoc.Checks)
 	}
 	names := map[string]api.Check{}

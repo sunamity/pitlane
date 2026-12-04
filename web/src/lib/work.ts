@@ -1,17 +1,17 @@
 import { useQuery } from "@tanstack/react-query"
 import { q } from "@/lib/api/queries"
-import type { Project } from "@/lib/api/types"
+import { scopeAllows, type Project } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 
-type Can = ReturnType<typeof useSession>["can"]
+/** Whether a login with these scopes may read the project's Work view: the server's rule
+ * (vcs.expose, default operate; a project without vcs shows only its jobs' branches). */
+export const canSeeWork = (p: Project, scopes: readonly string[] | null | undefined) => !p.spec.vcs || scopeAllows(scopes, p.spec.vcs.expose || "operate")
 
-/** Whether this login may read the project's Work view: a project with vcs shows its pull
- * requests to its vcs.expose scope and above (default operate); one without, to everyone. */
-export const canSeeWork = (p: Project, can: Can) => !p.spec.vcs || can(p.spec.vcs.expose === "read" ? "read" : "operate")
-
-/** Whether the Work page has anything this login may see (the sidebar, palette and `g w`). */
+/** Whether the Work page has anything this login may see (the sidebar, palette and `g w`). An
+ * operate login always may; others ask the projects list. */
 export function useWorkVisible(): boolean {
-  const { can } = useSession()
-  const projects = useQuery(q.projects())
-  return can("operate") || (projects.data ?? []).some((p) => canSeeWork(p, can))
+  const { session, can } = useSession()
+  const operate = can("operate")
+  const some = useQuery({ ...q.projects(), enabled: !operate, select: (ps) => ps.some((p) => canSeeWork(p, session.scopes)) })
+  return operate || !!some.data
 }

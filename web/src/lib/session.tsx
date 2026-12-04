@@ -2,7 +2,7 @@ import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate, useRouterState } from "@tanstack/react-router"
 import * as api from "@/lib/api/client"
-import { ApiError, onUnauthorized, setCsrf } from "@/lib/api/http"
+import { ApiError, onUnauthorized, setCsrf, isForbidden } from "@/lib/api/http"
 import { scopeAllows, type Job, type SessionInfo } from "@/lib/api/types"
 
 interface SessionCtx {
@@ -89,7 +89,7 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
   }, [data, qc])
 
   const fatal = error
-  if (fatal instanceof ApiError && fatal.status === 403) {
+  if (isForbidden(fatal)) {
     // Signed in at the proxy, but serve.yaml gives this person no scope.
     return (
       <div role="alert" className="flex h-svh flex-col items-center justify-center gap-1 bg-background p-6 text-center text-sm">

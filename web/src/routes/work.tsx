@@ -30,7 +30,7 @@ import { q } from "@/lib/api/queries"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { isActive, type Change, type Checks, type NextRelease, type Stage, type VCSStatus, type WorkItem, type WorkJob } from "@/lib/api/types"
 import { formatAge, formatAgo, formatDateTime, formatDuration, formatUntil, matchesWords, plural, shortSha } from "@/lib/format"
-import { ApiError } from "@/lib/api/http"
+import { isForbidden } from "@/lib/api/http"
 import { useHotkeys } from "@/lib/hotkeys"
 import { useSession } from "@/lib/session"
 import { canSeeWork } from "@/lib/work"
@@ -501,7 +501,7 @@ function StatusNotice({ status, project }: { status: VCSStatus; project: string 
     return status.truncated ? (
       <div className="flex items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground md:px-5" data-vcs-notice="truncated">
         <TriangleAlertIcon className="size-3.5 text-faint" />
-        More open or recently closed pull requests than the sync reads (1000): the most recently updated are shown.
+        More open or recently closed pull requests than the sync reads: the most recently updated are shown.
       </div>
     ) : null
   return (
@@ -543,10 +543,10 @@ export function WorkPage() {
   const navigate = useNavigate({ from: "/work" })
   const set = (patch: Partial<WorkSearch>) => navigate({ search: (s) => ({ ...s, ...patch }), replace: true })
   const now = useNow(5_000)
-  const { can } = useSession()
+  const { session } = useSession()
   const projects = useQuery(q.projects())
-  const visibleProjects = (projects.data ?? []).filter((p) => canSeeWork(p, can))
-  const work = useQuery({ ...q.work(search.project), retry: (n, e) => !(e instanceof ApiError && e.status === 403) && n < 3 })
+  const visibleProjects = (projects.data ?? []).filter((p) => canSeeWork(p, session.scopes))
+  const work = useQuery(q.work(search.project))
   const project = work.data?.project ?? search.project
   const status = work.data?.status
   const release = useQuery({ ...q.release(project ?? ""), enabled: !!project && !!status?.configured })
@@ -656,12 +656,11 @@ export function WorkPage() {
         {release.data && <ReleaseBar r={release.data} />}
 
         <div role="table" aria-label="Work" className="flex-1">
-          {work.error instanceof ApiError && work.error.status === 403 ? (
+          {isForbidden(work.error) ? (
             <div className="p-4">
               <EmptyState icon={EyeOffIcon} title="Work is not shown to this login">
                 <p className="max-w-md text-sm text-muted-foreground" data-work-hidden>
-                  The pull requests of {search.project ?? "this server's projects"} are visible to the <code className={code}>operate</code> scope and above. An admin can show a project&apos;s to every login with{" "}
-                  <code className={code}>vcs.expose: read</code> in its configuration.
+                  {work.error.message}. {work.error.next && <>Next: {work.error.next}.</>}
                 </p>
               </EmptyState>
             </div>

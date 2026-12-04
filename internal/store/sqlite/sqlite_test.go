@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -202,7 +203,7 @@ func TestAgentsQueryPlan(t *testing.T) {
 	defer s.Close()
 	checkPlan(t, s, agentsQuery, "default", 0, agentsMaxJobs)
 	checkPlan(t, s, workJobsQuery, "default", 0, "demo", workMaxJobs)
-	checkPlanUses(t, s, "jobs_commit", workHeadJobsQuery, "default", "demo", `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
+	checkPlanUses(t, s, "jobs_commit", workHeadJobsQuery, "default", "demo", 0, `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
 }
 
 func checkPlan(t *testing.T, s *Store, query string, args ...any) {
@@ -228,11 +229,7 @@ func checkPlanUses(t *testing.T, s *Store, indexes, query string, args ...any) {
 		plan = append(plan, detail)
 	}
 	all := strings.Join(plan, "\n")
-	bad := strings.Contains(all, "SCAN jobs")
-	for _, ix := range strings.Fields(indexes) {
-		bad = bad || !strings.Contains(all, ix)
-	}
-	if bad {
+	if strings.Contains(all, "SCAN jobs") || slices.ContainsFunc(strings.Fields(indexes), func(ix string) bool { return !strings.Contains(all, ix) }) {
 		t.Fatalf("plan:\n%s", all)
 	}
 }
