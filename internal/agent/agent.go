@@ -440,6 +440,11 @@ func (a *Agent) createContainer(ctx context.Context, name string, cfg docker.Con
 	cfg.HostConfig.CapAdd = append([]string(nil), containerCaps...)
 	cfg.HostConfig.SecurityOpt = []string{"no-new-privileges"}
 	cfg.HostConfig.CgroupParent = a.cfg.CgroupParent
+	// No swap: a job over its memory limit is OOM-killed (and retried at its declared cost)
+	// instead of slowing down on a host with swap, and the measured memory stays the real use.
+	if cfg.HostConfig.Memory > 0 {
+		cfg.HostConfig.MemorySwap = cfg.HostConfig.Memory
+	}
 	// Not cancelled with the job: a create abandoned halfway may still finish in the daemon after
 	// the job's cleanup listed its containers, leaving one that holds the workspace volume. Its
 	// id is always returned, so the caller removes it (the next step sees the cancellation).

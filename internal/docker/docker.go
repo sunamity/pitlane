@@ -347,13 +347,16 @@ type HostConfig struct {
 	Memory   int64   `json:"Memory,omitempty"`
 	// MemoryReservation is a soft limit: under memory pressure the kernel reclaims from
 	// containers above it first. At most Memory.
-	MemoryReservation int64    `json:"MemoryReservation,omitempty"`
-	NetworkMode       string   `json:"NetworkMode,omitempty"`
-	Init              *bool    `json:"Init,omitempty"`
-	PidsLimit         *int64   `json:"PidsLimit,omitempty"`
-	CapDrop           []string `json:"CapDrop,omitempty"`
-	CapAdd            []string `json:"CapAdd,omitempty"`
-	SecurityOpt       []string `json:"SecurityOpt,omitempty"`
+	MemoryReservation int64 `json:"MemoryReservation,omitempty"`
+	// MemorySwap is memory plus swap; equal to Memory means no swap. Unset, Docker allows swap
+	// up to Memory again, so a container over its limit pages out instead of being killed.
+	MemorySwap  int64    `json:"MemorySwap,omitempty"`
+	NetworkMode string   `json:"NetworkMode,omitempty"`
+	Init        *bool    `json:"Init,omitempty"`
+	PidsLimit   *int64   `json:"PidsLimit,omitempty"`
+	CapDrop     []string `json:"CapDrop,omitempty"`
+	CapAdd      []string `json:"CapAdd,omitempty"`
+	SecurityOpt []string `json:"SecurityOpt,omitempty"`
 	// CgroupParent places the container's cgroup under this one: a slice such as pitlane.slice
 	// with the systemd cgroup driver, a path under the cgroup root with cgroupfs.
 	CgroupParent string `json:"CgroupParent,omitempty"`

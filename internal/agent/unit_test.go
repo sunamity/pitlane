@@ -654,10 +654,15 @@ func TestCreateContainerStampsHardening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.createContainer(context.Background(), "", dockerConfigWithLabel(LabelAgent, "spoofed")); err != nil {
+	cfg := dockerConfigWithLabel(LabelAgent, "spoofed")
+	cfg.HostConfig.Memory = 96 << 20
+	if _, err := a.createContainer(context.Background(), "", cfg); err != nil {
 		t.Fatal(err)
 	}
 	hc := got["HostConfig"].(map[string]any)
+	if hc["MemorySwap"] != float64(96<<20) {
+		t.Fatalf("MemorySwap %v: a memory-limited container must not swap", hc["MemorySwap"])
+	}
 	labels := got["Labels"].(map[string]any)
 	if hc["PidsLimit"] != float64(DefaultPidsLimit) || fmt.Sprint(hc["CapDrop"]) != "[ALL]" ||
 		fmt.Sprint(hc["CapAdd"]) != "[CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE]" ||
