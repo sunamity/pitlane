@@ -557,7 +557,7 @@ check_tools() {
 		warn "The pitlane binary is only as trustworthy as the server $SERVER and the network to it."
 		warn "Use this for development builds only."
 	else
-		have ssh-keygen || die "ssh-keygen (OpenSSH 8.0 or later) is required to verify the release signature; install the OpenSSH client and re-run"
+		have ssh-keygen || die "ssh-keygen with -Y verify (a current OpenSSH client) is required to verify the release signature; install the OpenSSH client and re-run"
 	fi
 }
 
