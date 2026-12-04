@@ -597,12 +597,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	case errors.Is(err, client.ErrNoServer) && agentErr == nil:
 		// A machine with only the agent: its token cannot read the server's doctor, so check
 		// that the agent's server answers.
-		c := client.New(client.Config{Server: acfg.Server})
-		hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		var body []byte
-		err := c.Do(hctx, "health", nil, nil, nil, &body)
-		cancel()
-		if err != nil {
+		if err := probeHealth(ctx, client.New(client.Config{Server: acfg.Server})); err != nil {
 			add(api.Check{Name: "server", Detail: acfg.Server + ": " + api.AsError(err).Message,
 				Next: "check that this machine reaches the server: tailscale status (in your own tailnet, accept the server's share link)"})
 		} else {
@@ -613,11 +608,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	default:
 		add(api.Check{Name: "config", OK: true, Detail: fmt.Sprintf("server %s (from %s), token from %s", cfg.Server, cfg.ServerSource, dash(cfg.TokenSource))})
 		c := client.New(cfg)
-		hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		var body []byte
-		err := c.Do(hctx, "health", nil, nil, nil, &body)
-		cancel()
-		if err != nil {
+		if err := probeHealth(ctx, c); err != nil {
 			add(api.Check{Name: "server", Detail: api.AsError(err).Message, Next: "check the address and that `pitlane serve` runs there; on a tailnet: tailscale status"})
 		} else {
 			add(api.Check{Name: "server", OK: true, Detail: cfg.Server + " is reachable"})
@@ -669,6 +660,14 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	return 0
 }
 
+// probeHealth checks that the server answers GET /healthz.
+func probeHealth(ctx context.Context, c *client.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var body []byte
+	return c.Do(ctx, "health", nil, nil, nil, &body)
+}
+
 // dockerSockets are the sockets an agent would try, in order.
 func (a *App) dockerSockets(cfg *agent.Config) []string {
 	var socks []string
@@ -707,6 +706,7 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 	out = append(out, api.Check{Name: "agent config", OK: true, Detail: fmt.Sprintf("%s: machine %q, server %s", a.Env.AgentConfigPath(), cfg.Name, cfg.Server)})
 
 	docker := api.Check{Name: "container runtime", Next: "start Docker, OrbStack or Docker Desktop (or set docker_host in the agent config)"}
+	host := cfg.DockerHost // for the helper image check: the socket that answered, if one did
 	if h := cfg.DockerHost; h != "" && !strings.HasPrefix(h, "unix://") {
 		docker.Detail = "docker_host " + h + " is not a unix socket; not checked"
 		docker.OK = true
@@ -715,6 +715,7 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 		for _, s := range a.dockerSockets(cfg) {
 			if err := pingSocket(ctx, s); err == nil {
 				docker.OK, docker.Detail = true, "socket "+s+" answers"
+				host = "unix://" + s
 				break
 			} else if !os.IsNotExist(err) {
 				errs = append(errs, s+": "+err.Error())
@@ -738,7 +739,7 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 	}
 	out = append(out, docker)
 	if docker.OK {
-		out = append(out, a.helperCheck(ctx, cfg))
+		out = append(out, a.helperCheck(ctx, host, cfg))
 	}
 
 	if _, err := a.LookPath("tailscale"); err == nil {

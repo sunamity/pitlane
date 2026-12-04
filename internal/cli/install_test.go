@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,16 +182,45 @@ func TestDoctorOnAMachineOnly(t *testing.T) {
 	if !strings.Contains(out, "ok   server: "+f.URL+" is reachable") || !strings.Contains(out, "ok   helper image: "+agent.DefaultHelperImage+" present") || strings.Contains(out, "FAIL config") {
 		t.Fatalf("doctor:\n%s", out)
 	}
+	// Doctor never pulls: a missing image is checked against the registry.
 	ta.out.b.Reset()
-	ta.pullErr = &docker.Error{Status: 500, Message: "unauthorized"}
+	ta.imageMissing = true
+	if code := ta.run("doctor"); code != 0 || !strings.Contains(ta.out.String(), "ok   helper image: "+agent.DefaultHelperImage+" not pulled yet; the registry serves it") {
+		t.Fatalf("doctor, image not pulled: %d\n%s", code, ta.out.String())
+	}
+	ta.out.b.Reset()
+	ta.registryErr = &docker.Error{Status: 401, Message: "unauthorized: authentication required"}
 	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL helper image") || !strings.Contains(ta.out.String(), "docker login ghcr.io") {
 		t.Fatalf("doctor with a private image: %d\n%s", code, ta.out.String())
 	}
+	if len(ta.pulls) != 0 {
+		t.Fatalf("doctor pulled %q", ta.pulls)
+	}
 	f.Close()
 	ta.out.b.Reset()
-	ta.pullErr = nil
+	ta.imageMissing = false
 	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "share link") {
 		t.Fatalf("doctor, server down: %d\n%s", code, ta.out.String())
+	}
+}
+
+// The helper image check asks the runtime whose socket answered the runtime check.
+func TestDoctorHelperCheckUsesFoundSocket(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skip(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "OK") })}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	ta := newTestApp(t, nil)
+	ta.DockerSockets = []string{"/nonexistent/docker.sock", sock}
+	(&agent.Config{Name: "box", Server: "http://127.0.0.1:1"}).Save(ta.Env.AgentConfigPath())
+	ta.run("doctor")
+	if !strings.Contains(ta.out.String(), "ok   container runtime: socket "+sock+" answers") || len(ta.imageHosts) != 1 || ta.imageHosts[0] != "unix://"+sock {
+		t.Fatalf("hosts %q\n%s", ta.imageHosts, ta.out.String())
 	}
 }
 

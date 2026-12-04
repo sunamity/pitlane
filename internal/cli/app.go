@@ -64,6 +64,9 @@ type App struct {
 	// EnsureImage makes sure ref is present on the Docker daemon at host ("" = discover), pulling
 	// it if needed (with stored credentials as a fallback); pulled reports whether it pulled.
 	EnsureImage func(ctx context.Context, host, ref string) (pulled bool, err error)
+	// ImageAccess reports whether ref is present on the Docker daemon at host, and if it is not,
+	// whether the registry serves it (err nil), without pulling anything.
+	ImageAccess func(ctx context.Context, host, ref string) (present bool, err error)
 
 	RaceInterval time.Duration // --race-cmd period (2s)
 	QueuedPoll   time.Duration // log long-poll while queued (2s)
@@ -86,7 +89,7 @@ func NewApp() *App {
 		LookPath: exec.LookPath, SystemUnitDir: "/etc/systemd/system",
 		RaceInterval: 2 * time.Second, QueuedPoll: 2 * time.Second, RunningPoll: 30 * time.Second,
 		RetryDelay: time.Second, RetryMax: 120,
-		EnsureImage: ensureImage,
+		EnsureImage: ensureImage, ImageAccess: imageAccess,
 		ServerMain: func(ctx context.Context, args []string) error {
 			return server.Main(ctx, args, server.Build{Version: Version, ReleaseRepo: ReleaseRepo})
 		},

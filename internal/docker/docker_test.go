@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -96,6 +97,23 @@ func TestGoArchAndAuthErrors(t *testing.T) {
 	}
 }
 
+// DistributionInspect asks the daemon's distribution endpoint, which pulls nothing.
+func TestDistributionInspectRequest(t *testing.T) {
+	f := &fakeDaemon{}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	c, err := New("tcp://" + strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DistributionInspect(context.Background(), "ghcr.io/example-org/base:v1"); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.requests(); len(r) != 1 || r[0] != "GET /distribution/ghcr.io/example-org/base:v1/json?" {
+		t.Fatalf("requests %q", r)
+	}
+}
+
 // testClient returns a client for the local daemon or skips.
 func testClient(t *testing.T) *Client {
 	t.Helper()
@@ -134,6 +152,22 @@ func TestPullFallback(t *testing.T) {
 	}
 	if !strings.Contains(progress.String(), "retrying with") || !strings.Contains(err.Error(), "docker pull "+ref) {
 		t.Fatalf("fallback not taken: err %v; progress %q", err, progress.String())
+	}
+}
+
+// A repository that exists nowhere is refused like a private one, and nothing is pulled.
+func TestDistributionInspect(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	ref := "pitlane-test-no-such-repo-" + time.Now().Format("150405000000") + "/none:never"
+	err := c.DistributionInspect(ctx, ref)
+	if err == nil {
+		t.Fatal("the registry served a repository that does not exist")
+	}
+	t.Logf("registry answer: %v (auth error: %v)", err, IsAuthError(err))
+	if ok, _ := c.ImageExists(ctx, ref); ok {
+		t.Fatal("DistributionInspect pulled the image")
 	}
 }
 

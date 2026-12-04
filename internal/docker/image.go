@@ -69,6 +69,13 @@ func (c *Client) ImagePull(ctx context.Context, ref string, progress io.Writer) 
 	}
 }
 
+// DistributionInspect asks the registry, through the daemon, for the image's manifest without
+// pulling anything (GET /distribution/{ref}/json). No credentials are sent, so it checks
+// anonymous access.
+func (c *Client) DistributionInspect(ctx context.Context, ref string) error {
+	return c.call(ctx, "GET", "/distribution/"+ref+"/json", nil, nil, nil)
+}
+
 // IsAuthError reports whether a pull failed for lack of credentials (or access to a private image).
 func IsAuthError(err error) bool {
 	if err == nil {

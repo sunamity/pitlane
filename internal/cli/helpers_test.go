@@ -42,6 +42,11 @@ type testApp struct {
 	system    [][]string
 	pulls     []string // EnsureImage refs
 	pullErr   error    // what EnsureImage returns
+	// ImageAccess: the image is present unless imageMissing; then registryErr is the registry's
+	// answer. imageHosts records the hosts it was asked.
+	imageMissing bool
+	registryErr  error
+	imageHosts   []string
 }
 
 func (ta *testApp) commands() []string {
@@ -97,6 +102,15 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 			err := ta.pullErr
 			ta.mu.Unlock()
 			return false, err
+		},
+		ImageAccess: func(ctx context.Context, host, ref string) (bool, error) {
+			ta.mu.Lock()
+			defer ta.mu.Unlock()
+			ta.imageHosts = append(ta.imageHosts, host)
+			if ta.imageMissing {
+				return false, ta.registryErr
+			}
+			return true, nil
 		},
 		RaceInterval: 20 * time.Millisecond, QueuedPoll: 20 * time.Millisecond, RunningPoll: 200 * time.Millisecond,
 		RetryDelay: 10 * time.Millisecond, RetryMax: 3,
