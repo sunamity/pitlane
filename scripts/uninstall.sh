@@ -5,7 +5,7 @@
 #
 #   sh uninstall.sh [--yes] [--dry-run]
 #
-# For tests only: PITLANE_BIN_DIR (where pitlane is installed).
+# For tests only: PITLANE_BIN_DIR (where pitlane is installed; then only there).
 
 set -u
 
@@ -67,13 +67,18 @@ main() {
 	done
 	OS=$(uname -s)
 
-	# Every place install.sh may have put pitlane.
+	# Every place install.sh may have put pitlane (only PITLANE_BIN_DIR when that is set).
 	bins=''
-	for b in "${PITLANE_BIN_DIR:-/nonexistent}/pitlane" /usr/local/bin/pitlane "${HOME:-/nonexistent}/.local/bin/pitlane"; do
+	if [ -n "${PITLANE_BIN_DIR:-}" ]; then
+		set -- "$PITLANE_BIN_DIR/pitlane"
+	else
+		set -- /usr/local/bin/pitlane "${HOME:-/nonexistent}/.local/bin/pitlane"
+	fi
+	for b in "$@"; do
 		[ -f "$b" ] && bins="${bins:+$bins
 }$b"
 	done
-	if [ -z "$bins" ] && have pitlane; then
+	if [ -z "$bins" ] && [ -z "${PITLANE_BIN_DIR:-}" ] && have pitlane; then
 		bins=$(command -v pitlane)
 	fi
 	BIN=$(printf '%s\n' "$bins" | head -n 1)

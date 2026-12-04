@@ -27,15 +27,17 @@ pitlane login --server http://pitlane.example.ts.net:7420 --token "$(sudo cat /v
 pitlane project apply examples/projects/node.yaml    # adapt: image, setup, scopes and costs
 ```
 
-**3. Add a machine** (needs Tailscale and OrbStack, Docker Desktop or Docker Engine):
+**3. Add a machine.** On the server, put the release binaries where the installer finds them, once per version: `sudo GH_TOKEN="$(gh auth token)" pitlane release fetch`. Then:
 
 ```sh
-pitlane machine invite                               # prints a one-time code
-# on the machine:
-pitlane machine join --server http://pitlane.example.ts.net:7420 --code <code> \
-  --name my-macbook --cpus 6 --memory 16GiB          # installs and starts the agent service
+pitlane machine invite                               # prints the one-line install command
+# on the machine (a Mac or Linux box that reaches the server over Tailscale):
+curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- \
+  --server http://pitlane.example.ts.net:7420 --code <code> --name mbp-alice --memory 16GiB
 pitlane machines
 ```
+
+The installer asks before installing what is missing (Tailscale, OrbStack or Docker), downloads pitlane from the server, joins and starts the agent service. A machine in another tailnet first accepts a Tailscale share of the server machine. See [docs/operations.md](docs/operations.md#4-network-one-tailnet-or-a-shared-node).
 
 **4. Run tests** from any checkout of the project, dirty work tree included:
 

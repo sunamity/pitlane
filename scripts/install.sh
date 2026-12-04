@@ -611,9 +611,9 @@ summary() {
 	fi
 	step "pitlane doctor"
 	if "$BIN" doctor </dev/null; then
-		doctor="all checks passed"
+		headline="Pitlane machine ready." doctor="all checks passed"
 	else
-		doctor="some checks failed (above); the machine has joined: fix them and run \`pitlane doctor\` again"
+		headline="Pitlane machine joined; fix the failed checks above." doctor="some checks failed: fix them, then run \`pitlane doctor\` again"
 	fi
 	if [ "$NO_SERVICE" = 1 ]; then
 		service="not installed (--no-service): start it with \`$BIN agent\`"
@@ -625,7 +625,7 @@ summary() {
 		service="systemd user unit pitlane-agent, logs: journalctl --user -u pitlane-agent (to run without a login: loginctl enable-linger $(id -un))"
 	fi
 	say ""
-	say "Pitlane machine ready."
+	say "$headline"
 	say "  server:  $SERVER"
 	say "  pitlane: $BIN"
 	say "  agent:   $service"
