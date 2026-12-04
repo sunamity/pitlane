@@ -801,7 +801,8 @@ func readyAfter(t *testing.T, log, service string) time.Duration {
 
 // Services that become ready late hold the job container back until their readiness checks
 // pass (tcp by name, http in the service's network namespace, command by exec); a service that
-// never gets ready ends the job in state error with its log. Caches mount anywhere, under /root
+// never gets ready ends the job in state error with its log, unless the kernel killed it for
+// memory below its declared limit (oom: the job runs again). Caches mount anywhere, under /root
 // too, and a service's cache is the project's volume of that name.
 func TestServiceReadiness(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
@@ -923,6 +924,24 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 		if d := time.Since(started); d > 40*time.Second {
 			t.Errorf("%s: took %s; an exited service must not wait out its 60s timeout", tc.id, d)
 		}
+	}
+
+	// G: scheduled at 64 MiB of its declared memory with memory_limit_factor 1.5, the service is
+	// limited to 96 MiB. It allocates 160 MiB before it listens: the kernel kills it, and the
+	// job is reported oom (the server runs it again at its declared memory), not error.
+	jobG := h.fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
+		Services: map[string]api.Service{"hog": {Image: "alpine:3.20",
+			Command: []string{"sh", "-c", "dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || exit $?; exec sleep 3600"},
+			Cost:    &api.Cost{CPUs: 0.25, Memory: "256MiB"},
+			Ready:   &api.Ready{TCP: 8080, Timeout: "60s", Interval: "200ms"}}},
+		Cost: small, TimeoutSec: 120}, h.commit, func(j *fakeJob) {
+		j.lease.SchedCost, j.lease.MemoryLimitFactor = &api.Resources{CPUs: 0.5, Memory: 64 << 20}, 1.5
+	})
+	repG, logG := h.waitReport(jobG), h.logOf(jobG)
+	if repG.State != api.StateOOM || repG.ExitCode != nil ||
+		!strings.Contains(logG, "[pitlane] service hog: out of memory at 96MiB; retrying with 256MiB") ||
+		strings.Contains(logG, "should-not-run") {
+		t.Errorf("G: report %+v\n%s", repG, logG)
 	}
 
 	// F: cancelled while waiting for a service: cancelled, not "not ready".

@@ -241,6 +241,9 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	if len(spec.Services) > 0 {
 		network = "pitlane-" + sanitize(l.JobID)
 		if err := j.startServices(ctx, network); err != nil {
+			if rep := j.serviceOOM(ctx, err); rep != nil {
+				return rep
+			}
 			return j.fail(ctx, err)
 		}
 	}
@@ -744,6 +747,26 @@ func (j *job) hardMem(declared int64) int64 {
 		return declared
 	}
 	return min(declared, int64(float64(sc.Memory)*max(f, 1)))
+}
+
+// serviceOOM is the report of a job whose service exited before it was ready because the kernel
+// killed it for memory below its declared limit: like a job container killed there, the server
+// runs the job again at its declared memory. nil for any other error (the job ends in error).
+func (j *job) serviceOOM(ctx context.Context, err error) *api.Report {
+	var nr *errNotReady
+	if !errors.As(err, &nr) || !nr.exited || ctx.Err() != nil {
+		return nil
+	}
+	k, ok := j.oomKilled(ctx, 0) // one check of every container
+	if !ok {
+		return nil
+	}
+	if k.hard >= k.declared {
+		j.logf("%s: out of memory at %s, its declared limit", k.who, api.FormatMem(k.hard))
+		return nil
+	}
+	j.logf("%s: out of memory at %s; retrying with %s", k.who, api.FormatMem(k.hard), api.FormatMem(k.declared))
+	return &api.Report{State: api.StateOOM, Reason: "out of memory"}
 }
 
 // oomKilled reports the first of the job's containers (the job container first) the kernel

@@ -365,7 +365,7 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 | `helper image` fails in `pitlane doctor` | `docker pull ghcr.io/sunamity/pitlane-base:latest` | `docker login ghcr.io` with a read:packages token |
 | Job `error` with a pull reason | `docker pull <image>` on that machine | `docker login`; publish the image for the machine's architecture (`linux/arm64` on Apple silicon) |
 | Job requeued or `lost` | The job log has `[pitlane] … lost the lease; requeued` | The machine slept or lost the network; raise `max_attempts` or keep it awake |
-| Job requeued with `[pitlane] out of memory at …; retrying with …` | The job used more than its learned memory × `memory_limit_factor`; it runs again at its declared memory (the attempt does not count) | Nothing, if it is rare. If it repeats for a scope, raise `memory_limit_factor` or `memory_headroom`; `pitlane settings set --memory-limit-factor 0` restores the declared limits |
+| Job requeued with `[pitlane] out of memory at …; retrying with …` | The job (or a service, `[pitlane] service db: out of memory …`) used more than its learned memory × `memory_limit_factor`; it runs again at its declared memory (the attempt does not count) | Nothing, if it is rare. If it repeats for a scope, raise `memory_limit_factor` or `memory_headroom`; `pitlane settings set --memory-limit-factor 0` restores the declared limits |
 | Job `failed` with `out of memory` (exit 137) | It needs more than its declared memory | Raise the scope's `cost.memory` |
 | Log ends in `[pitlane] log truncated` | The job printed more than `log_max` | Print less, write reports to `$PITLANE_OUT`, or raise `log_max` |
 | `forbidden` | `pitlane tokens` | Use a token with the right scope |
