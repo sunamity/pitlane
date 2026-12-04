@@ -41,7 +41,7 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		ttl := store.LeaseTTL(b.settings)
 		leaseID := newID("l")
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'running', attempt = attempt + 1, machine = ?, lease_id = ?,
-			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0,
+			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0, phase = '',
 			sched_cpus = ?, sched_mem = ? WHERE id = ? AND state = 'queued'`,
 			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
 			return err
@@ -147,6 +147,19 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 		return nil
 	})
 	return reply, err
+}
+
+func (s *Store) SetPhase(ctx context.Context, org, machine, id, lease, phase string) error {
+	return s.tx(ctx, func(t *txn) error {
+		l, err := t.fence(ctx, org, machine, id, lease)
+		if err != nil || l.job.Phase == phase {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET phase = ? WHERE id = ?`, phase, id); err != nil {
+			return err
+		}
+		return t.emit(ctx, jobEvent(api.EvJobPhase, "", l.job, map[string]any{"phase": phase, "attempt": l.job.Attempt}))
+	})
 }
 
 func (s *Store) LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error) {

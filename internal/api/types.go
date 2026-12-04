@@ -367,6 +367,9 @@ type Job struct {
 	Preemptible bool `json:"preemptible,omitempty"`
 	PreemptReq  bool `json:"preempt_requested,omitempty"` // the machine was asked to stop it for a higher-priority job
 	Preemptions int  `json:"preemptions,omitempty"`       // times it was preempted (not counted against max_attempts)
+	// Phase is what a running job's attempt is doing, as its machine last reported: PhaseSetup,
+	// PhaseServices or PhaseRunning. "" when the job is not running, or its machine does not say.
+	Phase string `json:"phase,omitempty"`
 	// OOMRetries is how many times it was killed for memory below its declared limit and
 	// requeued (not counted against max_attempts). From then on it is scheduled at its declared
 	// memory.
@@ -534,7 +537,18 @@ type Lease struct {
 	MemoryLimitFactor float64 `json:"memory_limit_factor,omitempty"`
 }
 
-// LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem= (raw body; empty = plain
+// The phases of a running attempt (Job.Phase), sent by the machine with each heartbeat (the
+// phase query parameter of the log call).
+const (
+	PhaseSetup    = "setup"    // pulling images, fetching and checking out the commit
+	PhaseServices = "services" // starting services and waiting for their readiness checks
+	PhaseRunning  = "running"  // the command runs
+)
+
+// ValidPhase reports whether p is a phase a machine may report.
+func ValidPhase(p string) bool { return p == PhaseSetup || p == PhaseServices || p == PhaseRunning }
+
+// LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem=&phase= (raw body; empty = plain
 // heartbeat). mem is the memory the job's containers use now: the server counts a running job
 // as the larger of it and its scheduled memory, and admits a job only if what the running jobs
 // hold plus its scheduling cost fits the budget.
@@ -579,6 +593,7 @@ const (
 	EvJobFinished        = "job.finished"
 	EvJobCancelRequested = "job.cancel_requested"
 	EvJobPrioritized     = "job.prioritized"
+	EvJobPhase           = "job.phase" // a running attempt moved on (Job.Phase)
 	EvMachineJoined      = "machine.joined"
 	EvMachineState       = "machine.state"
 	EvMachineRemoved     = "machine.removed"

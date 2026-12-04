@@ -176,6 +176,7 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "description", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "branch", "TEXT NOT NULL DEFAULT ''", ""}, // SubmitRequest.Branch
 	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
+	{"jobs", "phase", "TEXT NOT NULL DEFAULT ''", ""},  // what the running attempt does (api.Phase*)
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

@@ -209,6 +209,8 @@ export interface Job {
   preemptions?: number
   /** Times it was killed for memory below its declared limit and requeued at its declared memory. */
   oom_retries?: number
+  /** What a running attempt does, as its machine last reported: setup, services or running. */
+  phase?: "setup" | "services" | "running" | (string & {})
   /** Why a queued job waits: the scheduler's explanation. */
   wait_reason?: string
   /** When and where a queued job is predicted to start. */
@@ -341,6 +343,7 @@ export const EVENT_TYPES = [
   "job.finished",
   "job.cancel_requested",
   "job.prioritized",
+  "job.phase",
   "job.preempted",
   "machine.joined",
   "machine.requested",

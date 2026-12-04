@@ -351,12 +351,22 @@ func (s *Server) machineLog(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data, max(mem, 0))
+	phase := c.r.URL.Query().Get("phase")
+	if phase != "" && !api.ValidPhase(phase) {
+		return nil, api.E(api.CodeBadRequest, "", "phase %q must be %s, %s or %s", phase, api.PhaseSetup, api.PhaseServices, api.PhaseRunning)
+	}
+	ctx, id, lease := c.r.Context(), c.r.PathValue("id"), c.r.URL.Query().Get("lease")
+	reply, err := s.store.AppendLog(ctx, c.org(), c.p.Machine, id, lease, offset, data, max(mem, 0))
 	if api.IsCode(err, api.CodeConflict) {
 		c.w.Header().Set(api.HeaderAccepted, strconv.FormatInt(reply.Accepted, 10))
 	}
 	if err != nil {
 		return nil, err
+	}
+	if phase != "" {
+		if err := s.store.SetPhase(ctx, c.org(), c.p.Machine, id, lease, phase); err != nil {
+			return nil, err
+		}
 	}
 	return reply, nil
 }

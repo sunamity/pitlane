@@ -85,42 +85,22 @@ function CostTable({ job: j }: { job: Job }) {
 }
 
 /**
- * Where a running attempt is before its command: the services whose readiness check it still
- * waits for (from the agent's `[pitlane] service X ready in …` lines), or just "setting up".
- * null once the command runs (`[pitlane] running:`), when the job is not running, and when the
- * attempt's first line is not among the loaded lines (a long log's tail, a reconnect): then the
- * command may well be running.
+ * What a running attempt does before its command, from the phase its machine reports with each
+ * heartbeat: setting up (images, checkout), or starting its services and waiting for their
+ * readiness checks. Nothing once the command runs, or from machines that do not report a phase.
  */
-interface SetupState {
-  waiting: string[]
-}
-
-function setupState(j: Job, lines: string[], loaded: boolean): SetupState | null {
-  if (j.state !== "running" || !loaded) return null
-  let from = -1 // the current attempt's lines start at its "[pitlane] job … attempt N" line
-  for (let i = lines.length - 1; i >= 0; i--)
-    if (lines[i]!.startsWith("[pitlane] job ")) {
-      from = i
-      break
-    }
-  if (from < 0) return null
-  const ready = new Set<string>()
-  for (let i = from; i < lines.length; i++) {
-    const l = lines[i]!
-    if (l.startsWith("[pitlane] running:")) return null
-    const m = /^\[pitlane\] service (\S+) ready in /.exec(l)
-    if (m) ready.add(m[1]!)
-  }
-  const checked = Object.entries(j.spec.services ?? {}).filter(([, s]) => s.ready).map(([name]) => name)
-  return { waiting: checked.filter((n) => !ready.has(n)).sort() }
-}
-
-function SetupLine({ setup }: { setup: SetupState }) {
-  if (!setup.waiting.length) return <span data-setup>Setting up · the command has not started</span>
+function SetupLine({ job: j }: { job: Job }) {
+  if (j.phase === "setup") return <span data-setup>Setting up · the command has not started</span>
+  if (j.phase !== "services") return null
+  const checked = Object.entries(j.spec.services ?? {})
+    .filter(([, s]) => s.ready)
+    .map(([name]) => name)
+    .sort()
+  if (!checked.length) return <span data-setup>Starting services</span>
   return (
     <span data-setup>
-      Waiting for {setup.waiting.length === 1 ? "service" : "services"}{" "}
-      {setup.waiting.map((n, i) => (
+      Waiting for {checked.length === 1 ? "service" : "services"}{" "}
+      {checked.map((n, i) => (
         <React.Fragment key={n}>
           {i > 0 && ", "}
           <b className="font-mono text-xs font-medium text-foreground">{n}</b>
@@ -131,7 +111,7 @@ function SetupLine({ setup }: { setup: SetupState }) {
   )
 }
 
-function Summary({ job: j, now, setup }: { job: Job; now: number; setup: SetupState | null }) {
+function Summary({ job: j, now }: { job: Job; now: number }) {
   const jobs = useQuery({ ...q.jobs({ states: ["queued"], limit: 400 }), enabled: j.state === "queued" })
   const position = React.useMemo(() => byPredictedStart(jobs.data ?? []).findIndex((x) => x.id === j.id) + 1, [jobs.data, j.id])
   const dur = j.started_at ? (j.finished_at ? Date.parse(j.finished_at) : now) - Date.parse(j.started_at) : undefined
@@ -141,7 +121,7 @@ function Summary({ job: j, now, setup }: { job: Job; now: number; setup: SetupSt
       parts.push(<>Running for <b className="font-medium text-foreground tabular">{formatDuration(dur!)}</b> on <b className="font-medium text-foreground">{j.machine}</b></>)
       if (j.cancel_requested) parts.push(<span className="text-st-failed">Stopping</span>)
       else if (j.preempt_requested) parts.push(<span className="text-st-lost">Being preempted for a higher-priority job</span>)
-      else if (setup) parts.push(<SetupLine setup={setup} />)
+      else if (j.phase === "setup" || j.phase === "services") parts.push(<SetupLine job={j} />)
       break
     case "queued": {
       const pos = position
@@ -182,7 +162,7 @@ function Summary({ job: j, now, setup }: { job: Job; now: number; setup: SetupSt
   )
 }
 
-function Header({ job: j, now, setup }: { job: Job; now: number; setup: SetupState | null }) {
+function Header({ job: j, now }: { job: Job; now: number }) {
   const { requestCancel, prioritize } = useAppActions()
   const { can, canCancel } = useSession()
   const { copy } = useCopy()
@@ -198,7 +178,7 @@ function Header({ job: j, now, setup }: { job: Job; now: number; setup: SetupSta
             </h1>
             <span className="mt-[3px] shrink-0 rounded-[5px] border px-1.5 py-px text-2xs font-medium text-muted-foreground">{stateLabel(j.state)}</span>
           </div>
-          <Summary job={j} now={now} setup={setup} />
+          <Summary job={j} now={now} />
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {j.state === "queued" && can("operate") && (
@@ -403,6 +383,11 @@ function eventText(e: PitlaneEvent): { title: React.ReactNode; note?: string; to
       return { title: <>Cancel requested{e.actor && <> by {e.actor}</>}</>, tone: "muted" }
     case "job.prioritized":
       return { title: <>Moved to front{e.actor && <> by {e.actor}</>}</>, tone: "muted" }
+    case "job.phase":
+      return {
+        title: d.phase === "services" ? <>Starting services</> : d.phase === "running" ? <>Command started</> : <>Setting up</>,
+        tone: "live",
+      }
     case "job.preempted":
       return { title: <>Preempted on {e.machine} and requeued</>, note: d.reason ? String(d.reason) : undefined, tone: "warn" }
     case "job.finished": {
@@ -533,8 +518,6 @@ export function JobPage() {
   const live = job.data?.state === "running"
   const hasLog = !!job.data && job.data.state !== "queued" && job.data.state !== "withdrawn"
   const log = useJobLog(id, hasLog)
-  // log.lines grows in place; log.version marks each change.
-  const setup = React.useMemo(() => (job.data ? setupState(job.data, log.lines, log.version > 0) : null), [job.data, log.lines, log.version])
   const mobile = useIsMobile()
   const { requestCancel } = useAppActions()
   const { canCancel } = useSession()
@@ -606,7 +589,7 @@ export function JobPage() {
 
   return (
     <Page crumbs={crumbs} className="flex flex-col overflow-y-auto lg:overflow-hidden">
-      <Header job={j} now={now} setup={setup} />
+      <Header job={j} now={now} />
       {mobile ? (
         <Tabs defaultValue="log" className="gap-0 px-4 pt-3 pb-4">
           <TabsList className="mb-3 w-full">

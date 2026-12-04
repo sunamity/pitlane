@@ -86,6 +86,9 @@ type Store interface {
 	// mem is the memory the job's containers use now (0: not measured). The reply says whether
 	// to stop the job. On a conflict the reply still carries the accepted count.
 	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64) (api.LogReply, error)
+	// SetPhase records what the job's current attempt is doing (api.Phase*), as its machine
+	// reports with a heartbeat.
+	SetPhase(ctx context.Context, org, machine, id, lease, phase string) error
 	Report(ctx context.Context, org, machine, id, lease string, r api.Report) error
 	// LeasedJob returns the job if lease is its current lease on machine (stale_lease otherwise).
 	LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error)

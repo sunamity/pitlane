@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -51,6 +52,7 @@ type job struct {
 	start  time.Time
 	cancel context.CancelCauseFunc
 
+	phase      atomic.Value      // string: what the attempt is doing now (api.Phase*), sent with each heartbeat
 	persistent []string          // mirror and cache volumes this job uses
 	services   map[string]string // service name -> container id
 	limits     []memLimit        // each container's memory limits, the job container first
@@ -85,6 +87,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	}
 	j.labels[LabelJob] = l.JobID
 	j.labels[LabelProject] = l.Project
+	j.phase.Store(api.PhaseSetup)
 
 	interval := time.Duration(l.HeartbeatMs) * time.Millisecond
 	if a.heartbeat > 0 {
@@ -100,6 +103,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 		onPreempt: func() { cancel(errPreempted) },
 		onStale:   func() { cancel(errStale) },
 		mem:       func() int64 { return a.memInUse(l.JobID) },
+		phase:     func() string { return j.phase.Load().(string) },
 	}
 	up.start() // the lease was granted just now: its TTL runs from here
 	upCtx, stopUp := context.WithCancel(context.Background())
@@ -250,6 +254,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 
 	network := ""
 	if len(spec.Services) > 0 {
+		j.phase.Store(api.PhaseServices)
 		network = "pitlane-" + sanitize(l.JobID)
 		if err := j.startServices(ctx, network); err != nil {
 			if rep := j.serviceOOM(ctx, err); rep != nil {
@@ -297,6 +302,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	if err := a.dk.ContainerStart(ctx, id); err != nil {
 		return j.fail(ctx, fmt.Errorf("start job container: %w", err))
 	}
+	j.phase.Store(api.PhaseRunning)
 	started := time.Now()
 	j.logf("running: %s", oneLine(spec.Command))
 
