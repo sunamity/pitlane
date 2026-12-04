@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -518,5 +519,60 @@ func TestImageQuota(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key)); len(ents) != 0 {
 		t.Fatalf("files left: %v", ents)
+	}
+}
+
+// The race the unique file names exist for: A's upload passes the lease check, A's job (and
+// with it the build lease) ends while A still streams, B stores its image; then A's upload ends.
+// It is refused, its own file deleted, and B's stored image and file stay as they are.
+func TestImageStalePutMidUpload(t *testing.T) {
+	h := newHarness(t)
+	commit := h.buildProject()
+	_, tokA := h.joinMachine("a")
+	_, tokB := h.joinMachine("b")
+	la := h.leasedBuildJob(commit, tokA)
+	lb := h.leasedBuildJob(commit, tokB)
+	tag := la.Spec.ImageBuild.Tag("linux/amd64")
+	key := la.Spec.ImageBuild.Keys["linux/amd64"]
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &api.ImageLease{})
+
+	stale := imageTar(t, []string{tag}, "", 64<<10)
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("PUT", h.ts.URL+imagePath(la, ""), pr)
+	req.Header.Set("Authorization", "Bearer "+tokA)
+	result := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			result <- 0
+			return
+		}
+		resp.Body.Close()
+		result <- resp.StatusCode
+	}()
+	pw.Write(stale[:len(stale)/2]) // the server has checked the lease and streams to a file
+
+	h.call("POST", "/v1/jobs/"+la.JobID+"/attempt/report?lease="+la.LeaseID, tokA, api.Report{State: api.StateError, Reason: "x"}, nil)
+	h.call("POST", imagePath(lb, "/lease"), tokB, leaseBody, &api.ImageLease{})
+	newer := imageTar(t, []string{tag}, "", 100)
+	h.call("PUT", imagePath(lb, ""), tokB, newer, &api.Image{})
+
+	pw.Write(stale[len(stale)/2:])
+	pw.Close()
+	if st := <-result; st != http.StatusConflict {
+		t.Fatalf("A's late upload: status %d, want 409", st)
+	}
+	im, _ := h.srv.store.Image(context.Background(), api.DefaultOrg, key, "linux/amd64")
+	if im.BuiltBy != "b" {
+		t.Fatalf("stored image: %+v", im)
+	}
+	dir := filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key)
+	got, err := os.ReadFile(filepath.Join(dir, im.File))
+	if err != nil || !bytes.Equal(got, newer) {
+		t.Fatalf("B's stored file changed: %v", err)
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 2 { // B's tar and its .json: A's file is gone
+		t.Fatalf("files: %v", ents)
 	}
 }

@@ -66,3 +66,15 @@ func TestCheckAnyName(t *testing.T) {
 		t.Fatalf("one image with two tags: %v", err)
 	}
 }
+
+// buildx writes the fully qualified name into the OCI index: docker.io/library/x:1 is x:1.
+func TestCheckQualifiedIndexName(t *testing.T) {
+	b, _ := imagetartest.Tar([]string{"pitlane-base:v1"}, "docker.io/library/pitlane-base:v1", 10)
+	if _, err := imagetar.Check(bytes.NewReader(b), "pitlane-base:v1", 0); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := imagetartest.Tar([]string{"pitlane-base:v1"}, "docker.io/library/alpine:v1", 10)
+	if _, err := imagetar.Check(bytes.NewReader(other), "pitlane-base:v1", 0); err == nil {
+		t.Fatal("another name in the index passed")
+	}
+}

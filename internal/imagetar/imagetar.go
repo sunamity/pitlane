@@ -143,7 +143,7 @@ func checkNames(meta map[string][]byte, tag string) ([]string, error) {
 		}
 		for _, m := range index.Manifests {
 			if tag != "" {
-				if n, ok := m.Annotations["io.containerd.image.name"]; ok && n != tag {
+				if n, ok := m.Annotations["io.containerd.image.name"]; ok && familiar(n) != familiar(tag) {
 					return nil, fmt.Errorf("index.json names image %q, want %s", n, tag)
 				}
 				if n, ok := m.Annotations["org.opencontainers.image.ref.name"]; ok && n != ref && n != tag {
@@ -172,6 +172,17 @@ func checkNames(meta map[string][]byte, tag string) ([]string, error) {
 		return nil, errors.New("manifest.json names no image config")
 	}
 	return ids, nil
+}
+
+// familiar strips Docker Hub's implied prefixes (docker.io/library/x is x), the form names take
+// in an OCI index written by buildx.
+func familiar(name string) string {
+	for _, p := range []string{"docker.io/library/", "docker.io/", "index.docker.io/library/", "index.docker.io/"} {
+		if rest, ok := strings.CutPrefix(name, p); ok {
+			return rest
+		}
+	}
+	return name
 }
 
 // splitTag splits repo:tag at the last colon after the last slash.
