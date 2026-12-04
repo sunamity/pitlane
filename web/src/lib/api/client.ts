@@ -1,6 +1,7 @@
 // The API, one function per operation (internal/api/ops.go), returning the operation's own types.
 import { json, raw, type Query } from "./http"
 import type {
+  AgentSession,
   ApplyResult,
   CancelResult,
   InviteResult,
@@ -12,6 +13,7 @@ import type {
   Me,
   PitlaneEvent,
   Project,
+  Profile,
   ProjectVersion,
   SessionInfo,
   Settings,
@@ -37,6 +39,7 @@ export const jobsList = (f: JobFilter = {}) =>
   json<Job[] | null>("GET", "/v1/jobs", { query: { state: f.states, project: f.project, label: labelQuery(f.labels), limit: f.limit } }).then((j) => j ?? [])
 export const jobsStats = (f: { project?: string; labels?: Record<string, string>; hours?: number } = {}) =>
   json<JobStats>("GET", "/v1/jobs/stats", { query: { project: f.project, label: labelQuery(f.labels), hours: f.hours } })
+export const agentsList = (hours?: number) => json<AgentSession[] | null>("GET", "/v1/agents", { query: { hours } }).then((a) => a ?? [])
 export const jobsGet = (id: string) => json<Job>("GET", `/v1/jobs/${enc(id)}`)
 export const jobsCancel = (id: string, reason?: string) => json<CancelResult>("POST", `/v1/jobs/${enc(id)}/cancel`, { body: { reason } })
 export const jobsPrioritize = (id: string) => json<Job>("POST", `/v1/jobs/${enc(id)}/prioritize`)
@@ -75,6 +78,7 @@ export const projectsRollback = (name: string, version: number) => json<ApplyRes
 
 // ---- settings, tokens, events, usage ----
 export const settingsGet = () => json<Settings>("GET", "/v1/settings")
+export const profilesList = (project?: string) => json<Profile[] | null>("GET", "/v1/profiles", { query: { project } }).then((p) => p ?? [])
 export const settingsPut = (s: Settings) => json<Settings>("PUT", "/v1/settings", { body: s })
 export const tokensList = () => json<Token[] | null>("GET", "/v1/tokens").then((t) => t ?? [])
 export const tokensCreate = (name: string, scopes: string[]) => json<Token>("POST", "/v1/tokens", { body: { name, scopes } })

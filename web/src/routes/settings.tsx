@@ -15,19 +15,45 @@ import { q } from "@/lib/api/queries"
 import type { Settings } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 
-const FIELDS: { key: Exclude<keyof Settings, "limits">; help: string; placeholder: string }[] = [
-  { key: "lease_ttl", help: "A machine that misses heartbeats this long loses the job; it is requeued.", placeholder: "30s" },
-  { key: "max_attempts", help: "Lease expiries after which a job ends as lost.", placeholder: "2" },
-  { key: "log_max", help: "Largest stored log per job, all attempts.", placeholder: "32MiB" },
-  { key: "retention", help: "Finished jobs, logs and outputs are deleted after this (0 keeps them).", placeholder: "30d" },
-  { key: "reserve_after", help: "After this wait, one machine is held for the first queued job (0 disables).", placeholder: "10m" },
-]
+type Field = { key: Exclude<keyof Settings, "limits">; help: string; placeholder: string; number?: boolean; off?: string }
 
-function Row({ k, v, help }: { k: string; v: React.ReactNode; help: string }) {
+/** Every setting but the class limits, in two groups (docs/architecture.md §3 for scheduling). */
+const GROUPS: { title: string; fields: Field[] }[] = [
+  {
+    title: "Jobs",
+    fields: [
+      { key: "lease_ttl", help: "A machine that misses heartbeats this long loses the job; it is requeued.", placeholder: "30s" },
+      { key: "max_attempts", help: "Lease expiries after which a job ends as lost.", placeholder: "2", number: true },
+      { key: "log_max", help: "Largest stored log per job, all attempts.", placeholder: "32MiB" },
+      { key: "retention", help: "Finished jobs, logs and outputs are deleted after this.", placeholder: "30d", off: "0 keeps them" },
+    ],
+  },
+  {
+    title: "Scheduling",
+    fields: [
+      { key: "profile_window", help: "Recent successful runs a scope's learned cost is taken from.", placeholder: "20", number: true, off: "-1: declared costs only" },
+      { key: "memory_headroom", help: "Multiplies the p90 of measured peak memory.", placeholder: "1.2", number: true, off: "at least 1" },
+      { key: "cpu_overcommit", help: "Scheduled CPU may add up to this multiple of a machine's budget; memory never is.", placeholder: "1.25", number: true, off: "1" },
+      { key: "pack_window", help: "Fitting jobs, in serving order, a machine chooses among by fit.", placeholder: "8", number: true, off: "1: first fit" },
+      { key: "hold_max", help: "Longest a job is left for a better-suited machine.", placeholder: "15s", off: "0" },
+      { key: "fair_halflife", help: "Half-life of each requester's recorded CPU time; the least-charged goes first.", placeholder: "1h", off: "0: FIFO within a priority" },
+      { key: "starve_after", help: "After this wait a job is served in order, ahead of fair share, packing and backfill.", placeholder: "10m", off: "0" },
+      { key: "preempt_after", help: "A higher-priority job waiting this long may stop preemptible jobs.", placeholder: "2m", off: "0" },
+      { key: "backfill", help: "Behind a waiting big job, its machine takes only jobs that end before it can start.", placeholder: "on", off: "off: reservation rule only" },
+      { key: "reserve_after", help: "When nothing predicts an end, one machine is held for the first job after this wait.", placeholder: "10m", off: "0" },
+    ],
+  },
+]
+const FIELDS = GROUPS.flatMap((g) => g.fields)
+
+function Row({ k, v, help, off }: { k: string; v: React.ReactNode; help: string; off?: string }) {
   return (
-    <div className="grid gap-1 border-b border-border/60 px-4 py-3 last:border-0 sm:grid-cols-[180px_minmax(0,1fr)_160px] sm:items-center sm:gap-4">
+    <div data-setting={k} className="grid gap-1 border-b border-border/60 px-4 py-3 last:border-0 sm:grid-cols-[180px_minmax(0,1fr)_120px] sm:items-center sm:gap-4">
       <span className="font-mono text-xs">{k}</span>
-      <span className="text-xs text-muted-foreground">{help}</span>
+      <span className="text-xs text-muted-foreground">
+        {help}
+        {off && <span className="text-faint"> Off: {off}.</span>}
+      </span>
       <span className="text-sm font-medium tabular sm:text-right">{v}</span>
     </div>
   )
@@ -49,7 +75,10 @@ function EditDialog({ settings, open, onOpenChange }: { settings: Settings; open
     mutationFn: () => {
       const l: Record<string, number> = {}
       for (const [k, v] of limits) if (k.trim()) l[k.trim()] = Number(v)
-      return api.settingsPut({ ...draft, max_attempts: Number(draft.max_attempts), limits: l })
+      const out: Settings = { ...draft, limits: l }
+      // Inputs give strings: numbers go back as numbers, so settings.put sees the same types.
+      for (const f of FIELDS) if (f.number) (out as unknown as Record<string, unknown>)[f.key] = Number(draft[f.key])
+      return api.settingsPut(out)
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["settings"] })
@@ -66,12 +95,26 @@ function EditDialog({ settings, open, onOpenChange }: { settings: Settings; open
           <DialogDescription>Durations like 30s, 10m, 30d; sizes like 32MiB.</DialogDescription>
         </DialogHeader>
         <div className="grid gap-3">
-          {FIELDS.map((f) => (
-            <label key={f.key} className="grid gap-1">
-              <span className="font-mono text-xs">{f.key}</span>
-              <Input value={String(draft[f.key] ?? "")} placeholder={f.placeholder} onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })} className="h-8 text-sm" />
-              <span className="text-2xs text-muted-foreground">{f.help}</span>
-            </label>
+          {GROUPS.map((g) => (
+            <React.Fragment key={g.title}>
+              <h3 className="mt-1 text-xs font-medium text-muted-foreground">{g.title}</h3>
+              {g.fields.map((f) => (
+                <label key={f.key} className="grid gap-1">
+                  <span className="font-mono text-xs">{f.key}</span>
+                  <Input
+                    value={String(draft[f.key] ?? "")}
+                    placeholder={f.placeholder}
+                    inputMode={f.number ? "decimal" : undefined}
+                    onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })}
+                    className="h-8 text-sm"
+                  />
+                  <span className="text-2xs text-muted-foreground">
+                    {f.help}
+                    {f.off && <> Off: {f.off}.</>}
+                  </span>
+                </label>
+              ))}
+            </React.Fragment>
           ))}
           <div className="grid gap-1.5">
             <span className="font-mono text-xs">limits</span>
@@ -117,7 +160,7 @@ export function SettingsPage() {
   return (
     <Page crumbs={[{ label: "Admin" }, { label: "Settings" }]}>
       <div className="mx-auto max-w-[920px] px-4 py-5 md:px-6">
-        <PageTitle title="Settings" sub="Server-wide knobs. Changes apply to new leases; queued jobs keep their frozen spec.">
+        <PageTitle title="Settings" sub="Server-wide knobs. Changes apply to the next scheduling decision; queued jobs keep their frozen spec, leased ones their frozen scheduling cost.">
           {can("admin") && s && (
             <Button size="sm" variant="outline" className="shadow-none" onClick={() => setEditing(true)}>
               <PencilIcon /> Edit
@@ -129,10 +172,17 @@ export function SettingsPage() {
         ) : !s ? (
           <Skeleton className="h-72 rounded-lg" />
         ) : (
-          <div className="rounded-lg border bg-card">
-            <Row k="limits" v={Object.entries(s.limits ?? {}).map(([c, n]) => `${c}: ${n}`).join(", ") || "none"} help="At most this many jobs of a class run at once, across all machines." />
-            {FIELDS.map((f) => (
-              <Row key={f.key} k={f.key} v={String(s[f.key])} help={f.help} />
+          <div className="grid gap-5">
+            {GROUPS.map((g, i) => (
+              <section key={g.title}>
+                <h2 className="mb-2 text-xs font-medium text-muted-foreground">{g.title}</h2>
+                <div className="rounded-lg border bg-card">
+                  {i === 0 && <Row k="limits" v={Object.entries(s.limits ?? {}).map(([c, n]) => `${c}: ${n}`).join(", ") || "none"} help="At most this many jobs of a class run at once, across all machines." />}
+                  {g.fields.map((f) => (
+                    <Row key={f.key} k={f.key} v={String(s[f.key] ?? "")} help={f.help} off={f.off} />
+                  ))}
+                </div>
+              </section>
             ))}
           </div>
         )}

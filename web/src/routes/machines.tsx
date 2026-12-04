@@ -27,7 +27,7 @@ import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
 import { jobTotal, parseSize, type Job, type Machine } from "@/lib/api/types"
 import { formatAgo, formatBytes, formatCpus, formatDuration, formatGiB } from "@/lib/format"
-import { waitReasons } from "@/lib/queue"
+import { heldMachines } from "@/lib/queue"
 import { toastError } from "@/lib/errors"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
@@ -188,8 +188,11 @@ function JobLine({ job: j, now }: { job: Job; now: number }) {
       <span className="hidden min-w-0 sm:flex">
         <Labels labels={j.labels} max={2} skip={["requester"]} />
       </span>
-      <span className="hidden text-right text-xs text-muted-foreground tabular sm:block">
-        {formatCpus(t.cpus)} CPU · {formatGiB(t.memory)} GiB
+      <span
+        className="hidden text-right text-xs text-muted-foreground tabular sm:block"
+        title={j.sched_cost ? `Counted at its learned cost; declared ${formatCpus(t.cpus)} CPU · ${formatGiB(t.memory)} GiB` : "Its declared cost"}
+      >
+        {formatCpus(j.sched_cost?.cpus ?? t.cpus)} CPU · {formatGiB(j.sched_cost?.memory ?? t.memory)} GiB
       </span>
       <span className="text-right text-xs text-muted-foreground tabular">{formatDuration(now - Date.parse(j.started_at!))}</span>
     </Link>
@@ -245,7 +248,7 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
             <div className="flex h-8 items-center gap-2.5 px-2 text-xs text-muted-foreground">
               <StatusIcon state="queued" />
               <span>
-                Held for <span className="text-foreground">{held}</span>: takes no jobs queued behind it until it fits
+                Room kept for <span className="text-foreground">{held}</span>: takes only jobs that end before it can start
               </span>
             </div>
           )}
@@ -266,7 +269,6 @@ export function MachinesPage() {
   const now = useNow()
   const machines = useQuery(q.machines())
   const jobs = useQuery(q.jobs({ states: ["running", "queued"], limit: 400 }))
-  const settings = useQuery(q.settings())
   const { can } = useSession()
   const [adding, setAdding] = React.useState(!!search.add)
   React.useEffect(() => {
@@ -281,14 +283,8 @@ export function MachinesPage() {
   const all = jobs.data ?? []
   const running = all.filter((j) => j.state === "running")
   const queued = all.filter((j) => j.state === "queued")
-  // The machine holding the starvation reservation, from the waiting job's reason (the server's,
-  // or the local rules for older servers).
-  const local = queued.some((j) => !j.wait_reason) && machines.data && settings.data ? waitReasons(queued, running, ms, settings.data, now) : undefined
-  const held = new Map<string, string>()
-  for (const j of queued) {
-    const name = j.wait_reason ? /; (\S+) is held for it/.exec(j.wait_reason)?.[1] : local?.get(j.id)?.kind === "reserving" ? /Holding (\S+)/.exec(local.get(j.id)!.short)?.[1] : undefined
-    if (name) held.set(name, j.title ?? `${j.project}/${j.scope}`)
-  }
+  // Machines whose room the scheduler keeps for a waiting job (others are "held for #N").
+  const held = new Map([...heldMachines(queued)].map(([m, j]) => [m, j.title ?? `${j.project}/${j.scope}`]))
   const online = ms.filter((m) => m.online)
   const totalCpu = online.reduce((a, m) => a + m.budget.cpus, 0)
   const usedCpu = online.reduce((a, m) => a + m.budget.cpus - m.free_cpus, 0)
@@ -334,7 +330,7 @@ export function MachinesPage() {
           )}
         </div>
         <p className="mt-4 text-xs text-muted-foreground">
-          Machines pull the oldest job that fits their free budget. A draining machine finishes its jobs and takes no new ones.
+          Machines pull work that fits their free budget, choosing by priority, fair share and fit; jobs are counted at their learned cost once their scope has 3 runs. A draining machine finishes its jobs and takes no new ones.
         </p>
       </div>
       <AddMachineDialog open={adding} onOpenChange={setOpen} />

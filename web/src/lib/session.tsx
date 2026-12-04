@@ -8,9 +8,9 @@ import { scopeAllows, type Job, type SessionInfo } from "@/lib/api/types"
 
 interface SessionCtx {
   session: SessionInfo
-  /** Whether the logged-in token's scopes allow an operation needing `scope`. */
-  can: (scope: "submit" | "operate" | "admin") => boolean
-  /** Cancelling: operate scope, or the job's own submitter. */
+  /** Whether the logged-in scopes allow an operation needing `scope`. */
+  can: (scope: "read" | "submit" | "operate" | "admin") => boolean
+  /** Cancelling: operate scope, or the job's own submitter with submit scope (never read). */
   canCancel: (job: Job) => boolean
   logout: () => Promise<void>
 }
@@ -68,11 +68,17 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
     if (!data || !me.data) return null
     const scopes = me.data.scopes ?? []
     const can = (scope: string) => scopeAllows(scopes, scope)
+    const user = me.data.name
     return {
-      session: { ...data, user: me.data.name, scopes },
+      session: { ...data, user, scopes, via: me.data.via ?? data.via },
       can,
-      canCancel: (j) => can("operate") || j.submitted_by === data.user,
+      canCancel: (j) => can("operate") || (can("submit") && j.submitted_by === user),
       logout: async () => {
+        // A proxy's login (e.g. Cloudflare Access) ends at the proxy; there is no session here.
+        if (data.via && data.logout_url) {
+          window.location.assign(data.logout_url)
+          return
+        }
         try {
           await api.sessionDelete()
         } finally {
@@ -86,6 +92,15 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
 
   // A 401 from /v1/me is the session ending (the listener above sends the browser to log in).
   const fatal = error ?? (me.error && !(me.error instanceof ApiError && me.error.status === 401) ? me.error : null)
+  if (fatal instanceof ApiError && fatal.status === 403) {
+    // Signed in at the proxy, but serve.yaml gives this person no scope.
+    return (
+      <div role="alert" className="flex h-svh flex-col items-center justify-center gap-1 bg-background p-6 text-center text-sm">
+        <p className="font-medium">No access to this Pitlane server</p>
+        <p className="max-w-md text-muted-foreground">{fatal.message}</p>
+      </div>
+    )
+  }
   if (fatal) {
     return (
       <div className="flex h-svh items-center justify-center bg-background p-6 text-sm text-muted-foreground">

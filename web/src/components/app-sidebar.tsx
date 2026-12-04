@@ -3,10 +3,12 @@ import { useQuery } from "@tanstack/react-query"
 import {
   ActivityIcon,
   BarChart3Icon,
+  BotIcon,
   CheckIcon,
   ChevronsUpDownIcon,
   CopyIcon,
   FolderGit2Icon,
+  GaugeIcon,
   KeyRoundIcon,
   ListIcon,
   LogOutIcon,
@@ -37,6 +39,7 @@ import {
 } from "@/components/ui/sidebar"
 import { Avatar, useCopy } from "@/components/bits"
 import { q } from "@/lib/api/queries"
+import { PERSON_SCOPES } from "@/lib/api/types"
 import type { LiveState } from "@/lib/live"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
@@ -52,7 +55,7 @@ export function Logo({ className }: { className?: string }) {
 }
 
 function strongestScope(scopes: readonly string[] | null) {
-  for (const s of ["admin", "operate", "submit"]) if (scopes?.includes(s)) return s
+  for (const s of [...PERSON_SCOPES].reverse()) if (scopes?.includes(s)) return s
   return scopes?.[0] ?? ""
 }
 
@@ -115,6 +118,8 @@ export function AppSidebar({ live }: { live: LiveState }) {
   const navigate = useNavigate()
   const stats = useQuery(q.stats())
   const machines = useQuery(q.machines())
+  const agents = useQuery(q.agents())
+  const agentsActive = agents.data?.filter((a) => a.running + a.queued > 0).length
   const counts = stats.data?.counts ?? {}
   const active = (counts.queued ?? 0) + (counts.running ?? 0)
   const online = machines.data?.filter((m) => m.online).length
@@ -133,8 +138,10 @@ export function AppSidebar({ live }: { live: LiveState }) {
           <SidebarGroupContent>
             <SidebarMenu className="gap-px">
               <NavItem to="/" icon={ListIcon} label="Queue" hint="G Q" badge={active || undefined} />
+              <NavItem to="/agents" icon={BotIcon} label="Agents" hint="G A" badge={agentsActive || undefined} />
               <NavItem to="/machines" icon={ServerIcon} label="Machines" hint="G M" badge={machines.data ? `${online}/${machines.data.length}` : undefined} />
               <NavItem to="/projects" icon={FolderGit2Icon} label="Projects" hint="G P" />
+              <NavItem to="/profiles" icon={GaugeIcon} label="Profiles" />
               <NavItem to="/events" icon={ActivityIcon} label="Events" hint="G E" />
             </SidebarMenu>
           </SidebarGroupContent>
@@ -163,8 +170,15 @@ export function AppSidebar({ live }: { live: LiveState }) {
               </DropdownMenuTrigger>
               <DropdownMenuContent className="w-56" side="top" align="start">
                 <DropdownMenuLabel className="font-normal">
-                  <div className="text-sm font-medium">{session.user}</div>
-                  <div className="text-2xs text-muted-foreground">Token scope: {(session.scopes ?? []).join(", ")}</div>
+                  <div className="truncate text-sm font-medium" data-user>{session.user}</div>
+                  {session.via ? (
+                    <div className="text-2xs text-muted-foreground" data-via>
+                      via {session.via} · scope {(session.scopes ?? []).join(", ")}
+                    </div>
+                  ) : (
+                    <div className="text-2xs text-muted-foreground">Token scope: {(session.scopes ?? []).join(", ")}</div>
+                  )}
+                  {!can("submit") && <div className="mt-1 text-2xs text-muted-foreground">Read only: this login can view everything and change nothing.</div>}
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
@@ -173,7 +187,7 @@ export function AppSidebar({ live }: { live: LiveState }) {
                   }}
                 >
                   <LogOutIcon />
-                  Log out
+                  {session.via ? `Log out of ${session.via}` : "Log out"}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

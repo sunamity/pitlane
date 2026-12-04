@@ -21,7 +21,8 @@ export function JobRowMenu({ job, className }: { job: Job; className?: string })
   const { copy } = useCopy()
   const { can, canCancel } = useSession()
   const active = (job.state === "queued" || job.state === "running") && canCancel(job)
-  const filterLabel = job.labels?.pr ? `pr=${job.labels.pr}` : job.labels?.branch ? `branch=${job.labels.branch}` : undefined
+  const l = job.labels ?? {}
+  const filterLabel = l.pr ? `pr=${l.pr}` : l.session ? `session=${l.session}` : l.branch ? `branch=${l.branch}` : undefined
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

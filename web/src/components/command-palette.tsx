@@ -5,8 +5,10 @@ import {
   ActivityIcon,
   ArrowRightIcon,
   BanIcon,
+  BotIcon,
   CopyIcon,
   FolderGit2Icon,
+  GaugeIcon,
   KeyRoundIcon,
   ListIcon,
   MonitorIcon,
@@ -136,11 +138,17 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               <Item onSelect={() => go("/")} value="Go to queue">
                 <ListIcon /> Go to Queue <Keys keys={["G", "Q"]} />
               </Item>
+              <Item onSelect={() => go("/agents")} value="Go to agents sessions">
+                <BotIcon /> Go to Agents <Keys keys={["G", "A"]} />
+              </Item>
               <Item onSelect={() => go("/machines")} value="Go to machines">
                 <ServerIcon /> Go to Machines <Keys keys={["G", "M"]} />
               </Item>
               <Item onSelect={() => go("/projects")} value="Go to projects">
                 <FolderGit2Icon /> Go to Projects <Keys keys={["G", "P"]} />
+              </Item>
+              <Item onSelect={() => go("/profiles")} value="Go to profiles learned costs">
+                <GaugeIcon /> Go to Profiles
               </Item>
               <Item onSelect={() => go("/events")} value="Go to events">
                 <ActivityIcon /> Go to Events <Keys keys={["G", "E"]} />
@@ -148,9 +156,11 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               <Item onSelect={() => go("/settings")} value="Go to settings">
                 <SettingsIcon /> Go to Settings <Keys keys={["G", "S"]} />
               </Item>
-              <Item onSelect={() => go("/tokens")} value="Go to tokens">
-                <KeyRoundIcon /> Go to Tokens
-              </Item>
+              {can("admin") && (
+                <Item onSelect={() => go("/tokens")} value="Go to tokens">
+                  <KeyRoundIcon /> Go to Tokens
+                </Item>
+              )}
             </Group>
             <Group heading="Actions">
               {can("admin") && (

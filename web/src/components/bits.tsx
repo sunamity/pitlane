@@ -22,7 +22,15 @@ export function LabelChip({ k, v, className }: { k: string; v: string; className
   )
 }
 
-const LABEL_ORDER = ["pr", "branch", "thread", "requester"]
+const LABEL_ORDER = ["pr", "branch", "agent", "session", "thread", "requester"]
+
+/** Labels that describe the agent session (shown on the Agents page and the job), not filters. */
+export const AGENT_DETAIL_LABELS = ["session_title", "model", "link"]
+
+/** The URL if it is http(s); labels are untrusted, so nothing else becomes a link. */
+export function httpUrl(s?: string | null): string | undefined {
+  return s && /^https?:\/\//i.test(s.trim()) ? s.trim() : undefined
+}
 
 export function orderedLabels(labels?: Record<string, string> | null, skip: string[] = []) {
   return Object.entries(labels ?? {})

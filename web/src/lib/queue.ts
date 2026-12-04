@@ -1,71 +1,44 @@
-// Serving order, and a fallback for "why is this job waiting" when the server does not send
-// wait_reason (older servers): the scheduler's rules (docs/architecture.md §3) applied to jobs,
-// machines and settings in the browser.
-import type { Job, Machine, Settings } from "@/lib/api/types"
-import { jobTotal, parseSize } from "@/lib/api/types"
-import { formatBytes, formatCpus, parseDuration } from "@/lib/format"
+// The scheduler's view of queued jobs, as the server explains it (jobs.list and jobs.get carry
+// wait_reason, estimated_start and estimated_machine; docs/architecture.md §3, Explanations).
+import type { Job } from "@/lib/api/types"
+import { formatUntil } from "@/lib/format"
 
-/** Higher priority first, then oldest first (FIFO). */
-export function servingOrder(queued: Job[]): Job[] {
-  return queued.slice().sort((a, b) => b.priority - a.priority || a.seq - b.seq)
+const NEVER = Number.POSITIVE_INFINITY
+
+/** Queued jobs, the one starting now first, then by predicted start; then priority, then oldest. */
+export function byPredictedStart(queued: Job[]): Job[] {
+  const at = (j: Job) => (j.wait_reason === "starting" ? 0 : j.estimated_start ? Date.parse(j.estimated_start) : NEVER)
+  return queued.slice().sort((a, b) => at(a) - at(b) || b.priority - a.priority || a.seq - b.seq)
 }
 
-export interface WaitReason {
-  short: string // for the table: "Needs 5.5 CPU"
-  detail: string // for a tooltip
-  kind: "class" | "capacity" | "labels" | "reserved" | "reserving" | "machines" | "next"
+/** "starts ~3m on build-1": the predicted start, counted down live; "" when there is none. */
+export function predictedStart(j: Job, nowMs: number): string {
+  if (j.wait_reason === "starting") return j.estimated_machine ? `starting on ${j.estimated_machine}` : "starting"
+  if (!j.estimated_start) return ""
+  return `starts ${formatUntil(j.estimated_start, nowMs)}${j.estimated_machine ? ` on ${j.estimated_machine}` : ""}`
 }
 
-export function waitReasons(queued: Job[], running: Job[], machines: Machine[], settings: Settings, nowMs: number): Map<string, WaitReason> {
-  const out = new Map<string, WaitReason>()
-  const order = servingOrder(queued)
-  const usable = machines.filter((m) => m.online && m.state === "active")
-  const classRunning = (c: string) => running.filter((j) => j.spec.cost.class === c).length
-  const hasLabels = (m: Machine, req?: string[] | null) => (req ?? []).every((l) => (m.labels ?? []).includes(l))
-  const fitsFree = (m: Machine, cpu: number, mem: number) => m.free_cpus >= cpu && m.free_memory >= mem
-  const fitsBudget = (m: Machine, cpu: number, mem: number) => m.budget.cpus >= cpu && parseSize(m.budget.memory) >= mem
-  const reserveAfter = parseDuration(settings.reserve_after)
-  let reserved: { machine: string; job: Job } | undefined
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
-  for (const [i, j] of order.entries()) {
-    const { cpus, memory } = jobTotal(j.spec)
-    const need = `${formatCpus(cpus)} CPU · ${formatBytes(memory)}`
-    const cls = j.spec.cost.class
-    const limit = cls ? settings.limits?.[cls] : undefined
-    if (cls && limit !== undefined && classRunning(cls) >= limit) {
-      out.set(j.id, { kind: "class", short: `Class ${cls} at limit`, detail: `At most ${limit} ${cls} job${limit === 1 ? "" : "s"} run at once across all machines; ${classRunning(cls)} running now.` })
-      continue
-    }
-    const candidates = usable.filter((m) => hasLabels(m, j.spec.requires))
-    if (candidates.length === 0) {
-      const any = machines.some((m) => hasLabels(m, j.spec.requires))
-      out.set(j.id, any
-        ? { kind: "machines", short: "No active machine", detail: "Every machine that could run this is offline, draining or paused." }
-        : { kind: "labels", short: `Needs label ${(j.spec.requires ?? []).join(", ")}`, detail: "No machine has these labels." })
-      continue
-    }
-    if (!candidates.some((m) => fitsBudget(m, cpus, memory))) {
-      out.set(j.id, { kind: "capacity", short: "Too big for any machine", detail: `Needs ${need}; no machine has that budget.` })
-      continue
-    }
-    const open = candidates.filter((m) => m.name !== reserved?.machine)
-    if (open.some((m) => fitsFree(m, cpus, memory))) {
-      out.set(j.id, { kind: "next", short: "Next to start", detail: "A machine has room; it starts on the next lease poll." })
-      continue
-    }
-    const waited = nowMs - Date.parse(j.created_at)
-    if (i === 0 && !reserved && reserveAfter > 0 && waited > reserveAfter) {
-      const best = candidates.filter((m) => fitsBudget(m, cpus, memory)).sort((a, b) => b.free_cpus - a.free_cpus)[0]!
-      reserved = { machine: best.name, job: j }
-      out.set(j.id, { kind: "reserving", short: `Holding ${best.name}`, detail: `Queued longer than reserve_after (${settings.reserve_after}): ${best.name} takes no jobs queued behind this one until it fits. Needs ${need}.` })
-      continue
-    }
-    const maxFree = Math.max(...candidates.map((m) => m.free_cpus))
-    if (reserved && candidates.some((m) => m.name === reserved!.machine && fitsFree(m, cpus, memory))) {
-      out.set(j.id, { kind: "reserved", short: `${reserved.machine} is held for #1`, detail: `Fits ${reserved.machine}, but that machine is held for an older job. Needs ${need}.` })
-      continue
-    }
-    out.set(j.id, { kind: "capacity", short: `Needs ${formatCpus(cpus)} CPU`, detail: `Needs ${need}; the most free on an active machine is ${formatCpus(maxFree)} CPU.` })
+/**
+ * Why a queued job waits, for a table cell: the scheduler's reason, or its live prediction when
+ * the reason is the prediction itself ("starts ~3m on build-1").
+ */
+export function waitText(j: Job, nowMs: number): { reason: string; prediction: string } {
+  const prediction = predictedStart(j, nowMs)
+  const r = j.wait_reason ?? ""
+  if (!r || r === "starting" || r.startsWith("starts ~")) return { reason: cap(prediction || r || "queued"), prediction: "" }
+  return { reason: cap(r), prediction }
+}
+
+/** Machines whose room is kept for a waiting job (another job is "held for #N"): machine → job. */
+export function heldMachines(queued: Job[]): Map<string, Job> {
+  const bySeq = new Map(queued.map((j) => [j.seq, j]))
+  const out = new Map<string, Job>()
+  for (const j of queued) {
+    const seq = /^held for #(\d+)$/.exec(j.wait_reason ?? "")?.[1]
+    const head = seq ? bySeq.get(Number(seq)) : undefined
+    if (head?.estimated_machine) out.set(head.estimated_machine, head)
   }
   return out
 }

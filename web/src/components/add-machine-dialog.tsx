@@ -35,22 +35,13 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   }, [open])
 
   const inv = invite.data
-  // The budget flags apply to `pitlane machine join` (and the installer passes them through).
-  const budget = [cpus.trim() && `--cpus ${cpus.trim()}`, memory.trim() && `--memory ${memory.trim()}`].filter((x): x is string => !!x)
-  const joinParts = inv
-    ? [
-        "pitlane machine join",
-        `--server ${inv.server}`,
-        `--code ${inv.code}`,
-        ...budget,
-      ] // the invite's labels come with the code
-    : []
-  // A newer server returns ready commands: install_command installs pitlane and joins in one go.
-  const primary = inv?.install_command ? [inv.install_command, ...budget].join(" ") : joinParts.join(" ")
-  const secondary = inv?.install_command ? (inv.join_command ? [inv.join_command, ...budget].join(" ") : joinParts.join(" ")) : ""
-  const command = primary
-  // Shown one flag per line with continuations; copied as one line.
-  const pretty = inv?.install_command ? primary : joinParts.length ? [joinParts[0], ...pairs(joinParts.slice(1))].join(" \\\n    ") : ""
+  // The installer passes the budget flags through to `pitlane machine join`. The join code stays in
+  // the environment (PITLANE_JOIN_CODE), never on a command line other processes can read.
+  const budget = [cpus.trim() && `--cpus ${cpus.trim()}`, memory.trim() && `--memory ${memory.trim()}`].filter((x): x is string => !!x).join(" ")
+  const withBudget = (cmd?: string) => (cmd ? [cmd, budget].filter(Boolean).join(" ") : "")
+  const command = withBudget(inv?.install_command)
+  const gh = withBudget(inv?.gh_install_command)
+  const join = withBudget(inv?.join_command)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -97,14 +88,15 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
               <div className="flex items-start justify-between gap-3">
                 <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium whitespace-nowrap text-foreground/90">
                   <TerminalIcon className="size-3.5 text-muted-foreground" />
-                  {inv.install_command ? "Install and join" : "Run on the new machine"}
+                  Install and join
+
                 </span>
                 <span className="text-right text-2xs text-muted-foreground">Works once · expires {formatDateTime(inv.expires_at)}</span>
               </div>
               <div className="group relative rounded-md border bg-subtle">
                 <pre className="overflow-x-auto px-3 py-2.5 pr-20 font-mono text-xs leading-5">
                   <span className="text-faint select-none">$ </span>
-                  {pretty}
+                  {breakCommand(command)}
                 </pre>
                 <Button size="xs" variant="outline" className="absolute top-2 right-2 bg-background shadow-none" onClick={() => copy(command, "Join command copied")}>
                   {copied ? <CheckIcon /> : <CopyIcon />}
@@ -112,22 +104,32 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                 </Button>
               </div>
               {inv.warning && <p className="rounded-md border border-st-lost/30 bg-st-lost/8 px-2.5 py-1.5 text-xs text-foreground/90">{inv.warning}</p>}
-              {secondary && (
+              {(inv.steps ?? []).length > 0 && (
                 <div className="grid gap-1">
-                  <span className="text-2xs text-muted-foreground">Pitlane already installed there:</span>
-                  <div className="flex items-start gap-2 rounded-md border bg-subtle px-3 py-2">
-                    <code className="min-w-0 flex-1 font-mono text-xs break-all">{secondary}</code>
-                    <CopyButton text={secondary} label="Copy join command" message="Join command copied" />
-                  </div>
+                  <span className="text-2xs font-medium text-foreground/80">The machine must reach the server first:</span>
+                  <ul data-invite-steps className="space-y-1 text-2xs text-muted-foreground">
+                    {(inv.steps ?? []).map((s, i) => (
+                      <li key={i} className="text-pretty break-words">
+                        {s}
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
-              {(inv.steps ?? []).length > 0 && (
-                <ol className="list-decimal space-y-0.5 pl-4 text-2xs text-muted-foreground">
-                  {(inv.steps ?? []).map((s, i) => (
-                    <li key={i}>{s}</li>
-                  ))}
-                </ol>
-              )}
+              {[
+                { label: "Not on the tailnet yet, with gh signed in:", cmd: gh, what: "gh install command" },
+                { label: "Pitlane already installed there:", cmd: join, what: "join command" },
+              ]
+                .filter((c) => c.cmd)
+                .map((c) => (
+                  <div key={c.what} className="grid gap-1">
+                    <span className="text-2xs text-muted-foreground">{c.label}</span>
+                    <div className="flex items-start gap-2 rounded-md border bg-subtle px-3 py-2">
+                      <code className="min-w-0 flex-1 font-mono text-xs break-all">{c.cmd}</code>
+                      <CopyButton text={c.cmd} label={`Copy ${c.what}`} message="Command copied" />
+                    </div>
+                  </div>
+                ))}
               <p className="text-2xs text-muted-foreground">
                 Needs OrbStack, Docker Desktop or Docker Engine on the machine. Leave CPUs and memory empty to use all CPUs and half the RAM. The machine appears in
                 this list once it has joined.
@@ -145,15 +147,9 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   )
 }
 
-/** Groups the flags two per line where they are short (--cpus 6 --memory 16GiB). */
-function pairs(flags: string[]): string[] {
-  const out: string[] = []
-  for (const f of flags) {
-    const last = out[out.length - 1]
-    if (last && f.length < 18 && last.length < 18 && !last.includes(" --")) out[out.length - 1] = `${last} ${f}`
-    else out.push(f)
-  }
-  return out
+/** The install command over lines, at the pipe and before the flags, for reading; copied as one line. */
+function breakCommand(cmd: string): string {
+  return cmd.replace(" | ", " \\\n  | ").replace(" sh -s -- ", " sh -s -- \\\n    ")
 }
 
 function labelList(s: string) {

@@ -51,10 +51,31 @@ export interface RequestOptions {
   quiet401?: boolean
 }
 
-export async function raw(method: string, path: string, o: RequestOptions = {}): Promise<Response> {
+const write = (method: string) => method !== "GET" && method !== "HEAD"
+
+/** Re-reads the CSRF token (GET /v1/session): a proxy login's token changes when the server restarts. */
+async function refreshCsrf(): Promise<boolean> {
+  const res = await fetch("/v1/session", { headers: { Accept: "application/json" }, credentials: "same-origin" })
+  if (!res.ok) return false
+  const fresh = ((await res.json()) as { csrf?: string }).csrf ?? ""
+  if (!fresh || fresh === csrf) return false
+  csrf = fresh
+  return true
+}
+
+async function csrfRefused(res: Response): Promise<boolean> {
+  try {
+    const body = (await res.clone().json()) as Partial<ApiErrorBody>
+    return (body.message ?? "").includes("X-Pitlane-CSRF")
+  } catch {
+    return false
+  }
+}
+
+export async function raw(method: string, path: string, o: RequestOptions = {}, retried = false): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json" }
   if (o.body !== undefined) headers["Content-Type"] = "application/json"
-  if (method !== "GET" && method !== "HEAD" && csrf) headers["X-Pitlane-CSRF"] = csrf
+  if (write(method) && csrf) headers["X-Pitlane-CSRF"] = csrf
   const res = await fetch(url(path, o.query), {
     method,
     headers,
@@ -62,6 +83,9 @@ export async function raw(method: string, path: string, o: RequestOptions = {}):
     credentials: "same-origin",
     signal: o.signal,
   })
+  if (res.status === 403 && write(method) && !retried && (await csrfRefused(res)) && (await refreshCsrf())) {
+    return raw(method, path, o, true)
+  }
   if (!res.ok) {
     let body: ApiErrorBody = { code: "error", message: `${method} ${path}: ${res.status} ${res.statusText}` }
     try {

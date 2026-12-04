@@ -11,7 +11,10 @@ export const FINAL_STATES: readonly string[] = ["passed", "failed", "cancelled",
 export const isFinal = (state: string) => FINAL_STATES.includes(state)
 export const isActive = (state: string) => state === "queued" || state === "running"
 
-export type Scope = "submit" | "operate" | "admin" | "machine" | (string & {})
+export type Scope = "read" | "submit" | "operate" | "admin" | "machine" | (string & {})
+
+/** The scopes a person's token or login can hold, lowest first; each implies the ones before. */
+export const PERSON_SCOPES = ["read", "submit", "operate", "admin"] as const
 
 export interface Cost {
   cpus: number
@@ -77,6 +80,16 @@ export interface Settings {
   log_max: string
   retention: string
   reserve_after: string
+  // Smart scheduling (architecture §3).
+  starve_after: string
+  profile_window: number
+  memory_headroom: number
+  cpu_overcommit: number
+  pack_window: number
+  hold_max: string
+  fair_halflife: string
+  preempt_after: string
+  backfill: string
 }
 
 export interface JobSpec {
@@ -92,12 +105,39 @@ export interface JobSpec {
   outputs_max: number
 }
 
-/** A learned resource/duration estimate (added by the scheduler work; shape is tolerant). */
+/** An amount of CPU (cores) and memory (bytes): api.Resources. */
+export interface Resources {
+  cpus: number
+  memory: number
+}
+
+/** A cost learned from a scope's recent successful runs (api.Estimate). */
 export interface Estimate {
-  cpus?: number
-  memory?: string | number
-  duration_s?: number
-  [k: string]: unknown
+  cpus: number // p75 of average CPU
+  memory: number // bytes: p90 of peak memory x memory_headroom
+  duration_s: number // p75 of wall time
+  duration_p90_s: number
+  samples: number
+}
+
+/** What the last attempt measured (api.JobUsage). */
+export interface JobUsage {
+  peak_memory: number
+  avg_cpus: number
+  p95_cpus: number
+  duration_ms: number
+  samples: number
+}
+
+/** profiles.list entry. */
+export interface Profile {
+  project: string
+  scope: string
+  command_hash?: string
+  declared: Resources
+  estimate: Estimate
+  active: boolean
+  sched_cost: Resources
 }
 
 export interface Job {
@@ -112,6 +152,8 @@ export interface Job {
   labels?: Record<string, string> | null
   title?: string
   description?: string
+  branch?: string
+  repo?: string
   priority: number
   dedupe_key?: string
   handoff?: boolean
@@ -125,12 +167,54 @@ export interface Job {
   started_at?: string | null
   finished_at?: string | null
   cancel_requested?: boolean
-  /** Why a queued job waits (server-computed). */
+  preemptible?: boolean
+  /** The machine was asked to stop it for a higher-priority job. */
+  preempt_requested?: boolean
+  /** Times it was preempted and requeued. */
+  preemptions?: number
+  /** Why a queued job waits: the scheduler's explanation. */
   wait_reason?: string
-  /** Optional, from the scheduler work: when a queued job is expected to start. */
+  /** When and where a queued job is predicted to start. */
   estimated_start?: string | null
-  /** Optional, from the scheduler work: the learned estimate next to the declared cost. */
+  estimated_machine?: string
+  /** What the scheduler counts it as taking: min(declared, estimate), floored; frozen at lease. */
+  sched_cost?: Resources | null
+  /** The learned estimate of its scope. */
   estimate?: Estimate | null
+  /** What its last attempt measured. */
+  usage?: JobUsage | null
+}
+
+/** agents.list entry: an agent session and its recent jobs. */
+export interface AgentJob {
+  id: string
+  seq: number
+  project: string
+  scope: string
+  title?: string
+  state: JobState
+  branch?: string
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface AgentSession {
+  key: string
+  agent?: string
+  session?: string
+  session_title?: string
+  model?: string
+  link?: string
+  token: string
+  branch?: string
+  last_activity: string
+  current?: AgentJob | null
+  passed: number
+  failed: number
+  running: number
+  queued: number
+  jobs: AgentJob[] | null
 }
 
 export interface JobFilter {
@@ -265,14 +349,19 @@ export interface Me {
   scopes: Scope[] | null
   kind: "token" | "machine" | (string & {})
   machine?: string
-  auth: "bearer" | "session" | (string & {})
+  auth: "bearer" | "session" | "proxy" | (string & {})
+  /** The authenticating proxy, for auth "proxy" (e.g. "Cloudflare Access"). */
+  via?: string
 }
 
 export interface SessionInfo {
   user: string
   scopes: Scope[] | null
   csrf: string
-  expires_at: string
+  expires_at?: string
+  /** Set when an authenticating proxy logged the person in. */
+  via?: string
+  logout_url?: string
 }
 
 export interface ApiErrorBody {
@@ -312,13 +401,9 @@ export function jobTotal(spec: JobSpec): { cpus: number; memory: number } {
   return { cpus, memory }
 }
 
-/** api.ScopeAllows: admin implies operate implies submit. */
+/** api.ScopeAllows: admin > operate > submit > read, each implying the ones below. */
 export function scopeAllows(scopes: readonly string[] | null | undefined, need: string): boolean {
   if (!need) return true
-  for (const s of scopes ?? []) {
-    if (s === need) return true
-    if (s === "admin" && (need === "operate" || need === "submit")) return true
-    if (s === "operate" && need === "submit") return true
-  }
-  return false
+  const rank = (s: string) => (PERSON_SCOPES as readonly string[]).indexOf(s)
+  return (scopes ?? []).some((s) => s === need || (rank(need) >= 0 && rank(s) >= rank(need)))
 }

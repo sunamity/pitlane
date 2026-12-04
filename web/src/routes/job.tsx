@@ -1,9 +1,9 @@
 import * as React from "react"
 import { Link, useParams } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { ArrowUpToLineIcon, BanIcon, ChevronRightIcon, CopyIcon, DownloadIcon, FileIcon, InfoIcon, MoreHorizontalIcon } from "lucide-react"
+import { ArrowUpToLineIcon, BanIcon, BotIcon, ChevronRightIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FileIcon, GitBranchIcon, InfoIcon, MoreHorizontalIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
-import { Avatar, CommitChip, CopyButton, LabelChip, orderedLabels, useCopy } from "@/components/bits"
+import { AGENT_DETAIL_LABELS, Avatar, CommitChip, CopyButton, httpUrl, LabelChip, orderedLabels, useCopy } from "@/components/bits"
 import { LogViewer } from "@/components/log-viewer"
 import { CollapsibleMarkdown } from "@/components/markdown"
 import { Page } from "@/components/shell"
@@ -19,13 +19,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
-import { isFinal, jobTotal, parseSize, type Estimate, type Job, type PitlaneEvent } from "@/lib/api/types"
+import { isFinal, jobTotal, type Job, type PitlaneEvent } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
-import { formatAgo, formatBytes, formatCpus, formatDateTime, formatDuration, formatTime, formatUntil } from "@/lib/format"
+import { formatAgo, formatBytes, formatCpus, formatDateTime, formatDuration, formatTime } from "@/lib/format"
 import { downloadLog, LOG_TAIL, saveBlob, useJobLog } from "@/hooks/use-job-log"
 import { useSession } from "@/lib/session"
 import { useHotkeys } from "@/lib/hotkeys"
-import { servingOrder, waitReasons } from "@/lib/queue"
+import { byPredictedStart, waitText } from "@/lib/queue"
 import { cn } from "@/lib/utils"
 import { toYAML } from "@/lib/yaml"
 
@@ -36,44 +36,66 @@ function fromBase64(b64: string): Uint8Array {
   return out
 }
 
-/** The scheduler's learned estimate (when the server sends one), next to the declared cost. */
-function EstimateProp({ estimate: e }: { estimate: Estimate }) {
-  const parts: string[] = []
-  if (typeof e.cpus === "number") parts.push(`${formatCpus(e.cpus)} CPU`)
-  if (e.memory !== undefined) parts.push(formatBytes(parseSize(e.memory)))
-  if (typeof e.duration_s === "number") parts.push(formatDuration(e.duration_s * 1000))
-  if (!parts.length) return null
+/**
+ * What the job costs, side by side: declared (scope plus services; the container limits), what
+ * the scope's runs taught the scheduler, what the scheduler counts it as, and what its last
+ * attempt measured.
+ */
+function CostTable({ job: j }: { job: Job }) {
+  const t = jobTotal(j.spec)
+  const e = j.estimate
+  const u = j.usage
+  const rows: { k: string; note?: string; cpu: string; mem: string; time?: string; strong?: boolean }[] = [
+    { k: "Declared", note: Object.keys(j.spec.services ?? {}).length ? "incl. services" : undefined, cpu: formatCpus(t.cpus), mem: formatBytes(t.memory), time: j.spec.timeout_s ? `≤ ${formatDuration(j.spec.timeout_s * 1000)}` : undefined },
+  ]
+  if (e && e.samples > 0)
+    rows.push({ k: "Learned", note: `${e.samples} ${e.samples === 1 ? "run" : "runs"}`, cpu: formatCpus(e.cpus), mem: formatBytes(e.memory), time: `${formatDuration(e.duration_s * 1000)} · p90 ${formatDuration(e.duration_p90_s * 1000)}` })
+  if (j.sched_cost) rows.push({ k: "Scheduled", note: j.state === "queued" ? "if it started now" : "frozen at start", cpu: formatCpus(j.sched_cost.cpus), mem: formatBytes(j.sched_cost.memory), strong: true })
+  if (u && u.samples > 0)
+    rows.push({ k: "Measured", note: `peak · avg (p95 ${formatCpus(u.p95_cpus)})`, cpu: formatCpus(u.avg_cpus), mem: formatBytes(u.peak_memory), time: formatDuration(u.duration_ms) })
   return (
-    <Prop k="Learned">
-      <span className="text-muted-foreground tabular">{parts.join(" · ")}</span>
-    </Prop>
+    <div data-cost-table className="overflow-hidden rounded-md border text-xs">
+      <div className="grid grid-cols-[minmax(0,1fr)_52px_64px] gap-2 border-b bg-subtle px-2.5 py-1 text-2xs text-muted-foreground">
+        <span />
+        <span className="text-right">CPU</span>
+        <span className="text-right">Memory</span>
+      </div>
+      {rows.map((r) => (
+        <div key={r.k} className="grid grid-cols-[minmax(0,1fr)_52px_64px] items-baseline gap-2 border-b px-2.5 py-1.5 last:border-b-0">
+          <span className="min-w-0">
+            <span className={cn("block", r.strong ? "font-medium text-foreground" : "text-foreground/85")}>{r.k}</span>
+            {(r.note || r.time) && <span className="block truncate text-2xs text-muted-foreground">{[r.note, r.time].filter(Boolean).join(" · ")}</span>}
+          </span>
+          <span className={cn("text-right tabular", r.strong && "font-medium")}>{r.cpu}</span>
+          <span className={cn("text-right tabular", r.strong && "font-medium")}>{r.mem}</span>
+        </div>
+      ))}
+      {!e?.samples && (
+        <p className="border-t bg-subtle/50 px-2.5 py-1.5 text-2xs text-muted-foreground">
+          The scheduler learns this scope&apos;s cost from 3 successful runs; until then it counts the declared cost.
+        </p>
+      )}
+    </div>
   )
 }
 
 function Summary({ job: j, now }: { job: Job; now: number }) {
-  const machines = useQuery({ ...q.machines(), enabled: j.state === "queued" && !j.wait_reason })
-  const settings = useQuery({ ...q.settings(), enabled: j.state === "queued" && !j.wait_reason })
-  const jobs = useQuery({ ...q.jobs({ states: ["queued", "running"], limit: 400 }), enabled: j.state === "queued" })
+  const jobs = useQuery({ ...q.jobs({ states: ["queued"], limit: 400 }), enabled: j.state === "queued" })
   const dur = j.started_at ? (j.finished_at ? Date.parse(j.finished_at) : now) - Date.parse(j.started_at) : undefined
   const parts: React.ReactNode[] = []
   switch (j.state) {
     case "running":
       parts.push(<>Running for <b className="font-medium text-foreground tabular">{formatDuration(dur!)}</b> on <b className="font-medium text-foreground">{j.machine}</b></>)
       if (j.cancel_requested) parts.push(<span className="text-st-failed">Stopping</span>)
+      else if (j.preempt_requested) parts.push(<span className="text-st-lost">Being preempted for a higher-priority job</span>)
       break
     case "queued": {
-      const all = jobs.data ?? []
-      const queued = all.filter((x) => x.state === "queued")
-      const pos = servingOrder(queued).findIndex((x) => x.id === j.id) + 1
-      const reason = j.wait_reason
-        ? j.wait_reason.charAt(0).toUpperCase() + j.wait_reason.slice(1)
-        : machines.data && settings.data
-          ? waitReasons(queued, all.filter((x) => x.state === "running"), machines.data, settings.data, now).get(j.id)?.short
-          : undefined
+      const pos = byPredictedStart(jobs.data ?? []).findIndex((x) => x.id === j.id) + 1
+      const { reason, prediction } = waitText(j, now)
       parts.push(<>Waiting <b className="font-medium text-foreground tabular">{formatDuration(now - Date.parse(j.created_at))}</b></>)
       if (pos) parts.push(<>#{pos} in queue</>)
-      if (j.estimated_start) parts.push(<span className="text-brand">starts {formatUntil(j.estimated_start, now)}</span>)
-      if (reason) parts.push(<>{reason}</>)
+      parts.push(<span data-wait-reason>{reason}</span>)
+      if (prediction) parts.push(<span className="text-brand">{prediction}</span>)
       break
     }
     case "passed":
@@ -91,6 +113,7 @@ function Summary({ job: j, now }: { job: Job; now: number }) {
       parts.push(<>{stateLabel(j.state)}{j.machine && <> on <b className="font-medium text-foreground">{j.machine}</b></>}</>)
   }
   if (j.finished_at) parts.push(<>{formatAgo(j.finished_at, now)}</>)
+  if (j.preemptions) parts.push(<span className="text-st-lost">preempted {j.preemptions}×</span>)
   if (j.title) parts.unshift(<span className="font-medium text-foreground/80">{j.project}/{j.scope}</span>)
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
@@ -189,7 +212,15 @@ function Header({ job: j, now }: { job: Job; now: number }) {
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         <CommitChip sha={j.commit} />
-        {orderedLabels(j.labels).map(([k, v]) => (
+        {(j.branch || j.repo) && (
+          <span className="inline-flex h-5 max-w-72 min-w-0 items-center gap-1 rounded-[5px] border px-1.5 text-2xs" title={[j.repo, j.branch].filter(Boolean).join(" @ ")}>
+            <GitBranchIcon className="size-3 shrink-0 text-muted-foreground" />
+            {j.repo && <span className="truncate text-muted-foreground">{j.repo}</span>}
+            {j.repo && j.branch && <span className="text-faint">@</span>}
+            {j.branch && <span className="truncate font-mono text-foreground/85">{j.branch}</span>}
+          </span>
+        )}
+        {orderedLabels(j.labels, AGENT_DETAIL_LABELS).map(([k, v]) => (
           <LabelChip key={k} k={k} v={v} />
         ))}
       </div>
@@ -230,10 +261,31 @@ function Prop({ k, children }: { k: string; children: React.ReactNode }) {
   )
 }
 
+function AgentProp({ labels }: { labels?: Record<string, string> | null }) {
+  const l = labels ?? {}
+  if (!l.agent && !l.session) return null
+  const link = httpUrl(l.link)
+  const name = l.session_title || l.session || l.agent
+  return (
+    <Prop k="Agent">
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <Link to="/agents" className="min-w-0 truncate hover:underline" title={[l.agent, l.session, l.model].filter(Boolean).join(" · ")}>
+          {name}
+        </Link>
+        {l.model && <span className="shrink-0 text-2xs text-muted-foreground">{l.model}</span>}
+        {link && (
+          <a href={link} target="_blank" rel="noreferrer noopener" className="text-muted-foreground hover:text-foreground" aria-label="Open the session">
+            <ExternalLinkIcon className="size-3" />
+          </a>
+        )}
+      </span>
+    </Prop>
+  )
+}
+
 function Details({ job: j, now }: { job: Job; now: number }) {
   const settings = useQuery(q.settings())
-  const t = jobTotal(j.spec)
-  const svcs = Object.keys(j.spec.services ?? {})
   const dur = j.started_at ? (j.finished_at ? Date.parse(j.finished_at) : now) - Date.parse(j.started_at) : undefined
   return (
     <dl>
@@ -248,14 +300,10 @@ function Details({ job: j, now }: { job: Job; now: number }) {
         {j.attempt ? <span className="tabular">{j.attempt} <span className="text-muted-foreground">of {settings.data?.max_attempts ?? "…"}</span></span> : <span className="text-faint">—</span>}
       </Prop>
       <Prop k="Priority"><span className="tabular">{j.priority}</span></Prop>
-      <Prop k="Cost">
-        <span className="tabular">
-          {formatCpus(t.cpus)} CPU · {formatBytes(t.memory)}
-          {svcs.length > 0 && <span className="text-muted-foreground"> incl. {svcs.join(", ")}</span>}
-        </span>
-      </Prop>
-      {j.estimate && <EstimateProp estimate={j.estimate} />}
       <Prop k="Commit"><CommitChip sha={j.commit} /></Prop>
+      {j.branch && <Prop k="Branch"><span className="font-mono text-xs">{j.branch}</span></Prop>}
+      {j.repo && <Prop k="Repository"><span className="text-xs">{j.repo}</span></Prop>}
+      <AgentProp labels={j.labels} />
       <Prop k="Project">
         <Link to="/projects" className="hover:underline">
           {j.project} <span className="text-muted-foreground">v{j.project_version}</span>
@@ -306,6 +354,8 @@ function eventText(e: PitlaneEvent): { title: React.ReactNode; note?: string; to
       return { title: <>Cancel requested{e.actor && <> by {e.actor}</>}</>, tone: "muted" }
     case "job.prioritized":
       return { title: <>Moved to front{e.actor && <> by {e.actor}</>}</>, tone: "muted" }
+    case "job.preempted":
+      return { title: <>Preempted on {e.machine} and requeued</>, note: d.reason ? String(d.reason) : undefined, tone: "warn" }
     case "job.finished": {
       const st = String(d.state)
       return {
@@ -409,6 +459,9 @@ function SidePanel({ job, now }: { job: Job; now: number }) {
     <div>
       <Section title="Details">
         <Details job={job} now={now} />
+      </Section>
+      <Section title="Cost">
+        <CostTable job={job} />
       </Section>
       <Section title="Attempts">
         <Attempts job={job} now={now} />

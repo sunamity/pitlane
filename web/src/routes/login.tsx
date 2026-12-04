@@ -90,7 +90,7 @@ export function LoginPage() {
           </Button>
         </form>
         <p className="mt-4 text-center text-xs leading-5 text-muted-foreground">
-          Use a submit, operate or admin token. The server prints the admin token&apos;s path at first start; create others with{" "}
+          Use a read, submit, operate or admin token. The server prints the admin token&apos;s path at first start; create others with{" "}
           <code className="font-mono text-[0.92em] text-foreground/80">pitlane tokens create</code>.
         </p>
       </div>

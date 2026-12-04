@@ -92,9 +92,28 @@ fi
 docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE is missing"
 
 log "server"
-PORT=${WEB_E2E_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+PORT=${WEB_E2E_PORT:-$(free_port)}
 URL=http://127.0.0.1:$PORT
-printf 'listen: 127.0.0.1\nport: %s\ndata_dir: %s\n' "$PORT" "$DATA" >"$TMP/serve.yaml"
+# ui_listen behind a stand-in for Cloudflare Access: the spec serves the team's keys (JWKS) on
+# JWKS_PORT and signs assertions with them; the server fetches the keys on first use.
+UI_PORT=$(free_port)
+JWKS_PORT=$(free_port)
+ACCESS_AUD=pitlane-web-e2e
+cat >"$TMP/serve.yaml" <<EOF
+listen: 127.0.0.1
+port: $PORT
+data_dir: $DATA
+ui_listen: 127.0.0.1:$UI_PORT
+auth:
+  cloudflare_access:
+    team_domain: example.cloudflareaccess.com
+    audience: $ACCESS_AUD
+    certs_url: http://127.0.0.1:$JWKS_PORT/cdn-cgi/access/certs
+    default_scope: read
+    scopes:
+      operate: [operator@example.com]
+EOF
 "${PLENV[@]}" "$PL" serve --config "$TMP/serve.yaml" >"$LOGS/server.log" 2>&1 &
 SERVER_PID=$!
 wait_for "server" 30 curl -fsS "$URL/healthz" -o /dev/null 2>/dev/null
@@ -123,10 +142,11 @@ git -C "$REPO" -c user.name=e2e -c user.email=e2e@example.invalid commit -qm fix
 
 export PITLANE_E2E_URL=$URL PITLANE_E2E_ADMIN=$ADMIN PITLANE_E2E_BIN=$PL PITLANE_E2E_REPO=$REPO
 export PITLANE_E2E_HOME=$HOME_DIR PITLANE_E2E_MACHINE=$MACHINE
+export PITLANE_E2E_UI_URL=http://127.0.0.1:$UI_PORT PITLANE_E2E_JWKS_PORT=$JWKS_PORT PITLANE_E2E_ACCESS_AUD=$ACCESS_AUD
 if [[ ${WEB_E2E_HOLD:-} == 1 ]]; then
   log "holding: $URL (admin token in $DATA/admin.token); Ctrl-C to stop"
-  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q\n' \
-    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
+  printf 'export PITLANE_E2E_URL=%q PITLANE_E2E_ADMIN=%q PITLANE_E2E_BIN=%q PITLANE_E2E_REPO=%q PITLANE_E2E_HOME=%q PITLANE_E2E_MACHINE=%q PITLANE_E2E_UI_URL=%q PITLANE_E2E_JWKS_PORT=%q PITLANE_E2E_ACCESS_AUD=%q\n' \
+    "$URL" "$ADMIN" "$PL" "$REPO" "$HOME_DIR" "$MACHINE" "http://127.0.0.1:$UI_PORT" "$JWKS_PORT" "$ACCESS_AUD" >"${WEB_E2E_ENV_FILE:-/dev/stdout}"
   while alive "$SERVER_PID" && alive "$AGENT_PID"; do sleep 2; done
   die "server or agent exited"
 fi

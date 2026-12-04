@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process"
+import { writeFileSync } from "node:fs"
 import { expect, test, type Page } from "@playwright/test"
+import { AccessTeam } from "./access"
 
 const env = (k: string) => {
   const v = process.env[k]
@@ -7,21 +9,39 @@ const env = (k: string) => {
   return v
 }
 
-/** Runs the pitlane CLI against the test server with the admin token. */
-function pl(args: string[]): string {
+/** Runs the pitlane CLI against the test server with the admin token (extra: more environment). */
+function pl(args: string[], extra: Record<string, string> = {}): string {
+  const agentEnv = { PITLANE_AGENT: "", PITLANE_SESSION: "", PITLANE_SESSION_TITLE: "", PITLANE_MODEL: "", PITLANE_LINK: "" }
   return execFileSync(env("PITLANE_E2E_BIN"), args, {
     cwd: env("PITLANE_E2E_REPO"),
-    env: { ...process.env, HOME: env("PITLANE_E2E_HOME"), XDG_CONFIG_HOME: `${env("PITLANE_E2E_HOME")}/.config`, PITLANE_SERVER: env("PITLANE_E2E_URL"), PITLANE_TOKEN: env("PITLANE_E2E_ADMIN") },
+    env: {
+      ...process.env,
+      ...agentEnv,
+      HOME: env("PITLANE_E2E_HOME"),
+      XDG_CONFIG_HOME: `${env("PITLANE_E2E_HOME")}/.config`,
+      PITLANE_SERVER: env("PITLANE_E2E_URL"),
+      PITLANE_TOKEN: env("PITLANE_E2E_ADMIN"),
+      ...extra,
+    },
     encoding: "utf8",
   })
 }
 
-/** Submits a job with the CLI, as an agent would, and returns its id. */
-function submit(title: string, description: string): string {
-  const out = pl(["run", "--project", "web-e2e", "--scope", "stream", "--title", title, "--description", description, "--label", "requester=e2e", "--detach"])
+/** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
+ * work tree changed just before, so it is a new job rather than joining an identical active one. */
+function submit(title: string, description: string, extraEnv: Record<string, string> = {}): string {
+  writeFileSync(`${env("PITLANE_E2E_REPO")}/submission.txt`, `${title} ${Date.now()} ${Math.random()}\n`)
+  const out = pl(["run", "--project", "web-e2e", "--scope", "stream", "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
   const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
   if (!id) throw new Error(`no job id in: ${out}`)
   return id
+}
+
+function newToken(scope: string): string {
+  const out = pl(["token", "create", `e2e-${scope}-${Date.now()}`, "--scope", scope])
+  const token = /plt_[a-z2-7]+/.exec(out)?.[0]
+  if (!token) throw new Error(`no token in: ${out}`)
+  return token
 }
 
 async function login(page: Page, token: string) {
@@ -71,9 +91,121 @@ test("log in, follow a job's live log, cancel it, add a machine", async ({ page 
   await page.getByRole("button", { name: "Add machine" }).click()
   await page.getByRole("button", { name: "Create join code" }).click()
   const dialog = page.getByRole("dialog")
-  await expect(dialog).toContainText(/install\.sh|pitlane machine join/)
-  await expect(dialog).toContainText(`--server ${env("PITLANE_E2E_URL")}`)
-  await expect(dialog).toContainText(/--code plj_[a-z2-7]{32}/)
+  await expect(dialog).toContainText(`${env("PITLANE_E2E_URL")}/install.sh`)
+  await expect(dialog).toContainText(/PITLANE_JOIN_CODE='?plj_[a-z2-7]{32}/)
+  await expect(dialog).toContainText(/--server '?http:\/\/127\.0\.0\.1/)
+  await expect(dialog.locator("[data-invite-steps] li")).not.toHaveCount(0)
+  await expect(dialog).not.toContainText("--code plj_")
+})
+
+test("the queue says why a job waits and when it is predicted to start", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  // The machine has 2 CPUs; each job takes 1: two run, the third waits for one of them to end.
+  const stamp = Date.now()
+  const ids = [1, 2, 3].map((n) => submit(`E2E: fill the machine ${n} ${stamp}`, "Keeps a CPU busy."))
+  const waiting = page.locator(`[data-job-id="${ids[2]}"]`)
+  await expect(waiting).toContainText(new RegExp(`Starts (~\\d+[mh]|soon) on ${env("PITLANE_E2E_MACHINE")}`), { timeout: 60_000 })
+  await page.goto(`/jobs/${ids[2]}`)
+  await expect(page.locator("[data-wait-reason]")).toContainText(`on ${env("PITLANE_E2E_MACHINE")}`)
+  await expect(page.locator("[data-cost-table]")).toContainText("Declared")
+  await expect(page.locator("[data-cost-table]")).toContainText("Scheduled")
+  for (const i of ids) pl(["cancel", i])
+})
+
+test("the Agents page shows a session submitted with PITLANE_SESSION and PITLANE_AGENT", async ({ page }) => {
+  const session = `e2e-session-${Date.now()}`
+  const id = submit("E2E: an agent's job", "From a coding agent.", {
+    PITLANE_SESSION: session,
+    PITLANE_AGENT: "e2e-agent",
+    PITLANE_SESSION_TITLE: "Teach the queue to group by branch",
+    PITLANE_MODEL: "model-e2e",
+    PITLANE_LINK: "https://agents.example.com/sessions/e2e",
+  })
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  await page.goto("/agents")
+  const card = page.locator(`[data-agent-session="session:${session}"]`)
+  await expect(card).toContainText("Teach the queue to group by branch")
+  await expect(card).toContainText("e2e-agent")
+  await expect(card).toContainText("model-e2e")
+  await expect(card.getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "https://agents.example.com/sessions/e2e")
+  await card.getByRole("button", { name: "Jobs" }).click()
+  await expect(page).toHaveURL(new RegExp(`label=session%3D${session}`))
+  await expect(page.locator(`[data-job-id="${id}"]`)).toBeVisible()
+  // Grouped by session in the queue: one group, its latest state in the header.
+  await page.goto(`/?group=session`)
+  await expect(page.getByRole("row").filter({ hasText: session }).first()).toBeVisible()
+  pl(["cancel", id])
+})
+
+test("a read token sees everything and is offered no action", async ({ page }) => {
+  const id = submit("E2E: watched, not touched", "A read token can look at this.")
+  await login(page, newToken("read"))
+  await page.goto(`/jobs/${id}`)
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("E2E: watched, not touched")
+  await expect(page.getByRole("button", { name: "Cancel", exact: true })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Prioritize" })).toHaveCount(0)
+  await page.goto("/")
+  await page.locator(`[data-job-id="${id}"]`).hover()
+  await page.locator(`[data-job-id="${id}"]`).getByRole("button", { name: "Job actions" }).click()
+  await expect(page.getByRole("menuitem", { name: /Cancel/ })).toHaveCount(0)
+  await expect(page.getByRole("menuitem", { name: /Move to front/ })).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await page.goto("/machines")
+  await expect(page.getByText(env("PITLANE_E2E_MACHINE"), { exact: true })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Add machine" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /^Actions for / })).toHaveCount(0)
+  await page.goto("/settings")
+  await expect(page.locator('[data-setting="preempt_after"]')).toBeVisible()
+  await expect(page.getByRole("button", { name: "Edit" })).toHaveCount(0)
+  for (const p of ["/agents", "/profiles", "/events"]) {
+    await page.goto(p)
+    await expect(page.getByRole("heading", { level: 1 }).or(page.getByText("Events")).first()).toBeVisible()
+  }
+  // The server refuses writes from it, with the cookie and the CSRF token.
+  const csrf = (await (await page.request.get("/v1/session")).json()).csrf as string
+  const res = await page.request.post(`/v1/jobs/${id}/cancel`, { headers: { "X-Pitlane-CSRF": csrf }, data: {} })
+  expect(res.status()).toBe(403)
+  pl(["cancel", id])
+})
+
+test("Cloudflare Access logs people in on ui_listen; the API needs a login there", async ({ browser }) => {
+  const team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
+  await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
+  try {
+    const ui = env("PITLANE_E2E_UI_URL")
+    // Without an assertion: the UI's login page, and 401 from the API; no installer on this port.
+    const anon = await browser.newContext({ baseURL: ui })
+    const p0 = await anon.newPage()
+    await p0.goto("/")
+    await expect(p0).toHaveURL(/\/login/)
+    expect((await p0.request.get("/v1/jobs")).status()).toBe(401)
+    expect((await p0.request.get("/install.sh")).status()).toBe(404)
+    await anon.close()
+
+    // With one (as the proxy adds it to every request): logged in as the person, read only.
+    const ctx = await browser.newContext({ baseURL: ui, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("viewer@example.com") } })
+    const page = await ctx.newPage()
+    await page.goto("/")
+    await expect(page).not.toHaveURL(/\/login/)
+    await expect(page.getByRole("link", { name: "Queue" })).toBeVisible()
+    await page.getByRole("button", { name: /viewer@example\.com/ }).click()
+    await expect(page.locator("[data-via]")).toContainText("via Cloudflare Access")
+    await expect(page.locator("[data-via]")).toContainText("read")
+    await page.keyboard.press("Escape")
+    const me = await (await page.request.get("/v1/me")).json()
+    expect(me).toMatchObject({ name: "viewer@example.com", auth: "proxy", via: "Cloudflare Access", scopes: ["read"] })
+    await page.goto("/machines")
+    await expect(page.getByRole("button", { name: "Add machine" })).toHaveCount(0)
+    await ctx.close()
+
+    // A forged assertion is refused.
+    const forged = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
+    const bad = await browser.newContext({ baseURL: ui, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": forged.assertion("operator@example.com") } })
+    expect((await bad.request.get("/v1/me")).status()).toBe(401)
+    await bad.close()
+  } finally {
+    await team.close()
+  }
 })
 
 test("a description cannot run script; the keyboard drives the queue", async ({ page }) => {
@@ -115,10 +247,7 @@ test("a description cannot run script; the keyboard drives the queue", async ({ 
 })
 
 test("a submit token sees no admin actions, and the server refuses them", async ({ page }) => {
-  const out = pl(["token", "create", `e2e-dev-${Date.now()}`, "--scope", "submit"])
-  const token = /plt_[a-z2-7]+/.exec(out)?.[0]
-  if (!token) throw new Error(`no token in: ${out}`)
-  await login(page, token)
+  await login(page, newToken("submit"))
   const nav = page.getByRole("navigation").or(page.locator("[data-sidebar=sidebar]"))
   await expect(nav.getByRole("link", { name: "Queue" })).toBeVisible()
   await expect(nav.getByRole("link", { name: "Tokens" })).toHaveCount(0)

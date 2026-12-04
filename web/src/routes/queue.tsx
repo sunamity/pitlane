@@ -1,9 +1,9 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { CircleDashedIcon, FolderGit2Icon, HistoryIcon, HourglassIcon, SearchIcon, ServerIcon, TagIcon, XIcon } from "lucide-react"
+import { CircleDashedIcon, FolderGit2Icon, GroupIcon, HistoryIcon, HourglassIcon, SearchIcon, ServerIcon, TagIcon, XIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
-import { Avatar, Labels, LiveDot } from "@/components/bits"
+import { AGENT_DETAIL_LABELS, Avatar, Labels, LiveDot } from "@/components/bits"
 import { JobRowMenu } from "@/components/job-row-menu"
 import { Page } from "@/components/shell"
 import { FinishedSparkline } from "@/components/sparkline"
@@ -27,7 +27,7 @@ import { q } from "@/lib/api/queries"
 import { FINAL_STATES, isActive, JOB_STATES, type Job, type JobState } from "@/lib/api/types"
 import { formatAgo, formatDateTime, formatDuration, formatUntil } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
-import { servingOrder, waitReasons, type WaitReason } from "@/lib/queue"
+import { byPredictedStart, waitText } from "@/lib/queue"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
@@ -36,13 +36,18 @@ export interface QueueSearch {
   project?: string
   label?: string
   q?: string
+  /** Group the jobs by a label key, or by the job's branch or repo. */
+  group?: string
 }
 
-/** A server wait_reason ("needs 6 CPUs and 16GiB; most free …") as table text and tooltip. */
-function serverReason(r: string): WaitReason {
-  const head = r.split(";")[0]!.replace(/^starting: (\S+) has room$/, "Starting on $1")
-  return { short: head.charAt(0).toUpperCase() + head.slice(1), detail: r.charAt(0).toUpperCase() + r.slice(1) + ".", kind: "capacity" }
+/** The value a job is grouped by: branch and repo are job fields (the branch label as a fallback). */
+function groupValue(j: Job, key: string): string | undefined {
+  if (key === "branch") return j.branch || j.labels?.branch || undefined
+  if (key === "repo") return j.repo || undefined
+  return j.labels?.[key] || undefined
 }
+
+const GROUPS = ["branch", "pr", "session", "agent", "repo"]
 
 function parseLabel(l?: string): Record<string, string> | undefined {
   if (!l) return undefined
@@ -141,6 +146,17 @@ function FilterBar({ jobs, projects, search, counts }: { jobs: Job[]; projects: 
           </DropdownMenuRadioGroup>
         </div>
       </FilterChip>
+      <FilterChip icon={GroupIcon} label="Group" value={search.group} onClear={() => set({ group: undefined })}>
+        <DropdownMenuRadioGroup value={search.group ?? ""} onValueChange={(v) => set({ group: v || undefined })}>
+          <DropdownMenuRadioItem value="">No grouping</DropdownMenuRadioItem>
+          <DropdownMenuSeparator />
+          {[...new Set([...GROUPS, ...[...labelKeys.keys()].sort()])].map((k) => (
+            <DropdownMenuRadioItem key={k} value={k}>
+              {k}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </FilterChip>
       <div className="relative flex h-7 min-w-0 basis-full items-center sm:ml-1 sm:max-w-64 sm:basis-auto sm:flex-1">
         <SearchIcon className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
         <input
@@ -171,22 +187,24 @@ function FilterBar({ jobs, projects, search, counts }: { jobs: Job[]; projects: 
 
 // ---- table ----
 
-type Section = { key: string; title: string; icon: React.ReactNode; jobs: Job[]; note?: string }
+type Section = { key: string; title: string; icon: React.ReactNode; jobs: Job[]; note?: string; mono?: boolean }
 
 const COLS = "grid-cols-[28px_minmax(0,1fr)_auto] md:grid-cols-[28px_72px_minmax(0,1fr)_minmax(0,212px)_172px_64px_56px_44px]"
 
-function ReasonCell({ reason }: { reason?: WaitReason }) {
-  if (!reason) return null
+function ReasonCell({ job: j, now }: { job: Job; now: number }) {
+  const { reason, prediction } = waitText(j, now)
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
           <HourglassIcon className="size-3 shrink-0 text-faint" />
-          <span className="truncate">{reason.short}</span>
+          <span className="truncate">{reason}</span>
         </span>
       </TooltipTrigger>
-      <TooltipContent side="bottom" className="max-w-72 text-pretty">
-        {reason.detail}
+      <TooltipContent side="bottom" className="max-w-72 flex-col items-start gap-0.5 text-pretty">
+        <span>{reason}</span>
+        {prediction && <span className="text-muted-foreground">Predicted: {prediction}</span>}
+        {j.estimated_start && <span className="text-muted-foreground tabular">{formatDateTime(j.estimated_start)}</span>}
       </TooltipContent>
     </Tooltip>
   )
@@ -202,7 +220,7 @@ function Scope({ job: j }: { job: Job }) {
   )
 }
 
-function Row({ job: j, selected, reason, now, position }: { job: Job; selected: boolean; reason?: WaitReason; now: number; position?: number }) {
+function Row({ job: j, selected, now, position }: { job: Job; selected: boolean; now: number; position?: number }) {
   const navigate = useNavigate()
   // Run time: live while running, final once finished; a queued job has none yet.
   const elapsed =
@@ -213,6 +231,7 @@ function Row({ job: j, selected, reason, now, position }: { job: Job; selected: 
         : undefined
   // When: submitted for active jobs (how long it has been in the system), finished otherwise.
   const when = j.finished_at ?? j.created_at
+  const wait = j.state === "queued" ? waitText(j, now) : undefined
   return (
     <div
       role="row"
@@ -262,19 +281,19 @@ function Row({ job: j, selected, reason, now, position }: { job: Job; selected: 
               <span className="px-1 text-faint">·</span>
             </>
           )}
-          {j.state === "queued"
-            ? `${reason?.short ?? "Queued"}${j.estimated_start ? ` · starts ${formatUntil(j.estimated_start, now)}` : ""}`
+          {wait
+            ? [wait.reason, wait.prediction].filter(Boolean).join(" · ")
             : j.labels?.pr
               ? `#${j.labels.pr}`
-              : (j.labels?.branch ?? j.labels?.requester ?? "")}
+              : (j.branch || j.labels?.branch || j.labels?.requester || "")}
         </span>
       </span>
       <span role="cell" className="hidden min-w-0 md:flex">
-        <Labels labels={j.labels} max={2} skip={["requester"]} />
+        <Labels labels={j.labels} max={2} skip={["requester", ...AGENT_DETAIL_LABELS]} />
       </span>
       <span role="cell" className="hidden min-w-0 md:flex">
         {j.state === "queued" ? (
-          <ReasonCell reason={reason} />
+          <ReasonCell job={j} now={now} />
         ) : j.machine ? (
           <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
             <ServerIcon className="size-3 shrink-0 text-faint" />
@@ -291,9 +310,12 @@ function Row({ job: j, selected, reason, now, position }: { job: Job; selected: 
         ) : j.state === "queued" && j.estimated_start ? (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="text-brand/90">starts {formatUntil(j.estimated_start, now)}</span>
+              <span className="text-brand/90">{formatUntil(j.estimated_start, now)}</span>
             </TooltipTrigger>
-            <TooltipContent side="left">Expected to start {formatDateTime(j.estimated_start)}</TooltipContent>
+            <TooltipContent side="left">
+              Predicted to start {formatDateTime(j.estimated_start)}
+              {j.estimated_machine ? ` on ${j.estimated_machine}` : ""}
+            </TooltipContent>
           </Tooltip>
         ) : null}
       </span>
@@ -335,11 +357,40 @@ function SectionHeader({ s }: { s: Section }) {
   return (
     <div role="row" className="sticky top-0 z-10 flex h-8 items-center gap-2 border-b border-border/60 bg-subtle/95 pr-4 pl-4 backdrop-blur-sm md:pl-5">
       {s.icon}
-      <span className="text-xs font-medium text-foreground">{s.title}</span>
+      <span className={cn("min-w-0 truncate text-xs font-medium text-foreground", s.mono && "font-mono")}>{s.title}</span>
       <span className="text-xs text-muted-foreground tabular">{s.jobs.length}</span>
       {s.note && <span className="ml-auto hidden truncate text-2xs text-faint sm:block">{s.note}</span>}
     </div>
   )
+}
+
+const newestFirst = (a: Job, b: Job) => Date.parse(b.finished_at ?? b.started_at ?? b.created_at) - Date.parse(a.finished_at ?? a.started_at ?? a.created_at)
+
+/**
+ * One section per value of the group key, the most recently active group first; each header shows
+ * its newest job's state. Jobs without the key come last.
+ */
+function groupSections(jobs: Job[], key: string): Section[] {
+  const groups = new Map<string, Job[]>()
+  for (const j of jobs) {
+    const v = groupValue(j, key) ?? ""
+    ;(groups.get(v) ?? groups.set(v, []).get(v)!).push(j)
+  }
+  return [...groups.entries()]
+    .map(([v, js]) => {
+      js.sort((a, b) => Number(isActive(b.state)) - Number(isActive(a.state)) || newestFirst(a, b))
+      const latest = js.slice().sort(newestFirst)[0]!
+      return {
+        key: `group:${v}`,
+        title: v || `no ${key}`,
+        mono: !!v && key !== "session_title",
+        icon: <StatusIcon state={latest.state} />,
+        jobs: js,
+        note: `${key} · latest ${stateLabel(latest.state).toLowerCase()}`,
+        at: Date.parse(latest.finished_at ?? latest.started_at ?? latest.created_at),
+      }
+    })
+    .sort((a, b) => Number(a.key === "group:") - Number(b.key === "group:") || b.at - a.at)
 }
 
 // ---- page ----
@@ -349,7 +400,7 @@ export function QueuePage() {
   const navigate = useNavigate()
   const now = useNow()
   const { requestCancel } = useAppActions()
-  const { canCancel } = useSession()
+  const { can, canCancel } = useSession()
   const mobile = useIsMobile()
   const labels = parseLabel(search.label)
   const filter = { project: search.project, labels }
@@ -360,8 +411,6 @@ export function QueuePage() {
   const recentQ = useQuery({ ...q.jobs({ ...filter, states: [...FINAL_STATES], limit: 50 }), enabled: !one })
   const oneQ = useQuery({ ...q.jobs({ ...filter, states: one, limit: 200 }), enabled: !!one })
   const stats = useQuery(q.stats(filter))
-  const machines = useQuery(q.machines())
-  const settings = useQuery(q.settings())
   const projects = useQuery(q.projects())
   const pending = one ? oneQ.isPending : runningQ.isPending || queuedQ.isPending || recentQ.isPending
   const error = one ? oneQ.error : runningQ.error ?? queuedQ.error ?? recentQ.error
@@ -372,26 +421,16 @@ export function QueuePage() {
   )
   const jobs = React.useMemo(() => (search.q ? loaded.filter((j) => textMatch(j, search.q!)) : loaded), [loaded, search.q])
 
-  const allQueued = loaded.filter((j) => j.state === "queued")
-  // The server explains waiting jobs (wait_reason); the local rules are a fallback for older servers.
-  const reasons = React.useMemo(() => {
-    const out = new Map<string, WaitReason>()
-    const missing = allQueued.some((j) => !j.wait_reason)
-    const local = missing && machines.data && settings.data ? waitReasons(allQueued, loaded.filter((j) => j.state === "running"), machines.data, settings.data, now) : undefined
-    for (const j of allQueued) {
-      const r = j.wait_reason ? serverReason(j.wait_reason) : local?.get(j.id)
-      if (r) out.set(j.id, r)
-    }
-    return out
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, machines.data, settings.data, Math.floor(now / 10_000)])
-  const order = servingOrder(allQueued)
-
-  const sections: Section[] = [
-    { key: "running", title: "Running", icon: <StatusIcon state="running" />, jobs: jobs.filter((j) => j.state === "running").sort((a, b) => Date.parse(a.started_at!) - Date.parse(b.started_at!)) },
-    { key: "queued", title: "Queued", icon: <StatusIcon state="queued" />, jobs: servingOrder(jobs.filter((j) => j.state === "queued")), note: "In serving order · priority, then oldest first" },
-    { key: "recent", title: "Recent", icon: <HistoryIcon className="size-3.5 text-muted-foreground" />, jobs: jobs.filter((j) => !isActive(j.state)).sort((a, b) => Date.parse(b.finished_at ?? b.created_at) - Date.parse(a.finished_at ?? a.created_at)) },
-  ].filter((s) => s.jobs.length > 0)
+  const queuedOrder = byPredictedStart(loaded.filter((j) => j.state === "queued"))
+  const sections: Section[] = (
+    search.group
+      ? groupSections(jobs, search.group)
+      : [
+          { key: "running", title: "Running", icon: <StatusIcon state="running" />, jobs: jobs.filter((j) => j.state === "running").sort((a, b) => Date.parse(a.started_at!) - Date.parse(b.started_at!)) },
+          { key: "queued", title: "Queued", icon: <StatusIcon state="queued" />, jobs: byPredictedStart(jobs.filter((j) => j.state === "queued")), note: "By predicted start · the scheduler's estimate" },
+          { key: "recent", title: "Recent", icon: <HistoryIcon className="size-3.5 text-muted-foreground" />, jobs: jobs.filter((j) => !isActive(j.state)).sort(newestFirst) },
+        ]
+  ).filter((s) => s.jobs.length > 0)
 
   const flat = sections.flatMap((s) => s.jobs)
   const [selected, setSelected] = React.useState<string | null>(null)
@@ -495,8 +534,7 @@ export function QueuePage() {
                     job={j}
                     now={now}
                     selected={selected === j.id}
-                    reason={reasons.get(j.id)}
-                    position={j.state === "queued" ? order.findIndex((o) => o.id === j.id) + 1 : undefined}
+                    position={j.state === "queued" ? queuedOrder.findIndex((o) => o.id === j.id) + 1 : undefined}
                   />
                 ))}
               </div>
@@ -511,9 +549,11 @@ export function QueuePage() {
               <span className="flex items-center gap-1">
                 <Kbd>↵</Kbd> open
               </span>
-              <span className="flex items-center gap-1">
-                <Kbd>C</Kbd> cancel
-              </span>
+              {can("submit") && (
+                <span className="flex items-center gap-1">
+                  <Kbd>C</Kbd> cancel
+                </span>
+              )}
               <span className="flex items-center gap-1">
                 <Kbd>/</Kbd> filter
               </span>

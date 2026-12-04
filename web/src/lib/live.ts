@@ -8,13 +8,14 @@ import { EVENT_TYPES, type PitlaneEvent } from "@/lib/api/types"
 function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
   const t = String(ev.type)
   if (t.startsWith("job.")) {
-    const keys: (readonly unknown[])[] = [["jobs"], ["stats"], ["machines"], ["events"]]
+    const keys: (readonly unknown[])[] = [["jobs"], ["stats"], ["machines"], ["events"], ["agents"]]
     if (ev.job_id) keys.push(["job", ev.job_id])
+    if (t === "job.finished") keys.push(["profiles"])
     return keys
   }
   if (t.startsWith("machine.")) return [["machines"], ["events"], ["jobs"]]
   if (t === "project.applied") return [["projects"], ["events"]]
-  if (t === "settings.changed") return [["settings"], ["events"], ["jobs"]]
+  if (t === "settings.changed") return [["settings"], ["events"], ["jobs"], ["profiles"]]
   if (t.startsWith("token.")) return [["tokens"], ["events"], ["me"]]
   return [["events"]]
 }
