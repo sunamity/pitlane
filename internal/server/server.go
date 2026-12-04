@@ -126,7 +126,8 @@ const (
 	retentionFirst = time.Minute
 )
 
-// Run reaps expired leases every second, and applies the retention every hour, until ctx is done.
+// Run reaps expired leases and asks for preemptions every second, and applies the retention
+// every hour, until ctx is done.
 func (s *Server) Run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -143,6 +144,11 @@ func (s *Server) Run(ctx context.Context) {
 				s.log.Error("reaper", "err", err)
 			} else if n > 0 {
 				s.log.Info("reaper: expired leases handled", "jobs", n)
+			}
+			if n, err := s.store.Preempt(ctx, api.DefaultOrg); err != nil && ctx.Err() == nil {
+				s.log.Error("preemption", "err", err)
+			} else if n > 0 {
+				s.log.Info("preemption: asked machines to stop jobs for higher-priority ones", "jobs", n)
 			}
 		case <-retain.C:
 			// In the background: a long git gc must not hold up lease reaping. The timer is

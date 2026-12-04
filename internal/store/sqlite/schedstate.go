@@ -243,38 +243,44 @@ func annotate(ctx context.Context, q querier, org string, now time.Time, waiting
 	if len(jobs) == 0 {
 		return nil
 	}
-	sn, err := loadSnapshot(ctx, q, org, now, waiting)
+	st, err := settings(ctx, q, org)
 	if err != nil {
 		return err
 	}
-	var explain map[string]sched.Wait
-	need := map[string]sched.Resources{}
-	for _, j := range sn.st.Queue {
-		need[j.ID] = j.Need
-	}
+	set := store.SchedSettings(st)
 	keys, err := profileKeys(ctx, q, org, jobs)
 	if err != nil {
 		return err
 	}
+	est := map[string]*sched.Estimate{}
+	var sn *snapshot // loaded only when a queued job needs explaining
+	var explain map[string]sched.Wait
+	need := map[string]sched.Resources{}
 	for i := range jobs {
 		j := &jobs[i]
 		key := keys[j.ID]
-		e, ok := sn.est[key]
+		e, ok := est[key]
 		if !ok {
-			if e, err = estimate(ctx, q, org, key, sn.set); err != nil {
+			if e, err = estimate(ctx, q, org, key, set); err != nil {
 				return err
 			}
-			sn.est[key] = e
+			est[key] = e
 		}
 		j.Estimate = apiEstimate(e)
 		if j.State != api.StateQueued {
 			continue
 		}
+		if sn == nil {
+			if sn, err = loadSnapshot(ctx, q, org, now, waiting); err != nil {
+				return err
+			}
+			for _, qj := range sn.st.Queue {
+				need[qj.ID] = qj.Need
+			}
+			explain = sn.st.Explain()
+		}
 		if n, ok := need[j.ID]; ok {
 			j.SchedCost = apiResources(n)
-		}
-		if explain == nil {
-			explain = sn.st.Explain()
 		}
 		if w, ok := explain[j.ID]; ok {
 			j.WaitReason = w.Reason

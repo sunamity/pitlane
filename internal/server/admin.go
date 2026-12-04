@@ -48,6 +48,7 @@ func (s *Server) handlers() map[string]handler {
 		"events.watch":         s.eventsWatch,
 		"events.list":          s.eventsList,
 		"usage.report":         s.usageReport,
+		"profiles.list":        s.profilesList,
 	}
 	for name, state := range machineStates {
 		h[name] = s.machineState(state)
@@ -197,4 +198,8 @@ func (s *Server) usageReport(c *call) (any, error) {
 		from = t
 	}
 	return s.store.Usage(c.r.Context(), c.org(), from, until)
+}
+
+func (s *Server) profilesList(c *call) (any, error) {
+	return s.store.Profiles(c.r.Context(), c.org(), c.r.URL.Query().Get("project"))
 }

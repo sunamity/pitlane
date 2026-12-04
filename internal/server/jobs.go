@@ -50,12 +50,13 @@ func (s *Server) jobsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.store.Jobs(c.r.Context(), c.org(), api.JobFilter{States: list(c, "state"), Project: c.r.URL.Query().Get("project"),
+	ctx := store.WithWaiting(c.r.Context(), s.waitingMachines(c.org()))
+	return s.store.Jobs(ctx, c.org(), api.JobFilter{States: list(c, "state"), Project: c.r.URL.Query().Get("project"),
 		Labels: labels, Limit: int(min(limit, 1000))})
 }
 
 func (s *Server) jobsGet(c *call) (any, error) {
-	return s.store.Job(c.r.Context(), c.org(), c.r.PathValue("id"))
+	return s.store.Job(store.WithWaiting(c.r.Context(), s.waitingMachines(c.org())), c.org(), c.r.PathValue("id"))
 }
 
 func (s *Server) jobsWait(c *call) (any, error) {

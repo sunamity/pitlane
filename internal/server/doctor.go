@@ -63,6 +63,10 @@ func (s *Server) doctor(c *call) (any, error) {
 	}
 
 	add("clock", clockSane(), time.Now().UTC().Format(time.RFC3339), "sync the server clock (NTP)")
+
+	if profiles, err := s.store.Profiles(ctx, org, ""); err == nil {
+		checks = append(checks, costCheck(profiles))
+	}
 	return api.Doctor{Checks: checks}, nil
 }
 
@@ -76,3 +80,35 @@ func errDetail(err error, ok string) string {
 // clockSane catches a clock left at its epoch (no RTC, no NTP yet); timestamps and lease
 // expiry would be meaningless.
 func clockSane() bool { return time.Now().Year() >= 2025 }
+
+// costPadding is how far a declared cost may exceed the measured estimate before doctor warns.
+const costPadding = 2.0
+
+// costCheck warns about scopes whose declared cost is far above what their runs measure: the
+// scheduler already packs by the estimate, but the declared cost is what a machine's container
+// limits and the cost before a scope has three runs.
+func costCheck(profiles []api.Profile) api.Check {
+	var padded []string
+	for _, p := range profiles {
+		if p.Estimate.Samples < 3 {
+			continue
+		}
+		e, d := p.Estimate, p.Declared
+		if d.CPUs > costPadding*max(e.CPUs, 0.25) || float64(d.Memory) > costPadding*float64(max(e.Memory, 128<<20)) {
+			name := p.Project + "/" + p.Scope
+			if p.CommandHash != "" {
+				name += " (command " + p.CommandHash + ")"
+			}
+			padded = append(padded, fmt.Sprintf("%s declares %g cpus / %s, measured %.2g / %s",
+				name, d.CPUs, api.FormatSize(d.Memory), e.CPUs, api.FormatSize(e.Memory)))
+		}
+	}
+	if len(padded) == 0 {
+		return api.Check{Name: "costs", OK: true, Detail: fmt.Sprintf("declared costs are within %gx of the measured ones (%d profiles)", costPadding, len(profiles))}
+	}
+	detail := padded[0]
+	if len(padded) > 1 {
+		detail += fmt.Sprintf(" (and %d more scopes; profiles.list)", len(padded)-1)
+	}
+	return api.Check{Name: "costs", OK: true, Warn: true, Detail: detail, Next: "lower cost in project config"}
+}
