@@ -77,6 +77,7 @@ func TestValidateReadyAndCaches(t *testing.T) {
 		"empty program": {func(s *api.ProjectSpec) { setReady(s, api.Ready{Command: []string{" "}}) }, "ready.command must start"},
 		"timeout":       {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 1, Timeout: "soon"}) }, "ready.timeout"},
 		"interval":      {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 1, Interval: "-1s"}) }, "ready.interval"},
+		"interval fast": {func(s *api.ProjectSpec) { setReady(s, api.Ready{TCP: 1, Interval: "50ms"}) }, "ready.interval \"50ms\" must be at least 100ms"},
 		"cache rel":     {func(s *api.ProjectSpec) { s.Caches = map[string]string{"c": "root/.cache"} }, "cache c: path"},
 		"cache root":    {func(s *api.ProjectSpec) { s.Caches = map[string]string{"c": "/"} }, "cache c: path"},
 		"cache name":    {func(s *api.ProjectSpec) { s.Caches = map[string]string{"Bad Name": "/x"} }, "cache name"},

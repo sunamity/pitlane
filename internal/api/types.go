@@ -110,20 +110,22 @@ type Service struct {
 //     service) answers 2xx;
 //   - Command: this command, run in the service container (docker exec), exits 0.
 //
-// The agent checks every Interval (default 1s) until the check passes or Timeout (default 60s)
-// has passed since the service started, or the service exits; then the job ends in state error.
+// The agent checks every Interval (default 1s, at least 100ms) until the check passes or Timeout
+// (default 60s) has passed since the service started, or the service exits; then the job ends in
+// state error.
 type Ready struct {
 	TCP      int      `json:"tcp,omitempty" yaml:"tcp,omitempty"`
 	HTTP     string   `json:"http,omitempty" yaml:"http,omitempty"`
 	Command  []string `json:"command,omitempty" yaml:"command,omitempty"`
 	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`   // Go duration, default 60s
-	Interval string   `json:"interval,omitempty" yaml:"interval,omitempty"` // Go duration, default 1s
+	Interval string   `json:"interval,omitempty" yaml:"interval,omitempty"` // Go duration, default 1s, at least 100ms
 }
 
-// Readiness defaults.
+// Readiness defaults and the shortest interval between probes.
 const (
 	DefaultReadyTimeout  = "60s"
 	DefaultReadyInterval = "1s"
+	MinReadyInterval     = 100 * time.Millisecond
 )
 
 // WithDefaults returns a copy of r with Timeout and Interval filled in.

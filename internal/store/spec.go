@@ -157,7 +157,11 @@ func checkReady(bad func(string, ...any), where string, r api.Ready) {
 		checkDuration(bad, where+"ready.timeout", r.Timeout)
 	}
 	if r.Interval != "" {
-		checkDuration(bad, where+"ready.interval", r.Interval)
+		if d, err := time.ParseDuration(r.Interval); err == nil && d > 0 && d < api.MinReadyInterval {
+			bad("%sready.interval %q must be at least %s", where, r.Interval, api.MinReadyInterval)
+		} else {
+			checkDuration(bad, where+"ready.interval", r.Interval)
+		}
 	}
 }
 
