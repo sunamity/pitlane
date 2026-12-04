@@ -29,6 +29,8 @@ const MachineTokenPrefix = "machine:"
 type Submission struct {
 	Request api.SubmitRequest
 	Actor   string // token name; owner of the job and the scope of request_id idempotency
+	// Images keys the builds the project declares (Resolve); the server fills it.
+	Images ImageInputs
 }
 
 // WaitingFunc names the machines of an org with an open lease poll right now. A store is given
@@ -97,6 +99,30 @@ type Store interface {
 	Preempt(ctx context.Context, org string) (int, error)
 	// Profiles lists the learned usage per project scope (all projects for "").
 	Profiles(ctx context.Context, org, project string) ([]api.Profile, error)
+
+	// Images built from project repositories (architecture §4, Images). Submit records the keys
+	// a job needs (state missing). One machine at a time leases the build of a key on a platform;
+	// its job's heartbeats (AppendLog) renew the lease, which then expires with them. Image is
+	// one row (code not_found when no job asked for it).
+	Image(ctx context.Context, org, key, platform string) (api.Image, error)
+	// LeaseImage grants machine's job the build lease, or answers code image_building (another
+	// machine holds it) or conflict (already built).
+	LeaseImage(ctx context.Context, org, key, platform, machine, job string, ttl time.Duration) (api.Image, error)
+	// ReleaseImage gives up the lease machine's job holds, if it holds it.
+	ReleaseImage(ctx context.Context, org, key, platform, machine, job string) error
+	// ImageBuilt records the upload of the lease holder (conflict when it no longer holds the
+	// lease) and emits image.built.
+	ImageBuilt(ctx context.Context, org, key, platform, machine, job string, size int64, sha256 string) (api.Image, error)
+	// ImageLoaded records that machine's job downloaded the image and emits image.loaded.
+	ImageLoaded(ctx context.Context, org, key, platform, machine, job string) error
+	// Images lists the images of a project (all for ""), by project and most recently used first.
+	Images(ctx context.Context, org, project string) ([]api.Image, error)
+	// DeleteImages marks the built images of key (one platform, or all for "") missing again and
+	// returns them as they were, so the caller deletes their files.
+	DeleteImages(ctx context.Context, org, key, platform, actor string) ([]api.Image, error)
+	// RetainImages removes the images of each key last used before `before`, except the keep
+	// most recently used keys of each project and keys being built, and returns them.
+	RetainImages(ctx context.Context, org string, before time.Time, keep int) ([]api.Image, error)
 
 	// Machines.
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error

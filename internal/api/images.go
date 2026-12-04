@@ -1,0 +1,156 @@
+package api
+
+import (
+	"regexp"
+	"strings"
+	"time"
+)
+
+// ---- images built from the repository (architecture §4, Images) ----
+
+// ImageBuildSpec builds an image from the job's commit instead of pulling one: the project, a
+// scope or a service declares it in place of `image`. Paths are relative to the repository root
+// and may not leave it.
+type ImageBuildSpec struct {
+	Context string `json:"context" yaml:"context"` // directory; "." is the repository root
+	// Dockerfile is a path in the repository; default <context>/Dockerfile. It may lie outside
+	// the context.
+	Dockerfile string `json:"dockerfile,omitempty" yaml:"dockerfile,omitempty"`
+	// Args are build args (ARG). They are part of the image key and visible to every caller that
+	// can read the project, like the Dockerfile itself: never put secrets here.
+	Args map[string]string `json:"args,omitempty" yaml:"args,omitempty"`
+}
+
+// ImageBuild is a build frozen into a job spec at submit. The image key differs per platform
+// (each platform's base image is part of it), so the machine picks the key of its container
+// runtime's platform; the image's tag is ImageTag(project, key), a local name that is never
+// pulled from or pushed to a registry.
+type ImageBuild struct {
+	Project    string            `json:"project"`
+	Context    string            `json:"context"`    // normalized: "." or a clean relative path
+	Dockerfile string            `json:"dockerfile"` // path in the repository
+	Args       map[string]string `json:"args,omitempty"`
+	Keys       map[string]string `json:"keys"` // platform (linux/amd64) -> image key
+}
+
+// Tag is the image's local tag on platform ("" when the build has no key for it).
+func (b ImageBuild) Tag(platform string) string {
+	key := b.Keys[platform]
+	if key == "" {
+		return ""
+	}
+	return ImageTag(b.Project, key)
+}
+
+// ImageRegistry is the registry part of every built image's tag. It is a name only: nothing is
+// ever pulled from or pushed to it.
+const ImageRegistry = "pitlane.local"
+
+// ImagePlatforms are the platforms a build is keyed for: the container platforms of the
+// machines (Linux containers, on Linux hosts or in macOS VMs).
+var ImagePlatforms = []string{"linux/amd64", "linux/arm64"}
+
+var notRepoChar = regexp.MustCompile(`[^a-z0-9]+`)
+
+// ImageRepo is the repository of a project's built images: pitlane.local/<project>, the project
+// name reduced to what a Docker repository name allows.
+func ImageRepo(project string) string {
+	name := strings.Trim(notRepoChar.ReplaceAllString(strings.ToLower(project), "-"), "-")
+	if name == "" {
+		name = "x"
+	}
+	return ImageRegistry + "/" + name
+}
+
+// ImageTag is the local tag of a project's image with key.
+func ImageTag(project, key string) string { return ImageRepo(project) + ":" + key }
+
+// PlatformSlug turns linux/amd64 into linux-amd64, the form in URLs and file names.
+func PlatformSlug(platform string) string { return strings.ReplaceAll(platform, "/", "-") }
+
+// PlatformOf turns a slug back into a platform ("" when it names none of ImagePlatforms).
+func PlatformOf(slug string) string {
+	for _, p := range ImagePlatforms {
+		if PlatformSlug(p) == slug {
+			return p
+		}
+	}
+	return ""
+}
+
+var imageKeyRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ValidImageKey reports whether s has the form of an image key (32 hex digits).
+func ValidImageKey(s string) bool { return imageKeyRE.MatchString(s) }
+
+// Image states in images.list.
+const (
+	ImageBuilt    = "built"    // stored on the server
+	ImageBuilding = "building" // a machine holds the build lease
+	ImageMissing  = "missing"  // a job asked for it; nobody has built it yet (or it was deleted)
+)
+
+// Image is one image of a project on one platform, as the server knows it. A job's submit records
+// the keys it needs (state missing); a machine builds and uploads it (built); machines that lack
+// it load it from the server.
+type Image struct {
+	Project    string     `json:"project"`
+	Key        string     `json:"key"`
+	Platform   string     `json:"platform"`
+	Tag        string     `json:"tag"`
+	State      string     `json:"state"`                 // built | building | missing
+	BuildingOn string     `json:"building_on,omitempty"` // the machine holding the build lease
+	Size       int64      `json:"size,omitempty"`        // bytes of the stored docker-save tar
+	SHA256     string     `json:"sha256,omitempty"`      // of the stored tar
+	BuiltBy    string     `json:"built_by,omitempty"`    // machine
+	BuiltJob   string     `json:"built_job,omitempty"`   // the job whose machine built it
+	BuiltAt    *time.Time `json:"built_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"` // first asked for
+	LastUsed   time.Time  `json:"last_used"`  // last submitted, built or loaded
+}
+
+// ImageLease is a granted build lease (machine.image_lease): this machine builds the image and
+// uploads it. Its heartbeats for the job renew the lease; another machine gets code
+// image_building until it is uploaded, released or expires.
+type ImageLease struct {
+	Tag            string `json:"tag"`
+	TTLMs          int64  `json:"ttl_ms"`
+	BuildTimeoutMs int64  `json:"build_timeout_ms"` // the build_timeout setting
+	MaxBytes       int64  `json:"max_bytes"`        // the image_max setting: the upload limit
+}
+
+// Where a job's image came from (Report.Image, Job.Image).
+const (
+	ImageSourceBuilt  = "built"  // this machine built it (and uploaded it)
+	ImageSourceLoaded = "loaded" // loaded from the server
+	ImageSourceLocal  = "local"  // already on the machine
+)
+
+// JobImage says where the image of a job built from the repository came from.
+type JobImage struct {
+	Tag     string `json:"tag"`
+	Source  string `json:"source"`             // built | loaded | local
+	BuiltBy string `json:"built_by,omitempty"` // the machine that built it, when known
+	BuildMs int64  `json:"build_ms,omitempty"` // how long the build took (source built)
+}
+
+// Event types of images.
+const (
+	EvImageBuilt   = "image.built"   // a machine uploaded a built image
+	EvImageLoaded  = "image.loaded"  // a machine downloaded an image to load it
+	EvImageDeleted = "image.deleted" // images.delete or the image retention removed it
+)
+
+// The base image: the helper image the agent runs, and the image project Dockerfiles build FROM
+// (ARG PITLANE_BASE / FROM ${PITLANE_BASE}). Releases carry it as a docker-save tar per
+// platform, which the server serves under /dl/ and machines load; no registry is involved.
+const (
+	BaseImageRepo = "pitlane-base"
+	// BuildArgBase is the build arg every build gets: the base image's local tag.
+	BuildArgBase = "PITLANE_BASE"
+)
+
+// BaseImageFile is the release file of the base image for platform: pitlane-base-linux-amd64.tar.
+func BaseImageFile(platform string) string {
+	return BaseImageRepo + "-" + PlatformSlug(platform) + ".tar"
+}

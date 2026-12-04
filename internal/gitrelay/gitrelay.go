@@ -137,6 +137,46 @@ func (r *Relay) Has(ctx context.Context, org, project, commit string) (bool, err
 	return err == nil, nil
 }
 
+// Object is a git object at a path of a commit.
+type Object struct{ Type, Hash string }
+
+// Objects looks up paths of commit ("." is its root tree) in the project's mirror: each path's
+// object type (tree, blob) and hash. A path the commit lacks has no entry. Image builds are keyed
+// by these hashes (architecture §4, Images).
+func (r *Relay) Objects(ctx context.Context, org, project, commit string, paths []string) (map[string]Object, error) {
+	out := map[string]Object{}
+	dir := r.dir(org, project)
+	if len(paths) == 0 || !exists(dir) {
+		return out, nil
+	}
+	var in strings.Builder
+	for _, p := range paths {
+		if strings.ContainsAny(p, "\n\r") {
+			return nil, fmt.Errorf("gitrelay: path %q has a line break", p)
+		}
+		if p == "." {
+			fmt.Fprintf(&in, "%s^{tree}\n", commit)
+		} else {
+			fmt.Fprintf(&in, "%s:%s\n", commit, p)
+		}
+	}
+	res, err := git(ctx, dir, strings.NewReader(in.String()), "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimRight(res, "\n"), "\n")
+	if len(lines) != len(paths) {
+		return nil, fmt.Errorf("gitrelay: cat-file answered %d lines for %d paths", len(lines), len(paths))
+	}
+	for i, line := range lines {
+		// "<sha> <type>", or "<what> missing" / "<what> ambiguous"
+		if f := strings.Fields(line); len(f) == 2 && f[1] != "missing" && f[1] != "ambiguous" {
+			out[paths[i]] = Object{Type: f[1], Hash: f[0]}
+		}
+	}
+	return out, nil
+}
+
 // Negotiate tells a client whether commit is present and which recent commits it may exclude.
 func (r *Relay) Negotiate(ctx context.Context, org, project, commit string) (api.NegotiateResult, error) {
 	res := api.NegotiateResult{Tips: []string{}}

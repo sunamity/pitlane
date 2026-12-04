@@ -45,9 +45,7 @@ func ValidateSpec(s api.ProjectSpec) error {
 	if !ValidName(s.Project) {
 		bad("project name %q must match %s", s.Project, nameRE)
 	}
-	if strings.TrimSpace(s.Image) == "" {
-		bad("image is required")
-	}
+	projectImage := checkImage(bad, "project", s.Image, s.Build)
 	if s.Timeout != "" {
 		checkDuration(bad, "timeout", s.Timeout)
 	}
@@ -75,6 +73,9 @@ func ValidateSpec(s api.ProjectSpec) error {
 		if sc.Command == "" && !sc.AllowCommand {
 			bad("scope %s: needs command or allow_command", name)
 		}
+		if !checkImage(bad, "scope "+name, sc.Image, sc.Build) && !projectImage {
+			bad("scope %s: needs an image or a build (here or on the project)", name)
+		}
 		if sc.Cost.CPUs <= 0 {
 			bad("scope %s: cost.cpus must be > 0", name)
 		}
@@ -91,8 +92,11 @@ func ValidateSpec(s api.ProjectSpec) error {
 			if !ValidName(svc) {
 				bad("scope %s: service name %q is invalid", name, svc)
 			}
-			if strings.TrimSpace(def.Image) == "" {
-				bad("scope %s: service %s needs an image", name, svc)
+			if !checkImage(bad, "scope "+name+": service "+svc, def.Image, def.Build) {
+				bad("scope %s: service %s needs an image or a build", name, svc)
+			}
+			if def.ImageBuild != nil {
+				bad("scope %s: service %s: image_build is set by the server; use build", name, svc)
 			}
 			if c := def.Cost; c != nil {
 				if c.CPUs <= 0 {
@@ -113,6 +117,19 @@ func ValidateSpec(s api.ProjectSpec) error {
 	return nil
 }
 
+// checkImage checks an image/build pair: at most one of them, the build's paths valid. It reports
+// whether one was given.
+func checkImage(bad func(string, ...any), what, image string, build *api.ImageBuildSpec) bool {
+	hasImage := strings.TrimSpace(image) != ""
+	if hasImage && build != nil {
+		bad("%s: give image or build, not both", what)
+	}
+	if build != nil {
+		checkBuild(bad, what, build)
+	}
+	return hasImage || build != nil
+}
+
 func checkDuration(bad func(string, ...any), what, v string) {
 	if d, err := time.ParseDuration(v); err != nil || d <= 0 {
 		bad("%s %q must be a positive duration like 30m", what, v)
@@ -129,8 +146,8 @@ func RenderYAML(s api.ProjectSpec) string {
 }
 
 // Resolve freezes a submission against a project version into the spec a machine runs, and returns
-// the job's dedupe key ("" = never joined).
-func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) {
+// the job's dedupe key ("" = never joined). Builds are keyed from in (ImageInputs).
+func Resolve(p api.Project, req api.SubmitRequest, in ImageInputs) (api.JobSpec, string, error) {
 	sc, ok := p.Spec.Scopes[req.Scope]
 	if !ok {
 		return api.JobSpec{}, "", api.E(api.CodeUnknownScope, "projects.get "+p.Name, "project %s has no scope %q (has: %s)",
@@ -173,11 +190,32 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 			svc.Cost = &c
 			svc.Env = maps.Clone(svc.Env)
 			svc.Command = slices.Clone(svc.Command)
+			if svc.Build != nil {
+				b, err := freezeBuild(p.Name, *svc.Build, in, req.Commit)
+				if err != nil {
+					return api.JobSpec{}, "", err
+				}
+				svc.Build, svc.ImageBuild, svc.Image = nil, b, api.ImageRepo(p.Name)
+			}
 			services[name] = svc
 		}
 	}
+	// The scope's image or build replaces the project's.
+	image, build := p.Spec.Image, p.Spec.Build
+	if sc.Image != "" || sc.Build != nil {
+		image, build = sc.Image, sc.Build
+	}
+	var imageBuild *api.ImageBuild
+	if build != nil {
+		b, err := freezeBuild(p.Name, *build, in, req.Commit)
+		if err != nil {
+			return api.JobSpec{}, "", err
+		}
+		image, imageBuild = api.ImageRepo(p.Name), b
+	}
 	spec := api.JobSpec{
-		Image:       p.Spec.Image,
+		Image:       image,
+		ImageBuild:  imageBuild,
 		Caches:      maps.Clone(p.Spec.Caches),
 		Env:         env,
 		Setup:       slices.Clone(p.Spec.Setup),
@@ -251,6 +289,8 @@ func settingDurations(s *api.Settings) []struct {
 		{"hold_max", "15s", &s.HoldMax, 0, true, "0 (off) or a duration like 15s"},
 		{"fair_halflife", "1h", &s.FairHalflife, 0, true, "0 (off) or a duration like 1h"},
 		{"preempt_after", "2m", &s.PreemptAfter, 0, true, "0 (off) or a duration like 2m"},
+		{"build_timeout", "30m", &s.BuildTimeout, time.Minute, false, "a duration of at least 1m, like 30m"},
+		{"image_retention", "14d", &s.ImageRetention, time.Hour, true, "0 (keep every image) or a duration of at least 1h, like 14d"},
 	}
 }
 
@@ -275,6 +315,7 @@ func settingNumbers(s *api.Settings) []struct {
 		{"memory_headroom", &s.MemoryHeadroom, 1.2, 1, 10, "between 1 and 10"},
 		{"cpu_overcommit", &s.CPUOvercommit, 1.25, 1, 4, "between 1 (off) and 4"},
 		{"pack_window", &s.PackWindow, 8, 1, 100, "1 (first fit) to 100"},
+		{"image_keep", &s.ImageKeep, 3, 1, 1000, "1..1000"},
 	}
 }
 
@@ -288,6 +329,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if s.Backfill == "" {
 		s.Backfill = "on"
+	}
+	if s.ImageMax == "" {
+		s.ImageMax = "8GiB"
 	}
 	var errs []string
 	if s.MemoryLimitFactor == nil { // absent takes the default; 0 is a value (declared limits)
@@ -327,6 +371,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
 		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))
+	}
+	if n, err := api.ParseSize(s.ImageMax); err != nil || n < 1<<20 {
+		errs = append(errs, fmt.Sprintf("image_max %q must be a size of at least 1MiB", s.ImageMax))
 	}
 	for class, n := range s.Limits {
 		if !ValidName(class) || n < 0 {

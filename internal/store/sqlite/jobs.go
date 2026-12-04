@@ -15,17 +15,17 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description, branch, repo`
+	title, description, branch, repo, image`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
-	var spec, labels, stop, usage string
+	var spec, labels, stop, usage, image string
 	var exit, started, finished sql.NullInt64
 	var created, schedMem int64
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &image)
 	if err != nil {
 		return j, err
 	}
@@ -36,6 +36,10 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	if usage != "" {
 		u := fromJSON[api.JobUsage](usage)
 		j.Usage = &u
+	}
+	if image != "" {
+		im := fromJSON[api.JobImage](image)
+		j.Image = &im
 	}
 	j.Spec, j.Labels = fromJSON[api.JobSpec](spec), fromJSON[map[string]string](labels)
 	if j.Labels == nil {
@@ -268,7 +272,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	if !ok {
 		return api.SubmitResult{}, unknownProject(req.Project)
 	}
-	spec, key, err := store.Resolve(p, req)
+	spec, key, err := store.Resolve(p, req, sub.Images)
 	if err != nil {
 		return api.SubmitResult{}, err
 	}
@@ -305,6 +309,9 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible,
 		text.Title, text.Description, text.Branch, text.Repo)
 	if err != nil {
+		return res, err
+	}
+	if err := t.wantImages(ctx, org, spec); err != nil {
 		return res, err
 	}
 	j, err := getJob(ctx, t, org, id)

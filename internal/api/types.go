@@ -93,10 +93,14 @@ type Cost struct {
 // Cost limits the service container (class is not allowed); nil means DefaultServiceCost. A
 // service's cost counts toward the job's cost when the scheduler fits the job on a machine.
 type Service struct {
-	Image   string            `json:"image" yaml:"image"`
+	Image string `json:"image,omitempty" yaml:"image,omitempty"`
+	// Build builds the service's image from the repository instead (one of image and build).
+	Build   *ImageBuildSpec   `json:"build,omitempty" yaml:"build,omitempty"`
 	Env     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Command []string          `json:"command,omitempty" yaml:"command,omitempty"`
 	Cost    *Cost             `json:"cost,omitempty" yaml:"cost,omitempty"`
+	// ImageBuild is Build frozen into a job spec at submit; never part of a project spec.
+	ImageBuild *ImageBuild `json:"image_build,omitempty" yaml:"-"`
 }
 
 // DefaultServiceCost limits a service container that declares no cost.
@@ -111,6 +115,9 @@ func (s Service) EffectiveCost() Cost {
 }
 
 type ScopeSpec struct {
+	// Image or Build replace the project's image or build for this scope.
+	Image        string             `json:"image,omitempty" yaml:"image,omitempty"`
+	Build        *ImageBuildSpec    `json:"build,omitempty" yaml:"build,omitempty"`
 	Command      string             `json:"command,omitempty" yaml:"command,omitempty"`
 	AllowCommand bool               `json:"allow_command,omitempty" yaml:"allow_command,omitempty"`
 	Cost         Cost               `json:"cost" yaml:"cost"`
@@ -124,8 +131,11 @@ type ScopeSpec struct {
 
 // ProjectSpec is what `projects.apply` takes, as JSON or YAML (also the .pitlane.yml overlay).
 type ProjectSpec struct {
-	Project    string               `json:"project" yaml:"project"`
-	Image      string               `json:"image" yaml:"image"`
+	Project string `json:"project" yaml:"project"`
+	// Image is pulled; Build builds the image from the repository at the job's commit instead.
+	// Exactly one of them, here or on every scope.
+	Image      string               `json:"image,omitempty" yaml:"image,omitempty"`
+	Build      *ImageBuildSpec      `json:"build,omitempty" yaml:"build,omitempty"`
 	Caches     map[string]string    `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> path in the job container
 	Env        map[string]string    `json:"env,omitempty" yaml:"env,omitempty"`
 	Setup      []string             `json:"setup,omitempty" yaml:"setup,omitempty"`
@@ -223,6 +233,21 @@ type Settings struct {
 	// Backfill limits backfill on the machine a waiting big job will use to jobs predicted to
 	// end before it can start. Default "on"; "off" falls back to the reserve_after rule only.
 	Backfill string `json:"backfill"`
+
+	// Images built from the repository (architecture §4, Images).
+
+	// BuildTimeout bounds one image build on a machine; it does not count against the job's
+	// timeout. Default "30m".
+	BuildTimeout string `json:"build_timeout"`
+	// ImageMax caps one uploaded image (a docker-save tar). Default "8GiB".
+	ImageMax string `json:"image_max"`
+	// ImageRetention keeps images used (submitted, built or loaded) within it; older ones go,
+	// except the newest ImageKeep keys of each project. Default "14d"; "0" keeps every image.
+	ImageRetention string `json:"image_retention"`
+	// ImageKeep is how many of the newest image keys of each project on each platform are kept
+	// whatever their age.
+	// Default 3.
+	ImageKeep int `json:"image_keep"`
 }
 
 // ---- jobs ----
@@ -261,7 +286,11 @@ type SubmitResult struct {
 
 // JobSpec is the frozen, resolved description a machine runs.
 type JobSpec struct {
-	Image      string             `json:"image"`
+	// Image is the image to pull, or for a build the repository of its tag (ImageRepo); the
+	// tag's key depends on the machine's platform (ImageBuild.Tag).
+	Image string `json:"image"`
+	// ImageBuild is set when the image is built from the repository (project or scope build).
+	ImageBuild *ImageBuild        `json:"image_build,omitempty"`
 	Caches     map[string]string  `json:"caches,omitempty"`
 	Env        map[string]string  `json:"env,omitempty"` // project + scope + submit env, merged
 	Setup      []string           `json:"setup,omitempty"`
@@ -337,6 +366,8 @@ type Job struct {
 	SchedCost *Resources `json:"sched_cost,omitempty"`
 	Estimate  *Estimate  `json:"estimate,omitempty"` // the learned estimate for its scope, if any
 	Usage     *JobUsage  `json:"usage,omitempty"`    // what the last attempt measured
+	// Image says where the last attempt's built image came from (jobs whose image is built).
+	Image *JobImage `json:"image,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.
@@ -505,6 +536,7 @@ type Report struct {
 	Reason   string            `json:"reason,omitempty"`
 	Outputs  map[string][]byte `json:"outputs,omitempty"`
 	Usage    *JobUsage         `json:"usage,omitempty"` // measured usage of this attempt
+	Image    *JobImage         `json:"image,omitempty"` // where the built image came from
 }
 
 // ---- tokens ----
