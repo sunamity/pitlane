@@ -141,6 +141,7 @@ func commands() []command {
 		{"events", "List or follow (-f) the event stream", (*App).cmdEvents},
 		{"usage", "Metered usage", (*App).cmdUsage},
 		{"profiles", "Learned usage per scope against the declared cost", (*App).cmdProfiles},
+		{"images", "Images built from project repositories (images delete KEY to remove one)", (*App).cmdImages},
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
