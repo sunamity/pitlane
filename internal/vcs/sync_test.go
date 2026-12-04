@@ -352,6 +352,13 @@ func TestSyncConventionalNext(t *testing.T) {
 		t.Fatalf("release: %+v", r)
 	}
 
+	// An empty repository (no default branch yet) syncs, with nothing waiting.
+	empty := newEnv(t, api.ReleaseConventional)
+	empty.mustSync()
+	if r := empty.release(); r.Next != "" || len(r.Waiting.Other) != 0 || !empty.s.Status(empty.p).Connected {
+		t.Fatalf("empty repository: %+v", r)
+	}
+
 	// No matching tag yet: the branch's commits, from 0.0.0.
 	e2 := newEnv(t, api.ReleaseConventional)
 	e2.gh.Do(func(f *vcstest.Fake) {
@@ -499,15 +506,22 @@ func TestRunAndKick(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	waitFor(t, func() bool { return len(e.prs()) == 4 })
 
-	e.gh.Do(func(f *vcstest.Fake) { f.PRs[0].Title = "feat: login form, renamed" })
+	e.gh.Do(func(f *vcstest.Fake) {
+		f.PRs[0].Title = "feat: login form, renamed"
+		f.Tags = []string{"v1.4.0"}
+	})
 	e.s.Kick("app") // within kickAfter of the last try: ignored
 	time.Sleep(50 * time.Millisecond)
 	if e.prs()[1].Title != "feat: login form" {
 		t.Fatal("a kick right after a sync synced again")
 	}
+	// Later, a kick syncs everything: open pull requests and the release.
 	e.clock.t = e.clock.t.Add(kickAfter + time.Second)
 	e.s.Kick("app")
-	waitFor(t, func() bool { return e.prs()[1].Title == "feat: login form, renamed" })
+	waitFor(t, func() bool {
+		rs, _, _ := e.st.ReleaseState(e.ctx, api.DefaultOrg, "app", repo)
+		return e.prs()[1].Title == "feat: login form, renamed" && rs.LatestTag == "v1.4.0"
+	})
 }
 
 func waitFor(t *testing.T, cond func() bool) {

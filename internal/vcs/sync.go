@@ -132,16 +132,19 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 }
 
-// Kick asks for a sync of a project's open pull requests soon, unless one was tried within
-// kickAfter or the rate limit holds requests back. The Work view kicks when it is read.
+// Kick asks for a full sync of a project soon (open and closed pull requests, the release),
+// unless one was tried within kickAfter or the rate limit holds requests back. The Work view
+// kicks when it is read, so what people look at is at most seconds old; with ETags, a sync that
+// finds nothing new costs no rate limit.
 func (s *Syncer) Kick(name string) {
 	s.mu.Lock()
 	p := s.projects[name]
-	if p == nil || s.o.Now().Sub(p.lastTry) < kickAfter {
+	now := s.o.Now()
+	if p == nil || now.Sub(p.lastTry) < kickAfter || p.status.RateLimitedUntil != nil && now.Before(*p.status.RateLimitedUntil) {
 		s.mu.Unlock()
 		return
 	}
-	p.nextOpen = time.Time{}
+	p.nextOpen, p.nextClosed = time.Time{}, time.Time{}
 	s.mu.Unlock()
 	select {
 	case s.kick <- struct{}{}:
@@ -276,6 +279,12 @@ func (s *Syncer) sync(ctx context.Context, p api.Project, full bool) error {
 	return err
 }
 
+// missing reports whether the host answered that a ref or commit does not exist: 404, or 409
+// for an empty repository, or 422 for a comparison it cannot make.
+func missing(err error) bool {
+	return isStatus(err, http.StatusNotFound) || isStatus(err, http.StatusConflict) || isStatus(err, http.StatusUnprocessableEntity)
+}
+
 func maxTime(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -401,14 +410,16 @@ func (s *Syncer) release(ctx context.Context, gh Provider, st *project, spec api
 		rs.ReleasePR = releasePR(open, rs.TagPattern)
 	}
 	if rs.Convention != api.ReleaseTags {
+		// A default branch that does not exist yet (or an empty repository) has no commits
+		// waiting; that is no reason to fail the sync.
 		if latest != nil {
 			c, err := gh.Compare(ctx, latest.Name, spec.Branch())
-			if err != nil {
+			if err != nil && !missing(err) {
 				return nil, nil, err
 			}
 			rs.Commits, rs.Capped = c.Commits, c.Total > len(c.Commits)
 		} else {
-			if rs.Commits, err = gh.Commits(ctx, spec.Branch()); err != nil {
+			if rs.Commits, err = gh.Commits(ctx, spec.Branch()); err != nil && !missing(err) {
 				return nil, nil, err
 			}
 			rs.Capped = len(rs.Commits) >= 100
@@ -446,7 +457,7 @@ func (s *Syncer) release(ctx context.Context, gh Provider, st *project, spec api
 		}
 		compares++
 		c, err := gh.Compare(ctx, latest.Name, pr.MergeSHA)
-		if err != nil && !isStatus(err, http.StatusNotFound) {
+		if err != nil && !missing(err) {
 			return nil, nil, err
 		}
 		// The merge commit is in the tag when the tag is behind it or the same commit.
