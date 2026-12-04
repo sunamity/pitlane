@@ -37,7 +37,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
 | `agents.list` | `GET /v1/agents?hours=24` | read |
-| `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` / `machines.reject` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
+| `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` (by verification code only) / `machines.reject` / `machines.reject_source` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
 
@@ -104,7 +104,8 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `forbidden` | 403 | The token lacks the scope. Don't retry. |
 | `join_requests_disabled` | 403 | The server takes no join requests (`join_requests: off`). Ask an admin for an invite. |
 | `join_rejected` | 403 | An admin rejected the join request. |
-| `join_expired` | 410 | The join request is unknown, expired or replaced by a newer one (also for a wrong secret). Ask to join again. |
+| `join_expired` | 410 | The join request is unknown, expired or replaced by a newer one (also for a wrong secret), or the machine it created was removed. Ask to join again. |
+| `superseded` | 409 | A newer poll of the same join request took over (at most 2 at once). Poll from one place. |
 | `not_found` / `unknown_project` | 404 | Wrong id or name → `jobs.list` / `projects.list`. |
 | `stale_lease` | 409 | Machine protocol only: the lease moved on. |
 | `not_queued` | 409 | Withdraw or prioritize lost the race: a machine already claimed the job. Follow it instead. |
@@ -113,7 +114,7 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `conflict` | 409 | A concurrent change; re-read and retry. |
 | `commit_missing` | 412 | Upload first → `git.negotiate` + `git.upload` (the CLI's `--snapshot` / `--commit` do it). |
 | `no_capacity` | 422 | No online machine could ever fit this cost or these labels → `machines.list`. |
-| `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. `machines.request`: too many pending join requests (20), or too many from this address within the hour (5); `next` says what to do. |
+| `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. `machines.request`: this address asked too often (3 at once, then 5 an hour), has 2 requests pending, or 20 are pending overall; `machines.request_status`: 100 join request polls are open. `next` says what to do. |
 | `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
 
 ### CLI
