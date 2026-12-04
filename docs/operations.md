@@ -24,6 +24,7 @@ data_dir: /var/lib/pitlane
 public_url: http://pitlane.example.ts.net:7420   # the URL machines use in invites and install commands; default http://<tailnet IP>:<port>
 # downloads_dir: /var/lib/pitlane/downloads      # default <data_dir>/downloads: binaries for the installer
 # release_repo: owner/name                       # default: the repository the binary was released from
+# github_token_file: /etc/pitlane/github.token   # the Work view's GitHub token (§6, "GitHub for the Work view")
 EOF
 ```
 
@@ -253,13 +254,56 @@ Limits: requests expire after 24 hours and are then deleted; at most 20 wait at 
 
 `pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, a `submit` or `operate` token for people who run jobs, or a `read` token (`pitlane token create NAME --scope read`) for people who only watch: it sees every page and live logs, with env values hidden (keys shown, values as `••••`), and the UI offers it no actions (what `read` sees: architecture.md §6). Machine tokens cannot log in.
 
-- **What it shows.** The queue (running jobs; queued jobs by predicted start, each with why it waits and e.g. "starts ~3m on build-1"; recent jobs; filters by state, project, label and text; grouping by a label, branch or repo, e.g. `/?group=pr`; counts and a 24 h chart), each job with its title, description, branch and agent session, live log (ANSI colours, search, follow, download), attempts, outputs and its cost declared, learned, scheduled and measured, the **Agents** page (agent sessions and their jobs), machines with their capacity, projects with their version history, diffs and a YAML editor, **Profiles** (learned against declared cost per scope), the event log, settings, tokens and usage. <kbd>⌘K</kbd> jumps to a job by id or title; `g q`, `g a`, `g m`, `g p` go to the queue, agents, machines and projects; `j`/`k`, Enter and `c` work in the queue.
+- **What it shows.** **Work** (pull requests and branches by stage, with checks, reviews, their jobs and the next release; see "GitHub for the Work view" below), the queue (running jobs; queued jobs by predicted start, each with why it waits and e.g. "starts ~3m on build-1"; recent jobs; filters by state, project, label and text; grouping by a label, branch or repo, e.g. `/?group=pr`; counts and a 24 h chart), each job with its title, description, branch and agent session, live log (ANSI colours, search, follow, download), attempts, outputs and its cost declared, learned, scheduled and measured, the **Agents** page (agent sessions and their jobs), machines with their capacity, projects with their version history, diffs and a YAML editor, **Profiles** (learned against declared cost per scope), the event log, settings, tokens and usage. <kbd>⌘K</kbd> jumps to a job by id or title; `g q`, `g w`, `g a`, `g m`, `g p` go to the queue, work, agents, machines and projects; `j`/`k`, Enter and `c` work in the queue.
 - **Same operations as the API.** The UI is a client of the public `/v1` API. Every button calls an operation with the logged-in token's scopes, so the UI can do nothing a token could not do with the CLI. A `submit` token sees no admin pages, a `read` login sees every page and no action, and the server refuses what they may not do (403) if requested directly.
 - **Live.** Pages update from the event stream; the job log streams as it is written.
 - **Sessions.** Logging in (`POST /v1/session`) stores a session (only a hash of its id) for 30 days after the last visit, in an HttpOnly, SameSite=Strict cookie: `pitlane_session` over plain http on the tailnet, and `__Host-pitlane_session` (Secure, `Path=/`, no `Domain`) over TLS and always on `ui_listen`, since the tunnel in front of it terminates TLS. Forwarded-protocol headers (`X-Forwarded-Proto`, `Cf-Visitor`) are not trusted on the main address. The cookie authenticates the API for the browser; every state-changing request also sends the session's CSRF token (`X-Pitlane-CSRF`), and cross-site requests are refused. **Log out** ends the session; revoking the token ends all of its sessions at once.
 - **Add a machine** on the Machines page creates an invite and shows its one-line install command (the join code goes in `PITLANE_JOIN_CODE`), the ways onto the server's network, and the `gh` and join-only variants; set `public_url` in `serve.yaml` so it shows the address machines should use.
 
 The UI is embedded in the binary (`web/dist`, built from `web/` and committed); there is nothing else to deploy, and it loads nothing from other sites. Its Content-Security-Policy allows scripts only from the server. To change the UI, edit `web/src`, then `make ui` and commit `web/dist`; `cd web && PITLANE_DEV_SERVER=http://127.0.0.1:7420 npm run dev` serves it with live reload against a running server.
+
+### GitHub for the Work view
+
+The **Work** page (`pitlane work`, `pitlane release next`, `work.list`, `releases.next`) shows each project's pull requests and branches by stage (building, testing, failed, ready, merged, released) and the next release. Pitlane's own jobs alone give it the branches it ran jobs for; for pull requests, checks, reviews and releases, connect the project to its repository and give the server a token.
+
+1. **A fine-grained personal access token**, read-only, for the repositories of your projects (GitHub → Settings → Developer settings → Fine-grained tokens). Repository permissions, all **Read-only**:
+   - **Metadata** (always on),
+   - **Contents** (tags, commits, comparisons for releases),
+   - **Pull requests** (pull requests and their reviews),
+   - **Checks** (check runs; without it the sync counts commit statuses only, and `doctor` says so),
+   - **Commit statuses**.
+
+   Set an expiry you will notice: `doctor` warns from 14 days before it.
+2. **The token file**, owned by the server's user and readable by it only (mode 0600): the server refuses any other, and `doctor` says why. The token is never sent through the API or stored in the database:
+
+   ```sh
+   sudo install -m 0600 -o pitlane -g pitlane /dev/null /etc/pitlane/github.token
+   sudoedit /etc/pitlane/github.token          # paste the token
+   echo 'github_token_file: /etc/pitlane/github.token' | sudo tee -a /etc/pitlane/serve.yaml
+   sudo systemctl restart pitlane
+   ```
+
+   The server reads the file at every sync, so replacing its content rotates the token without a restart.
+3. **`vcs` in the project** (`pitlane project apply`):
+
+   ```yaml
+   vcs:
+     provider: github                  # the only provider so far
+     repo: example-org/app
+     default_branch: main              # default main
+     release:
+       convention: release-please      # or conventional-commits, or tags
+       tag_pattern: "v*"               # release tags; e.g. "web-v*" in a monorepo
+   ```
+4. `pitlane doctor` checks the token (present, its expiry), and for each project that its repository and check runs are readable.
+
+The server polls; it takes no webhooks, so it needs only outbound HTTPS to `api.github.com`. It reads open pull requests every minute and closed ones (of the last 14 days) and the release every 5 minutes; opening the Work page refreshes the open pull requests (at most every 15 s), and the rest when it is over a minute old. Requests are conditional (ETags): an unchanged answer costs nothing of the token's hourly rate limit. Below 50 requests left, or when GitHub asks it to wait, the sync pauses until the limit resets and the page says so. Without a token, or with one GitHub refuses, the page says "GitHub not connected" and shows Pitlane's own jobs.
+
+`github_api_url` in serve.yaml replaces `https://api.github.com`: for GitHub Enterprise Server (`https://github.example.com/api/v3`), and for tests against a stand-in. It must be an absolute https URL without credentials, query or fragment (plain http is accepted only for a loopback address).
+
+**Who sees pull requests.** A project's pull requests (the Work page, `work.list`, `releases.next`, also over MCP) are shown to the `operate` scope and above by default: titles, authors and branches of a private repository are not for every `read` login. Set `expose: read` in the project's `vcs` to show them to every login. A `read` login opening Work for a project it may not see is told so; with no project to see, the page is not in its sidebar.
+
+A repository with more than 1000 open (or recently closed) pull requests is read in part, most recently updated first: the page and `doctor` say "more pull requests than the sync reads".
 
 ### The UI through a tunnel, behind Cloudflare Access
 
@@ -333,7 +377,7 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 
 | Path | Contents |
 | --- | --- |
-| `pitlane.db` (+ `-wal`, `-shm`) | jobs, projects and versions, settings, machines, tokens (hashed), events |
+| `pitlane.db` (+ `-wal`, `-shm`) | jobs, projects and versions, settings, machines, tokens (hashed), events, the pull requests and release state synced for the Work view |
 | `git/` | one bare mirror per project; snapshot commits of dirty work trees exist only here |
 | `images/` | project images the machines built (`<org>/<project>/<key>/<platform>.tar` and `.json`); machines can build them again, so a backup may skip them |
 | `logs/` | job logs |
@@ -360,11 +404,12 @@ What grows, and what bounds it (settings via `pitlane settings`, agent fields in
 - **Finished jobs** (database rows with their outputs, and their log files): kept for `retention` (setting, default `30d`; `0` keeps everything). Once an hour the server deletes jobs that ended longer ago and logs one summary line. Queued and running jobs are never deleted. Events (the audit log) are kept.
 - **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
 - **Images** (`images/`): each image a project builds is stored once per key and platform, as the `docker save` tar of the whole image (base layers included, so typically a few hundred MiB). An upload is refused above `image_max` (default `8GiB`). Once an hour the server deletes images not used (submitted, built or loaded) within `image_retention` (default `14d`; `0` keeps every image), but always keeps each project's newest `image_keep` keys per platform (default 3) and images being built. Plan for about `image_keep` × platforms × image size per project, plus what changed within `image_retention`; `pitlane doctor` shows the disk images take and each project's last build, `pitlane images` lists them, and `pitlane images delete <key>` removes one (the next job that needs it builds it again).
+- **Pull requests** (the Work view): merged and closed ones are deleted 14 days after they closed, and anything no sync wrote for 7 days (a project whose `vcs` was removed) in the same hourly pass, whatever `retention` says.
 - **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<hash>`) and the project's shared cache volumes (`pitlane-cache-<hash>`; per-job caches go with their job). It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; images and anything else are left to you. Images it built or loaded (`pitlane.local/<project>:<key>`, labelled `dev.pitlane.project`) stay on the machine for the next job; remove old ones with `docker image ls --filter label=dev.pitlane.project=<project>`. Mirror and cache volumes named after the project by earlier versions (`pitlane-git-<project>`, `pitlane-cache-<project>-<name>`) carry the same labels, so they are removed the same way once unused for `volume_retention`.
 
 ## 11. Troubleshooting
 
-Start with `pitlane doctor`: on the server it checks the database, disk space, git, projects, online machines and the clock. On a machine it also checks the agent config, the Docker socket and Tailscale. Every failing check prints a `next` step.
+Start with `pitlane doctor`: on the server it checks the database, disk space, git, projects, online machines, the clock and, with the Work view connected, the GitHub token and repositories. On a machine it also checks the agent config, the Docker socket and Tailscale. Every failing check prints a `next` step.
 
 | Symptom | Check | Usual fix |
 | --- | --- | --- |
@@ -385,6 +430,10 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 | Job `error`: `service db exited before it was ready (exit N)` or `service db out of memory` | The service's last log lines in the job log | Fix the service's image, command or env |
 | Agent log: `warning: helper image … lacks bash, curl` | `helper_image` in `agent.yaml` | Use `pitlane-base`, or add the programs to your helper image |
 | Log ends in `[pitlane] log truncated` | The job printed more than `log_max` | Print less, write reports to `$PITLANE_OUT`, or raise `log_max` |
+| Work page: "GitHub not connected" | `pitlane doctor` (`github token`, `github <project>`) | Set `github_token_file` and check the file is readable by the server's user; give the token read access to the repository (§6) |
+| Work page: "Work is not shown to this login", or `forbidden` from `work.list` | The project's `vcs.expose` (default `operate`) | Use an operate login, or set `vcs.expose: read` in the project |
+| `doctor`: "github_token_file is open to the group or others" or "belongs to uid" | `ls -l` the file | `chmod 600` it and `chown` it to the server's user |
+| Work page: checks counted from commit statuses only | `pitlane doctor` warns "check runs are not readable" | Grant the token **Checks: read** |
 | `forbidden` | `pitlane tokens` | Use a token with the right scope |
 | `commit_missing` from an adapter | | Upload first (`git.negotiate` + `git.upload`), or use `pitlane submit --snapshot`/`--commit` |
 | Server does not start | `journalctl -u pitlane` | `listen` must be a tailnet or loopback address; Tailscale must be up (`tailscale ip -4`) |

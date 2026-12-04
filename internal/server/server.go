@@ -20,6 +20,7 @@ import (
 	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/internal/store/sqlite"
+	"github.com/sunamity/pitlane/internal/vcs"
 )
 
 // Options configure New.
@@ -40,6 +41,11 @@ type Options struct {
 	ListenAddr string
 	// Login, when set, logs people in through an authenticating proxy (serve.yaml auth).
 	Login *proxyauth.Login
+	// GitHubTokenFile holds the token the VCS sync reads GitHub with (serve.yaml
+	// github_token_file); GitHubAPIURL replaces the GitHub API (github_api_url: GitHub
+	// Enterprise Server, tests). Without a token file the Work view shows Pitlane's own jobs.
+	GitHubTokenFile string
+	GitHubAPIURL    string
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
@@ -48,6 +54,7 @@ type Server struct {
 	store store.Store
 	relay *gitrelay.Relay
 	log   *slog.Logger
+	vcs   *vcs.Syncer // the Work view's sync of pull requests and releases
 
 	handlerMap map[string]handler
 
@@ -143,6 +150,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.store, s.relay = st, relay
+	s.vcs = vcs.New(st, vcs.Options{TokenFile: opts.GitHubTokenFile, APIURL: opts.GitHubAPIURL, Now: opts.Now, Logger: opts.Logger})
 	s.handlerMap = s.handlers()
 	return s, nil
 }
@@ -170,8 +178,8 @@ const (
 	retentionFirst = time.Minute
 )
 
-// Run reaps expired leases and asks for preemptions every second, and applies the retention
-// every hour, until ctx is done.
+// Run reaps expired leases and asks for preemptions every second, applies the retention every
+// hour, and syncs the projects' pull requests and releases, until ctx is done.
 func (s *Server) Run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -179,6 +187,11 @@ func (s *Server) Run(ctx context.Context) {
 	defer retain.Stop()
 	var pass sync.WaitGroup
 	defer pass.Wait() // the store is closed after Run returns
+	pass.Add(1)
+	go func() {
+		defer pass.Done()
+		s.vcs.Run(ctx)
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -200,6 +213,7 @@ func (s *Server) Run(ctx context.Context) {
 			pass.Add(1)
 			go func() {
 				defer pass.Done()
+				s.retainWork(ctx, time.Now())
 				s.retain(ctx, time.Now())
 				retain.Reset(retentionEvery)
 			}()
@@ -248,6 +262,20 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 	}
 	if jobs > 0 || pruned > 0 {
 		s.log.Info("retention: removed old data", "jobs", jobs, "mirror_commits", pruned, "older_than", cutoff.UTC().Format(time.RFC3339))
+	}
+}
+
+// workStale is how long synced pull requests and release state outlive their last sync (a
+// project whose vcs was removed, or that moved to another repo).
+const workStale = 7 * 24 * time.Hour
+
+// retainWork deletes pull requests closed or merged before the Work view's window, and what no
+// sync has written for workStale. It runs with the job retention, whatever its setting.
+func (s *Server) retainWork(ctx context.Context, now time.Time) {
+	if n, err := s.store.PurgeWork(ctx, api.DefaultOrg, now.Add(-store.WorkWindow), now.Add(-workStale)); err != nil {
+		s.log.Error("retention: pull requests", "err", err)
+	} else if n > 0 {
+		s.log.Info("retention: removed old pull requests", "pull_requests", n)
 	}
 }
 

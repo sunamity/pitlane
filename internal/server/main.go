@@ -23,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/sunamity/pitlane/internal/proxyauth"
+	"github.com/sunamity/pitlane/internal/vcs"
 )
 
 // DefaultConfigPath is where Main looks for serve.yaml.
@@ -40,6 +41,11 @@ type Config struct {
 	// (e.g. Cloudflare Tunnel) to point at. Empty: none.
 	UIListen string     `yaml:"ui_listen"`
 	Auth     AuthConfig `yaml:"auth"`
+	// GitHubTokenFile is a file holding the token the Work view reads GitHub with (a
+	// fine-grained token with read access; operations.md). Never in the API or the database.
+	GitHubTokenFile string `yaml:"github_token_file"`
+	// GitHubAPIURL replaces https://api.github.com: GitHub Enterprise Server, or a test's fake.
+	GitHubAPIURL string `yaml:"github_api_url"`
 }
 
 // AuthConfig is serve.yaml auth: logging people in through an authenticating proxy.
@@ -128,6 +134,11 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	if a := cfg.Auth.CloudflareAccess; a != nil {
 		if err := a.Validate(); err != nil {
 			return cfg, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	if cfg.GitHubAPIURL != "" {
+		if err := vcs.ValidAPIURL(cfg.GitHubAPIURL); err != nil {
+			return cfg, fmt.Errorf("%s: github_api_url %q: %w", path, cfg.GitHubAPIURL, err)
 		}
 	}
 	return cfg, nil
@@ -228,7 +239,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 
 	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
 		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo),
-		Login: cfg.Auth.Login()}
+		Login: cfg.Auth.Login(), GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL}
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr
 	}
@@ -248,6 +259,15 @@ func Main(ctx context.Context, args []string, build Build) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	// Every listener is open before any serves: once the main address answers, ui_listen does
+	// too, and a ui_listen that cannot bind stops the server before it serves anything.
+	var uln net.Listener
+	if cfg.UIListen != "" {
+		if uln, err = net.Listen("tcp", cfg.UIListen); err != nil {
+			ln.Close()
+			return fmt.Errorf("ui_listen: %w", err)
+		}
 	}
 	// Request contexts derive from runCtx so long polls and event streams end at shutdown, which
 	// also happens when Serve fails.
@@ -279,14 +299,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 
 	// The web UI and /v1 only, on loopback, for a tunnel.
 	var uiServer *http.Server
-	if cfg.UIListen != "" {
-		uln, err := net.Listen("tcp", cfg.UIListen)
-		if err != nil {
-			stop()
-			hs.Close()
-			wg.Wait()
-			return fmt.Errorf("ui_listen: %w", err)
-		}
+	if uln != nil {
 		uiServer = newServer(srv.UIHandler())
 		go func() { serveErr <- uiServer.Serve(uln) }()
 		log.Info("pitlane serve: web UI listening", "addr", uln.Addr().String(), "login", cmp.Or(loginName(opts.Login), "tokens"))

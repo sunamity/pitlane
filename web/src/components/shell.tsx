@@ -28,6 +28,7 @@ import { toastError } from "@/lib/errors"
 import { useHotkeys } from "@/lib/hotkeys"
 import { type LiveState, useLiveEvents } from "@/lib/live"
 import { SessionGate, useSession } from "@/lib/session"
+import { useWorkVisible } from "@/lib/work"
 import { cn } from "@/lib/utils"
 
 function CancelDialog({ job, onClose }: { job: Job | null; onClose: () => void }) {
@@ -146,6 +147,7 @@ function AppFrame() {
   const qc = useQueryClient()
   const live = useLiveEvents()
   const { can } = useSession()
+  const workVisible = useWorkVisible()
 
   const actions = React.useMemo<AppActions>(
     () => ({
@@ -167,13 +169,14 @@ function AppFrame() {
   useHotkeys([
     { keys: "mod+k", handler: () => setPaletteOpen((o) => !o) },
     { keys: "g q", handler: () => navigate({ to: "/" }) },
+    ...(workVisible ? [{ keys: "g w", handler: () => navigate({ to: "/work" }) }] : []),
     { keys: "g a", handler: () => navigate({ to: "/agents" }) },
     { keys: "g m", handler: () => navigate({ to: "/machines" }) },
     { keys: "g p", handler: () => navigate({ to: "/projects" }) },
     { keys: "g e", handler: () => navigate({ to: "/events" }) },
     { keys: "g s", handler: () => navigate({ to: "/settings" }) },
     ...(can("admin") ? [{ keys: "g u", handler: () => navigate({ to: "/usage" }) }, { keys: "g t", handler: () => navigate({ to: "/tokens" }) }] : []),
-  ], [can])
+  ], [can, workVisible])
 
   return (
     <LiveCtx.Provider value={live}>

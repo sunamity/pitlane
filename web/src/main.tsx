@@ -4,7 +4,7 @@ import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-qu
 import { RouterProvider } from "@tanstack/react-router"
 import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { ApiError } from "@/lib/api/http"
+import { ApiError, isForbidden } from "@/lib/api/http"
 import { toastError } from "@/lib/errors"
 import { ThemeProvider } from "@/lib/theme"
 import { router } from "@/router"
@@ -16,6 +16,7 @@ const queryClient = new QueryClient({
   queryCache: new QueryCache({
     onError: (err, query) => {
       if (err instanceof ApiError && err.status === 401) return
+      if (query.meta?.showsForbidden && isForbidden(err)) return // the page explains it
       toastError(err, "Could not load data", JSON.stringify(query.queryKey))
     },
   }),

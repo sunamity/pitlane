@@ -115,6 +115,9 @@ func ValidateSpec(s api.ProjectSpec) error {
 			checkCaches(bad, where, def.Caches)
 		}
 	}
+	if s.VCS != nil {
+		validateVCS(bad, *s.VCS)
+	}
 	if len(errs) > 0 {
 		return api.E(api.CodeInvalidSpec, "fix the spec and apply again", "%s", strings.Join(errs, "; "))
 	}
@@ -132,6 +135,41 @@ func checkImage(bad func(string, ...any), what, image string, build *api.ImageBu
 		checkBuild(bad, what, build)
 	}
 	return hasImage || build != nil
+}
+
+var (
+	repoRE   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	branchRE = regexp.MustCompile(`^[^\s~^:?*\[\\]+$`)
+)
+
+// dots reports a path segment that is "." or "..".
+func dots(s string) bool { return s == "." || s == ".." }
+
+func validateVCS(bad func(string, ...any), v api.VCSSpec) {
+	if v.Provider != api.VCSGitHub {
+		bad("vcs.provider %q: only %q is supported", v.Provider, api.VCSGitHub)
+	}
+	if owner, name, _ := strings.Cut(v.Repo, "/"); !repoRE.MatchString(v.Repo) || dots(owner) || dots(name) {
+		bad("vcs.repo %q must be owner/name", v.Repo)
+	}
+	switch v.Expose {
+	case "", api.ScopeRead, api.ScopeOperate:
+	default:
+		bad("vcs.expose %q must be read or operate (default operate)", v.Expose)
+	}
+	if v.DefaultBranch != "" && !branchRE.MatchString(v.DefaultBranch) {
+		bad("vcs.default_branch %q is not a branch name", v.DefaultBranch)
+	}
+	if r := v.Release; r != nil {
+		switch r.Convention {
+		case api.ReleasePlease, api.ReleaseConventional, api.ReleaseTags:
+		default:
+			bad("vcs.release.convention %q must be %s, %s or %s", r.Convention, api.ReleasePlease, api.ReleaseConventional, api.ReleaseTags)
+		}
+		if _, err := path.Match(r.TagPattern, ""); err != nil {
+			bad("vcs.release.tag_pattern %q: %v", r.TagPattern, err)
+		}
+	}
 }
 
 // checkCaches checks cache names and paths. A path may be any clean absolute path (a home

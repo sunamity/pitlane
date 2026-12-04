@@ -16,6 +16,8 @@ export const q = {
   projects: () => queryOptions({ queryKey: ["projects"], queryFn: api.projectsList }),
   project: (name: string) => queryOptions({ queryKey: ["projects", name], queryFn: () => api.projectsGet(name) }),
   history: (name: string) => queryOptions({ queryKey: ["projects", name, "history"], queryFn: () => api.projectsHistory(name) }),
+  work: (project?: string) => queryOptions({ queryKey: ["work", project ?? ""], queryFn: () => api.workList(project), meta: { showsForbidden: true } }),
+  release: (project: string) => queryOptions({ queryKey: ["release", project], queryFn: () => api.releasesNext(project) }),
   agents: (hours = 24) => queryOptions({ queryKey: ["agents", hours], queryFn: () => api.agentsList(hours) }),
   profiles: (project?: string) => queryOptions({ queryKey: ["profiles", project], queryFn: () => api.profilesList(project) }),
   // While a machine builds, nothing announces a build lease that ends without an upload: poll.

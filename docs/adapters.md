@@ -37,6 +37,8 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
 | `agents.list` | `GET /v1/agents?hours=24` | read |
+| `work.list` | `GET /v1/work?project=` | the project's `vcs.expose` (default operate) |
+| `releases.next` | `GET /v1/projects/{project}/release` | the project's `vcs.expose` (default operate) |
 | `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` (by verification code only) / `machines.reject` / `machines.reject_source` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
@@ -87,6 +89,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `project.applied` | a new project version | `version` |
 | `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` and the scheduling knobs (architecture §3) |
 | `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
+| `work.updated` | a VCS sync changed a project's stored pull requests or release state (the event's `project` names it; nothing is emitted when a sync finds no change) | `repo`, `prs` (how many changed), `release` (whether the release state did) |
 | `image.built`, `image.loaded`, `image.deleted` | a machine uploaded a project image it built, a machine downloaded one to load it, an admin or the retention deleted one (architecture §4, Images) | `key`, `platform`, `tag`, `size`, `built_by` |
 
 Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.
@@ -243,7 +246,19 @@ Goal: coding agents in some runtime request test runs, and each result goes back
 4. On `job.finished`, fetch the tail of `GET /v1/jobs/{id}/log` and, if needed, `outputs.get`. Post `state`, `exit_code`, the tail and the job id to the session. On `job.requeued`, tell the session the job restarted; don't treat it as a failure.
 5. When a session ends, cancel what it left running: `POST /v1/jobs/{id}/cancel` for each of its jobs (`jobs.list?label=session=<id>&state=queued,running`).
 
-### (c) Status checks and dashboards
+### (c) Work and releases
+
+A project's pull requests are visible to its `vcs.expose` scope and above (default `operate`; `read` when the project says so): below it, both operations answer `forbidden`, next "ask an admin to set vcs.expose: read". A project without `vcs` is open to `read`.
+
+`work.list` (`GET /v1/work?project=`, `pitlane work --json`) answers "where is each change": a project's pull requests and the branches it ran jobs for, by stage. It needs no polling of your own: the server syncs the repository host (architecture, "Work and VCS"), and `work.updated` and the `job.*` events say when to read it again.
+
+- `stages` lists every stage in order, `building`, `testing`, `failed`, `ready`, `merged`, `released`, each with its `items` (most recently updated first). An item is a pull request (`key` `pr:<number>`) or a branch without one (`branch:<name>`), with `reason` (why it is in its stage, e.g. `unit failed`, `awaiting review`, `lint failing (+1)`), `lead` (the id of the job the reason is about: running, else queued, else failed, else the newest), `title`, `author`, `url`, `branch`, `head_sha`, `labels`, `checks` (`state` `passing`/`failing`/`pending`/`none` with counts and the failing names), `review` (`approved`, `changes_requested`, `review_required` or empty), `jobs` (the latest Pitlane job of each scope on the head commit, with `wait_reason` and `estimated_start` while queued and `estimated_end` while running), `agent` (the agent labels of those jobs) and `released_in` (the release tag).
+- `status` says whether the project has `vcs` (`configured`), whether the last sync worked (`connected`, else `detail` and, for a missing token, `next`), when it last synced, `rate_limited_until`, and `truncated` when the repository has more pull requests than the sync reads. A `checks.truncated` item has more checks than were read: its state is then `failing` or `pending`, never `passing`. An item with no Pitlane job on its head commit is staged by its checks and review alone (reason "checks only"). Not configured or not connected, the items are the branches of Pitlane's own jobs only.
+- A pull request's jobs are those on its head commit, from its repository when the job knows its `repo`. So submit from the pull request's branch (the CLI records `branch` and `repo`) or set them on `jobs.submit`.
+
+`releases.next` (`GET /v1/projects/{project}/release`, `pitlane release next --json`) returns `current` (the latest tag matching the project's `tag_pattern`) and `next` (release-please's release PR version, or the version the waiting conventional commits lead to, `next_at_least` when more commits wait than were read; else `next_note` says why there is none), `release_pr`, `waiting` (`feat`, `fix`, `other`: merged pull requests not in the latest tag, and commits after it that came from none of them) and `released` (the tags of the merged pull requests of the last 14 days).
+
+### (d) Status checks and dashboards
 
 1. Backfill: `GET /v1/jobs?state=queued,running` and `GET /v1/machines`.
 2. Stream: `GET /v1/events?since=<seq>` from the last seq you stored (`since` is a sequence number, not a time; with nothing stored, start at 0 and let replayed events update the backfill). Apply each event to your view keyed by `job_id`, ignoring events whose `seq` is not newer than the last one applied to that job. Updates are then idempotent and replays are harmless.

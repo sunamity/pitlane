@@ -27,7 +27,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
 import { FINAL_STATES, isActive, JOB_STATES, type Job, type JobState } from "@/lib/api/types"
-import { formatAge, formatDateTime, formatDuration, formatUntil } from "@/lib/format"
+import { formatAge, formatDateTime, formatDuration, formatUntil, matchesWords } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { byPredictedStart, waitText } from "@/lib/queue"
 import { useSession } from "@/lib/session"
@@ -58,16 +58,12 @@ function parseLabel(l?: string): Record<string, string> | undefined {
 }
 
 function textMatch(j: Job, s: string) {
-  const hay = [j.id, j.title ?? "", j.project, j.scope, j.spec.command, j.machine ?? "", j.submitted_by, ...Object.entries(j.labels ?? {}).flat()].join(" ").toLowerCase()
-  return s
-    .toLowerCase()
-    .split(/\s+/)
-    .every((t) => hay.includes(t))
+  return matchesWords([j.id, j.title ?? "", j.project, j.scope, j.spec.command, j.machine ?? "", j.submitted_by, ...Object.entries(j.labels ?? {}).flat()].join(" "), s)
 }
 
 // ---- filter bar ----
 
-function FilterChip({ icon: Icon, label, value, children, onClear }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void }) {
+export function FilterChip({ icon: Icon, label, value, children, onClear }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void }) {
   return (
     <div className={cn("flex h-7 items-center rounded-md border text-xs transition-colors", value ? "border-border bg-subtle" : "border-dashed border-border")}>
       <DropdownMenu>

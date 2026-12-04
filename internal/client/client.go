@@ -362,6 +362,25 @@ func (c *Client) Profiles(ctx context.Context, project string) ([]api.Profile, e
 	return out, err
 }
 
+// Work lists a project's pull requests and branches by stage ("" for the server's default
+// project: the first with vcs).
+func (c *Client) Work(ctx context.Context, project string) (api.Work, error) {
+	var q url.Values
+	if project != "" {
+		q = url.Values{"project": {project}}
+	}
+	var out api.Work
+	err := c.Do(ctx, "work.list", nil, q, nil, &out)
+	return out, err
+}
+
+// NextRelease is a project's next release.
+func (c *Client) NextRelease(ctx context.Context, project string) (api.NextRelease, error) {
+	var out api.NextRelease
+	err := c.Do(ctx, "releases.next", map[string]string{"project": project}, nil, nil, &out)
+	return out, err
+}
+
 func (c *Client) Settings(ctx context.Context) (api.Settings, error) {
 	var out api.Settings
 	return out, c.Do(ctx, "settings.get", nil, nil, nil, &out)

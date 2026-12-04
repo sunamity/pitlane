@@ -13,6 +13,7 @@ import type {
   Machine,
   MachineRequest,
   Me,
+  NextRelease,
   PitlaneEvent,
   Project,
   ProjectImage,
@@ -22,6 +23,7 @@ import type {
   Settings,
   Token,
   Usage,
+  Work,
 } from "./types"
 
 const enc = encodeURIComponent
@@ -61,6 +63,10 @@ export async function logsGet(id: string, offset: number, o: { waitMs?: number; 
     size: Number(res.headers.get("X-Pitlane-Log-Size") ?? 0),
   }
 }
+
+// ---- work ----
+export const workList = (project?: string) => json<Work>("GET", "/v1/work", { query: { project } })
+export const releasesNext = (project: string) => json<NextRelease>("GET", `/v1/projects/${enc(project)}/release`)
 
 // ---- machines ----
 export const machinesList = () => json<Machine[] | null>("GET", "/v1/machines").then((m) => m ?? [])

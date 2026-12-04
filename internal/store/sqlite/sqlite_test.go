@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -192,7 +193,7 @@ func TestLogTailFromRollback(t *testing.T) {
 	}
 }
 
-// agents.list reads recent and active jobs through indexes only, never a scan of jobs.
+// agents.list and work.list read recent and active jobs through indexes only, never a scan of jobs.
 func TestAgentsQueryPlan(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "p.db"), LogDir: t.TempDir()})
@@ -200,7 +201,20 @@ func TestAgentsQueryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+agentsQuery, "default", 0, agentsMaxJobs)
+	checkPlan(t, s, agentsQuery, "default", 0, agentsMaxJobs)
+	checkPlan(t, s, workJobsQuery, "default", 0, "demo", workMaxJobs)
+	checkPlanUses(t, s, "jobs_commit", workHeadJobsQuery, "default", "demo", 0, `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
+}
+
+func checkPlan(t *testing.T, s *Store, query string, args ...any) {
+	t.Helper()
+	checkPlanUses(t, s, "jobs_created jobs_finished jobs_state", query, args...)
+}
+
+// checkPlanUses fails when the query plan scans jobs or does not use each named index.
+func checkPlanUses(t *testing.T, s *Store, indexes, query string, args ...any) {
+	t.Helper()
+	rows, err := s.db.QueryContext(context.Background(), `EXPLAIN QUERY PLAN `+query, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +229,7 @@ func TestAgentsQueryPlan(t *testing.T) {
 		plan = append(plan, detail)
 	}
 	all := strings.Join(plan, "\n")
-	if strings.Contains(all, "SCAN jobs") || !strings.Contains(all, "jobs_created") || !strings.Contains(all, "jobs_finished") || !strings.Contains(all, "jobs_state") {
+	if strings.Contains(all, "SCAN jobs") || slices.ContainsFunc(strings.Fields(indexes), func(ix string) bool { return !strings.Contains(all, ix) }) {
 		t.Fatalf("plan:\n%s", all)
 	}
 }

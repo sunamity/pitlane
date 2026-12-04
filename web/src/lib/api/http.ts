@@ -2,6 +2,9 @@
 // state-changing requests add the session's CSRF token (from GET /v1/session) as X-Pitlane-CSRF.
 import type { ApiErrorBody } from "./types"
 
+/** A 403: the login lacks the scope (or the project hides it, e.g. vcs.expose). */
+export const isForbidden = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 403
+
 export class ApiError extends Error {
   code: string
   next?: string

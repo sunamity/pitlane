@@ -17,13 +17,7 @@ type AgentRow struct {
 
 // lastActivity is the latest of its created, started and finished times.
 func (r AgentRow) lastActivity() time.Time {
-	t := r.CreatedAt
-	for _, u := range []*time.Time{r.StartedAt, r.FinishedAt} {
-		if u != nil && u.After(t) {
-			t = *u
-		}
-	}
-	return t
+	return api.LatestOf(r.CreatedAt, r.StartedAt, r.FinishedAt)
 }
 
 // GroupAgents groups jobs, newest first, into agent sessions: by the submitting token and the
@@ -55,7 +49,7 @@ func GroupAgents(rows []AgentRow) []api.AgentSession {
 		switch r.State {
 		case api.StatePassed:
 			g.Passed++
-		case api.StateFailed, api.StateError, api.StateLost:
+		case api.StateFailed, api.StateError, api.StateLost: // api.Failed
 			g.Failed++
 		case api.StateRunning:
 			g.Running++

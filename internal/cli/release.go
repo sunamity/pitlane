@@ -18,12 +18,14 @@ import (
 )
 
 func (a *App) cmdRelease(ctx context.Context, args []string) int {
-	const usage = "Usage: pitlane release fetch [--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]"
+	const usage = "Usage: pitlane release next [--project P]\n       pitlane release fetch [--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]"
 	if len(args) == 0 {
 		fmt.Fprintln(a.Stderr, usage)
 		return ExitUsage
 	}
 	switch args[0] {
+	case "next":
+		return a.releaseNext(ctx, args[1:])
 	case "fetch":
 		return a.releaseFetch(ctx, args[1:])
 	case "-h", "--help", "help":
