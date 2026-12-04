@@ -52,7 +52,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
           <DialogDescription className="text-sm">
             Create a one-time join code, then run the command on the machine. It pulls jobs that fit the budget you give it.
             <span data-invite-no-code className="mt-1 block text-xs">
-              No code? Or run the installer with only <code className="font-mono text-2xs">--server</code> and approve it here, under Pending, once its verification code matches.
+              No code? Or run the installer with only <code className="font-mono text-2xs">--server</code> and approve it here, under Pending, with the verification code it shows (its digits appear only on the machine).
             </span>
           </DialogDescription>
         </DialogHeader>

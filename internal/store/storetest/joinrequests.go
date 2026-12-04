@@ -287,6 +287,14 @@ func testJoinRequestLimits(t *testing.T, e *env) {
 	a, _ = ask("over")
 	_, err = e.s.RequestJoin(e.ctx, org, a, "100.64.2.1", "s")
 	e.wantCode(err, api.CodeBusy)
+	// Admins tell pending requests apart by the word of their code (its digits are hidden).
+	words := map[string]bool{}
+	for _, r := range e.pending() {
+		if words[r.Verify] || !strings.HasSuffix(r.Verify, "-"+api.VerifyMask) {
+			t.Fatalf("pending codes as admins see them: %+v", e.pending())
+		}
+		words[r.Verify] = true
+	}
 
 	// Off: refused with its own code.
 	e.settings(func(s *api.Settings) { s.JoinRequests = "off" })

@@ -209,7 +209,7 @@ func (s *Server) machinesRequest(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.log.Info("join request", "verify", r.Verify, "name", r.Name, "platform", r.Platform, "source", r.Source)
+	s.log.Info("join request", "verify", api.MaskVerify(r.Verify), "name", r.Name, "platform", r.Platform, "source", r.Source)
 	return api.JoinAskResult{ID: r.ID, Secret: secret, Verify: r.Verify, ExpiresAt: r.ExpiresAt}, nil
 }
 

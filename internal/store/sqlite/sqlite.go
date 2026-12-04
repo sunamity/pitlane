@@ -169,6 +169,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Killed for memory below its declared limit and requeued: not counted against
 	// max_attempts, and from then on scheduled at its declared memory.
 	{"jobs", "oom_retries", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Join requests: the hash of the token the machine made (tables of pre-release builds lack it).
+	{"join_requests", "token_hash", "TEXT NOT NULL DEFAULT ''", ""},
 	// Job title and description (SubmitRequest).
 	{"jobs", "title", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "description", "TEXT NOT NULL DEFAULT ''", ""},

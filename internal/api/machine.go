@@ -99,7 +99,7 @@ type JoinAsk struct {
 type JoinAskResult struct {
 	ID        string    `json:"id"`
 	Secret    string    `json:"secret"`
-	Verify    string    `json:"verify"` // e.g. KITE-4821, shown on the machine and to the admin
+	Verify    string    `json:"verify"` // e.g. KITE-4821, shown on the machine; admins see KITE-····
 	ExpiresAt time.Time `json:"expires_at"`
 }
 

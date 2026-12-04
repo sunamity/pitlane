@@ -372,3 +372,22 @@ func TestJoinRequestEventsRedacted(t *testing.T) {
 		}
 	}
 }
+
+// After JoinRequestTTL a request answers join_expired, to its machine and to an approval.
+func TestJoinRequestExpires(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	h := newHarnessAt(t, clock)
+	r := h.ask("box")
+	mu.Lock()
+	now = now.Add(store.JoinRequestTTL)
+	mu.Unlock()
+	h.pollFails(r.ID, r.Secret, api.CodeJoinExpired)
+	h.fail("POST", "/v1/machines/requests/"+r.Verify+"/approve", h.admin, api.ApproveRequest{}, api.CodeJoinExpired)
+	var reqs []api.MachineRequest
+	h.call("GET", "/v1/machines/requests", h.admin, nil, &reqs)
+	if len(reqs) != 0 {
+		t.Fatalf("expired requests listed: %+v", reqs)
+	}
+}

@@ -367,8 +367,10 @@ func (a *App) requestJoin(ctx context.Context, c common, cl *client.Client, ask 
 		}
 		st, err := cl.JoinRequestStatus(ctx, r.ID, r.Secret, min(left, joinPollMax).Milliseconds())
 		if err != nil {
-			// The server may restart or the network drop while we wait: retry for a while.
-			if ctx.Err() == nil && api.IsCode(err, api.CodeInternal) && failures < a.RetryMax {
+			// The server may restart, the network drop, or the server be at its poll limit while we
+			// wait (busy, superseded): retry for a while. A lost answer is simply asked for again.
+			transient := api.IsCode(err, api.CodeInternal) || api.IsCode(err, api.CodeBusy) || api.IsCode(err, api.CodeSuperseded)
+			if ctx.Err() == nil && transient && failures < a.RetryMax {
 				failures++
 				select {
 				case <-time.After(a.RetryDelay):

@@ -703,8 +703,8 @@ join() {
 		# No code: join asks to join, prints the verification code and waits for an admin. An
 		# already joined machine (--skip-if-joined) makes no request.
 		step "Joining with approval (no join code): pitlane $*"
-		say "    Unless it has joined already, it shows a verification code below: an admin approves it in"
-		say "    Pitlane (Machines, Pending) or with \`pitlane machine approve CODE\` after checking it matches."
+		say "    Unless it has joined already, it shows a verification code below. Admins see only its word:"
+		say "    give them the whole code, to approve in Pitlane (Machines, Pending) or with \`pitlane machine approve CODE\`."
 	fi
 	# The code goes in the environment of this one command, not on its command line.
 	# join (re)installs the agent service, which restarts the agent on this binary and config.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -146,19 +147,23 @@ func (s *Store) RequestJoin(ctx context.Context, org string, req api.JoinAsk, so
 	return out, err
 }
 
-// freeVerify returns a verification code no live request of the org uses.
+// freeVerify returns a verification code no request of the org has, whose word no undecided
+// request has: admins tell those apart by the word alone (KITE-····).
 func (t *txn) freeVerify(ctx context.Context, org string) (string, error) {
 	for range 100 {
 		v := newVerify()
 		var n int
-		if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM join_requests WHERE org = ? AND verify = ?`, org, v).Scan(&n); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM join_requests WHERE org = ? AND (verify = ?
+			OR (verify LIKE ? AND state IN ('pending', 'approved') AND expires_at > ?))`,
+			org, v, strings.Split(v, "-")[0]+"-%", ms(t.now)).Scan(&n); err != nil {
 			return "", err
 		}
 		if n == 0 {
 			return v, nil
 		}
 	}
-	return "", errors.New("no free verification code") // 600,000 codes for at most a few hundred rows
+	// 60 words for at most 20 pending requests (and the approved ones of the last minutes).
+	return "", errors.New("no free verification code")
 }
 
 // emitRequest records a join request event, which changes nothing the scheduler decides on.
