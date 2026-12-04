@@ -256,6 +256,12 @@ func (s *Server) sessionCreate(c *call) (any, error) {
 
 func (s *Server) sessionDelete(c *call) (any, error) {
 	c.w.Header().Set("Cache-Control", "no-store")
+	// Where the proxy's login names the caller (on ui_listen it wins over a token session), that
+	// login ends at the proxy (logout_url). A token session this browser also holds belongs to
+	// someone else and is left alone.
+	if wh, err := s.browserCaller(c.w, c.r); err == nil && wh.auth == "proxy" {
+		return nil, nil
+	}
 	sess, err := s.cookieSession(c.w, c.r)
 	if err != nil || sess == nil {
 		clearSessionCookie(c.w, c.r)

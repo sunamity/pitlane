@@ -141,6 +141,18 @@ func TestAccessWinsOverTokenSessionOnUI(t *testing.T) {
 	if b.cookie != adminCookie {
 		t.Fatalf("the token session cookie changed: %q", b.cookie)
 	}
+	// Logging out there ends nothing here (Access's login ends at Access), least of all the
+	// token session, which is someone else's.
+	var info api.SessionInfo
+	json.Unmarshal(data, &info)
+	b.csrf = info.CSRF
+	resp, data = b.write("DELETE", "/v1/session", nil)
+	wantStatus(t, resp, data, 204)
+	if len(resp.Header.Values("Set-Cookie")) != 0 {
+		t.Fatalf("logout under Access touched cookies: %v", resp.Header.Values("Set-Cookie"))
+	}
+	resp, data = (&browser{h: h, cookie: adminCookie}).do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"session"`)
 	// Someone Access admits but serve.yaml does not list gets 403, even with a token session.
 	stranger := accessBrowser(h, uiURL, sign("mallory@example.com"))
 	stranger.cookie = adminCookie
