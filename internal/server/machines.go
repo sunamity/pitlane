@@ -118,9 +118,14 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// publicURL is the server URL for invites: public_url, else the tailnet address the server
+// listens on, else the URL the request came in on.
 func (s *Server) publicURL(r *http.Request) string {
 	if s.opts.PublicURL != "" {
 		return s.opts.PublicURL
+	}
+	if ap, err := netip.ParseAddrPort(s.opts.ListenAddr); err == nil && tailnetAddr(ap.Addr()) {
+		return "http://" + ap.String()
 	}
 	scheme := "http"
 	if r.TLS != nil {

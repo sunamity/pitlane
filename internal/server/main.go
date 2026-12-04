@@ -114,7 +114,12 @@ func allowedListen(a netip.Addr) bool {
 	if !a.IsValid() || a.IsUnspecified() {
 		return false
 	}
-	return a.IsLoopback() || tailnetV4.Contains(a) || tailnetV6.Contains(a)
+	return a.IsLoopback() || tailnetAddr(a)
+}
+
+func tailnetAddr(a netip.Addr) bool {
+	a = a.Unmap()
+	return tailnetV4.Contains(a) || tailnetV6.Contains(a)
 }
 
 func tailscaleIP(ctx context.Context) (string, error) {
@@ -167,8 +172,12 @@ func Main(ctx context.Context, args []string, build Build) error {
 		log.Warn("listening without the tailnet/loopback check", "addr", addr)
 	}
 
-	srv, err := New(ctx, Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
-		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo)})
+	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
+		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo)}
+	if *unsafeAddr == "" {
+		opts.ListenAddr = addr
+	}
+	srv, err := New(ctx, opts)
 	if err != nil {
 		return err
 	}

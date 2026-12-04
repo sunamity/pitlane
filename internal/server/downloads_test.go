@@ -126,6 +126,20 @@ func TestInviteCommands(t *testing.T) {
 		t.Fatalf("warning %q", inv.Warning)
 	}
 
+	// Listening on a tailnet address: that is the default URL, so no warning.
+	h.srv.opts.ListenAddr = "100.101.102.103:7420"
+	inv = api.InviteResult{}
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+	if inv.Server != "http://100.101.102.103:7420" || inv.Warning != "" || !strings.Contains(inv.InstallCommand, "http://100.101.102.103:7420/install.sh") {
+		t.Fatalf("tailnet default: %+v", inv)
+	}
+	h.srv.opts.ListenAddr = "[fd7a:115c:a1e0::1]:7420"
+	inv = api.InviteResult{}
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+	if inv.Server != "http://[fd7a:115c:a1e0::1]:7420" {
+		t.Fatalf("tailnet IPv6 default: %q", inv.Server)
+	}
+
 	h.srv.opts.PublicURL = "http://pitlane.example.ts.net:7420"
 	h.srv.opts.ReleaseRepo = "example-org/pitlane"
 	h.srv.opts.Version = "v1.2.3"

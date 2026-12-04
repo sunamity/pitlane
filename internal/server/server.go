@@ -25,7 +25,7 @@ import (
 // Options configure New.
 type Options struct {
 	DataDir   string       // database, logs, git mirrors, admin.token
-	PublicURL string       // shown in invites; default: the URL the invite request came in on
+	PublicURL string       // shown in invites; default: http://<ListenAddr> on a tailnet, else the URL the invite request came in on
 	Logger    *slog.Logger // default slog.Default()
 	// DownloadsDir holds the release binaries the installer downloads (GET /dl/{file});
 	// default <DataDir>/downloads.
@@ -34,6 +34,9 @@ type Options struct {
 	// ReleaseRepo is the GitHub repository (owner/name) whose releases carry install.sh; it goes
 	// into the gh install command of invites. Empty: invites offer no gh command.
 	ReleaseRepo string
+	// ListenAddr is the resolved listen address (IP:port). A tailnet address is the default
+	// public URL; Main leaves it empty for --listen-unsafe.
+	ListenAddr string
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
