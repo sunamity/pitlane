@@ -148,17 +148,20 @@ func Main(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	// Request contexts derive from ctx so long polls and event streams end at shutdown.
+	// Request contexts derive from runCtx so long polls and event streams end at shutdown, which
+	// also happens when Serve fails.
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
 	hs := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		srv.Run(ctx)
+		srv.Run(runCtx)
 	}()
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
@@ -166,12 +169,14 @@ func Main(ctx context.Context, args []string) error {
 
 	select {
 	case <-ctx.Done():
-		err = nil
 	case err = <-serveErr:
 	}
+	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	hs.Shutdown(shutdown)
+	if hs.Shutdown(shutdown) != nil {
+		hs.Close()
+	}
 	wg.Wait()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil

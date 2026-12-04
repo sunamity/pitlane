@@ -12,11 +12,16 @@ import (
 
 func (s *Store) logPath(org, id string) string { return filepath.Join(s.logDir, org, id+".log") }
 
-// appendLog appends to a job's log file and its recorded size. Callers fence first; the file write
-// comes last in the transaction so a failed write rolls the bookkeeping back.
+// appendLog appends to a job's log. The database's log_size is the truth: the file is cut back
+// to it before writing, so bytes left by a transaction that rolled back after its write are
+// overwritten instead of duplicated. Callers fence first.
 func (t *txn) appendLog(ctx context.Context, org, id string, b []byte) error {
 	if len(b) == 0 {
 		return nil
+	}
+	var size int64
+	if err := t.QueryRowContext(ctx, `SELECT log_size FROM jobs WHERE id = ?`, id).Scan(&size); err != nil {
+		return err
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET log_size = log_size + ? WHERE id = ?`, len(b), id); err != nil {
 		return err
@@ -25,11 +30,15 @@ func (t *txn) appendLog(ctx context.Context, org, id string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(b); err != nil {
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.WriteAt(b, size); err != nil {
 		f.Close()
 		return err
 	}
@@ -42,7 +51,8 @@ func (t *txn) marker(ctx context.Context, org, id, format string, a ...any) erro
 	return t.appendLog(ctx, org, id, []byte("[pitlane] "+fmt.Sprintf(format, a...)+"\n"))
 }
 
-func (s *Store) readLogFile(org, id string, offset, max int64) ([]byte, int64, error) {
+// readLogFile reads up to max bytes from offset, never past size (the committed log size).
+func (s *Store) readLogFile(org, id string, offset, max, size int64) ([]byte, int64, error) {
 	f, err := os.Open(s.logPath(org, id))
 	if errors.Is(err, fs.ErrNotExist) {
 		return []byte{}, 0, nil
@@ -51,11 +61,6 @@ func (s *Store) readLogFile(org, id string, offset, max int64) ([]byte, int64, e
 		return nil, 0, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, 0, err
-	}
-	size := st.Size()
 	if offset >= size || offset < 0 {
 		return []byte{}, size, nil
 	}

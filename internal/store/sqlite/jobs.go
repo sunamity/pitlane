@@ -50,11 +50,19 @@ func (s *Store) Job(ctx context.Context, org, id string) (api.Job, error) {
 }
 
 func (s *Store) ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error) {
-	j, err := s.Job(ctx, org, id)
+	var j api.Job
+	var size int64
+	err := s.tx(ctx, func(t *txn) error {
+		var err error
+		if j, err = getJob(ctx, t, org, id); err != nil {
+			return err
+		}
+		return t.QueryRowContext(ctx, `SELECT log_size FROM jobs WHERE id = ?`, id).Scan(&size)
+	})
 	if err != nil {
 		return nil, j, 0, err
 	}
-	b, size, err := s.readLogFile(org, id, offset, max)
+	b, size, err := s.readLogFile(org, id, offset, max, size)
 	return b, j, size, err
 }
 

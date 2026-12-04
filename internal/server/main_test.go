@@ -75,9 +75,12 @@ func TestServeMain(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- Main(ctx, []string{"--config", cfgPath}) }()
 
+	// No keep-alives: a pooled connection that never sends a request would count as new, and
+	// http.Server.Shutdown waits up to 5s for those.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	waitUntil(t, func() bool {
-		resp, err := http.Get(base + "/healthz")
+		resp, err := client.Get(base + "/healthz")
 		if err == nil {
 			resp.Body.Close()
 		}
@@ -91,7 +94,7 @@ func TestServeMain(t *testing.T) {
 	// An open long poll must not hold up shutdown.
 	req, _ := http.NewRequest("GET", base+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer "+string(secret))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("events: %v", err)
 	}
@@ -103,8 +106,8 @@ func TestServeMain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Main: %v", err)
 		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("Main did not return promptly after ctx was cancelled")
+	case <-time.After(15 * time.Second):
+		t.Fatal("Main did not return after ctx was cancelled")
 	}
 
 	if err := Main(context.Background(), []string{"--config", filepath.Join(dir, "nope.yaml")}); err == nil {

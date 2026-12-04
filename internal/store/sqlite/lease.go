@@ -166,6 +166,9 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 		}
 		outputs, dropped := capOutputs(r.Outputs, l.job.Spec.OutputsMax)
 		reason := r.Reason
+		if reason == "" {
+			reason = l.job.Reason // e.g. the cancel reason
+		}
 		if len(dropped) > 0 {
 			if reason != "" {
 				reason += "; "
