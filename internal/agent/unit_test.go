@@ -710,3 +710,41 @@ func TestReadyDurations(t *testing.T) {
 		}
 	}
 }
+
+// When the runtime's wait fails, an early exit is still seen, by polling the container's state.
+func TestWatchExitPollsWhenTheWaitFails(t *testing.T) {
+	var mu sync.Mutex
+	inspects := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/wait"):
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"message":"wait broke"}`))
+		case strings.HasSuffix(r.URL.Path, "/json"):
+			mu.Lock()
+			inspects++
+			running := inspects < 2
+			mu.Unlock()
+			fmt.Fprintf(w, `{"State":{"Running":%t,"ExitCode":3}}`, running)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "m1", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &job{a: a, l: &api.Lease{JobID: "j1"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	select {
+	case code := <-j.watchExit(ctx, "c1"):
+		if code != 3 {
+			t.Errorf("exit code %d, want 3", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the exit was never seen")
+	}
+}

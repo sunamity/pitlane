@@ -329,21 +329,27 @@ func TestDockerExecAndLogTail(t *testing.T) {
 		cmd  []string
 		code int
 	}{{[]string{"true"}, 0}, {[]string{"sh", "-c", "sleep 0.3; exit 3"}, 3}} {
-		if code, err := c.ContainerExec(ctx, sel, id, tc.cmd); err != nil || code != tc.code {
+		if code, err := c.ContainerExec(ctx, sel, id, tc.cmd, nil); err != nil || code != tc.code {
 			t.Errorf("exec %v: %d %v, want %d", tc.cmd, code, err, tc.code)
 		}
 	}
+	// With a writer, its stdout and stderr come back too.
+	var execOut bytes.Buffer
+	if code, err := c.ContainerExec(ctx, sel, id, []string{"sh", "-c", "echo to-out; echo to-err >&2; exit 4"}, &execOut); err != nil || code != 4 ||
+		execOut.String() != "to-out\nto-err\n" {
+		t.Errorf("exec with output: %d %v %q", code, err, execOut.String())
+	}
 	// A missing program fails at start (an error from the daemon), never as a success.
-	if code, err := c.ContainerExec(ctx, sel, id, []string{"/no/such/program"}); err == nil && code == 0 {
+	if code, err := c.ContainerExec(ctx, sel, id, []string{"/no/such/program"}, nil); err == nil && code == 0 {
 		t.Error("exec of a missing program succeeded")
 	}
 	// A deadline ends the wait for a long exec.
 	short, scancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	if _, err := c.ContainerExec(short, sel, id, []string{"sleep", "30"}); err == nil {
+	if _, err := c.ContainerExec(short, sel, id, []string{"sleep", "30"}, nil); err == nil {
 		t.Error("exec past its deadline returned no error")
 	}
 	scancel()
-	if _, err := c.ContainerExec(ctx, sel.With(LabelInstall, "other"), id, []string{"true"}); !errors.Is(err, ErrNotOwned) {
+	if _, err := c.ContainerExec(ctx, sel.With(LabelInstall, "other"), id, []string{"true"}, nil); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("exec in a container of another install: %v", err)
 	}
 

@@ -749,24 +749,31 @@ func (j *job) hardMem(declared int64) int64 {
 	return min(declared, int64(float64(sc.Memory)*max(f, 1)))
 }
 
-// serviceOOM is the report of a job whose service exited before it was ready because the kernel
-// killed it for memory below its declared limit: like a job container killed there, the server
-// runs the job again at its declared memory. nil for any other error (the job ends in error).
+// serviceOOM is the report of a job whose services exited before they were ready because the
+// kernel killed one for memory: below its declared limit, the server runs the job again at its
+// declared memory (oom), as for a job container killed there; at its declared limit, the job
+// ends in error, the reason saying so. nil when no exited service was killed for memory.
 func (j *job) serviceOOM(ctx context.Context, err error) *api.Report {
-	var nr *errNotReady
-	if !errors.As(err, &nr) || !nr.exited || ctx.Err() != nil {
+	var nrs errServices
+	if !errors.As(err, &nrs) || ctx.Err() != nil {
 		return nil
 	}
-	k, ok := j.oomKilled(ctx, 0) // one check of every container
-	if !ok {
-		return nil
+	for _, nr := range nrs {
+		if !nr.exited {
+			continue
+		}
+		k, ok := j.oomKilled(ctx, nr.exitCode)
+		if !ok {
+			continue
+		}
+		if k.hard >= k.declared {
+			j.logf("%s: out of memory at %s, its declared limit", k.who, api.FormatMem(k.hard))
+			return &api.Report{State: api.StateError, Reason: k.who + " out of memory"}
+		}
+		j.logf("%s: out of memory at %s; retrying with %s", k.who, api.FormatMem(k.hard), api.FormatMem(k.declared))
+		return &api.Report{State: api.StateOOM, Reason: "out of memory"}
 	}
-	if k.hard >= k.declared {
-		j.logf("%s: out of memory at %s, its declared limit", k.who, api.FormatMem(k.hard))
-		return nil
-	}
-	j.logf("%s: out of memory at %s; retrying with %s", k.who, api.FormatMem(k.hard), api.FormatMem(k.declared))
-	return &api.Report{State: api.StateOOM, Reason: "out of memory"}
+	return nil
 }
 
 // oomKilled reports the first of the job's containers (the job container first) the kernel

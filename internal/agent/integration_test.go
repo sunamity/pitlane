@@ -880,7 +880,7 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 	}
 
 	// C: never ready. The job ends in state error, the job container never starts, and the
-	// service's last log lines are in the job log.
+	// service's last check and last log lines are in the job log.
 	jobC := h.fs.add("job-c", api.JobSpec{
 		Image:   "alpine:3.20",
 		Command: "echo should-not-run",
@@ -891,10 +891,12 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 	}, h.commit, nil)
 	repC := h.waitReport(jobC)
 	logC := h.logOf(jobC)
-	if repC.State != api.StateError || repC.Reason != "service stuck not ready after 3s" || repC.ExitCode != nil {
+	if repC.State != api.StateError || repC.Reason != "service stuck not ready after 3s (last check: connect to stuck:9999: Connection refused)" ||
+		repC.ExitCode != nil {
 		t.Errorf("C: report %+v\n%s", repC, logC)
 	}
-	for _, want := range []string{"service stuck, last 50 log lines", "stuck-line-60", "stuck-line-11\n"} {
+	for _, want := range []string{"service stuck not ready after 3s (last check: connect to stuck:9999: Connection refused); its last 50 log lines",
+		"stuck-line-60", "stuck-line-11\n"} {
 		if !strings.Contains(logC, want) {
 			t.Errorf("C: log lacks %q:\n%s", want, logC)
 		}
@@ -903,6 +905,14 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 		if strings.Contains(logC, not) {
 			t.Errorf("C: log has %q:\n%s", not, logC)
 		}
+	}
+
+	// C2: an http check that never sees a 2xx names the status it got.
+	jobC2 := h.fs.add("job-c2", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
+		Services: map[string]api.Service{"unhealthy": slow("0", "3600", api.Ready{HTTP: "http://localhost:8080/", Timeout: "2s", Interval: "200ms"})},
+		Cost:     small, TimeoutSec: 120}, h.commit, nil)
+	if rep := h.waitReport(jobC2); rep.State != api.StateError || rep.Reason != "service unhealthy not ready after 2s (last check: HTTP 503)" {
+		t.Errorf("C2: report %+v\n%s", rep, h.logOf(jobC2))
 	}
 
 	// D and E: a service that exits before it is ready ends the wait at once, with its log, for an
@@ -919,7 +929,7 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 			Services: map[string]api.Service{"crash": {Image: "alpine:3.20", Command: []string{"sh", "-c", tc.cmd}, Ready: &tc.ready}},
 			Cost:     small, TimeoutSec: 120}, h.commit, nil)
 		rep, log := h.waitReport(jb), h.logOf(jb)
-		if rep.State != api.StateError || rep.Reason != "service crash exited before it was ready" {
+		if rep.State != api.StateError || rep.Reason != "service crash exited before it was ready (exit 1)" {
 			t.Errorf("%s: report %+v\n%s", tc.id, rep, log)
 		}
 		if !strings.Contains(log, tc.marker) || strings.Contains(log, "should-not-run") {
@@ -946,6 +956,35 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 		!strings.Contains(logG, "[pitlane] service hog: out of memory at 96MiB; retrying with 256MiB") ||
 		strings.Contains(logG, "should-not-run") {
 		t.Errorf("G: report %+v\n%s", repG, logG)
+	}
+
+	// G2: killed at its declared limit (scheduled at its declared cost): a final error that says
+	// out of memory.
+	jobG2 := h.fs.add("job-g2", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
+		Services: map[string]api.Service{"hog": {Image: "alpine:3.20",
+			Command: []string{"sh", "-c", "dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || exit $?; exec sleep 3600"},
+			Cost:    &api.Cost{CPUs: 0.25, Memory: "64MiB"},
+			Ready:   &api.Ready{TCP: 8080, Timeout: "60s", Interval: "200ms"}}},
+		Cost: small, TimeoutSec: 120}, h.commit, nil)
+	if rep, log := h.waitReport(jobG2), h.logOf(jobG2); rep.State != api.StateError || rep.Reason != "service hog out of memory" ||
+		!strings.Contains(log, "[pitlane] service hog: out of memory at 64MiB, its declared limit") {
+		t.Errorf("G2: report %+v\n%s", rep, log)
+	}
+
+	// H: a command check that never returns. Only one runs at a time: it counts as failed when
+	// its attempt ends, and no new one starts while it runs (each one would log "probe-started"
+	// to the service's output).
+	jobH := h.fs.add("job-h", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
+		Services: map[string]api.Service{"hang": {Image: "alpine:3.20", Command: []string{"sleep", "3600"},
+			Ready: &api.Ready{Command: []string{"sh", "-c", "echo probe-started > /proc/1/fd/1; exec sleep 3600"},
+				Timeout: "4s", Interval: "200ms"}}},
+		Cost: small, TimeoutSec: 120}, h.commit, nil)
+	repH, logH := h.waitReport(jobH), h.logOf(jobH)
+	if repH.State != api.StateError || repH.Reason != "service hang not ready after 4s (last check: did not finish within 4s)" {
+		t.Errorf("H: report %+v\n%s", repH, logH)
+	}
+	if n := strings.Count(logH, "probe-started"); n != 1 {
+		t.Errorf("H: %d probes started, want 1:\n%s", n, logH)
 	}
 
 	// F: cancelled while waiting for a service: cancelled, not "not ready".

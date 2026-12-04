@@ -457,8 +457,9 @@ func (c *Client) ContainerWait(ctx context.Context, id string) (int, error) {
 	return out.StatusCode, nil
 }
 
-// ContainerState is the part of a container's inspect the agent reads after it exits.
+// ContainerState is the part of a container's inspect the agent reads.
 type ContainerState struct {
+	Running   bool `json:"Running"`
 	OOMKilled bool `json:"OOMKilled"` // the kernel killed a process of it for memory (its cgroup's limit)
 	ExitCode  int  `json:"ExitCode"`
 }
@@ -573,10 +574,11 @@ func (c *Client) logs(ctx context.Context, id string, q url.Values) (io.ReadClos
 }
 
 // ContainerExec runs cmd in a running container that carries sel's labels (ErrNotOwned
-// otherwise), detached, and polls until it exits; it returns the exit code. Output is discarded.
-// When ctx ends first, it returns ctx's error and the process may keep running in the container
-// (the Engine API cannot kill an exec); it ends with the container.
-func (c *Client) ContainerExec(ctx context.Context, sel Selector, id string, cmd []string) (int, error) {
+// otherwise) and waits until it exits; it returns the exit code. With out nil the exec runs
+// detached and its output is discarded; otherwise its stdout and stderr are copied to out. When
+// ctx ends first, it returns ctx's error and the process may keep running in the container (the
+// Engine API cannot kill an exec); it ends with the container.
+func (c *Client) ContainerExec(ctx context.Context, sel Selector, id string, cmd []string, out io.Writer) (int, error) {
 	ok, err := c.owned(ctx, sel, "/containers/"+url.PathEscape(id)+"/json", configLabels)
 	if err != nil {
 		return -1, err
@@ -584,15 +586,30 @@ func (c *Client) ContainerExec(ctx context.Context, sel Selector, id string, cmd
 	if !ok {
 		return -1, &Error{Status: 404, Message: "no such container: " + id}
 	}
+	attach := out != nil
 	var created struct {
 		ID string `json:"Id"`
 	}
 	if err := c.call(ctx, "POST", "/containers/"+url.PathEscape(id)+"/exec", nil,
-		map[string]any{"Cmd": cmd, "AttachStdout": false, "AttachStderr": false}, &created); err != nil {
+		map[string]any{"Cmd": cmd, "AttachStdout": attach, "AttachStderr": attach}, &created); err != nil {
 		return -1, err
 	}
-	if err := c.call(ctx, "POST", "/exec/"+created.ID+"/start", nil, map[string]any{"Detach": true}, nil); err != nil {
-		return -1, err
+	start := map[string]any{"Detach": !attach, "Tty": false}
+	if !attach {
+		if err := c.call(ctx, "POST", "/exec/"+created.ID+"/start", nil, start, nil); err != nil {
+			return -1, err
+		}
+	} else {
+		// The daemon streams the output (multiplexed: no TTY) until the process exits.
+		resp, err := c.do(ctx, "POST", "/exec/"+created.ID+"/start", nil, start)
+		if err != nil {
+			return -1, err
+		}
+		err = Demux(resp.Body, out, out)
+		resp.Body.Close()
+		if err != nil && ctx.Err() != nil {
+			return -1, ctx.Err()
+		}
 	}
 	for {
 		var st struct {
