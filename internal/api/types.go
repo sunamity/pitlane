@@ -1,0 +1,371 @@
+// Package api is Pitlane's wire contract: the types every HTTP endpoint, MCP tool and CLI command
+// exchanges. The server, the machine agent and every client import it; nothing else defines wire shapes.
+package api
+
+import "time"
+
+// DefaultOrg is the org of a server's resources. Every resource carries an org.
+const DefaultOrg = "default"
+
+// Job states.
+const (
+	StateQueued    = "queued"
+	StateRunning   = "running"
+	StatePassed    = "passed"
+	StateFailed    = "failed"
+	StateCancelled = "cancelled"
+	StateWithdrawn = "withdrawn"
+	StateLost      = "lost"
+	StateError     = "error"
+)
+
+// Final reports whether a job state is terminal.
+func Final(state string) bool {
+	switch state {
+	case StatePassed, StateFailed, StateCancelled, StateWithdrawn, StateLost, StateError:
+		return true
+	}
+	return false
+}
+
+// Token scopes. admin implies operate, operate implies submit. machine and join stand alone.
+const (
+	ScopeSubmit  = "submit"
+	ScopeOperate = "operate"
+	ScopeAdmin   = "admin"
+	ScopeMachine = "machine"
+	ScopeNone    = "" // public endpoints (/healthz, machine join with a code)
+)
+
+// ---- projects (configuration as data) ----
+
+// Cost is what a job takes from a machine while it runs. Memory is a size string ("6GiB", "512MiB").
+type Cost struct {
+	CPUs   float64 `json:"cpus" yaml:"cpus"`
+	Memory string  `json:"memory" yaml:"memory"`
+	Class  string  `json:"class,omitempty" yaml:"class,omitempty"`
+}
+
+// Service is a sidecar container started on the job's private network, reachable by its name.
+type Service struct {
+	Image   string            `json:"image" yaml:"image"`
+	Env     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Command []string          `json:"command,omitempty" yaml:"command,omitempty"`
+}
+
+type ScopeSpec struct {
+	Command      string             `json:"command,omitempty" yaml:"command,omitempty"`
+	AllowCommand bool               `json:"allow_command,omitempty" yaml:"allow_command,omitempty"`
+	Cost         Cost               `json:"cost" yaml:"cost"`
+	Requires     []string           `json:"requires,omitempty" yaml:"requires,omitempty"`
+	Services     map[string]Service `json:"services,omitempty" yaml:"services,omitempty"`
+	Env          map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
+	Timeout      string             `json:"timeout,omitempty" yaml:"timeout,omitempty"` // Go duration, default the project's
+}
+
+// ProjectSpec is what `projects.apply` takes, as JSON or YAML (also the .pitlane.yml overlay).
+type ProjectSpec struct {
+	Project    string               `json:"project" yaml:"project"`
+	Image      string               `json:"image" yaml:"image"`
+	Caches     map[string]string    `json:"caches,omitempty" yaml:"caches,omitempty"` // name -> path in the job container
+	Env        map[string]string    `json:"env,omitempty" yaml:"env,omitempty"`
+	Setup      []string             `json:"setup,omitempty" yaml:"setup,omitempty"`
+	Timeout    string               `json:"timeout,omitempty" yaml:"timeout,omitempty"`         // default 1h
+	OutputsMax string               `json:"outputs_max,omitempty" yaml:"outputs_max,omitempty"` // default 1MiB
+	Scopes     map[string]ScopeSpec `json:"scopes" yaml:"scopes"`
+}
+
+type Project struct {
+	Org       string      `json:"org"`
+	Name      string      `json:"name"`
+	Version   int         `json:"version"`
+	Spec      ProjectSpec `json:"spec"`
+	AppliedBy string      `json:"applied_by"`
+	AppliedAt time.Time   `json:"applied_at"`
+}
+
+type ApplyRequest struct {
+	Spec   ProjectSpec `json:"spec"`
+	DryRun bool        `json:"dry_run,omitempty"`
+}
+
+type ApplyResult struct {
+	Project Project `json:"project"` // the new (or, on a dry run, would-be) version
+	Changed bool    `json:"changed"`
+	Diff    string  `json:"diff"` // unified diff of the YAML form against the current version
+	DryRun  bool    `json:"dry_run"`
+}
+
+type RollbackRequest struct {
+	Version int `json:"version"`
+}
+
+// Settings are the server-wide knobs, managed as a resource (admin).
+type Settings struct {
+	Limits      map[string]int `json:"limits"`       // class -> max running jobs of that class, all machines
+	LeaseTTL    string         `json:"lease_ttl"`    // default "30s"
+	MaxAttempts int            `json:"max_attempts"` // default 2
+}
+
+// ---- jobs ----
+
+// SubmitRequest queues a job. The commit must already be in the server's mirror (git.upload).
+type SubmitRequest struct {
+	Project   string            `json:"project"`
+	Scope     string            `json:"scope"`
+	Commit    string            `json:"commit"`            // full object name
+	Command   string            `json:"command,omitempty"` // only for allow_command scopes
+	Env       map[string]string `json:"env,omitempty"`     // extra env, on top of project and scope env
+	Labels    map[string]string `json:"labels,omitempty"`
+	Priority  int               `json:"priority,omitempty"`
+	DedupeKey *string           `json:"dedupe_key,omitempty"` // nil = default; "" = never join
+	Handoff   bool              `json:"handoff,omitempty"`    // may be withdrawn; implies no dedupe
+	IfIdle    bool              `json:"if_idle,omitempty"`    // refuse (code no_idle_machine) unless a matching machine waits now
+	RequestID string            `json:"request_id,omitempty"` // idempotency key
+}
+
+type SubmitResult struct {
+	Job    Job  `json:"job"`
+	Joined bool `json:"joined"` // an identical active job existed and is returned instead
+}
+
+// JobSpec is the frozen, resolved description a machine runs.
+type JobSpec struct {
+	Image      string             `json:"image"`
+	Caches     map[string]string  `json:"caches,omitempty"`
+	Env        map[string]string  `json:"env,omitempty"` // project + scope + submit env, merged
+	Setup      []string           `json:"setup,omitempty"`
+	Command    string             `json:"command"`
+	Services   map[string]Service `json:"services,omitempty"`
+	Cost       Cost               `json:"cost"`
+	Requires   []string           `json:"requires,omitempty"`
+	TimeoutSec int64              `json:"timeout_s"`
+	OutputsMax int64              `json:"outputs_max"`
+}
+
+type Job struct {
+	ID          string            `json:"id"`
+	Org         string            `json:"org"`
+	Seq         int64             `json:"seq"`
+	Project     string            `json:"project"`
+	Scope       string            `json:"scope"`
+	Commit      string            `json:"commit"`
+	ProjectVer  int               `json:"project_version"`
+	Spec        JobSpec           `json:"spec"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Priority    int               `json:"priority"`
+	DedupeKey   string            `json:"dedupe_key,omitempty"`
+	Handoff     bool              `json:"handoff,omitempty"`
+	State       string            `json:"state"`
+	Attempt     int               `json:"attempt"`
+	Machine     string            `json:"machine,omitempty"`
+	ExitCode    *int              `json:"exit_code,omitempty"`
+	Reason      string            `json:"reason,omitempty"`
+	SubmittedBy string            `json:"submitted_by"` // token name
+	CreatedAt   time.Time         `json:"created_at"`
+	StartedAt   *time.Time        `json:"started_at,omitempty"`
+	FinishedAt  *time.Time        `json:"finished_at,omitempty"`
+	CancelReq   bool              `json:"cancel_requested,omitempty"`
+}
+
+// JobFilter selects jobs for list and bulk cancel. Labels match all given key=value pairs.
+type JobFilter struct {
+	States  []string          `json:"states,omitempty"`
+	Project string            `json:"project,omitempty"`
+	Labels  map[string]string `json:"labels,omitempty"`
+	Limit   int               `json:"limit,omitempty"` // default 100
+}
+
+type CancelRequest struct {
+	Reason string     `json:"reason,omitempty"`
+	Filter *JobFilter `json:"filter,omitempty"` // bulk cancel (operate); ignored for /jobs/{id}/cancel
+}
+
+type CancelResult struct {
+	Cancelled []string `json:"cancelled"` // ended now (were queued)
+	Stopping  []string `json:"stopping"`  // running; their machine was asked to stop
+}
+
+// Log endpoint (GET /v1/jobs/{id}/log?offset=&wait_ms=) returns raw bytes with these headers.
+const (
+	HeaderState   = "X-Pitlane-State"
+	HeaderAttempt = "X-Pitlane-Attempt"
+	HeaderMachine = "X-Pitlane-Machine"
+	HeaderLogSize = "X-Pitlane-Log-Size"
+)
+
+// ---- git relay ----
+
+type NegotiateRequest struct {
+	Commit string `json:"commit"`
+}
+
+type NegotiateResult struct {
+	Present bool     `json:"present"` // the server's mirror has the commit; no upload needed
+	Tips    []string `json:"tips"`    // recent commits the mirror has, to exclude from the bundle (<= 64)
+}
+
+// Upload: POST /v1/projects/{project}/git/upload, body = git bundle; the bundle's refs are fetched
+// into the mirror. Result: which of the bundle's ref tips are now present.
+type UploadResult struct {
+	Commits []string `json:"commits"`
+}
+
+// ---- machines ----
+
+type Budget struct {
+	CPUs   float64 `json:"cpus"`
+	Memory string  `json:"memory"`
+}
+
+type Invite struct {
+	Code      string    `json:"code"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Labels    []string  `json:"labels,omitempty"` // suggested labels for the joining machine
+}
+
+type InviteRequest struct {
+	TTL    string   `json:"ttl,omitempty"` // default "24h"
+	Labels []string `json:"labels,omitempty"`
+}
+
+// JoinRequest exchanges a one-time invite code for a machine token (no auth header).
+type JoinRequest struct {
+	Code     string   `json:"code"`
+	Name     string   `json:"name"`
+	Budget   Budget   `json:"budget"`
+	Labels   []string `json:"labels,omitempty"`
+	Platform string   `json:"platform"` // e.g. darwin/arm64 (host), linux/arm64 (containers)
+	Version  string   `json:"version"`
+}
+
+type JoinResult struct {
+	Machine Machine `json:"machine"`
+	Token   string  `json:"token"`
+}
+
+type Machine struct {
+	Org      string    `json:"org"`
+	Name     string    `json:"name"`
+	Budget   Budget    `json:"budget"`
+	Labels   []string  `json:"labels"`
+	Platform string    `json:"platform"`
+	Version  string    `json:"version"`
+	State    string    `json:"state"` // active | draining | paused
+	Online   bool      `json:"online"`
+	Waiting  bool      `json:"waiting"` // has an open lease poll right now
+	Jobs     []string  `json:"jobs"`
+	FreeCPUs float64   `json:"free_cpus"`
+	FreeMem  int64     `json:"free_memory"` // bytes
+	LastSeen time.Time `json:"last_seen"`
+}
+
+// ---- machine protocol (scope machine) ----
+
+// LeaseRequest long-polls for a job that fits the machine's free capacity (computed by the server
+// from the machine's budget and its running jobs). Budget/Labels update the machine's record.
+type LeaseRequest struct {
+	Budget  Budget   `json:"budget"`
+	Labels  []string `json:"labels,omitempty"`
+	Running []string `json:"running"` // job ids the agent is still running (lets the server spot drift)
+	WaitMs  int64    `json:"wait_ms"` // <= 60000
+	Version string   `json:"version"`
+}
+
+// Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.
+type Lease struct {
+	JobID       string            `json:"job_id"`
+	LeaseID     string            `json:"lease_id"`
+	Attempt     int               `json:"attempt"`
+	Project     string            `json:"project"`
+	Scope       string            `json:"scope"`
+	Commit      string            `json:"commit"`
+	Spec        JobSpec           `json:"spec"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	HeartbeatMs int64             `json:"heartbeat_ms"`
+}
+
+// LogReply answers POST /v1/jobs/{id}/log?lease=&offset= (raw body; empty = plain heartbeat).
+type LogReply struct {
+	Accepted int64 `json:"accepted"` // bytes of this attempt's log the server holds
+	Cancel   bool  `json:"cancel"`
+}
+
+type Report struct {
+	State    string            `json:"state"` // passed | failed | cancelled | error
+	ExitCode *int              `json:"exit_code,omitempty"`
+	Reason   string            `json:"reason,omitempty"`
+	Outputs  map[string][]byte `json:"outputs,omitempty"`
+}
+
+// ---- tokens ----
+
+type TokenRequest struct {
+	Name   string   `json:"name"`
+	Scopes []string `json:"scopes"`
+}
+
+type Token struct {
+	Org       string    `json:"org"`
+	Name      string    `json:"name"`
+	Scopes    []string  `json:"scopes"`
+	CreatedAt time.Time `json:"created_at"`
+	Secret    string    `json:"token,omitempty"` // only in the create response
+}
+
+// ---- events, audit, usage ----
+
+// Event types.
+const (
+	EvJobQueued          = "job.queued"
+	EvJobStarted         = "job.started"
+	EvJobRequeued        = "job.requeued"
+	EvJobFinished        = "job.finished"
+	EvJobCancelRequested = "job.cancel_requested"
+	EvJobPrioritized     = "job.prioritized"
+	EvMachineJoined      = "machine.joined"
+	EvMachineState       = "machine.state"
+	EvMachineRemoved     = "machine.removed"
+	EvProjectApplied     = "project.applied"
+	EvSettingsChanged    = "settings.changed"
+	EvTokenCreated       = "token.created"
+	EvTokenRevoked       = "token.revoked"
+)
+
+// Event is one line of the stream (SSE `GET /v1/events?since=`; `id:` is Seq) and of the audit log.
+type Event struct {
+	Seq     int64             `json:"seq"`
+	Org     string            `json:"org"`
+	Type    string            `json:"type"`
+	At      time.Time         `json:"at"`
+	Actor   string            `json:"actor,omitempty"` // token name that caused it; empty for the system
+	JobID   string            `json:"job_id,omitempty"`
+	Machine string            `json:"machine,omitempty"`
+	Project string            `json:"project,omitempty"`
+	Labels  map[string]string `json:"labels,omitempty"` // the job's labels, so adapters filter without a lookup
+	Data    map[string]any    `json:"data,omitempty"`   // state, exit_code, reason, attempt, version…
+}
+
+type Usage struct {
+	Since      time.Time `json:"since"`
+	Until      time.Time `json:"until"`
+	Jobs       int       `json:"jobs"`
+	JobSeconds float64   `json:"job_seconds"`
+	CPUSeconds float64   `json:"cpu_seconds"` // cost.cpus x run time
+	GiBSeconds float64   `json:"gib_seconds"` // cost.memory x run time
+	LogBytes   int64     `json:"log_bytes"`
+	Machines   int       `json:"machines"`
+}
+
+// ---- health ----
+
+type Check struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+	Next   string `json:"next,omitempty"`
+}
+
+type Doctor struct {
+	Checks []Check `json:"checks"`
+}

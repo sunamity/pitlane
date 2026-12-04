@@ -1,0 +1,121 @@
+package api
+
+// Op is one operation. The HTTP route, the MCP tool and the CLI command are all generated from this
+// table (server routing and scope checks, `pitlane mcp` tool list and schemas, `pitlane schema`,
+// the OpenAPI document), so they cannot drift apart.
+type Op struct {
+	Name    string // dotted, e.g. "jobs.submit"; MCP tool name is Name with "." -> "_"
+	Method  string
+	Path    string // Go 1.22 ServeMux pattern, path params in {braces}
+	Scope   string // minimum token scope
+	Summary string // one line, written for agents
+	In      any    // zero value of the JSON body type (POST/PUT), or nil
+	Query   []Param
+	Out     any    // zero value of the JSON result type, or nil for 204
+	Body    string // "json" (default), "raw" (bytes in or out), "sse"
+	MCP     bool   // exposed as an MCP tool (machine protocol and raw uploads are not)
+}
+
+type Param struct {
+	Name, Type, Doc string // Type: string | integer | boolean
+}
+
+var (
+	pathID   = Param{"id", "string", "job id"}
+	qWait    = Param{"wait_ms", "integer", "long-poll up to this many ms (max 60000)"}
+	qOffset  = Param{"offset", "integer", "byte offset into the job log"}
+	qLease   = Param{"lease", "string", "lease id from the lease"}
+	qState   = Param{"state", "string", "comma-separated states"}
+	qProject = Param{"project", "string", "project name"}
+	qLabel   = Param{"label", "string", "label filter k=v; repeat or comma-separate for several"}
+	qLimit   = Param{"limit", "integer", "max items"}
+	qSince   = Param{"since", "integer", "event sequence to start after"}
+	qTypes   = Param{"types", "string", "comma-separated event types"}
+	qHave    = Param{"have", "string", "comma-separated commits the machine already has"}
+)
+
+// Ops is the complete API. Paths are relative to the server root.
+var Ops = []Op{
+	// health and self-description
+	{Name: "health", Method: "GET", Path: "/healthz", Scope: ScopeNone, Summary: "Liveness probe; returns ok.", Body: "raw"},
+	{Name: "schema", Method: "GET", Path: "/v1/schema", Scope: ScopeNone, Summary: "The operation table, event types and error codes as JSON.", Out: map[string]any{}, MCP: true},
+	{Name: "doctor", Method: "GET", Path: "/v1/doctor", Scope: ScopeSubmit, Summary: "Server health checks with a next step for each failure.", Out: Doctor{}, MCP: true},
+
+	// jobs
+	{Name: "jobs.submit", Method: "POST", Path: "/v1/jobs", Scope: ScopeSubmit, Summary: "Queue a job for a commit already uploaded (git.negotiate/git.upload). Returns the job, or the identical active job it joined.", In: SubmitRequest{}, Out: SubmitResult{}, MCP: true},
+	{Name: "jobs.list", Method: "GET", Path: "/v1/jobs", Scope: ScopeSubmit, Summary: "List jobs, newest first, filtered by state, project and labels.", Query: []Param{qState, qProject, qLabel, qLimit}, Out: []Job{}, MCP: true},
+	{Name: "jobs.get", Method: "GET", Path: "/v1/jobs/{id}", Scope: ScopeSubmit, Summary: "One job.", Query: []Param{pathID}, Out: Job{}, MCP: true},
+	{Name: "jobs.wait", Method: "GET", Path: "/v1/jobs/{id}/wait", Scope: ScopeSubmit, Summary: "Wait until the job is final or wait_ms passes; returns the job either way.", Query: []Param{pathID, qWait}, Out: Job{}, MCP: true},
+	{Name: "jobs.cancel", Method: "POST", Path: "/v1/jobs/{id}/cancel", Scope: ScopeSubmit, Summary: "Cancel a job (submitters: their own jobs; operate: any).", Query: []Param{pathID}, In: CancelRequest{}, Out: CancelResult{}, MCP: true},
+	{Name: "jobs.cancel_matching", Method: "POST", Path: "/v1/jobs/cancel", Scope: ScopeOperate, Summary: "Cancel every queued or running job matching a filter (e.g. labels branch=x).", In: CancelRequest{}, Out: CancelResult{}, MCP: true},
+	{Name: "jobs.withdraw", Method: "POST", Path: "/v1/jobs/{id}/withdraw", Scope: ScopeSubmit, Summary: "Take back a queued handoff job no machine has claimed (code not_queued if one did).", Query: []Param{pathID}, Out: Job{}, MCP: true},
+	{Name: "jobs.prioritize", Method: "POST", Path: "/v1/jobs/{id}/prioritize", Scope: ScopeOperate, Summary: "Move a queued job to the front of the queue.", Query: []Param{pathID}, Out: Job{}, MCP: true},
+	{Name: "logs.get", Method: "GET", Path: "/v1/jobs/{id}/log", Scope: ScopeSubmit, Summary: "Job log from offset; long-polls with wait_ms for new bytes or a state change. State in X-Pitlane-* headers.", Query: []Param{pathID, qOffset, qWait}, Body: "raw", MCP: true},
+	{Name: "outputs.get", Method: "GET", Path: "/v1/jobs/{id}/outputs", Scope: ScopeSubmit, Summary: "Files the job wrote to $PITLANE_OUT (name -> base64 bytes).", Query: []Param{pathID}, Out: map[string][]byte{}, MCP: true},
+
+	// git relay
+	{Name: "git.negotiate", Method: "POST", Path: "/v1/projects/{project}/git/negotiate", Scope: ScopeSubmit, Summary: "Ask whether the server has a commit, and which recent commits it has (to exclude from a bundle).", Query: []Param{{"project", "string", "project name"}}, In: NegotiateRequest{}, Out: NegotiateResult{}},
+	{Name: "git.upload", Method: "POST", Path: "/v1/projects/{project}/git/upload", Scope: ScopeSubmit, Summary: "Upload a git bundle (raw body) into the project's mirror.", Query: []Param{{"project", "string", "project name"}}, Body: "raw", Out: UploadResult{}},
+
+	// machines
+	{Name: "machines.list", Method: "GET", Path: "/v1/machines", Scope: ScopeSubmit, Summary: "Machines with budget, free capacity, labels, state and running jobs.", Out: []Machine{}, MCP: true},
+	{Name: "machines.invite", Method: "POST", Path: "/v1/machines/invites", Scope: ScopeAdmin, Summary: "Create a one-time join code for a new machine (`pitlane machine join --code`).", In: InviteRequest{}, Out: Invite{}, MCP: true},
+	{Name: "machines.join", Method: "POST", Path: "/v1/machines/join", Scope: ScopeNone, Summary: "Exchange a join code for a machine token.", In: JoinRequest{}, Out: JoinResult{}},
+	{Name: "machines.drain", Method: "POST", Path: "/v1/machines/{name}/drain", Scope: ScopeOperate, Summary: "Finish running jobs, take no new ones.", Query: []Param{{"name", "string", "machine name"}}, Out: Machine{}, MCP: true},
+	{Name: "machines.pause", Method: "POST", Path: "/v1/machines/{name}/pause", Scope: ScopeOperate, Summary: "Take no new jobs (running ones continue); same as drain, kept separate for intent.", Query: []Param{{"name", "string", "machine name"}}, Out: Machine{}, MCP: true},
+	{Name: "machines.resume", Method: "POST", Path: "/v1/machines/{name}/resume", Scope: ScopeOperate, Summary: "Take jobs again.", Query: []Param{{"name", "string", "machine name"}}, Out: Machine{}, MCP: true},
+	{Name: "machines.remove", Method: "DELETE", Path: "/v1/machines/{name}", Scope: ScopeAdmin, Summary: "Forget a machine and revoke its token; its running jobs are requeued.", Query: []Param{{"name", "string", "machine name"}}, MCP: true},
+
+	// machine protocol
+	{Name: "machine.lease", Method: "POST", Path: "/v1/machine/lease", Scope: ScopeMachine, Summary: "Long-poll for a job that fits this machine's free capacity.", In: LeaseRequest{}, Out: Lease{}},
+	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat.", Query: []Param{pathID, qLease, qOffset}, Body: "raw", Out: LogReply{}},
+	{Name: "machine.bundle", Method: "GET", Path: "/v1/jobs/{id}/attempt/bundle", Scope: ScopeMachine, Summary: "Git bundle of the job's commit without the given haves; 204 if nothing is missing. Single ref refs/pitlane/job/<lease>.", Query: []Param{pathID, qLease, qHave}, Body: "raw"},
+	{Name: "machine.report", Method: "POST", Path: "/v1/jobs/{id}/attempt/report", Scope: ScopeMachine, Summary: "Finish the attempt.", Query: []Param{pathID, qLease}, In: Report{}},
+
+	// projects and settings
+	{Name: "projects.list", Method: "GET", Path: "/v1/projects", Scope: ScopeSubmit, Summary: "Projects at their current version.", Out: []Project{}, MCP: true},
+	{Name: "projects.get", Method: "GET", Path: "/v1/projects/{project}", Scope: ScopeSubmit, Summary: "A project's current version.", Query: []Param{{"project", "string", "project name"}}, Out: Project{}, MCP: true},
+	{Name: "projects.apply", Method: "POST", Path: "/v1/projects/{project}/apply", Scope: ScopeAdmin, Summary: "Validate and store a new project version (dry_run shows the diff only). Queued jobs keep their frozen spec.", Query: []Param{{"project", "string", "project name"}}, In: ApplyRequest{}, Out: ApplyResult{}, MCP: true},
+	{Name: "projects.history", Method: "GET", Path: "/v1/projects/{project}/history", Scope: ScopeSubmit, Summary: "All versions of a project, newest first.", Query: []Param{{"project", "string", "project name"}}, Out: []Project{}, MCP: true},
+	{Name: "projects.rollback", Method: "POST", Path: "/v1/projects/{project}/rollback", Scope: ScopeAdmin, Summary: "Re-apply an earlier version as a new version.", Query: []Param{{"project", "string", "project name"}}, In: RollbackRequest{}, Out: ApplyResult{}, MCP: true},
+	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeSubmit, Summary: "Server settings: class limits, lease TTL, max attempts.", Out: Settings{}, MCP: true},
+	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},
+
+	// access
+	{Name: "tokens.create", Method: "POST", Path: "/v1/tokens", Scope: ScopeAdmin, Summary: "Create a scoped API token (submit, operate, admin). The secret is shown once.", In: TokenRequest{}, Out: Token{}, MCP: true},
+	{Name: "tokens.list", Method: "GET", Path: "/v1/tokens", Scope: ScopeAdmin, Summary: "Tokens (names and scopes, never secrets).", Out: []Token{}, MCP: true},
+	{Name: "tokens.revoke", Method: "DELETE", Path: "/v1/tokens/{name}", Scope: ScopeAdmin, Summary: "Revoke a token.", Query: []Param{{"name", "string", "token name"}}, MCP: true},
+
+	// events, audit, usage
+	{Name: "events.watch", Method: "GET", Path: "/v1/events", Scope: ScopeSubmit, Summary: "Server-sent events from `since` (Last-Event-ID also works).", Query: []Param{qSince, qTypes}, Body: "sse"},
+	{Name: "events.list", Method: "GET", Path: "/v1/events/list", Scope: ScopeSubmit, Summary: "Events after `since` as a JSON page (also the audit log: events with an actor).", Query: []Param{qSince, qTypes, qLimit}, Out: []Event{}, MCP: true},
+	{Name: "usage.report", Method: "GET", Path: "/v1/usage", Scope: ScopeAdmin, Summary: "Resource usage since a time (RFC 3339, default 30 days ago).", Query: []Param{{"from", "string", "RFC 3339 start"}}, Out: Usage{}, MCP: true},
+}
+
+// OpByName finds an operation.
+func OpByName(name string) (Op, bool) {
+	for _, o := range Ops {
+		if o.Name == name {
+			return o, true
+		}
+	}
+	return Op{}, false
+}
+
+// ScopeAllows reports whether a token with scopes may call an op needing need.
+func ScopeAllows(scopes []string, need string) bool {
+	if need == ScopeNone {
+		return true
+	}
+	for _, s := range scopes {
+		switch {
+		case s == need:
+			return true
+		case s == ScopeAdmin && (need == ScopeOperate || need == ScopeSubmit):
+			return true
+		case s == ScopeOperate && need == ScopeSubmit:
+			return true
+		}
+	}
+	return false
+}

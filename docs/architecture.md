@@ -1,0 +1,169 @@
+# Pitlane architecture
+
+Status: **proposal, for approval**. Nothing here is built yet; the code on `feat/mvp` is a draft that will be reworked to match.
+
+Pitlane is a self-hosted control plane for test runs. It knows **jobs** (a commit, a command, a cost), **machines** (capacity, labels) and **results** (log, exit code, returned files). It knows no languages or frameworks: each project brings its own container image. It is **MCP/CLI first**: every operation, setup included, can be done by an agent through MCP tools or the JSON CLI. Integrations with other tools are **adapters** that users (or their agents) write against the published contract; they never live in this repository.
+
+## 1. Components
+
+```
+ your adapters (your repos; written by your agents)       pitlane CLI / pitlane mcp (agents, people)
+        │                                                          │
+        └──────────── HTTP API (OpenAPI) · events (SSE, webhooks) ─┘   scoped tokens
+                                    │
+ ┌──────────────────────────── pitlane serve (one per team, tailnet only) ───────────────────────────┐
+ │ API · scheduler · store (SQLite) · code shipper (git bundles) · logs & outputs · lease reaper · audit │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                    ▲  pull: "the oldest job that fits my free capacity"
+                                    │  heartbeat + log, report         ▼ job spec + git bundle
+ ┌──────── pitlane agent (machine A) ────────┐   ┌──────── pitlane agent (machine B) ────────┐
+ │ budget: 6 cpu / 16 GiB · labels: mac,arm64 │   │ budget: 8 cpu / 40 GiB · labels: linux    │
+ │ job container ▸ project image, limits      │   │ job container ▸ …                         │
+ │ service containers ▸ e.g. redis            │   │                                           │
+ │ cache volumes per project                  │   │                                           │
+ └────────────────────────────────────────────┘   └───────────────────────────────────────────┘
+```
+
+- **`pitlane serve`**: the only stateful part. It listens only on its tailnet address and on loopback, never on a public interface.
+- **`pitlane agent`**: one per machine, running natively on the host (launchd on macOS, systemd on Linux). It drives the local container runtime (OrbStack, Docker Desktop, Docker Engine or Podman) through its socket. The agent itself has no language toolchain.
+- **`pitlane` CLI** and **`pitlane mcp`**: thin clients of the same API, built into the same binary.
+
+## 2. Jobs
+
+A job is: project, scope, commit, labels, priority and optional keys. Everything else (image, setup, command, env, cost, services, timeout) is resolved from the project's config **when the job is submitted**, and frozen into the job. A later config change never alters a queued job.
+
+| Field | Purpose |
+| --- | --- |
+| `labels` | Free-form key/values from the submitter (`requester`, `branch`, `pr`, `thread`, …). Filter, cancel and prioritize by label. Pitlane never interprets them. |
+| `dedupe_key` | Default `project/scope/commit` (plus the command for `allow_command` scopes). A matching queued or running job is joined, not duplicated. A **hand-off** submission (one that may withdraw its job, §7) gets no dedupe key and is never joined, so withdrawing it never takes a job away from someone else. |
+| `supersede_key` | e.g. `branch=foo`. A new job cancels older jobs with the same key whose commit is an ancestor of the new commit. |
+| `run` | Groups jobs submitted together (lint + unit + integration); the run's status aggregates them. |
+| `priority` | Integer; higher goes first; FIFO within a priority. `jobs.prioritize` moves a job to the front. |
+| `cost` | `cpus`, `memory`, optional `class` (e.g. `full`). |
+| `requires` | Machine labels the job needs (e.g. `arm64`, `linux`). |
+
+States: `queued → running → passed | failed | cancelled | error`, plus `withdrawn` (taken back while queued, e.g. by a hand-off hook that runs it locally) and `lost` (the lease expired more than `max_attempts` times). Leases are **fenced**: every lease has an id, and calls with an old lease get `409`, so a machine that comes back from a network partition cannot overwrite a newer attempt. A missed heartbeat (default TTL 30 s) requeues the job on another machine.
+
+**Getting the code to the server.** The server keeps one bare git mirror per project. A client that submits a commit (`pitlane run`, `pitlane submit`, an adapter) first asks the server which recent commits it has (`git.negotiate`). It then uploads a git bundle of only the missing commits (`git.upload`). This works from any machine with a token, including for snapshot commits of a dirty work tree that exist nowhere else. A job is accepted only once its commit is in the server's mirror.
+
+## 3. Load balancing
+
+Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a long poll, so it gets a job within milliseconds) only while it has free capacity. The server hands it the highest-priority, oldest job that:
+
+1. fits the agent's free budget (`cpus`, `memory`);
+2. has `requires` labels the machine has;
+3. respects the global **class limits** (e.g. `full: 1`: at most one full suite at a time anywhere, whichever machine runs it).
+
+So a bigger machine runs more jobs at once, a busy machine stops asking, and adding or closing a laptop adds or removes capacity with no reconfiguration. A machine can be **drained** (`machines.drain`: finish current jobs, take no new ones) or **paused**. Day one uses CPU, memory and labels. Battery, power and thermal signals come later as an agent-side policy: below a threshold the agent reports zero free capacity.
+
+## 4. Execution: a fresh container per job
+
+For each job the agent:
+
+1. fetches the commit from `pitlane serve` as a **git bundle**, excluding the commits the machine already has. Machines need no repository credentials and no git on the host. The machine's mirror (`pitlane-git-<project>` volume) and the job's workspace (`pitlane-ws-<job>` volume) are **container volumes**, filled by a short-lived helper container from `pitlane-base`. The code never sits on the host filesystem, so macOS and Linux share one code path, with no case-insensitive or slow bind-mounted checkouts.
+2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services;
+3. starts a **fresh job container** from the project image with `--cpus`/`--memory` from the job's cost. It mounts the workspace volume at `/workspace` and the project's cache volumes. The container runs the setup steps and then the command with `sh`, under the container runtime's own init (`--init`), which reaps processes and forwards signals. The image needs nothing except a POSIX shell.
+4. streams the log to the server, which doubles as the heartbeat, and stops everything on cancellation or timeout;
+5. collects the files the job wrote to `$PITLANE_OUT` (size-capped), reports the exit code, and removes the containers, the network and the workspace volume.
+
+Every container, network and volume the agent creates carries the labels `dev.pitlane.job` and `dev.pitlane.agent`. When the agent starts, it removes any left over from jobs it no longer holds. A machine whose lease was taken away (`409`) kills the job's containers at once.
+
+**Images.** `ghcr.io/sunamity/pitlane-base` is a minimal Debian with git, a shell, CA certificates and the linux `pitlane` binary (the helper). A project image is any image with a POSIX shell (`FROM pitlane-base`, or `FROM node`, `FROM python`…). Images are pulled once and cached per machine.
+
+**Caches.** Named volumes per project (`<project>-<name>`), declared in the config (package manager cache, build cache, …). They persist across jobs and are shared between a project's jobs on that machine.
+
+## 5. Configuration as data
+
+Projects are server-side **resources**, versioned and managed through the API:
+
+```yaml
+# what `pitlane projects apply` takes (also valid as an optional .pitlane.yml overlay in a repo)
+project: example
+image: ghcr.io/example/test-image:2026-12
+caches: { deps: /root/.cache/deps, build: /workspace/.build-cache }
+env: { CI: "true", TZ: UTC }
+setup:
+  - ./scripts/install-deps.sh
+scopes:
+  light:
+    command: ./scripts/check.sh --light
+    cost: { cpus: 2, memory: 6GiB }
+  integration:
+    command: ./scripts/check.sh --integration
+    cost: { cpus: 4, memory: 12GiB }
+    services:
+      redis: { image: redis:7, env: { } }
+  full:
+    command: ./scripts/check.sh --full
+    cost: { cpus: 6, memory: 24GiB, class: full }
+  run:                       # `pitlane run -- <any command>`
+    allow_command: true
+    cost: { cpus: 2, memory: 4GiB }
+limits: { full: 1 }           # server-wide class limits live in the server resource
+```
+
+`projects.apply` validates the config, supports `--dry-run` (shows the diff and what queued jobs it would affect: none, since jobs are frozen), and stores a new version; `projects.rollback` restores one. The server's own settings (listen address, lease TTL, class limits) are also a resource; only the data directory and bootstrap token live in a file.
+
+## 6. MCP and CLI: one set of operations
+
+Every operation exists in three forms generated from one definition: an HTTP endpoint (OpenAPI), an MCP tool, and a CLI command with `--json`. Names match:
+
+| Area | Operations |
+| --- | --- |
+| Jobs | `jobs.run` (snapshot work tree, submit, wait), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
+| Runs | `runs.submit`, `runs.get`, `runs.wait` |
+| Logs | `logs.tail`, `logs.get` (range, grep), `outputs.get` |
+| Machines | `machines.list`, `machines.invite` (one-time join code), `machines.drain`, `machines.pause`, `machines.resume`, `machines.remove` |
+| Projects | `projects.list`, `projects.get`, `projects.apply`, `projects.rollback`, `projects.history` |
+| Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke` |
+| Health | `doctor` (server and, on a machine, agent: runtime, tailnet, disk, image pulls, clock), `events.watch`, `audit.list` |
+
+Agent-friendly by rule:
+
+- **Blocking calls return the job's result.** `pitlane run -- <cmd>` and `pitlane wait` exit with the test's own exit code; an agent treats a remote run like a local one.
+- **Actionable errors.** Every error has a stable `code`, a human `message` and a `next` hint, e.g. `{"code":"no_capacity","message":"no online machine has label arm64","next":"machines.list"}`.
+- **Idempotent writes.** Writes take an optional `request_id`; a retry returns the first result.
+- **Self-describing.** `pitlane schema` prints the operations and the event schema; the MCP tool list is generated from the same source.
+- **Least privilege.** Token scopes: `submit` (coding agents: run, wait, read their jobs), `operate` (cancel or prioritize any job, drain machines), `admin` (projects, tokens), `join` (one-time, a new machine). Every write is in the audit log with the token and the job labels.
+
+## 7. Adapters
+
+Adapters are not part of Pitlane. Pitlane publishes the **contract** for writing them: the OpenAPI spec, the event schema (SSE at `GET /v1/events`, and webhooks with HMAC signatures), the CLI, and an **adapter guide written for agents** (`docs/adapters.md`, plus `llms.txt`). It also ships a **conformance kit**: `pitlane dev fake-server` replays scripted event sequences (requeue, lost lease, cancel, supersede, withdraw) so an adapter can be tested without machines.
+
+Recipes in the guide (generic, no product names):
+
+- **Hand-off from an existing queue.** A local queue gives a waiting job to Pitlane when a remote machine is free. Only hand off jobs that are not limited by a class the local queue also enforces: Pitlane cannot see what the local queue runs, so a global `full: 1` only holds once all full suites go through Pitlane. The local queue then mirrors the remote state, log and exit code back into its own job record. If no machine takes the job in time, or a lease is lost, it is withdrawn and the local queue runs it as before. `pitlane submit` has the flags for this: `--if-idle`, `--claim-timeout`, `--race-cmd`, `--decline-on-requeue`, and `--result-file` whose line never collides with the test's exit code.
+- **Agent runtime.** Label jobs with the requesting session; post results back to it.
+- **Dashboards and status checks.** Consume `events.watch`.
+
+## 8. Security
+
+- The server binds only to tailnet or loopback addresses (`--listen-unsafe` exists for tests).
+- Tokens are random, stored as SHA-256 hashes, scoped and revocable. Machine tokens come from one-time join codes.
+- The network layer (WireGuard via Tailscale) provides encryption and machine identity; Pitlane adds per-client authorization on top.
+- Job containers run the project's code with the project's privileges. A machine should only join a server whose projects it trusts. Containers get no host socket, and service containers are reachable only from the job's network.
+- No secrets in configs: secrets a job needs are references to `secrets` on the server, delivered only to the leased job. This lands after v0.1; v0.1 jobs get no secrets.
+
+## 9. Design constraints
+
+- **Orgs in the data model.** Every job, project, machine, token and event belongs to an `org`. A server has one implicit org today.
+- **A store interface.** The scheduler talks to a `Store` interface; SQLite is the implementation. The tests are written against the interface.
+- **Agents connect out.** Agents only make outbound HTTPS requests (long-poll leases, log uploads) and never accept connections, so they work behind NAT and firewalls. The tailnet-only bind is a server-side setting on top.
+- **Usage report.** The server keeps per-job resource usage (run time × cost, log and output bytes) for `usage.report`.
+
+## 10. Delivery plan
+
+**v0.1 (first PR):**
+- `serve`, `agent`, CLI and `mcp`, with jobs, labels, dedupe, priority, cost/labels/class-limit scheduling, fenced leases, git bundles, fresh container per job, services, caches and outputs.
+- Projects as versioned resources, scoped tokens, join codes, `doctor`, the event stream.
+- `go test` for the scheduler and leases, an end-to-end test (server + agent + Docker + fixture repo) in CI, the multi-arch base image, and a macOS installer through `pitlane machine join`.
+
+**v0.2:** supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
+
+**Later:** a shared build cache over the tailnet, a read-only web view, and a cleaned-up history for the open-source release.
+
+## 11. Open questions
+
+1. **Container runtime on macOS.** OrbStack and Docker Desktop both expose a Docker socket; the agent talks to it through the Docker Engine API, with no CLI dependency. Is Podman support needed?
+2. **Services vs. in-image daemons.** Some stacks start their own databases inside the test container (e.g. a native Postgres runtime). Both work: `services` for sidecar images, or the image itself.
+3. **Server high availability.** Out of scope; one server per team, with state in one SQLite file that is easy to back up.
