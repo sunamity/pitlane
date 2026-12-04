@@ -124,6 +124,10 @@ type Store interface {
 	// RetainImages removes the images of each key last used before `before`, except the keep
 	// most recently used keys of each project and keys being built, and returns them.
 	RetainImages(ctx context.Context, org string, before time.Time, keep int) ([]api.Image, error)
+	// EvictImages marks stored images missing, least recently used first, until the built ones
+	// take at most maxTotal bytes, sparing images unfinished jobs need and keepKey/keepPlatform;
+	// it returns them as they were.
+	EvictImages(ctx context.Context, org string, maxTotal int64, keepKey, keepPlatform string) ([]api.Image, error)
 
 	// Machines.
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error

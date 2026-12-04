@@ -228,13 +228,40 @@ func (s *Store) DeleteImages(ctx context.Context, org, key, platform, actor stri
 	return out, err
 }
 
+// inUseImages is the image keys of the org's unfinished jobs (queued or running): retention and
+// the quota leave them alone, since those jobs still need them.
+func (t *txn) inUseImages(ctx context.Context, org string) (map[string]bool, error) {
+	rows, err := t.QueryContext(ctx, `SELECT spec FROM jobs WHERE org = ? AND state IN ('queued', 'running')`, org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := map[string]bool{}
+	for rows.Next() {
+		var spec string
+		if err := rows.Scan(&spec); err != nil {
+			return nil, err
+		}
+		for _, b := range fromJSON[api.JobSpec](spec).Builds() {
+			for _, k := range b.Keys {
+				keys[k] = true
+			}
+		}
+	}
+	return keys, rows.Err()
+}
+
 // RetainImages removes the images last used before `before`, except the keep most recently used
-// keys of each project on each platform (keys differ per platform) and images being built. It
-// returns the removed rows (the server deletes their files).
+// keys of each project on each platform (keys differ per platform), images being built and
+// images an unfinished job needs. It returns the removed rows (the server deletes their files).
 func (s *Store) RetainImages(ctx context.Context, org string, before time.Time, keep int) ([]api.Image, error) {
 	var out []api.Image
 	err := s.tx(ctx, func(t *txn) error {
 		all, err := queryImages(ctx, t, t.now, `org = ? ORDER BY project, platform, last_used DESC, key`, org)
+		if err != nil {
+			return err
+		}
+		inUse, err := t.inUseImages(ctx, org)
 		if err != nil {
 			return err
 		}
@@ -243,7 +270,7 @@ func (s *Store) RetainImages(ctx context.Context, org string, before time.Time, 
 			if g := im.Project + "\x00" + im.Platform; g != group {
 				n, group = 0, g
 			}
-			if n++; n <= keep || !im.LastUsed.Before(before) || im.State == api.ImageBuilding {
+			if n++; n <= keep || !im.LastUsed.Before(before) || im.State == api.ImageBuilding || inUse[im.Key] {
 				continue
 			}
 			if _, err := t.ExecContext(ctx, `DELETE FROM images WHERE org = ? AND key = ? AND platform = ?`, org, im.Key, im.Platform); err != nil {
@@ -255,6 +282,50 @@ func (s *Store) RetainImages(ctx context.Context, org string, before time.Time, 
 					return err
 				}
 			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// EvictImages forgets stored images, least recently used first, until the built images of the
+// org take at most maxTotal bytes; images an unfinished job needs and the one just stored
+// (keepKey on keepPlatform) stay. Evicted images are missing again (the next job that needs one
+// builds it); it returns them as they were, for the server to delete their files.
+func (s *Store) EvictImages(ctx context.Context, org string, maxTotal int64, keepKey, keepPlatform string) ([]api.Image, error) {
+	var out []api.Image
+	err := s.tx(ctx, func(t *txn) error {
+		built, err := queryImages(ctx, t, t.now, `org = ? AND built_at > 0 ORDER BY last_used, key, platform`, org)
+		if err != nil {
+			return err
+		}
+		var total int64
+		for _, im := range built {
+			total += im.Size
+		}
+		if total <= maxTotal {
+			return nil
+		}
+		inUse, err := t.inUseImages(ctx, org)
+		if err != nil {
+			return err
+		}
+		for _, im := range built {
+			if total <= maxTotal {
+				break
+			}
+			if inUse[im.Key] || (im.Key == keepKey && im.Platform == keepPlatform) {
+				continue
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE images SET size = 0, sha256 = '', image_ids = '', file = '', built_by = '', built_job = '', built_at = 0
+				WHERE org = ? AND key = ? AND platform = ?`, org, im.Key, im.Platform); err != nil {
+				return err
+			}
+			if err := t.record(ctx, imageEvent(api.EvImageDeleted, "", org, "", "", im)); err != nil {
+				return err
+			}
+			total -= im.Size
+			out = append(out, im)
 		}
 		return nil
 	})

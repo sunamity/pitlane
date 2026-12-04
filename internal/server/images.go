@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -200,15 +202,102 @@ func (s *Server) machineImageLease(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var req api.ImageLeaseRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
 	ctx, org := c.r.Context(), c.org()
 	st, err := s.store.Settings(ctx, org)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.mayBuild(ctx, org, c.p.Machine, ir.platform, req, st); err != nil {
 		return nil, err
 	}
 	if err := s.store.LeaseImage(ctx, org, ir.key, ir.platform, c.p.Machine, ir.job.ID, c.r.URL.Query().Get("lease")); err != nil {
 		return nil, err
 	}
 	return api.ImageLease{Tag: ir.tag, BuildTimeoutMs: store.BuildTimeout(st).Milliseconds(), MaxBytes: store.ImageMax(st)}, nil
+}
+
+// mayBuild decides whether machine may build images for platform: it must carry every label of
+// build_labels, and build on the base the image keys were computed for (baseImages): the
+// default helper image of its release, which is the release's base image tar the server serves
+// (its ID), or, when the server serves none, the server's own version. A machine with another
+// base (an older or newer release, its own helper_image) would build an image the key does not
+// describe; it loads what others build.
+func (s *Server) mayBuild(ctx context.Context, org, machine, platform string, req api.ImageLeaseRequest, st api.Settings) error {
+	refuse := func(format string, a ...any) error {
+		return api.E(api.CodeBuildRefused, "machine.image_get with wait_ms: it loads the image once another machine built it", format, a...)
+	}
+	if len(st.BuildLabels) > 0 {
+		ms, err := s.store.Machines(ctx, org)
+		if err != nil {
+			return err
+		}
+		for _, m := range ms {
+			if m.Name != machine {
+				continue
+			}
+			for _, l := range st.BuildLabels {
+				if !slices.Contains(m.Labels, l) {
+					return refuse("%s lacks the label %s that build_labels requires of machines that build images", machine, l)
+				}
+			}
+		}
+	}
+	if want := api.BaseImageRepo + ":" + req.Version; req.Version == "" || req.BaseRef != want {
+		return refuse("%s builds on %q, not on the default base image of its release (%s): it may only load images", machine, req.BaseRef, want)
+	}
+	ids, err := s.baseImageIDs(platform)
+	switch {
+	case err != nil:
+		return err
+	case ids == nil && req.Version != s.opts.Version:
+		return refuse("%s runs %s and the server %s, which keys images by its own version (it serves no base image tar): upgrade one of them", machine, req.Version, s.opts.Version)
+	case ids != nil && !slices.Contains(ids, req.BaseID):
+		return refuse("the base image of %s (%s, %s) is not the release's base image the server serves (%s): upgrade it, or the server's release files", machine, req.BaseRef, req.BaseID, api.BaseImageFile(platform))
+	}
+	return nil
+}
+
+// baseImageIDs is the image IDs of the release's base image tar for platform in the downloads
+// dir, nil when there is none. It is read once per version of the file.
+func (s *Server) baseImageIDs(platform string) ([]string, error) {
+	file := filepath.Join(s.opts.DownloadsDir, api.BaseImageFile(platform))
+	st, err := os.Stat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	stamp := fmt.Sprintf("%d/%d", st.Size(), st.ModTime().UnixNano())
+	s.mu.Lock()
+	c, ok := s.baseIDs[platform]
+	s.mu.Unlock()
+	if ok && c.stamp == stamp {
+		return c.ids, nil
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := imagetar.Check(f, "", 0)
+	if err != nil {
+		return nil, fmt.Errorf("the base image %s in the downloads dir: %w", file, err)
+	}
+	s.mu.Lock()
+	s.baseIDs[platform] = baseIDs{stamp: stamp, ids: info.IDs}
+	s.mu.Unlock()
+	return info.IDs, nil
+}
+
+// baseIDs caches baseImageIDs for one file version.
+type baseIDs struct {
+	stamp string
+	ids   []string
 }
 
 func (s *Server) machineImageRelease(c *call) (any, error) {
@@ -288,6 +377,7 @@ func (s *Server) machineImagePut(c *call) (any, error) {
 		s.log.Error("image metadata", "file", dst, "err", err)
 	}
 	s.log.Info("image built", "tag", ir.tag, "platform", ir.platform, "machine", c.p.Machine, "size", body.n)
+	s.enforceImageQuota(ctx, org, st, ir.key, ir.platform)
 	return built, nil
 }
 
@@ -342,18 +432,53 @@ func (s *Server) removeImageFiles(org string, ims []api.Image) {
 // retainImages applies the image retention: images unused for image_retention go, except each
 // project's newest image_keep keys.
 func (s *Server) retainImages(ctx context.Context, org string, st api.Settings, now time.Time) {
-	keepFor, keep := store.ImageRetention(st)
-	if keepFor == 0 {
+	s.sweepUploads(now.Add(-staleUpload))
+	if keepFor, keep := store.ImageRetention(st); keepFor > 0 {
+		removed, err := s.store.RetainImages(ctx, org, now.Add(-keepFor), keep)
+		if err != nil {
+			s.log.Error("retention: images", "err", err)
+		}
+		s.removeImageFiles(org, removed)
+		if len(removed) > 0 {
+			s.log.Info("retention: removed old images", "images", len(removed))
+		}
+	}
+	s.enforceImageQuota(ctx, org, st, "", "")
+}
+
+// enforceImageQuota keeps the stored images within images_total_max, sparing keepKey on
+// keepPlatform (an image just stored).
+func (s *Server) enforceImageQuota(ctx context.Context, org string, st api.Settings, keepKey, keepPlatform string) {
+	limit := store.ImagesTotalMax(st)
+	if limit == 0 {
 		return
 	}
-	removed, err := s.store.RetainImages(ctx, org, now.Add(-keepFor), keep)
+	evicted, err := s.store.EvictImages(ctx, org, limit, keepKey, keepPlatform)
 	if err != nil {
-		s.log.Error("retention: images", "err", err)
+		s.log.Error("images: quota", "err", err)
+	}
+	s.removeImageFiles(org, evicted)
+	if len(evicted) > 0 {
+		s.log.Info("images: over images_total_max, removed the least recently used", "images", len(evicted), "limit", api.FormatSize(limit))
+	}
+}
+
+// staleUpload is how old an unfinished upload's temporary file must be before the hourly
+// pass deletes it (an upload of image_max at a slow link still finishes well within it).
+const staleUpload = 6 * time.Hour
+
+// sweepUploads deletes temporary upload files last written before cutoff (zero: all of them,
+// at startup, when no upload runs).
+func (s *Server) sweepUploads(cutoff time.Time) {
+	dir := filepath.Join(s.imagesDir(), ".tmp")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
 		return
 	}
-	s.removeImageFiles(org, removed)
-	if len(removed) > 0 {
-		s.log.Info("retention: removed old images", "images", len(removed))
+	for _, e := range ents {
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && (cutoff.IsZero() || fi.ModTime().Before(cutoff)) {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
 	}
 }
 

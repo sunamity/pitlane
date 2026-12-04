@@ -31,8 +31,13 @@ func imageTar(t *testing.T, tags []string, indexName string, pad int) []byte {
 
 // buildProject applies project "app" that builds from ci/Dockerfile and uploads a commit with
 // it; it returns the commit.
+// leaseBody is a machine's build lease request on the default base of the server's version
+// ("test", set by buildProject; the server serves no base image tar).
+var leaseBody = api.ImageLeaseRequest{BaseRef: "pitlane-base:test", Version: "test"}
+
 func (h *harness) buildProject() string {
 	h.t.Helper()
+	h.srv.opts.Version = "test"
 	src := gittest.New(h.t)
 	os.MkdirAll(filepath.Join(src.Dir, "ci"), 0o755)
 	os.WriteFile(filepath.Join(src.Dir, "ci", "Dockerfile"), []byte("FROM pitlane-base\n"), 0o644)
@@ -72,7 +77,7 @@ func TestImageBuildSingleFlight(t *testing.T) {
 	lb := h.leasedBuildJob(commit, tokB)
 	key := la.Spec.ImageBuild.Keys["linux/amd64"]
 	tag := la.Spec.ImageBuild.Tag("linux/amd64")
-	if lb.Spec.ImageBuild.Keys["linux/amd64"] != key || tag != "pitlane.local/app:"+key || la.Spec.Image != "pitlane.local/app" {
+	if lb.Spec.ImageBuild.Keys["linux/amd64"] != key || tag != "pitlane.local/default/app:"+key || la.Spec.Image != "pitlane.local/default/app" {
 		t.Fatalf("both jobs need the same image: %v / %v", la.Spec.ImageBuild, lb.Spec.ImageBuild)
 	}
 
@@ -88,18 +93,29 @@ func TestImageBuildSingleFlight(t *testing.T) {
 
 	// A gets the build; B is told A builds it.
 	var lease api.ImageLease
-	h.call("POST", imagePath(la, "/lease"), tokA, nil, &lease)
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &lease)
 	if lease.Tag != tag || lease.BuildTimeoutMs != 30*60*1000 || lease.MaxBytes != 8<<30 {
 		t.Fatalf("image lease: %+v", lease)
 	}
-	h.call("POST", imagePath(la, "/lease"), tokA, nil, &lease) // the holder may ask again
-	e, _ := h.fail("POST", imagePath(lb, "/lease"), tokB, nil, api.CodeImageBuilding)
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &lease) // the holder may ask again
+	e, _ := h.fail("POST", imagePath(lb, "/lease"), tokB, leaseBody, api.CodeImageBuilding)
 	if !strings.Contains(e.Message, "building on a") {
 		t.Fatalf("image_building: %+v", e)
 	}
 	h.call("GET", "/v1/images", h.admin, nil, &ims)
-	if ims[0].State != api.ImageBuilding || ims[0].BuildingOn != "a" {
+	amd := slices.IndexFunc(ims, func(im api.Image) bool { return im.Platform == "linux/amd64" })
+	if amd < 0 || ims[amd].State != api.ImageBuilding || ims[amd].BuildingOn != "a" {
 		t.Fatalf("building: %+v", ims)
+	}
+
+	// Base identity: only a machine on the default base of the key's release builds; one with
+	// its own helper_image, or of another version, only loads.
+	for _, req := range []api.ImageLeaseRequest{
+		{BaseRef: "registry.example.com/my-base:1", Version: "test"},
+		{BaseRef: "pitlane-base:v9.9.9", Version: "v9.9.9"},
+		{},
+	} {
+		h.fail("POST", imagePath(lb, "/lease"), tokB, req, api.CodeBuildRefused)
 	}
 
 	// B waits; A's upload wakes it with the image.
@@ -176,7 +192,7 @@ func TestImageBuildSingleFlight(t *testing.T) {
 		resp.Header.Get("X-Pitlane-Image-Max") != strconv.FormatInt(8<<30, 10) {
 		t.Fatalf("download headers: %v", resp.Header)
 	}
-	h.fail("POST", imagePath(lb, "/lease"), tokB, nil, api.CodeConflict) // built: nothing to lease
+	h.fail("POST", imagePath(lb, "/lease"), tokB, leaseBody, api.CodeConflict) // built: nothing to lease
 
 	var evs []api.Event
 	h.call("GET", "/v1/events/list?types=image.built,image.loaded", h.admin, nil, &evs)
@@ -189,7 +205,7 @@ func TestImageBuildSingleFlight(t *testing.T) {
 	saved, _ := os.ReadFile(stored)
 	os.Remove(stored)
 	h.fail("GET", imagePath(lb, ""), tokB, nil, api.CodeNotFound)
-	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	h.call("POST", imagePath(lb, "/lease"), tokB, leaseBody, &api.ImageLease{})
 	h.call("PUT", imagePath(lb, ""), tokB, saved, &built)
 	stored = filepath.Join(keyDir, storedFile())
 
@@ -212,7 +228,7 @@ func TestImageLeaseReleaseAndLimits(t *testing.T) {
 	_, tokB := h.joinMachine("b")
 	la := h.leasedBuildJob(commit, tokA)
 	lb := h.leasedBuildJob(commit, tokB)
-	h.call("POST", imagePath(la, "/lease"), tokA, nil, &api.ImageLease{})
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &api.ImageLease{})
 
 	// A waiter sees a release at once and may build itself.
 	released := make(chan int, 1)
@@ -230,7 +246,7 @@ func TestImageLeaseReleaseAndLimits(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the waiter was not woken by the release")
 	}
-	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	h.call("POST", imagePath(lb, "/lease"), tokB, leaseBody, &api.ImageLease{})
 
 	// image_max caps the upload.
 	h.call("PUT", "/v1/settings", h.admin, api.Settings{ImageMax: "1MiB"}, &api.Settings{})
@@ -298,7 +314,7 @@ func TestImageLeaseFollowsTheJobLease(t *testing.T) {
 	_, tokB := h.joinMachine("b")
 	la := h.leasedBuildJob(commit, tokA)
 	lb := h.leasedBuildJob(commit, tokB)
-	h.call("POST", imagePath(la, "/lease"), tokA, nil, &api.ImageLease{})
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &api.ImageLease{})
 	key := la.Spec.ImageBuild.Keys["linux/amd64"]
 	ctx := context.Background()
 	state := func() api.Image {
@@ -323,7 +339,7 @@ func TestImageLeaseFollowsTheJobLease(t *testing.T) {
 	if im := state(); im.State != api.ImageMissing {
 		t.Fatalf("after the job lease ran out: %+v", im)
 	}
-	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	h.call("POST", imagePath(lb, "/lease"), tokB, leaseBody, &api.ImageLease{})
 	if im := state(); im.State != api.ImageBuilding || im.BuildingOn != "b" {
 		t.Fatalf("B's lease: %+v", im)
 	}
@@ -348,6 +364,7 @@ func TestImageRetention(t *testing.T) {
 		h.call("POST", "/v1/projects/"+p+"/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
 	}
 	// submit commits a new ci/Dockerfile and submits it to project p: a new key.
+	var jobs []string
 	submit := func(p string, n int) map[string]string {
 		os.WriteFile(filepath.Join(src.Dir, "ci", "Dockerfile"), []byte(fmt.Sprintf("FROM pitlane-base\nRUN echo %d\n", n)), 0o644)
 		src.Git("add", ".")
@@ -355,6 +372,7 @@ func TestImageRetention(t *testing.T) {
 		h.call("POST", "/v1/projects/"+p+"/git/upload", h.admin, src.Bundle("HEAD"), &api.UploadResult{})
 		var res api.SubmitResult
 		h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: p, Scope: "unit", Commit: commit}, &res)
+		jobs = append(jobs, res.Job.ID)
 		return res.Job.Spec.ImageBuild.Keys
 	}
 	// Five builds of app, a day apart (oldest first), and one of other, all a month old; then
@@ -376,7 +394,11 @@ func TestImageRetention(t *testing.T) {
 		t.Fatalf("retention 0 removed images: %d left", len(ims))
 	}
 	// Defaults (14d, keep 3): on each platform app keeps today's key and the two newest old
-	// ones; other keeps its only key, however old.
+	// ones; other keeps its only key, however old. And the oldest build of app stays too: its
+	// job is still queued, and needs it. The other jobs are done.
+	for _, id := range jobs[1:] {
+		h.call("POST", "/v1/jobs/"+id+"/cancel", h.admin, api.CancelRequest{}, &api.CancelResult{})
+	}
 	h.call("PUT", "/v1/settings", h.admin, api.Settings{}, &api.Settings{})
 	h.srv.retain(ctx, now)
 	left := map[string]bool{}
@@ -385,7 +407,7 @@ func TestImageRetention(t *testing.T) {
 		left[im.Key] = true
 	}
 	var want []string
-	for _, b := range []map[string]string{recent, builds[4], builds[3], other} {
+	for _, b := range []map[string]string{recent, builds[4], builds[3], other, builds[0]} {
 		want = append(want, b["linux/amd64"], b["linux/arm64"])
 	}
 	if len(left) != len(want) {
@@ -419,10 +441,10 @@ func TestImageStalePut(t *testing.T) {
 	la := h.leasedBuildJob(commit, tokA)
 	lb := h.leasedBuildJob(commit, tokB)
 	tag := la.Spec.ImageBuild.Tag("linux/amd64")
-	h.call("POST", imagePath(la, "/lease"), tokA, nil, &api.ImageLease{})
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &api.ImageLease{})
 	// A's job ends (its build lease with it); B builds and stores its image.
 	h.call("POST", "/v1/jobs/"+la.JobID+"/attempt/report?lease="+la.LeaseID, tokA, api.Report{State: api.StateError, Reason: "x"}, nil)
-	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	h.call("POST", imagePath(lb, "/lease"), tokB, leaseBody, &api.ImageLease{})
 	newer := imageTar(t, []string{tag}, "", 100)
 	var built api.Image
 	h.call("PUT", imagePath(lb, ""), tokB, newer, &built)
@@ -442,5 +464,59 @@ func TestImageStalePut(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(dir, built.File))
 	if !bytes.Equal(got, newer) {
 		t.Fatal("the stored image changed")
+	}
+}
+
+// Who may build: machines with every label of build_labels, on the base the key was computed
+// for (the ID of the base image tar the server serves).
+func TestImageBuildPolicy(t *testing.T) {
+	h := newHarness(t)
+	commit := h.buildProject()
+	// The server serves a base image tar: keys and builders follow it.
+	base, baseID := imagetartest.Tar([]string{"pitlane-base:test"}, "", 10)
+	os.MkdirAll(h.srv.opts.DownloadsDir, 0o755)
+	os.WriteFile(filepath.Join(h.srv.opts.DownloadsDir, "pitlane-base-linux-amd64.tar"), base, 0o644)
+	_, tokA := h.joinMachine("a")
+	la := h.leasedBuildJob(commit, tokA)
+	wrongBase := api.ImageLeaseRequest{BaseRef: "pitlane-base:test", Version: "test", BaseID: "sha256:" + strings.Repeat("0", 64)}
+	e, _ := h.fail("POST", imagePath(la, "/lease"), tokA, wrongBase, api.CodeBuildRefused)
+	if !strings.Contains(e.Message, "pitlane-base-linux-amd64.tar") {
+		t.Fatalf("refusal: %+v", e)
+	}
+	// build_labels: a has only "linux" (joinMachine).
+	h.call("PUT", "/v1/settings", h.admin, api.Settings{BuildLabels: []string{"builder"}}, &api.Settings{})
+	right := api.ImageLeaseRequest{BaseRef: "pitlane-base:test", Version: "test", BaseID: baseID}
+	e, _ = h.fail("POST", imagePath(la, "/lease"), tokA, right, api.CodeBuildRefused)
+	if !strings.Contains(e.Message, "builder") {
+		t.Fatalf("build_labels refusal: %+v", e)
+	}
+	h.call("PUT", "/v1/settings", h.admin, api.Settings{BuildLabels: []string{"linux"}}, &api.Settings{})
+	h.call("POST", imagePath(la, "/lease"), tokA, right, &api.ImageLease{})
+}
+
+// Past images_total_max the least recently used images go, never one a queued job needs.
+func TestImageQuota(t *testing.T) {
+	h := newHarness(t)
+	commit := h.buildProject()
+	_, tokA := h.joinMachine("a")
+	la := h.leasedBuildJob(commit, tokA)
+	tag := la.Spec.ImageBuild.Tag("linux/amd64")
+	h.call("POST", imagePath(la, "/lease"), tokA, leaseBody, &api.ImageLease{})
+	h.call("PUT", imagePath(la, ""), tokA, imageTar(t, []string{tag}, "", 3<<20), &api.Image{})
+	key := la.Spec.ImageBuild.Keys["linux/amd64"]
+	ctx := context.Background()
+	st := api.Settings{ImagesTotalMax: "1MiB"}
+	// The job is running: its image stays, even over the quota.
+	h.srv.enforceImageQuota(ctx, api.DefaultOrg, st, "", "")
+	if im, _ := h.srv.store.Image(ctx, api.DefaultOrg, key, "linux/amd64"); im.State != api.ImageBuilt {
+		t.Fatalf("an image a running job needs was evicted: %+v", im)
+	}
+	h.call("POST", "/v1/jobs/"+la.JobID+"/attempt/report?lease="+la.LeaseID, tokA, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
+	h.srv.enforceImageQuota(ctx, api.DefaultOrg, st, "", "")
+	if im, _ := h.srv.store.Image(ctx, api.DefaultOrg, key, "linux/amd64"); im.State != api.ImageMissing {
+		t.Fatalf("over the quota, unused: %+v", im)
+	}
+	if ents, _ := os.ReadDir(filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key)); len(ents) != 0 {
+		t.Fatalf("files left: %v", ents)
 	}
 }
