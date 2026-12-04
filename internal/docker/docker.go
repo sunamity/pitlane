@@ -139,20 +139,24 @@ func (c *Client) url(path string, q url.Values) string {
 
 // do sends a request and returns the response for 2xx; otherwise it decodes the error body.
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, body any) (*http.Response, error) {
-	var rd io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, err
-		}
-		rd = bytes.NewReader(b)
+	if body == nil {
+		return c.doRaw(ctx, method, path, q, nil, "")
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.url(path, q), rd)
+	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	return c.doRaw(ctx, method, path, q, bytes.NewReader(b), "application/json")
+}
+
+// doRaw is do with a raw body of content type ctype (a tar, streamed).
+func (c *Client) doRaw(ctx context.Context, method, path string, q url.Values, body io.Reader, ctype string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.url(path, q), body)
+	if err != nil {
+		return nil, err
+	}
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
