@@ -109,23 +109,58 @@ func csrfToken(id string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, sess Session) {
-	http.SetCookie(w, &http.Cookie{Name: api.SessionCookie, Value: sess.ID, Path: "/", Expires: sess.ExpiresAt,
-		MaxAge: int(time.Until(sess.ExpiresAt).Seconds()), HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+// secureCookie reports whether the session cookie is Secure (and named SecureSessionCookie):
+// over TLS, and always on ui_listen, because the tunnel in front of it terminates TLS. The
+// tunnel's own hints (Cf-Visitor {"scheme":"https"}, X-Forwarded-Proto: https) are trusted only
+// on ui_listen, where they can only confirm what is already assumed; on the main listener anyone
+// on the tailnet could send them, so they are ignored there.
+func secureCookie(r *http.Request) bool {
+	return r.TLS != nil || onUI(r)
 }
 
+// sessionCookie reads the session id: the __Host- cookie first, else the older plain one
+// (legacy: cookies set before the rename; they are reissued under the new name over https).
+func sessionCookie(r *http.Request) (id string, legacy bool) {
+	if c, err := r.Cookie(api.SecureSessionCookie); err == nil && c.Value != "" {
+		return c.Value, false
+	}
+	if c, err := r.Cookie(api.SessionCookie); err == nil && c.Value != "" {
+		return c.Value, true
+	}
+	return "", false
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sess Session) {
+	c := &http.Cookie{Name: api.SessionCookie, Value: sess.ID, Path: "/", Expires: sess.ExpiresAt,
+		MaxAge: int(sess.ExpiresAt.Sub(s.now()).Seconds()), HttpOnly: true, SameSite: http.SameSiteStrictMode}
+	if secureCookie(r) {
+		c.Name, c.Secure = api.SecureSessionCookie, true
+		if _, err := r.Cookie(api.SessionCookie); err == nil {
+			http.SetCookie(w, expiredCookie(api.SessionCookie, false))
+		}
+	}
+	http.SetCookie(w, c)
+}
+
+// clearSessionCookie ends the session cookie under both names.
 func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: api.SessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+	http.SetCookie(w, expiredCookie(api.SessionCookie, secureCookie(r)))
+	http.SetCookie(w, expiredCookie(api.SecureSessionCookie, true)) // a __Host- cookie must be Secure, even to clear it
+}
+
+func expiredCookie(name string, secure bool) *http.Cookie {
+	return &http.Cookie{Name: name, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode}
 }
 
 // cookieSession returns the request's web session (nil without a session cookie), re-sending
-// the cookie when its expiry slid and clearing it when it is no longer valid.
+// the cookie when its expiry slid or it still has its old name over https, and clearing it when
+// it is no longer valid.
 func (s *Server) cookieSession(w http.ResponseWriter, r *http.Request) (*Session, error) {
-	c, err := r.Cookie(api.SessionCookie)
-	if err != nil || c.Value == "" {
+	id, legacy := sessionCookie(r)
+	if id == "" {
 		return nil, nil
 	}
-	sess, err := s.Session(r.Context(), c.Value)
+	sess, err := s.Session(r.Context(), id)
 	if err != nil {
 		if api.IsCode(err, api.CodeUnauthorized) {
 			clearSessionCookie(w, r)
@@ -133,8 +168,8 @@ func (s *Server) cookieSession(w http.ResponseWriter, r *http.Request) (*Session
 		}
 		return nil, err
 	}
-	if sess.Extended {
-		setSessionCookie(w, r, sess)
+	if sess.Extended || legacy && secureCookie(r) {
+		s.setSessionCookie(w, r, sess)
 	}
 	return &sess, nil
 }
@@ -215,7 +250,7 @@ func (s *Server) sessionCreate(c *call) (any, error) {
 		}
 		return nil, err
 	}
-	setSessionCookie(c.w, c.r, sess)
+	s.setSessionCookie(c.w, c.r, sess)
 	return sess.info(), nil
 }
 

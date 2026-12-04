@@ -45,9 +45,12 @@ const (
 // Web sessions: POST /v1/session exchanges a token for an HttpOnly cookie. The cookie then
 // authenticates /v1 like a bearer token; state-changing requests also send the session's CSRF
 // token in HeaderCSRF and must come from the same origin.
+// Over https (TLS, or ui_listen behind a tunnel) the cookie is SecureSessionCookie: Secure,
+// Path=/, no Domain, so the browser binds it to this host.
 const (
-	SessionCookie = "pitlane_session"
-	HeaderCSRF    = "X-Pitlane-CSRF"
+	SessionCookie       = "pitlane_session"
+	SecureSessionCookie = "__Host-pitlane_session"
+	HeaderCSRF          = "X-Pitlane-CSRF"
 )
 
 // LoginRequest is what session.create takes.

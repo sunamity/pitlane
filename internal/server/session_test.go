@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ import (
 type browser struct {
 	h      *harness
 	cookie string
+	name   string // the session cookie's name (default api.SessionCookie)
 	csrf   string
 	base   string            // default the harness's server
 	always map[string]string // headers on every request (e.g. a proxy's assertion)
@@ -36,7 +39,7 @@ func (b *browser) do(method, path string, body any, hdr map[string]string) (*htt
 	}
 	req, _ := http.NewRequest(method, base+path, r)
 	if b.cookie != "" {
-		req.AddCookie(&http.Cookie{Name: api.SessionCookie, Value: b.cookie})
+		req.AddCookie(&http.Cookie{Name: cmp.Or(b.name, api.SessionCookie), Value: b.cookie})
 	}
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	for k, v := range b.always {
@@ -56,11 +59,14 @@ func (b *browser) do(method, path string, body any, hdr map[string]string) (*htt
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
 	for _, c := range resp.Cookies() {
-		if c.Name == api.SessionCookie {
-			b.cookie = c.Value
-			if c.MaxAge < 0 {
-				b.cookie = ""
-			}
+		if c.Name != api.SessionCookie && c.Name != api.SecureSessionCookie {
+			continue
+		}
+		switch {
+		case c.MaxAge >= 0:
+			b.cookie, b.name = c.Value, c.Name
+		case c.Name == cmp.Or(b.name, api.SessionCookie):
+			b.cookie = ""
 		}
 	}
 	return resp, data
@@ -304,4 +310,78 @@ func TestReadScopeSession(t *testing.T) {
 	wantStatus(t, resp, data, 200)
 	resp, data = b.write("POST", "/v1/jobs", api.SubmitRequest{Project: "demo", Scope: "unit"})
 	wantStatus(t, resp, data, 403, "needs scope submit")
+}
+
+// setCookies returns the response's Set-Cookie headers by cookie name.
+func setCookies(resp *http.Response) map[string]string {
+	out := map[string]string{}
+	for _, v := range resp.Header.Values("Set-Cookie") {
+		name, _, _ := strings.Cut(v, "=")
+		out[name] = v
+	}
+	return out
+}
+
+// On ui_listen (a tunnel terminates TLS in front of it) the session cookie is always Secure and
+// named __Host-pitlane_session; the main listener over plain http keeps the old name, and does
+// not believe forwarded-proto headers.
+func TestSessionCookieSecure(t *testing.T) {
+	// A clock far from the real one: Max-Age must come from the server's clock.
+	clock := time.Now().Add(-400 * 24 * time.Hour)
+	h := newHarnessAt(t, func() time.Time { return clock })
+	ui := httptest.NewServer(h.srv.UIHandler())
+	t.Cleanup(ui.Close)
+
+	b := &browser{h: h, base: ui.URL}
+	resp, data := b.do("POST", "/v1/session", api.LoginRequest{Token: h.admin}, nil)
+	wantStatus(t, resp, data, 200)
+	set := setCookies(resp)[api.SecureSessionCookie]
+	for _, attr := range []string{"Secure", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=2592000"} {
+		if !strings.Contains(set, attr) {
+			t.Fatalf("ui_listen cookie lacks %s: %s", attr, set)
+		}
+	}
+	if strings.Contains(set, "Domain") || setCookies(resp)[api.SessionCookie] != "" || b.name != api.SecureSessionCookie {
+		t.Fatalf("ui_listen cookies: %v", resp.Header.Values("Set-Cookie"))
+	}
+	resp, data = b.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"auth":"session"`)
+	var info api.SessionInfo
+	_, data = b.do("GET", "/v1/session", nil, nil)
+	json.Unmarshal(data, &info)
+	b.csrf = info.CSRF
+
+	// Both names: the __Host- one is read.
+	resp, data = b.do("GET", "/v1/me", nil, map[string]string{"Cookie": api.SessionCookie + "=pls_bogus; " + api.SecureSessionCookie + "=" + b.cookie})
+	wantStatus(t, resp, data, 200, `"name":"admin"`)
+
+	// A cookie under the old name still works on ui_listen and is reissued under the new one.
+	old := h.login(h.admin) // on the main listener: the old name
+	if old.name != api.SessionCookie {
+		t.Fatalf("main listener cookie %q", old.name)
+	}
+	old.base = ui.URL
+	resp, data = old.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"admin"`)
+	cs := setCookies(resp)
+	if !strings.Contains(cs[api.SecureSessionCookie], "Secure") || !strings.Contains(cs[api.SessionCookie], "Max-Age=0") || old.name != api.SecureSessionCookie {
+		t.Fatalf("legacy cookie not migrated: %v", resp.Header.Values("Set-Cookie"))
+	}
+
+	// Logging out clears both names; the __Host- one with Secure.
+	resp, data = b.write("DELETE", "/v1/session", nil)
+	wantStatus(t, resp, data, 204)
+	cs = setCookies(resp)
+	if !strings.Contains(cs[api.SecureSessionCookie], "Max-Age=0") || !strings.Contains(cs[api.SecureSessionCookie], "Secure") || !strings.Contains(cs[api.SessionCookie], "Max-Age=0") {
+		t.Fatalf("logout cookies: %v", resp.Header.Values("Set-Cookie"))
+	}
+
+	// The main listener ignores the tunnel's hints: anyone on the tailnet could send them.
+	m := &browser{h: h}
+	resp, data = m.do("POST", "/v1/session", api.LoginRequest{Token: h.admin}, map[string]string{"X-Forwarded-Proto": "https", "Cf-Visitor": `{"scheme":"https"}`})
+	wantStatus(t, resp, data, 200)
+	cs = setCookies(resp)
+	if cs[api.SecureSessionCookie] != "" || strings.Contains(cs[api.SessionCookie], "Secure") || !strings.Contains(cs[api.SessionCookie], "Max-Age=2592000") {
+		t.Fatalf("main listener cookies: %v", resp.Header.Values("Set-Cookie"))
+	}
 }
