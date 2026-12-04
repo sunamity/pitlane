@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -96,8 +97,8 @@ type env struct {
 	url                               string
 	dir, bin, apps, state, log, stubs string
 	vars                              map[string]string
-	gate                              bool // healthz answers only once state/server-up exists
-	tamper                            bool // SHA256SUMS does not match
+	gate                              atomic.Bool // healthz answers only once state/server-up exists
+	tamper                            atomic.Bool // SHA256SUMS does not match
 }
 
 func newEnv(t *testing.T, osName, arch string) *env {
@@ -152,11 +153,11 @@ func newEnv(t *testing.T, osName, arch string) *env {
 	os.WriteFile(filepath.Join(dl, "SHA256SUMS"), []byte(sums.String()), 0o644)
 	h := srv.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" && e.gate && !e.exists("server-up") {
+		if r.URL.Path == "/healthz" && e.gate.Load() && !e.exists("server-up") {
 			http.Error(w, "unreachable", http.StatusServiceUnavailable)
 			return
 		}
-		if r.URL.Path == "/dl/SHA256SUMS" && e.tamper {
+		if r.URL.Path == "/dl/SHA256SUMS" && e.tamper.Load() {
 			io.WriteString(w, strings.Repeat("0", 64)+"  pitlane-"+osName+"-"+arch+"\n")
 			return
 		}
@@ -291,7 +292,7 @@ func TestInstallLinuxReachableAndRerun(t *testing.T) {
 func TestInstallChecksumMismatch(t *testing.T) {
 	e := newEnv(t, "linux", "arm64")
 	e.touch("docker-up")
-	e.tamper = true
+	e.tamper.Store(true)
 	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
 	if code == 0 || !strings.Contains(out, "checksum mismatch for pitlane-linux-arm64") {
 		t.Fatalf("exit %d:\n%s", code, out)
@@ -305,7 +306,7 @@ func TestInstallMacFreshWithBrew(t *testing.T) {
 	for _, sh := range shells(t) {
 		t.Run(filepath.Base(sh), func(t *testing.T) {
 			e := newEnv(t, "darwin", "arm64")
-			e.gate = true
+			e.gate.Store(true)
 			key := "tskey-auth-SECRET123"
 			link := "https://login.tailscale.com/admin/invite/abc"
 			code, out := e.install(sh, "--server", e.url, "--code", "plj_x", "--yes", "--ts-authkey", key, "--share-link", link)
@@ -335,7 +336,7 @@ func TestInstallMacFreshWithBrew(t *testing.T) {
 
 func TestInstallMacNoBrew(t *testing.T) {
 	e := newEnv(t, "darwin", "amd64")
-	e.gate = true
+	e.gate.Store(true)
 	os.Remove(filepath.Join(e.vars["PATH"], "brew"))
 	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--yes")
 	if code != 1 {
@@ -350,7 +351,7 @@ func TestInstallMacNoBrew(t *testing.T) {
 
 func TestInstallAsksWithoutYes(t *testing.T) {
 	e := newEnv(t, "darwin", "arm64")
-	e.gate = true
+	e.gate.Store(true)
 	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
 	if code != 1 || !strings.Contains(out, "no terminal to ask on; re-run with --yes") || strings.Contains(e.calls(), "brew install") {
 		t.Fatalf("exit %d:\n%s\n%s", code, out, e.calls())
@@ -359,7 +360,7 @@ func TestInstallAsksWithoutYes(t *testing.T) {
 
 func TestInstallLinuxMissingPrintsOfficialInstallers(t *testing.T) {
 	e := newEnv(t, "linux", "amd64")
-	e.gate = true
+	e.gate.Store(true)
 	os.Remove(filepath.Join(e.vars["PATH"], "docker"))
 	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
 	if code != 1 {
@@ -379,7 +380,7 @@ func TestInstallLinuxMissingPrintsOfficialInstallers(t *testing.T) {
 
 func TestInstallServerUnreachableAfterTailscale(t *testing.T) {
 	e := newEnv(t, "linux", "amd64")
-	e.gate = true
+	e.gate.Store(true)
 	e.tailscaleOnPath()
 	e.touch("docker-up")
 	e.vars["STUB_NO_SERVER"] = "1"

@@ -556,11 +556,11 @@ install_binary() {
 		return 0
 	fi
 	# Copy next to the target, then rename: a running agent keeps its old file.
-	$SUDO_BIN mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
+	$SUDO_BIN mkdir -p "$BIN_DIR" </dev/null || die "cannot create $BIN_DIR"
 	if ! { $SUDO_BIN cp "$TMPD/$asset" "$BIN_DIR/.pitlane.new.$$" &&
 		$SUDO_BIN chmod 0755 "$BIN_DIR/.pitlane.new.$$" &&
-		$SUDO_BIN mv -f "$BIN_DIR/.pitlane.new.$$" "$target"; }; then
-		$SUDO_BIN rm -f "$BIN_DIR/.pitlane.new.$$"
+		$SUDO_BIN mv -f "$BIN_DIR/.pitlane.new.$$" "$target"; } </dev/null; then
+		$SUDO_BIN rm -f "$BIN_DIR/.pitlane.new.$$" </dev/null
 		die "cannot install $target"
 	fi
 	say "    $("$target" version </dev/null)"

@@ -140,7 +140,7 @@ func (a *App) physicalMemory(ctx context.Context) int64 {
 }
 
 func (a *App) machineJoin(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine join", "--server URL --code CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--no-service] [--skip-if-joined]")
+	cf := a.newFlags("machine join", "--server URL --code CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]")
 	code := cf.String("code", "", "join code from `pitlane machine invite` (required)")
 	name := cf.String("name", "", "machine name (default: host name)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: all)")
@@ -150,6 +150,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	cf.Var(&labels, "label", "machine label (repeatable)")
 	noService := cf.Bool("no-service", false, "do not install auto-start; run `pitlane agent` yourself")
 	dockerHost := cf.String("docker-host", "", "container runtime socket for the agent (default: discovered; e.g. a Podman socket)")
+	helperRef := cf.String("helper-image", "", "helper image for the agent (default "+agent.DefaultHelperImage+"; pin a version tag for reproducible fleets)")
 	skipJoined := cf.Bool("skip-if-joined", false, "if this machine already joined this server, keep that and only (re)install the agent service")
 	if _, c, ok := a.parseExact(cf, args, 0); !ok {
 		return c
@@ -194,7 +195,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels, DockerHost: *dockerHost}
+	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels, DockerHost: *dockerHost, HelperImage: *helperRef}
 	if cfg.Name == "" {
 		cfg.Name = *name
 	}

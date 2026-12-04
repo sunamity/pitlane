@@ -76,6 +76,13 @@ func TestMachineJoinPullsHelperImage(t *testing.T) {
 	if len(ta.pulls) != 1 || ta.pulls[0] != agent.DefaultHelperImage || ta.errb.String() != "" {
 		t.Fatalf("pulls %q stderr %q", ta.pulls, ta.errb.String())
 	}
+	pinned := newTestApp(t, nil)
+	if code := pinned.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service", "--helper-image", "registry.example.com/base:v1"); code != 0 {
+		t.Fatal(code)
+	}
+	if cfg, _ := agent.LoadConfig(pinned.Env.AgentConfigPath()); cfg.HelperImage != "registry.example.com/base:v1" || pinned.pulls[0] != "registry.example.com/base:v1" {
+		t.Fatalf("--helper-image: %+v %q", cfg, pinned.pulls)
+	}
 
 	// A private image: the join still succeeds, with the exact fix.
 	denied := newTestApp(t, nil)
