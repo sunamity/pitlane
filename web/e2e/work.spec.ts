@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import type { Page } from "@playwright/test"
 import { expect, test } from "./fixtures"
@@ -60,7 +61,8 @@ async function eventually(page: Page, check: () => Promise<boolean>, timeout = 9
 }
 
 const ago = (h: number) => new Date(Date.now() - h * 3600_000).toISOString()
-const fake = (n: number) => n.toString(16).padStart(40, "0")
+/** A commit name that is no real commit's, stable per n. */
+const fake = (n: number) => createHash("sha1").update(`fake ${n}`).digest("hex")
 
 test("the Work view joins pull requests with jobs by stage, shows the next release, and updates live", async ({ page }) => {
   test.setTimeout(360_000)
@@ -145,9 +147,9 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
   for (const [key, stage] of Object.entries(stages)) await expect(item(key), key).toHaveAttribute("data-stage", stage, { timeout: 30_000 })
   await expect(item("pr:42").locator(`[data-work-job="${runningJob}"]`)).toBeVisible()
   await expect(item("pr:41")).toContainText("Changes")
-  await expect(item("pr:41").locator("[data-checks]")).toHaveAttribute("data-checks", "failing")
-  await expect(item("pr:40").locator("[data-review]")).toHaveAttribute("data-review", "approved")
-  await expect(item("pr:38").locator("[data-released]")).toHaveText("v1.4.0")
+  await expect(item("pr:41").locator("[data-checks]:visible")).toHaveAttribute("data-checks", "failing")
+  await expect(item("pr:40").locator("[data-review]:visible")).toHaveAttribute("data-review", "approved")
+  await expect(item("pr:38").locator("[data-released]:visible")).toHaveText("v1.4.0")
   await expect(item("branch:agent/retry-backoff")).toContainText("coder")
   await expect(item("branch:agent/flaky-test").locator(`[data-work-job="${queuedJob}"]`)).toBeVisible()
   await expect(page.locator('[data-stage-tab="released"]')).toContainText("2")

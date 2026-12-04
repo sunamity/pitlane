@@ -2,7 +2,7 @@
 # Web UI end-to-end test: a real `pitlane serve` (serving the embedded web/dist) and a real
 # `pitlane agent` on the local Docker engine, then Playwright drives the UI in Chromium.
 #
-#   web/e2e/run.sh              run the Playwright tests (web/e2e/*.spec.ts)
+#   web/e2e/run.sh [ARGS]       run the Playwright tests (web/e2e/*.spec.ts; ARGS go to playwright test, e.g. work)
 #   WEB_E2E_HOLD=1 web/e2e/run.sh   boot the server and agent, print how to reach them, and wait
 #
 # Needs: go, node (npm ci done in web/), docker, git, python3, curl. Env:
@@ -169,5 +169,5 @@ fi
 
 log "playwright"
 cd "$WEB"
-npx playwright test
+npx playwright test "$@"
 echo "web e2e: PASS"

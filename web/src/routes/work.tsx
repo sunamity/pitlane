@@ -241,7 +241,10 @@ function Title({ item: it }: { item: WorkItem }) {
   )
 }
 
-function Reason({ item: it }: { item: WorkItem }) {
+/** Why the item is in its stage. In the desktop row (`besideJob`) a testing item's reason is left
+ * to the job cell, which says the same about its active job. */
+function Reason({ item: it, besideJob }: { item: WorkItem; besideJob?: boolean }) {
+  if (besideJob && it.stage === "testing" && (it.jobs ?? []).some((j) => j.state === "queued" || j.state === "running")) return null
   if (it.stage === "released" && it.released_in)
     return (
       <span className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-border px-1.5 font-mono text-2xs text-muted-foreground" data-released={it.released_in}>
@@ -249,7 +252,8 @@ function Reason({ item: it }: { item: WorkItem }) {
         {it.released_in}
       </span>
     )
-  return it.reason ? <span className="min-w-0 truncate text-xs text-muted-foreground">{it.reason}</span> : null
+  // Shrinks before the title does.
+  return it.reason ? <span className="min-w-0 shrink-[1000] truncate text-xs text-muted-foreground">{it.reason}</span> : null
 }
 
 const COLS = "md:grid-cols-[20px_48px_minmax(0,1fr)_minmax(0,176px)_64px_80px_minmax(0,200px)_minmax(0,112px)_36px]"
@@ -272,7 +276,7 @@ function Row({ item: it, now }: { item: WorkItem; now: number }) {
             {l}
           </span>
         ))}
-        <Reason item={it} />
+        <Reason item={it} besideJob />
       </span>
       <span role="cell" className="hidden min-w-0 items-center gap-1 text-muted-foreground md:flex">
         <GitBranchIcon className="size-3 shrink-0 text-faint" />
