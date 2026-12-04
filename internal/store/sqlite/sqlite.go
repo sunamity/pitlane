@@ -1,0 +1,199 @@
+// Package sqlite is the SQLite Store (modernc.org/sqlite, no cgo). It uses a single connection,
+// so every transaction is serialized: a claim is atomic without row locks. Job logs are files
+// under the log directory, written inside the same transaction that fences them.
+package sqlite
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base32"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+	_ "modernc.org/sqlite"
+)
+
+// Options configure Open.
+type Options struct {
+	Path   string           // database file
+	LogDir string           // job logs: <LogDir>/<org>/<job>.log
+	Now    func() time.Time // clock; tests inject a fake one
+}
+
+type Store struct {
+	db     *sql.DB
+	logDir string
+	now    func() time.Time
+	notify *store.Notifier
+}
+
+var _ store.Store = (*Store)(nil)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens (
+	org TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
+	machine TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (org, name));
+CREATE TABLE IF NOT EXISTS projects (
+	org TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL, spec TEXT NOT NULL,
+	applied_by TEXT NOT NULL, applied_at INTEGER NOT NULL, PRIMARY KEY (org, name, version));
+CREATE TABLE IF NOT EXISTS settings (org TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	id TEXT NOT NULL UNIQUE, org TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL,
+	commit_sha TEXT NOT NULL, project_ver INTEGER NOT NULL, spec TEXT NOT NULL, labels TEXT NOT NULL,
+	priority INTEGER NOT NULL, dedupe_key TEXT NOT NULL, handoff INTEGER NOT NULL, state TEXT NOT NULL,
+	attempt INTEGER NOT NULL DEFAULT 0, machine TEXT NOT NULL DEFAULT '', lease_id TEXT NOT NULL DEFAULT '',
+	lease_expires INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, reason TEXT NOT NULL DEFAULT '',
+	submitted_by TEXT NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
+	cancel_req INTEGER NOT NULL DEFAULT 0, class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
+	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
+	outputs TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
+CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
+CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
+CREATE TABLE IF NOT EXISTS requests (
+	org TEXT NOT NULL, token TEXT NOT NULL, request_id TEXT NOT NULL, job_id TEXT NOT NULL,
+	joined INTEGER NOT NULL, PRIMARY KEY (org, token, request_id));
+CREATE TABLE IF NOT EXISTS machines (
+	org TEXT NOT NULL, name TEXT NOT NULL, cpus REAL NOT NULL, memory TEXT NOT NULL, labels TEXT NOT NULL,
+	platform TEXT NOT NULL, version TEXT NOT NULL, state TEXT NOT NULL, last_seen INTEGER NOT NULL,
+	joined_at INTEGER NOT NULL, PRIMARY KEY (org, name));
+CREATE TABLE IF NOT EXISTS invites (
+	hash TEXT PRIMARY KEY, org TEXT NOT NULL, expires_at INTEGER NOT NULL, labels TEXT NOT NULL,
+	created_by TEXT NOT NULL, used_at INTEGER);
+CREATE TABLE IF NOT EXISTS events (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT, org TEXT NOT NULL, type TEXT NOT NULL, at INTEGER NOT NULL,
+	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,
+	labels TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_org ON events (org, seq);
+`
+
+// Open opens (creating if needed) the database in WAL mode.
+func Open(ctx context.Context, o Options) (*Store, error) {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if err := os.MkdirAll(o.LogDir, 0o750); err != nil {
+		return nil, err
+	}
+	dsn := "file:" + o.Path + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One connection: transactions never interleave. Never query s.db while a tx is open.
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, logDir: o.LogDir, now: o.Now, notify: store.NewNotifier()}
+	if err := s.init(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) init(ctx context.Context) error {
+	var mode string
+	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+		return err
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return fmt.Errorf("sqlite: journal_mode is %q, want wal", mode)
+	}
+	_, err := s.db.ExecContext(ctx, schema)
+	return err
+}
+
+func (s *Store) Close() error             { return s.db.Close() }
+func (s *Store) Changes() <-chan struct{} { return s.notify.C() }
+func (s *Store) Ping(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO meta (k, v) VALUES ('ping', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
+		s.now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// txn is a write transaction. Methods that change observable state call changed() (emit does it),
+// and waiters are woken only after a successful commit of such a transaction.
+type txn struct {
+	*sql.Tx
+	s       *Store
+	now     time.Time
+	changed bool
+}
+
+func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	t := &txn{Tx: tx, s: s, now: s.now()}
+	if err := fn(t); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if t.changed {
+		s.notify.Broadcast()
+	}
+	return nil
+}
+
+// querier is *sql.DB or *txn, so read helpers work in and out of transactions.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func ms(t time.Time) int64 { return t.UnixMilli() }
+
+func fromMs(v int64) time.Time { return time.UnixMilli(v).UTC() }
+
+func fromNullMs(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := fromMs(v.Int64)
+	return &t
+}
+
+func toJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // only plain data is marshalled here
+	}
+	return string(b)
+}
+
+func fromJSON[T any](s string) T {
+	var v T
+	if s != "" {
+		_ = json.Unmarshal([]byte(s), &v)
+	}
+	return v
+}
+
+var idEncoding = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
+
+// newID returns prefix + 16 random base32 characters.
+func newID(prefix string) string {
+	b := make([]byte, 10)
+	rand.Read(b)
+	return prefix + idEncoding.EncodeToString(b)
+}
+
+func notFound(what, name, next string) error {
+	return api.E(api.CodeNotFound, next, "%s %q not found", what, name)
+}
+
+func isUnique(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint")
+}

@@ -1,0 +1,128 @@
+package store
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+func validSpec() api.ProjectSpec {
+	return api.ProjectSpec{
+		Project: "example",
+		Image:   "registry.example.com/test:1",
+		Env:     map[string]string{"CI": "true", "A": "project"},
+		Scopes: map[string]api.ScopeSpec{
+			"unit": {Command: "make test", Cost: api.Cost{CPUs: 2, Memory: "4GiB"}, Env: map[string]string{"A": "scope"}},
+			"run":  {AllowCommand: true, Cost: api.Cost{CPUs: 1, Memory: "1GiB"}, Timeout: "5m"},
+		},
+	}
+}
+
+func TestValidateSpec(t *testing.T) {
+	if err := ValidateSpec(validSpec()); err != nil {
+		t.Fatalf("valid spec rejected: %v", err)
+	}
+	bad := api.ProjectSpec{
+		Project: "Bad Name",
+		Timeout: "soon",
+		Scopes: map[string]api.ScopeSpec{
+			"x": {Cost: api.Cost{CPUs: 0, Memory: "lots"}, Services: map[string]api.Service{"db": {}}},
+		},
+	}
+	err := ValidateSpec(bad)
+	if !api.IsCode(err, api.CodeInvalidSpec) {
+		t.Fatalf("want invalid_spec, got %v", err)
+	}
+	for _, want := range []string{"project name", "image is required", "timeout", "command or allow_command", "cpus", "memory", "service db"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should mention %q: %v", want, err)
+		}
+	}
+	noScopes := validSpec()
+	noScopes.Scopes = nil
+	if err := ValidateSpec(noScopes); err == nil || !strings.Contains(err.Error(), "at least one scope") {
+		t.Errorf("no scopes: %v", err)
+	}
+}
+
+func TestResolve(t *testing.T) {
+	p := api.Project{Name: "example", Version: 3, Spec: validSpec()}
+	commit := strings.Repeat("a", 40)
+
+	spec, key, err := Resolve(p, api.SubmitRequest{Project: "example", Scope: "unit", Commit: commit, Env: map[string]string{"B": "submit"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Command != "make test" || spec.TimeoutSec != 3600 || spec.OutputsMax != 1<<20 {
+		t.Errorf("defaults: %+v", spec)
+	}
+	if spec.Env["A"] != "scope" || spec.Env["B"] != "submit" || spec.Env["CI"] != "true" {
+		t.Errorf("env merge: %v", spec.Env)
+	}
+	if key != "example/unit/"+commit {
+		t.Errorf("key %q", key)
+	}
+
+	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Command: "rm -rf /"}); !api.IsCode(err, api.CodeCommandRefused) {
+		t.Errorf("custom command on fixed scope: %v", err)
+	}
+	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "nope"}); !api.IsCode(err, api.CodeUnknownScope) {
+		t.Errorf("unknown scope: %v", err)
+	}
+	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "run"}); !api.IsCode(err, api.CodeBadRequest) {
+		t.Errorf("allow_command scope without command: %v", err)
+	}
+
+	s1, k1, _ := Resolve(p, api.SubmitRequest{Scope: "run", Commit: commit, Command: "go test ./a"})
+	_, k2, _ := Resolve(p, api.SubmitRequest{Scope: "run", Commit: commit, Command: "go test ./b"})
+	if k1 == k2 || !strings.HasPrefix(k1, "example/run/"+commit+"/") {
+		t.Errorf("custom command keys %q %q", k1, k2)
+	}
+	if s1.TimeoutSec != 300 {
+		t.Errorf("scope timeout: %d", s1.TimeoutSec)
+	}
+
+	empty := ""
+	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", DedupeKey: &empty}); k != "" {
+		t.Errorf("explicit empty key: %q", k)
+	}
+	custom := "mine"
+	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", DedupeKey: &custom}); k != "mine" {
+		t.Errorf("explicit key: %q", k)
+	}
+	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", Handoff: true, DedupeKey: &custom}); k != "" {
+		t.Errorf("handoff key: %q", k)
+	}
+}
+
+func TestUnifiedDiff(t *testing.T) {
+	if d := UnifiedDiff("a", "b", "x\n", "x\n"); d != "" {
+		t.Fatalf("equal texts: %q", d)
+	}
+	a := "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+	b := "1\n2\nthree\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n"
+	got := UnifiedDiff("old", "new", a, b)
+	want := "--- old\n+++ new\n" +
+		"@@ -1,6 +1,6 @@\n 1\n 2\n-3\n+three\n 4\n 5\n 6\n" +
+		"@@ -10,3 +10,4 @@\n 10\n 11\n 12\n+13\n"
+	if got != want {
+		t.Fatalf("diff:\n%s\nwant:\n%s", got, want)
+	}
+	if got := UnifiedDiff("/dev/null", "new", "", "a\nb\n"); got != "--- /dev/null\n+++ new\n@@ -0,0 +1,2 @@\n+a\n+b\n" {
+		t.Fatalf("from empty:\n%s", got)
+	}
+}
+
+func TestNormalizeSettings(t *testing.T) {
+	s, err := NormalizeSettings(api.Settings{})
+	if err != nil || s.LeaseTTL != "30s" || s.MaxAttempts != 2 || s.Limits == nil {
+		t.Fatalf("defaults: %+v %v", s, err)
+	}
+	if _, err := NormalizeSettings(api.Settings{LeaseTTL: "10ms"}); err == nil {
+		t.Error("tiny ttl accepted")
+	}
+	if _, err := NormalizeSettings(api.Settings{Limits: map[string]int{"full": -1}}); err == nil {
+		t.Error("negative limit accepted")
+	}
+}

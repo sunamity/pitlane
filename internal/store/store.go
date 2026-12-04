@@ -1,0 +1,101 @@
+// Package store defines the Store the server runs on, plus the storage-independent rules every
+// implementation shares (spec validation, job resolution, diffs, settings defaults). The SQLite
+// implementation lives in store/sqlite; store/storetest is the conformance suite any
+// implementation must pass.
+//
+// Every method is scoped to an org. Errors are *api.Error values with stable codes.
+package store
+
+import (
+	"context"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+// Principal is the caller behind a token.
+type Principal struct {
+	Org     string
+	Name    string // token name; the actor in events
+	Scopes  []string
+	Machine string // set for machine tokens
+}
+
+// MachineTokenPrefix names a machine's token ("machine:<name>"). Token names created through the
+// API cannot contain ':' so they never collide.
+const MachineTokenPrefix = "machine:"
+
+// Submission is a jobs.submit call as the store sees it.
+type Submission struct {
+	Request api.SubmitRequest
+	Actor   string // token name; owner of the job and the scope of request_id idempotency
+	// Waiting names the machines with an open lease poll right now; only used for if_idle.
+	Waiting []string
+}
+
+// Store is the persistent state of one server.
+type Store interface {
+	// Tokens. Only hashes are stored; the caller generates secrets.
+	Authenticate(ctx context.Context, org, hash string) (Principal, error)
+	CreateToken(ctx context.Context, org, name string, scopes []string, hash, actor string) (api.Token, error)
+	ListTokens(ctx context.Context, org string) ([]api.Token, error)
+	RevokeToken(ctx context.Context, org, name, actor string) error
+	HasScope(ctx context.Context, org, scope string) (bool, error)
+
+	// Projects and settings.
+	ApplyProject(ctx context.Context, org string, spec api.ProjectSpec, dryRun bool, actor string) (api.ApplyResult, error)
+	RollbackProject(ctx context.Context, org, name string, version int, actor string) (api.ApplyResult, error)
+	Project(ctx context.Context, org, name string) (api.Project, error)
+	Projects(ctx context.Context, org string) ([]api.Project, error)
+	ProjectHistory(ctx context.Context, org, name string) ([]api.Project, error)
+	Settings(ctx context.Context, org string) (api.Settings, error)
+	PutSettings(ctx context.Context, org string, s api.Settings, actor string) (api.Settings, error)
+
+	// Jobs. The caller checks that the commit is in the mirror before Submit.
+	Submit(ctx context.Context, org string, sub Submission) (api.SubmitResult, error)
+	Job(ctx context.Context, org, id string) (api.Job, error)
+	Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Job, error)
+	// Cancel ends a queued job or asks a running one to stop. ownerOnly restricts it to the
+	// actor's own jobs (submit scope).
+	Cancel(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error)
+	CancelMatching(ctx context.Context, org string, f api.JobFilter, reason, actor string) (api.CancelResult, error)
+	Withdraw(ctx context.Context, org, id, actor string) (api.Job, error)
+	Prioritize(ctx context.Context, org, id, actor string) (api.Job, error)
+	Outputs(ctx context.Context, org, id string) (map[string][]byte, error)
+	// ReadLog returns up to max bytes of the job log from offset, the job, and the log size.
+	ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error)
+
+	// Machine protocol. Claim returns nil when nothing fits.
+	Claim(ctx context.Context, org, machine string) (*api.Lease, error)
+	// AppendLog stores attempt log bytes at offset and extends the lease. On a conflict the reply
+	// still carries the accepted count.
+	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte) (api.LogReply, error)
+	Report(ctx context.Context, org, machine, id, lease string, r api.Report) error
+	// LeasedJob returns the job if lease is its current lease on machine (stale_lease otherwise).
+	LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error)
+	// Reap requeues, loses or cancels running jobs whose lease expired. Returns how many changed.
+	Reap(ctx context.Context, org string) (int, error)
+
+	// Machines.
+	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
+	Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error)
+	Machines(ctx context.Context, org string) ([]api.Machine, error)
+	// TouchMachine records a lease poll: last seen, and budget/labels/version when given.
+	TouchMachine(ctx context.Context, org, name string, budget api.Budget, labels []string, version string) error
+	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
+	RemoveMachine(ctx context.Context, org, name, actor string) error
+
+	// Events and usage.
+	Events(ctx context.Context, org string, since int64, types []string, limit int) ([]api.Event, error)
+	Usage(ctx context.Context, org string, from, until time.Time) (api.Usage, error)
+
+	// Changes returns a channel closed at the next state change (job, machine, event, log bytes).
+	// Take it before reading state so a change in between is not missed.
+	Changes() <-chan struct{}
+	// Ping checks the store accepts writes.
+	Ping(ctx context.Context) error
+	Close() error
+}
+
+// OnlineWindow is how recently a machine must have called in to count as online.
+const OnlineWindow = 2 * time.Minute
