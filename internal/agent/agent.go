@@ -1,0 +1,426 @@
+// Package agent is the machine agent (`pitlane agent`): it long-polls the server for jobs that fit
+// this machine's free budget and runs each in a fresh container through the local Docker Engine API.
+package agent
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"sort"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/docker"
+)
+
+// Version is reported to the server in every lease request (set with -ldflags at build time).
+var Version = "dev"
+
+// Labels on every container, network and volume the agent creates.
+const (
+	LabelAgent   = "dev.pitlane.agent"
+	LabelJob     = "dev.pitlane.job"
+	LabelProject = "dev.pitlane.project"
+	LabelMirror  = "dev.pitlane.mirror"
+	LabelCache   = "dev.pitlane.cache"
+)
+
+const leaseWait = 30 * time.Second
+
+// Main runs the agent until SIGINT/SIGTERM or ctx ends. The first signal (or ctx) stops polling and
+// lets running jobs finish for --grace; a second signal, or the end of the grace period, stops them.
+// Jobs stopped that way are not reported: their leases expire and the server requeues them.
+func Main(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
+	cfgPath := fs.String("config", DefaultConfigPath(), "agent config file")
+	grace := fs.Duration("grace", 2*time.Minute, "on shutdown, how long running jobs may finish before they are stopped")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := LoadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	a, err := New(cfg)
+	if err != nil {
+		return err
+	}
+	a.Grace = *grace
+
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	go func() {
+		n := 0
+		for {
+			select {
+			case s := <-sigs:
+				n++
+				if n == 1 {
+					a.logf("%s: no new jobs; waiting up to %s for running jobs (signal again to stop them now)", s, a.Grace)
+					stop()
+				} else {
+					a.StopJobs()
+				}
+			case <-a.done:
+				return
+			}
+		}
+	}()
+	return a.Run(runCtx)
+}
+
+// Agent is one machine's job runner.
+type Agent struct {
+	Grace time.Duration // how long running jobs may finish after Run's ctx ends
+
+	cfg       *Config
+	dk        *docker.Client
+	mc        *machineClient
+	labels    []string
+	budgetMem int64
+	logger    *log.Logger
+	extra     map[string]string // extra labels on everything created (tests)
+	heartbeat time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
+
+	mu       sync.Mutex
+	running  map[string]*api.Lease
+	wake     chan struct{}
+	projLock map[string]*sync.Mutex
+	imgLock  map[string]*sync.Mutex
+	killJobs context.CancelCauseFunc
+	done     chan struct{}
+}
+
+// New prepares an agent from a validated config (no network or Docker calls yet).
+func New(cfg *Config) (*Agent, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.HelperImage == "" || cfg.WorkDir == "" {
+		cfg.applyDefaults()
+	}
+	mem, _ := api.ParseSize(cfg.Budget.Memory)
+	dk, err := docker.New(cfg.DockerHost)
+	if err != nil {
+		return nil, err
+	}
+	return &Agent{
+		Grace:     2 * time.Minute,
+		cfg:       cfg,
+		dk:        dk,
+		mc:        newMachineClient(cfg.Server, cfg.Token),
+		budgetMem: mem,
+		logger:    log.New(os.Stderr, "pitlane agent: ", log.LstdFlags),
+		running:   map[string]*api.Lease{},
+		wake:      make(chan struct{}, 1),
+		projLock:  map[string]*sync.Mutex{},
+		imgLock:   map[string]*sync.Mutex{},
+		done:      make(chan struct{}),
+	}, nil
+}
+
+func (a *Agent) logf(format string, args ...any) { a.logger.Printf(format, args...) }
+
+// StopJobs stops every running job now (without reporting them).
+func (a *Agent) StopJobs() {
+	a.mu.Lock()
+	k := a.killJobs
+	a.mu.Unlock()
+	if k != nil {
+		k(errShutdown)
+	}
+}
+
+// Run checks Docker, removes leftovers, then polls for and runs jobs until ctx ends. It returns
+// after running jobs finished (or were stopped after Grace).
+func (a *Agent) Run(ctx context.Context) error {
+	defer close(a.done)
+	if err := a.dk.Ping(ctx); err != nil {
+		return fmt.Errorf("container runtime: %w", err)
+	}
+	info, err := a.dk.Info(ctx)
+	if err != nil {
+		return fmt.Errorf("container runtime: %w", err)
+	}
+	a.labels = machineLabels(a.cfg.Labels, docker.GoArch(info.Architecture))
+	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
+		return err
+	}
+	a.sweep(ctx)
+	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
+		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)
+
+	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
+	jobsCtx, killJobs := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer killJobs(errShutdown)
+	a.mu.Lock()
+	a.killJobs = killJobs
+	a.mu.Unlock()
+
+	var wg sync.WaitGroup
+	fatal := a.poll(ctx, func(l *api.Lease) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.runJob(jobsCtx, l)
+			a.mu.Lock()
+			delete(a.running, l.JobID)
+			a.mu.Unlock()
+			a.signal()
+		}()
+	})
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	if n := a.runningCount(); n > 0 {
+		a.logf("waiting up to %s for %d running job(s)", a.Grace, n)
+	}
+	select {
+	case <-done:
+	case <-jobsCtx.Done():
+		<-done
+	case <-time.After(a.Grace):
+		a.logf("grace period over; stopping running jobs (the server will requeue them)")
+		killJobs(errShutdown)
+		<-done
+	}
+	return fatal
+}
+
+// poll long-polls machine.lease while there is free budget, handing each lease to start.
+// It returns when ctx ends (nil) or the server rejects the machine token.
+func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
+	bo := newBackoff(time.Second, 30*time.Second)
+	for ctx.Err() == nil {
+		if !a.hasCapacity() {
+			select {
+			case <-a.wake:
+			case <-ctx.Done():
+			}
+			continue
+		}
+		req := api.LeaseRequest{
+			Budget:  a.cfg.Budget,
+			Labels:  a.labels,
+			Running: a.runningIDs(),
+			WaitMs:  leaseWait.Milliseconds(),
+			Version: Version,
+		}
+		l, err := a.mc.Lease(ctx, req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if isCode(err, api.CodeUnauthorized) {
+				return fmt.Errorf("the server rejected this machine's token (%v); join again with `pitlane machine join`", err)
+			}
+			d := bo.Next()
+			a.logf("lease: %v (retrying in %s)", err, d.Round(100*time.Millisecond))
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+			}
+			continue
+		}
+		bo.Reset()
+		if l == nil {
+			continue
+		}
+		a.mu.Lock()
+		if _, dup := a.running[l.JobID]; dup {
+			a.mu.Unlock()
+			a.logf("lease for job %s which is already running here; ignored", l.JobID)
+			continue
+		}
+		a.running[l.JobID] = l
+		a.mu.Unlock()
+		a.logf("job %s (%s/%s @ %.12s, attempt %d) leased", l.JobID, l.Project, l.Scope, l.Commit, l.Attempt)
+		start(l)
+	}
+	return nil
+}
+
+func (a *Agent) signal() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+// hasCapacity reports whether running jobs leave some cpu and memory unused.
+func (a *Agent) hasCapacity() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var cpus float64
+	var mem int64
+	for _, l := range a.running {
+		cpus += l.Spec.Cost.CPUs
+		m, _ := api.ParseSize(l.Spec.Cost.Memory)
+		mem += m
+	}
+	return cpus < a.cfg.Budget.CPUs && mem < a.budgetMem
+}
+
+func (a *Agent) runningIDs() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ids := make([]string, 0, len(a.running))
+	for id := range a.running {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (a *Agent) runningCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.running)
+}
+
+// machineLabels is the configured labels plus linux and the container architecture.
+func machineLabels(cfg []string, arch string) []string {
+	ls := append([]string{}, cfg...)
+	for _, l := range []string{"linux", arch} {
+		if l != "" && !slices.Contains(ls, l) {
+			ls = append(ls, l)
+		}
+	}
+	return ls
+}
+
+func (a *Agent) lockFor(m map[string]*sync.Mutex, key string) *sync.Mutex {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	l, ok := m[key]
+	if !ok {
+		l = &sync.Mutex{}
+		m[key] = l
+	}
+	return l
+}
+
+// baseLabels are the labels on everything this agent creates.
+func (a *Agent) baseLabels() map[string]string {
+	m := map[string]string{LabelAgent: a.cfg.Name}
+	for k, v := range a.extra {
+		m[k] = v
+	}
+	return m
+}
+
+// sweep removes containers, networks and volumes this agent left behind (at startup it holds no
+// jobs, so that is all of them), keeping the mirror and cache volumes, and the old job directories.
+func (a *Agent) sweep(ctx context.Context) {
+	n := a.removeLabelled(ctx, map[string]string{LabelAgent: a.cfg.Name}, func(l map[string]string) bool {
+		return l[LabelMirror] != "1" && l[LabelCache] != "1"
+	})
+	if n > 0 {
+		a.logf("removed %d leftover container(s), network(s) and volume(s)", n)
+	}
+	dirs, _ := os.ReadDir(filepath.Join(a.cfg.WorkDir, "jobs"))
+	for _, d := range dirs {
+		a.removeDir(ctx, filepath.Join(a.cfg.WorkDir, "jobs", d.Name()))
+	}
+}
+
+// removeLabelled removes the containers, then networks, then volumes carrying labels for which
+// keep-filter del returns true. It returns how many it removed.
+func (a *Agent) removeLabelled(ctx context.Context, labels map[string]string, del func(map[string]string) bool) int {
+	n := 0
+	if cs, err := a.dk.ContainerList(ctx, labels); err != nil {
+		a.logf("cleanup: list containers: %v", err)
+	} else {
+		for _, c := range cs {
+			if !del(c.Labels) {
+				continue
+			}
+			if err := a.dk.ContainerRemove(ctx, c.ID); err != nil {
+				a.logf("cleanup: remove container %.12s: %v", c.ID, err)
+			} else {
+				n++
+			}
+		}
+	}
+	if ns, err := a.dk.NetworkList(ctx, labels); err != nil {
+		a.logf("cleanup: list networks: %v", err)
+	} else {
+		for _, nw := range ns {
+			if !del(nw.Labels) {
+				continue
+			}
+			if err := a.dk.NetworkRemove(ctx, nw.ID); err != nil {
+				a.logf("cleanup: remove network %s: %v", nw.Name, err)
+			} else {
+				n++
+			}
+		}
+	}
+	if vs, err := a.dk.VolumeList(ctx, labels); err != nil {
+		a.logf("cleanup: list volumes: %v", err)
+	} else {
+		for _, v := range vs {
+			if !del(v.Labels) {
+				continue
+			}
+			if err := removeVolume(ctx, a.dk, v.Name); err != nil {
+				a.logf("cleanup: remove volume %s: %v", v.Name, err)
+			} else {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// removeVolume retries briefly: a just-removed container can hold a volume for a moment.
+func removeVolume(ctx context.Context, dk *docker.Client, name string) error {
+	var err error
+	for i := 0; i < 10; i++ {
+		if err = dk.VolumeRemove(ctx, name); err == nil || !docker.IsConflict(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// removeDir deletes a job directory. Files a root container wrote into the out dir may not be
+// deletable by an unprivileged agent; then a helper container removes them.
+func (a *Agent) removeDir(ctx context.Context, dir string) {
+	if err := os.RemoveAll(dir); err == nil {
+		return
+	}
+	parent, base := filepath.Split(filepath.Clean(dir))
+	_, _, err := a.runCapture(ctx, docker.ContainerConfig{
+		Image:      a.cfg.HelperImage,
+		Entrypoint: []string{},
+		Cmd:        []string{"rm", "-rf", "/d/" + base},
+		User:       "0",
+		Labels:     a.baseLabels(),
+		HostConfig: docker.HostConfig{Mounts: []docker.Mount{{Type: "bind", Source: parent, Target: "/d"}}},
+	})
+	if err == nil {
+		err = os.RemoveAll(dir)
+	}
+	if err != nil {
+		a.logf("cleanup: remove %s: %v", dir, err)
+	}
+}
+
+var errShutdown = errors.New("agent shut down")

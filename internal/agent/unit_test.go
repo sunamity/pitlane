@@ -1,0 +1,330 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+func TestLogBufferPendingAck(t *testing.T) {
+	var b logBuffer
+	b.Write([]byte("hello "))
+	b.Write([]byte("world"))
+	off, p := b.pending(4)
+	if off != 0 || string(p) != "hell" {
+		t.Fatalf("pending = %d %q", off, p)
+	}
+	b.ack(4)
+	off, p = b.pending(100)
+	if off != 4 || string(p) != "o world" {
+		t.Fatalf("after ack: %d %q", off, p)
+	}
+	if b.base != 4 || len(b.data) != 7 {
+		t.Fatalf("accepted bytes are not dropped: base %d len %d", b.base, len(b.data))
+	}
+	b.ack(100) // the server can't hold more than we wrote: clamp
+	if off, p = b.pending(100); off != 11 || len(p) != 0 || b.unsent() != 0 || b.Size() != 11 {
+		t.Fatalf("after full ack: %d %q unsent %d", off, p, b.unsent())
+	}
+	b.Write([]byte("!"))
+	if off, p = b.pending(100); off != 11 || string(p) != "!" {
+		t.Fatalf("after more writes: %d %q", off, p)
+	}
+}
+
+// fakeLog is a machine.log endpoint with knobs, used through a logClient.
+type fakeLog struct {
+	mu        sync.Mutex
+	log       []byte
+	calls     []int64 // offsets posted
+	conflicts int     // answer the next N posts with 409 conflict + accepted
+	lose      int     // pretend the first N bytes ever accepted were lost (server restart)
+	stale     bool
+	cancel    bool
+	capBody   int // accept at most this many bytes per post (0 = all)
+}
+
+func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.LogReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, off)
+	if f.stale {
+		return api.LogReply{}, &api.Error{Code: api.CodeStaleLease, Status: 409}
+	}
+	if f.conflicts > 0 {
+		f.conflicts--
+		return api.LogReply{}, &api.LogConflict{Code: api.CodeConflict, Accepted: int64(len(f.log))}
+	}
+	if off > int64(len(f.log)) {
+		return api.LogReply{}, &api.LogConflict{Code: api.CodeConflict, Accepted: int64(len(f.log))}
+	}
+	p = p[int64(len(f.log))-off:] // overlap: keep only the new part
+	if f.capBody > 0 && len(p) > f.capBody {
+		p = p[:f.capBody]
+	}
+	f.log = append(f.log, p...)
+	return api.LogReply{Accepted: int64(len(f.log)), Cancel: f.cancel}, nil
+}
+
+func TestUploaderSendsAtOffsetsInChunks(t *testing.T) {
+	f := &fakeLog{}
+	b := &logBuffer{}
+	u := &uploader{c: f, jobID: "j", lease: "l", buf: b, chunk: 4}
+	ctx := context.Background()
+	if err := u.sync(ctx); err != nil { // heartbeat with nothing to send
+		t.Fatal(err)
+	}
+	b.Write([]byte("0123456789"))
+	if err := u.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.log) != "0123456789" {
+		t.Fatalf("server log %q", f.log)
+	}
+	want := []int64{0, 0, 4, 8}
+	if len(f.calls) != len(want) {
+		t.Fatalf("offsets %v want %v", f.calls, want)
+	}
+	for i := range want {
+		if f.calls[i] != want[i] {
+			t.Fatalf("offsets %v want %v", f.calls, want)
+		}
+	}
+	// A server that takes less than sent: the rest goes from its accepted offset.
+	f.capBody = 3
+	b.Write([]byte("abcdefg"))
+	if err := u.flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.log) != "0123456789abcdefg" {
+		t.Fatalf("server log %q", f.log)
+	}
+}
+
+func TestUploaderResendsFromAcceptedOnConflict(t *testing.T) {
+	f := &fakeLog{}
+	b := &logBuffer{}
+	u := &uploader{c: f, jobID: "j", lease: "l", buf: b}
+	ctx := context.Background()
+	b.Write([]byte("first "))
+	if err := u.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The server holds more than we think (it stored a post whose reply we never saw): its 409
+	// carries accepted, and we continue from there instead of sending those bytes twice.
+	f.log = append(f.log, []byte("second ")...)
+	b.Write([]byte("second third"))
+	f.conflicts = 1
+	if err := u.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.log) != "first second third" {
+		t.Fatalf("server log %q", f.log)
+	}
+}
+
+func TestUploaderStaleAndCancel(t *testing.T) {
+	f := &fakeLog{cancel: true}
+	b := &logBuffer{}
+	var cancelled, stale bool
+	u := &uploader{c: f, buf: b, onCancel: func() { cancelled = true }, onStale: func() { stale = true }}
+	if err := u.sync(context.Background()); err != nil || !cancelled {
+		t.Fatalf("cancel flag not seen: %v %v", err, cancelled)
+	}
+	f.stale = true
+	b.Write([]byte("x"))
+	if err := u.sync(context.Background()); !errors.Is(err, errStaleLease) || !stale {
+		t.Fatalf("stale: %v %v", err, stale)
+	}
+	if err := u.flush(context.Background()); !errors.Is(err, errStaleLease) {
+		t.Fatalf("flush on stale: %v", err)
+	}
+}
+
+func TestUploaderLoopHeartbeats(t *testing.T) {
+	f := &fakeLog{}
+	u := &uploader{c: f, buf: &logBuffer{}, interval: 10 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	u.loop(ctx, nil)
+	f.mu.Lock()
+	n := len(f.calls)
+	f.mu.Unlock()
+	if n < 3 {
+		t.Fatalf("only %d heartbeats in 100ms at a 10ms interval", n)
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	b := newBackoff(time.Second, 30*time.Second)
+	b.rnd = func() float64 { return 0.999999 }
+	var got []time.Duration
+	for i := 0; i < 8; i++ {
+		got = append(got, b.Next().Round(time.Second))
+	}
+	want := []time.Duration{1, 2, 4, 8, 16, 30, 30, 30}
+	for i := range want {
+		if got[i] != want[i]*time.Second {
+			t.Fatalf("delays %v want %v (seconds)", got, want)
+		}
+	}
+	b.rnd = func() float64 { return 0 }
+	if d := b.Next(); d != 15*time.Second {
+		t.Fatalf("jitter floor: %v want half of max", d)
+	}
+	b.Reset()
+	if d := b.Next(); d != 500*time.Millisecond {
+		t.Fatalf("after reset: %v", d)
+	}
+	b = newBackoff(time.Second, 30*time.Second)
+	for i := 0; i < 100; i++ {
+		if d := b.Next(); d < 500*time.Millisecond || d > 30*time.Second {
+			t.Fatalf("delay %v out of bounds", d)
+		}
+	}
+}
+
+func TestCollectOutputs(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, n int) {
+		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte("x"), n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.txt", 400)
+	write("b.txt", 500)
+	write("c.txt", 200) // 400+500+200 > 1000: skipped
+	write("d.txt", 100) // still fits after c is skipped
+	os.Mkdir(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "sub", "nested.txt"), []byte("n"), 0o644)
+	secret := filepath.Join(t.TempDir(), "host-secret")
+	os.WriteFile(secret, []byte("host only"), 0o600)
+	os.Symlink(secret, filepath.Join(dir, "link"))
+
+	outs, notes, err := collectOutputs(dir, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 3 || len(outs["a.txt"]) != 400 || len(outs["b.txt"]) != 500 || len(outs["d.txt"]) != 100 {
+		t.Fatalf("outputs: %v", keys(outs))
+	}
+	joined := strings.Join(notes, "\n")
+	for _, want := range []string{"c.txt skipped: outputs_max", "link skipped", "sub skipped"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("notes %q lack %q", joined, want)
+		}
+	}
+	if _, err := readNoFollow(filepath.Join(dir, "link"), 1000); err == nil {
+		t.Fatal("readNoFollow followed a symlink")
+	}
+	// Default cap when the spec has none.
+	if outs, _, _ := collectOutputs(dir, 0); len(outs) != 4 {
+		t.Fatalf("default cap: %v", keys(outs))
+	}
+}
+
+func keys[V any](m map[string]V) []string { return sortedKeys(m) }
+
+func TestConfigRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "agent.yaml")
+	c := &Config{Server: "http://pitlane.example:7070/", Token: "secret", Name: "m1",
+		Budget: api.Budget{CPUs: 6, Memory: "16GiB"}, Labels: []string{"gpu"}}
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", fi.Mode(), err)
+	}
+	raw, _ := os.ReadFile(path)
+	for _, k := range []string{"server:", "token:", "budget:", "cpus: 6", "memory: 16GiB"} {
+		if !strings.Contains(string(raw), k) {
+			t.Fatalf("yaml lacks %q:\n%s", k, raw)
+		}
+	}
+	got, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Server != "http://pitlane.example:7070" || got.Budget.CPUs != 6 || got.HelperImage != DefaultHelperImage ||
+		!strings.HasSuffix(got.WorkDir, filepath.Join(".pitlane", "agent")) || got.Labels[0] != "gpu" {
+		t.Fatalf("loaded %+v", got)
+	}
+	os.WriteFile(path, []byte("server: x\nbudget: {cpus: 0, memory: lots}\n"), 0o600)
+	_, err = LoadConfig(path)
+	if err == nil || !strings.Contains(err.Error(), "token is required") || !strings.Contains(err.Error(), "budget.memory") {
+		t.Fatalf("validation: %v", err)
+	}
+}
+
+func TestMachineLabels(t *testing.T) {
+	got := machineLabels([]string{"gpu", "linux"}, "arm64")
+	if strings.Join(got, ",") != "gpu,linux,arm64" {
+		t.Fatalf("labels %v", got)
+	}
+}
+
+func TestMachineClientErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(401)
+			json.NewEncoder(w).Encode(api.Error{Code: api.CodeUnauthorized, Message: "bad token"})
+			return
+		}
+		switch {
+		case r.URL.Path == "/v1/machine/lease":
+			w.WriteHeader(204)
+		case strings.HasSuffix(r.URL.Path, "/attempt/log"):
+			off, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			if off != 0 {
+				w.WriteHeader(409)
+				w.Write([]byte(`{"code":"conflict","message":"gap","accepted":0}`))
+				return
+			}
+			w.WriteHeader(409)
+			w.Write([]byte(`{"code":"stale_lease","message":"moved on"}`))
+		case strings.HasSuffix(r.URL.Path, "/attempt/report"):
+			w.WriteHeader(502)
+			w.Write([]byte("bad gateway"))
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c := newMachineClient(srv.URL, "tok")
+	if l, err := c.Lease(ctx, api.LeaseRequest{WaitMs: 10}); l != nil || err != nil {
+		t.Fatalf("204 lease: %v %v", l, err)
+	}
+	_, err := c.Log(ctx, "j", "l", 5, nil)
+	var lc *api.LogConflict
+	if !errors.As(err, &lc) || lc.Accepted != 0 || !isCode(err, api.CodeConflict) {
+		t.Fatalf("conflict: %#v", err)
+	}
+	if _, err := c.Log(ctx, "j", "l", 0, nil); !isCode(err, api.CodeStaleLease) || retryable(err) {
+		t.Fatalf("stale: %v", err)
+	}
+	if err := c.Report(ctx, "j", "l", api.Report{}); !retryable(err) || !isCode(err, api.CodeInternal) {
+		t.Fatalf("502: %v", err)
+	}
+	bad := newMachineClient(srv.URL, "nope")
+	if _, err := bad.Lease(ctx, api.LeaseRequest{}); !isCode(err, api.CodeUnauthorized) {
+		t.Fatalf("401: %v", err)
+	}
+}
+
+func TestSanitize(t *testing.T) {
+	if s := sanitize("job/42:a b"); s != "job-42-a-b" {
+		t.Fatal(s)
+	}
+}

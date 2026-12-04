@@ -1,0 +1,214 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+// machineClient speaks the machine protocol (machine.lease, machine.log, machine.bundle,
+// machine.report) with the machine token.
+type machineClient struct {
+	base  string
+	token string
+	hc    *http.Client
+}
+
+func newMachineClient(base, token string) *machineClient {
+	return &machineClient{
+		base:  strings.TrimRight(base, "/"),
+		token: token,
+		// No overall timeout: the lease long-polls and bundles can be large. Calls carry contexts.
+		hc: &http.Client{Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 0,
+		}},
+	}
+}
+
+func (c *machineClient) do(ctx context.Context, method, path string, q url.Values, body io.Reader, ctype string) (*http.Response, error) {
+	u := c.base + path
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("User-Agent", "pitlane-agent/"+Version)
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		return nil, decodeError(resp)
+	}
+	return resp, nil
+}
+
+// decodeError turns a non-2xx answer into an *api.Error, or an *api.LogConflict when a 409 carries
+// the server's accepted offset.
+func decodeError(resp *http.Response) error {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var body struct {
+		api.Error
+		Accepted *int64 `json:"accepted"`
+	}
+	if json.Unmarshal(b, &body) != nil || body.Code == "" {
+		body.Error = api.Error{Code: codeForStatus(resp.StatusCode), Message: strings.TrimSpace(string(b))}
+		if body.Message == "" {
+			body.Message = resp.Status
+		}
+	}
+	body.Status = resp.StatusCode
+	if body.Accepted != nil && resp.StatusCode == http.StatusConflict {
+		return &api.LogConflict{Code: body.Code, Message: body.Message, Next: body.Next, Accepted: *body.Accepted}
+	}
+	e := body.Error
+	return &e
+}
+
+func codeForStatus(st int) string {
+	switch st {
+	case 400:
+		return api.CodeBadRequest
+	case 401:
+		return api.CodeUnauthorized
+	case 403:
+		return api.CodeForbidden
+	case 404:
+		return api.CodeNotFound
+	case 409:
+		return api.CodeConflict
+	}
+	return api.CodeInternal
+}
+
+// retryable reports whether an error is worth retrying: network trouble or a 5xx.
+func retryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if e, ok := asAPIError(err); ok {
+		return e.Status >= 500 || e.Status == http.StatusTooManyRequests
+	}
+	return true
+}
+
+func asAPIError(err error) (*api.Error, bool) {
+	switch e := err.(type) {
+	case *api.Error:
+		return e, true
+	case *api.LogConflict:
+		return e.APIError(), true
+	}
+	return nil, false
+}
+
+func isCode(err error, code string) bool {
+	e, ok := asAPIError(err)
+	return ok && e.Code == code
+}
+
+func jobPath(id, leaf string) string {
+	return "/v1/jobs/" + url.PathEscape(id) + "/attempt/" + leaf
+}
+
+// Lease long-polls for a job. It returns nil, nil when nothing fit before wait_ms.
+func (c *machineClient) Lease(ctx context.Context, req api.LeaseRequest) (*api.Lease, error) {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	// Bound the poll a little past the server's own wait so a dead connection is noticed.
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(req.WaitMs)*time.Millisecond+30*time.Second)
+	defer cancel()
+	resp, err := c.do(ctx, "POST", "/v1/machine/lease", nil, bytes.NewReader(b), "application/json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+	var l api.Lease
+	if err := json.NewDecoder(resp.Body).Decode(&l); err != nil {
+		return nil, fmt.Errorf("decode lease: %w", err)
+	}
+	if l.JobID == "" || l.LeaseID == "" {
+		return nil, fmt.Errorf("lease without job_id or lease_id")
+	}
+	return &l, nil
+}
+
+// Log appends p at offset of the attempt's log (an empty p is a plain heartbeat).
+func (c *machineClient) Log(ctx context.Context, jobID, lease string, offset int64, p []byte) (api.LogReply, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	q := url.Values{"lease": {lease}, "offset": {strconv.FormatInt(offset, 10)}}
+	resp, err := c.do(ctx, "POST", jobPath(jobID, "log"), q, bytes.NewReader(p), "application/octet-stream")
+	if err != nil {
+		return api.LogReply{}, err
+	}
+	defer resp.Body.Close()
+	var r api.LogReply
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return api.LogReply{}, fmt.Errorf("decode log reply: %w", err)
+	}
+	return r, nil
+}
+
+// Bundle writes the git bundle of the job's commit without haves to w. It returns false (and writes
+// nothing) when the server answers 204: the machine already has every needed commit.
+func (c *machineClient) Bundle(ctx context.Context, jobID, lease string, haves []string, w io.Writer) (bool, error) {
+	q := url.Values{"lease": {lease}}
+	if len(haves) > 0 {
+		q.Set("have", strings.Join(haves, ","))
+	}
+	resp, err := c.do(ctx, "GET", jobPath(jobID, "bundle"), q, nil, "")
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		return false, nil
+	}
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		return false, fmt.Errorf("download bundle: %w", err)
+	}
+	return true, nil
+}
+
+// Report finishes the attempt.
+func (c *machineClient) Report(ctx context.Context, jobID, lease string, r api.Report) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	resp, err := c.do(ctx, "POST", jobPath(jobID, "report"), url.Values{"lease": {lease}}, bytes.NewReader(b), "application/json")
+	if err != nil {
+		return err
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return nil
+}

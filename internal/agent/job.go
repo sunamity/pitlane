@@ -1,0 +1,661 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/docker"
+)
+
+var (
+	errCancelled = errors.New("cancelled")
+	errStale     = errors.New("lease taken away (stale_lease)")
+)
+
+// In-container paths.
+const (
+	pathWorkspace = "/workspace"
+	pathMirror    = "/git"
+	pathIn        = "/in"
+	pathOut       = "/pitlane/out"
+	stopGrace     = 10 * time.Second
+	timeoutExit   = 124
+)
+
+// jobScript runs the setup lines (one shell, so exports carry over) and then the command.
+const jobScript = `eval "$PITLANE_SETUP"; exec sh -c "$PITLANE_COMMAND"`
+
+type job struct {
+	a      *Agent
+	l      *api.Lease
+	log    *logBuffer
+	dir    string // host directory for this attempt (bundle in, outputs out)
+	labels map[string]string
+	start  time.Time
+	cancel context.CancelCauseFunc
+}
+
+// logf writes an agent line into the job's log.
+func (j *job) logf(format string, args ...any) {
+	fmt.Fprintf(j.log, "[pitlane] "+format+"\n", args...)
+}
+
+// runJob runs one leased attempt end to end: it heartbeats from the first moment, executes,
+// cleans up, flushes the log and reports (unless the lease went stale or the agent shut down).
+func (a *Agent) runJob(parent context.Context, l *api.Lease) {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	j := &job{
+		a:      a,
+		l:      l,
+		log:    &logBuffer{},
+		dir:    filepath.Join(a.cfg.WorkDir, "jobs", sanitize(l.JobID)),
+		labels: a.baseLabels(),
+		start:  time.Now(),
+		cancel: cancel,
+	}
+	j.labels[LabelJob] = l.JobID
+	j.labels[LabelProject] = l.Project
+
+	interval := time.Duration(l.HeartbeatMs) * time.Millisecond
+	if a.heartbeat > 0 {
+		interval = a.heartbeat
+	}
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	up := &uploader{
+		c: a.mc, jobID: l.JobID, lease: l.LeaseID, buf: j.log, interval: interval,
+		onCancel: func() { cancel(errCancelled) },
+		onStale:  func() { cancel(errStale) },
+	}
+	upCtx, stopUp := context.WithCancel(context.Background())
+	upDone := make(chan struct{})
+	go func() { defer close(upDone); up.loop(upCtx, a.logf) }()
+
+	rep := j.execute(ctx)
+
+	// Cleanup never uses the job's context: it must run after cancellation too.
+	cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer ccancel()
+	j.cleanup(cctx)
+	stopUp()
+	<-upDone
+
+	cause := context.Cause(ctx)
+	switch {
+	case errors.Is(cause, errStale):
+		a.logf("job %s: lease is stale; stopped without report", l.JobID)
+		return
+	case errors.Is(cause, errShutdown):
+		a.logf("job %s: stopped by shutdown; the server will requeue it", l.JobID)
+		return
+	}
+	if err := up.flush(cctx); err != nil {
+		if errors.Is(err, errStaleLease) {
+			a.logf("job %s: lease is stale; not reporting", l.JobID)
+			return
+		}
+		a.logf("job %s: %v", l.JobID, err)
+	}
+	if err := a.report(cctx, l, *rep); err != nil {
+		a.logf("job %s: report: %v", l.JobID, err)
+		return
+	}
+	a.logf("job %s: %s%s", l.JobID, rep.State, exitSuffix(rep.ExitCode))
+}
+
+func exitSuffix(code *int) string {
+	if code == nil {
+		return ""
+	}
+	return fmt.Sprintf(" (exit %d)", *code)
+}
+
+// report posts the result, retrying transient failures for a while.
+func (a *Agent) report(ctx context.Context, l *api.Lease, rep api.Report) error {
+	bo := newBackoff(500*time.Millisecond, 10*time.Second)
+	for {
+		err := a.mc.Report(ctx, l.JobID, l.LeaseID, rep)
+		if err == nil || !retryable(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(bo.Next()):
+		}
+	}
+}
+
+// fail turns an error before or around the command into a report, honouring why ctx ended.
+func (j *job) fail(ctx context.Context, err error) *api.Report {
+	if errors.Is(context.Cause(ctx), errCancelled) {
+		j.logf("cancelled")
+		return &api.Report{State: api.StateCancelled, Reason: "cancelled"}
+	}
+	if ctx.Err() != nil { // stale lease or shutdown: no report is sent
+		return &api.Report{State: api.StateError, Reason: context.Cause(ctx).Error()}
+	}
+	j.logf("error: %v", err)
+	return &api.Report{State: api.StateError, Reason: err.Error()}
+}
+
+func (j *job) execute(ctx context.Context) *api.Report {
+	l, spec, a := j.l, j.l.Spec, j.a
+	j.logf("job %s attempt %d on %s: %s/%s @ %s", l.JobID, l.Attempt, a.cfg.Name, l.Project, l.Scope, l.Commit)
+	if err := os.MkdirAll(filepath.Join(j.dir, "in"), 0o700); err != nil {
+		return j.fail(ctx, err)
+	}
+	outDir := filepath.Join(j.dir, "out")
+	if err := os.MkdirAll(outDir, 0o777); err != nil {
+		return j.fail(ctx, err)
+	}
+	os.Chmod(outDir, 0o777) // non-root job images must be able to write here; umask may have masked it
+
+	// Images first: the job image's user decides the workspace owner.
+	for _, img := range []string{a.cfg.HelperImage, spec.Image} {
+		if err := j.ensureImage(ctx, img); err != nil {
+			return j.fail(ctx, err)
+		}
+	}
+	uid, err := j.imageUID(ctx, spec.Image)
+	if err != nil {
+		j.logf("warning: cannot resolve the image user (%v); the workspace stays owned by root", err)
+	}
+
+	mirrorVol := "pitlane-git-" + sanitize(l.Project)
+	wsVol := "pitlane-ws-" + sanitize(l.JobID)
+	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
+		return j.fail(ctx, err)
+	}
+	if err := j.volume(ctx, wsVol, nil, true); err != nil {
+		return j.fail(ctx, err)
+	}
+	mounts := []docker.Mount{
+		{Type: "volume", Source: wsVol, Target: pathWorkspace},
+		{Type: "volume", Source: mirrorVol, Target: pathMirror, ReadOnly: true},
+		{Type: "bind", Source: outDir, Target: pathOut},
+	}
+	for _, name := range sortedKeys(spec.Caches) {
+		vol := "pitlane-cache-" + sanitize(l.Project) + "-" + sanitize(name)
+		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
+			return j.fail(ctx, err)
+		}
+		mounts = append(mounts, docker.Mount{Type: "volume", Source: vol, Target: spec.Caches[name]})
+	}
+
+	if err := j.checkout(ctx, mirrorVol, wsVol, uid); err != nil {
+		return j.fail(ctx, err)
+	}
+
+	network := ""
+	if len(spec.Services) > 0 {
+		network = "pitlane-" + sanitize(l.JobID)
+		if err := j.startServices(ctx, network); err != nil {
+			return j.fail(ctx, err)
+		}
+	}
+
+	memory, err := api.ParseSize(spec.Cost.Memory)
+	if err != nil {
+		return j.fail(ctx, fmt.Errorf("cost.memory: %w", err))
+	}
+	init := true
+	cfg := docker.ContainerConfig{
+		Image:      spec.Image,
+		Entrypoint: []string{}, // the image needs only a POSIX shell; its entrypoint is not used
+		Cmd:        []string{"sh", "-ec", jobScript},
+		Env:        j.env(),
+		WorkingDir: pathWorkspace,
+		Labels:     j.labels,
+		HostConfig: docker.HostConfig{
+			Mounts:      mounts,
+			NanoCPUs:    int64(spec.Cost.CPUs * 1e9),
+			Memory:      memory,
+			NetworkMode: network,
+			Init:        &init,
+		},
+	}
+	id, err := a.dk.ContainerCreate(ctx, "pitlane-"+sanitize(l.JobID), cfg)
+	if err != nil {
+		return j.fail(ctx, fmt.Errorf("create job container: %w", err))
+	}
+	return j.runCommand(ctx, id, outDir)
+}
+
+// runCommand starts the job container, streams its log, and waits for the exit, a timeout, a
+// cancel, a stale lease or shutdown.
+func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
+	a, spec := j.a, j.l.Spec
+	bg := context.WithoutCancel(ctx)
+	if err := a.dk.ContainerStart(ctx, id); err != nil {
+		return j.fail(ctx, fmt.Errorf("start job container: %w", err))
+	}
+	started := time.Now()
+	j.logf("running: %s", oneLine(spec.Command))
+
+	logsCtx, stopLogs := context.WithCancel(bg)
+	defer stopLogs()
+	logsDone := make(chan struct{})
+	go func() {
+		defer close(logsDone)
+		rc, err := a.dk.ContainerLogs(logsCtx, id, true)
+		if err != nil {
+			j.logf("cannot stream the container log: %v", err)
+			return
+		}
+		defer rc.Close()
+		if err := docker.Demux(rc, j.log, j.log); err != nil && logsCtx.Err() == nil {
+			j.logf("container log stream: %v", err)
+		}
+	}()
+
+	type exit struct {
+		code int
+		err  error
+	}
+	waitCh := make(chan exit, 1)
+	go func() {
+		c, err := a.dk.ContainerWait(bg, id)
+		waitCh <- exit{c, err}
+	}()
+	var timeout <-chan time.Time
+	if spec.TimeoutSec > 0 {
+		t := time.NewTimer(time.Duration(spec.TimeoutSec) * time.Second)
+		defer t.Stop()
+		timeout = t.C
+	}
+
+	var res exit
+	timedOut := false
+	select {
+	case res = <-waitCh:
+	case <-timeout:
+		timedOut = true
+		a.dk.ContainerStop(bg, id, stopGrace)
+		res = <-waitCh
+	case <-ctx.Done():
+		if errors.Is(context.Cause(ctx), errStale) {
+			a.dk.ContainerKill(bg, id, "KILL")
+		} else {
+			a.dk.ContainerStop(bg, id, stopGrace)
+		}
+		res = <-waitCh
+	}
+	// The log stream ends when the container exits; don't hang on a stuck stream.
+	select {
+	case <-logsDone:
+	case <-time.After(10 * time.Second):
+		stopLogs()
+		<-logsDone
+	}
+	if res.err != nil && !timedOut && ctx.Err() == nil {
+		return j.fail(ctx, fmt.Errorf("wait for job container: %w", res.err))
+	}
+	code := res.code
+	dur := time.Since(started).Round(100 * time.Millisecond)
+
+	rep := &api.Report{}
+	switch {
+	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled):
+		return j.fail(ctx, context.Cause(ctx)) // stale or shutdown: not reported
+	case errors.Is(context.Cause(ctx), errCancelled):
+		j.logf("cancelled after %s (exit code %d)", dur, code)
+		rep.State, rep.Reason = api.StateCancelled, "cancelled"
+	case timedOut:
+		code = timeoutExit
+		j.logf("timeout after %s; stopped", time.Duration(spec.TimeoutSec)*time.Second)
+		rep.State, rep.Reason = api.StateFailed, "timeout"
+	case code == 0:
+		j.logf("exit code 0 (%s)", dur)
+		rep.State = api.StatePassed
+	default:
+		j.logf("exit code %d (%s)", code, dur)
+		rep.State = api.StateFailed
+	}
+	rep.ExitCode = &code
+
+	outs, notes, err := collectOutputs(outDir, spec.OutputsMax)
+	if err != nil {
+		j.logf("outputs: %v", err)
+	}
+	for _, n := range notes {
+		j.logf("%s", n)
+	}
+	if len(outs) > 0 {
+		rep.Outputs = outs
+		j.logf("outputs: %s", strings.Join(sortedKeys(outs), ", "))
+	}
+	return rep
+}
+
+// env is the job's environment: the spec's env plus the PITLANE_* variables.
+func (j *job) env() []string {
+	l, spec := j.l, j.l.Spec
+	env := map[string]string{}
+	for k, v := range spec.Env {
+		env[k] = v
+	}
+	if _, ok := env["CI"]; !ok {
+		env["CI"] = "true"
+	}
+	// Git refuses a repository owned by another user unless safe.directory says so, and only reads
+	// that from global, system or command-line config. GIT_CONFIG_* counts as command line.
+	if _, ok := env["GIT_CONFIG_COUNT"]; !ok {
+		env["GIT_CONFIG_COUNT"] = "1"
+		env["GIT_CONFIG_KEY_0"] = "safe.directory"
+		env["GIT_CONFIG_VALUE_0"] = "*"
+	}
+	for k, v := range map[string]string{
+		"PITLANE_JOB_ID":  l.JobID,
+		"PITLANE_PROJECT": l.Project,
+		"PITLANE_SCOPE":   l.Scope,
+		"PITLANE_COMMIT":  l.Commit,
+		"PITLANE_ATTEMPT": strconv.Itoa(l.Attempt),
+		"PITLANE_MACHINE": j.a.cfg.Name,
+		"PITLANE_WORKDIR": pathWorkspace,
+		"PITLANE_OUT":     pathOut,
+		"PITLANE_SETUP":   strings.Join(spec.Setup, "\n"),
+		"PITLANE_COMMAND": spec.Command,
+	} {
+		env[k] = v
+	}
+	out := make([]string, 0, len(env))
+	for _, k := range sortedKeys(env) {
+		out = append(out, k+"="+env[k])
+	}
+	return out
+}
+
+// ensureImage pulls an image unless present, one pull per image at a time on this machine.
+func (j *job) ensureImage(ctx context.Context, ref string) error {
+	mu := j.a.lockFor(j.a.imgLock, ref)
+	mu.Lock()
+	defer mu.Unlock()
+	ok, err := j.a.dk.ImageExists(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("inspect image %s: %w", ref, err)
+	}
+	if ok {
+		return nil
+	}
+	j.logf("pulling image %s", ref)
+	t := time.Now()
+	if _, err := j.a.dk.EnsureImage(ctx, ref, prefixWriter{j}); err != nil {
+		return fmt.Errorf("pull image %s: %w", ref, err)
+	}
+	j.logf("pulled %s in %s", ref, time.Since(t).Round(100*time.Millisecond))
+	return nil
+}
+
+// prefixWriter turns pull progress lines into "[pitlane] " lines of the job log.
+type prefixWriter struct{ j *job }
+
+func (w prefixWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+		if line != "" {
+			w.j.logf("  %s", line)
+		}
+	}
+	return len(p), nil
+}
+
+var numericUser = regexp.MustCompile(`^\d+(:\d+)?$`)
+
+// imageUID resolves the image's default user to uid:gid ("" for root or no user).
+func (j *job) imageUID(ctx context.Context, ref string) (string, error) {
+	ii, err := j.a.dk.ImageInspect(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	u := ii.Config.User
+	switch {
+	case u == "" || u == "root" || u == "0" || u == "0:0" || strings.HasPrefix(u, "root:"):
+		return "", nil
+	case numericUser.MatchString(u):
+		return u, nil
+	}
+	out, code, err := j.a.runCapture(ctx, docker.ContainerConfig{
+		Image:      ref,
+		Entrypoint: []string{},
+		Cmd:        []string{"sh", "-c", `echo "$(id -u):$(id -g)"`},
+		User:       u,
+		Labels:     j.labels,
+	})
+	if err != nil {
+		return "", err
+	}
+	out = strings.TrimSpace(out)
+	if code != 0 || !numericUser.MatchString(out) {
+		return "", fmt.Errorf("`id` as user %q printed %q (exit %d)", u, out, code)
+	}
+	if out == "0:0" {
+		return "", nil
+	}
+	return out, nil
+}
+
+// volume creates a named volume. Job volumes carry the job label (removed after the job);
+// mirror and cache volumes carry the project label and persist.
+func (j *job) volume(ctx context.Context, name string, extra map[string]string, perJob bool) error {
+	labels := j.a.baseLabels()
+	labels[LabelProject] = j.l.Project
+	if perJob {
+		labels[LabelJob] = j.l.JobID
+	}
+	for k, v := range extra {
+		labels[k] = v
+	}
+	if err := j.a.dk.VolumeCreate(ctx, name, labels); err != nil {
+		return fmt.Errorf("create volume %s: %w", name, err)
+	}
+	return nil
+}
+
+// helper runs `pitlane helper <args>` in the helper image and returns its stdout.
+func (j *job) helper(ctx context.Context, mounts []docker.Mount, args ...string) (string, error) {
+	out, code, err := j.a.runCapture(ctx, docker.ContainerConfig{
+		Image:      j.a.cfg.HelperImage,
+		Entrypoint: []string{},
+		Cmd:        append([]string{"pitlane", "helper"}, args...),
+		User:       "0",
+		Labels:     j.labels,
+		HostConfig: docker.HostConfig{Mounts: mounts},
+	})
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		return "", fmt.Errorf("helper %s failed (exit %d): %s", args[0], code, strings.TrimSpace(out))
+	}
+	return out, nil
+}
+
+var shaLine = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// checkout brings the commit into the project's mirror volume (fetching only what the machine
+// lacks) and checks it out into the job's workspace volume. One checkout per project at a time.
+func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error {
+	l := j.l
+	mu := j.a.lockFor(j.a.projLock, l.Project)
+	mu.Lock()
+	defer mu.Unlock()
+	t := time.Now()
+	mirror := docker.Mount{Type: "volume", Source: mirrorVol, Target: pathMirror}
+	out, err := j.helper(ctx, []docker.Mount{mirror}, "haves", "--mirror", pathMirror)
+	if err != nil {
+		return err
+	}
+	var haves []string
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); shaLine.MatchString(line) {
+			haves = append(haves, line)
+		}
+	}
+	inDir := filepath.Join(j.dir, "in")
+	f, err := os.Create(filepath.Join(inDir, "bundle"))
+	if err != nil {
+		return err
+	}
+	got, err := j.a.mc.Bundle(ctx, l.JobID, l.LeaseID, haves, f)
+	cerr := f.Close()
+	if err != nil {
+		if isCode(err, api.CodeStaleLease) {
+			j.cancel(errStale)
+			return errStale
+		}
+		return fmt.Errorf("fetch bundle: %w", err)
+	}
+	if cerr != nil {
+		return cerr
+	}
+	var size int64
+	if got {
+		fi, _ := os.Stat(filepath.Join(inDir, "bundle"))
+		size = fi.Size()
+	} else {
+		os.Remove(filepath.Join(inDir, "bundle"))
+	}
+	args := []string{"checkout", "--mirror", pathMirror, "--bundle", pathIn + "/bundle",
+		"--commit", l.Commit, "--workspace", pathWorkspace}
+	if uid != "" {
+		args = append(args, "--uid", uid)
+	}
+	if _, err := j.helper(ctx, []docker.Mount{
+		mirror,
+		{Type: "volume", Source: wsVol, Target: pathWorkspace},
+		{Type: "bind", Source: inDir, Target: pathIn, ReadOnly: true},
+	}, args...); err != nil {
+		return err
+	}
+	os.Remove(filepath.Join(inDir, "bundle"))
+	if got {
+		j.logf("checkout %.12s done in %s (bundle %s, %d haves)", l.Commit, time.Since(t).Round(100*time.Millisecond), api.FormatSize(size), len(haves))
+	} else {
+		j.logf("checkout %.12s done in %s (commit already on this machine)", l.Commit, time.Since(t).Round(100*time.Millisecond))
+	}
+	return nil
+}
+
+// startServices creates the job's network and starts each service on it, reachable by its name.
+func (j *job) startServices(ctx context.Context, network string) error {
+	a, spec := j.a, j.l.Spec
+	if _, err := a.dk.NetworkCreate(ctx, network, j.labels); err != nil {
+		return fmt.Errorf("create network %s: %w", network, err)
+	}
+	for _, name := range sortedKeys(spec.Services) {
+		svc := spec.Services[name]
+		if err := j.ensureImage(ctx, svc.Image); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+		var env []string
+		for _, k := range sortedKeys(svc.Env) {
+			env = append(env, k+"="+svc.Env[k])
+		}
+		id, err := a.dk.ContainerCreate(ctx, "pitlane-"+sanitize(j.l.JobID)+"-"+sanitize(name), docker.ContainerConfig{
+			Image:      svc.Image,
+			Cmd:        svc.Command,
+			Env:        env,
+			Labels:     j.labels,
+			HostConfig: docker.HostConfig{NetworkMode: network},
+			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
+				network: {Aliases: []string{name}},
+			}},
+		})
+		if err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+		if err := a.dk.ContainerStart(ctx, id); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+		j.logf("service %s up (%s)", name, svc.Image)
+	}
+	return nil
+}
+
+// cleanup removes everything labelled with this job (containers, network, workspace volume) and
+// the job directory. Mirror and cache volumes carry no job label and stay.
+func (j *job) cleanup(ctx context.Context) {
+	j.a.removeLabelled(ctx, map[string]string{LabelAgent: j.a.cfg.Name, LabelJob: j.l.JobID},
+		func(map[string]string) bool { return true })
+	j.a.removeDir(ctx, j.dir)
+}
+
+// runCapture runs a short-lived container to completion and returns its stdout+stderr and exit code.
+func (a *Agent) runCapture(ctx context.Context, cfg docker.ContainerConfig) (string, int, error) {
+	id, err := a.dk.ContainerCreate(ctx, "", cfg)
+	if err != nil {
+		return "", -1, err
+	}
+	bg := context.WithoutCancel(ctx)
+	defer a.dk.ContainerRemove(bg, id)
+	if err := a.dk.ContainerStart(ctx, id); err != nil {
+		return "", -1, err
+	}
+	type res struct {
+		code int
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() { c, err := a.dk.ContainerWait(bg, id); ch <- res{c, err} }()
+	var r res
+	select {
+	case r = <-ch:
+	case <-ctx.Done():
+		a.dk.ContainerKill(bg, id, "KILL")
+		<-ch
+		return "", -1, context.Cause(ctx)
+	}
+	if r.err != nil {
+		return "", -1, r.err
+	}
+	rc, err := a.dk.ContainerLogs(ctx, id, false)
+	if err != nil {
+		return "", r.code, err
+	}
+	defer rc.Close()
+	var out bytes.Buffer
+	if err := docker.Demux(rc, &out, &out); err != nil {
+		return out.String(), r.code, err
+	}
+	return out.String(), r.code, nil
+}
+
+var unsafeName = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
+
+// sanitize makes s usable inside a container, network or volume name.
+func sanitize(s string) string {
+	s = unsafeName.ReplaceAllString(s, "-")
+	if s == "" {
+		return "x"
+	}
+	return s
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 200 {
+		s = s[:200] + "…"
+	}
+	return s
+}
