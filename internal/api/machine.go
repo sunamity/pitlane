@@ -31,10 +31,12 @@ type InviteResult struct {
 }
 
 // DownloadFiles are the only names downloads.get serves (GET /dl/{file}): the release binaries,
-// the release's installer, the signature of their checksums and the checksums (last). `pitlane
+// the base image per platform (a docker-save tar machines load, so no registry is needed), the
+// release's installer, the signature of their checksums and the checksums (last). `pitlane
 // release fetch` puts them into the server's downloads_dir; GET /install.sh prefers that
 // installer over the embedded one.
-var DownloadFiles = []string{"pitlane-darwin-arm64", "pitlane-darwin-amd64", "pitlane-linux-arm64", "pitlane-linux-amd64", "install.sh", "SHA256SUMS.sig", "SHA256SUMS"}
+var DownloadFiles = []string{"pitlane-darwin-arm64", "pitlane-darwin-amd64", "pitlane-linux-arm64", "pitlane-linux-amd64",
+	"pitlane-base-linux-amd64.tar", "pitlane-base-linux-arm64.tar", "install.sh", "SHA256SUMS.sig", "SHA256SUMS"}
 
 var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
 
