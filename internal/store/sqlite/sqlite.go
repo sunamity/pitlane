@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
+CREATE TABLE IF NOT EXISTS vcs_prs (
+	org TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, state TEXT NOT NULL,
+	closed_at INTEGER, body TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY (org, project, repo, number));
+CREATE TABLE IF NOT EXISTS vcs_release (
+	org TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, body TEXT NOT NULL, synced_at INTEGER NOT NULL,
+	PRIMARY KEY (org, project));
 `
 
 // Open opens (creating if needed) the database in WAL mode.

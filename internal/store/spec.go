@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -107,10 +108,40 @@ func ValidateSpec(s api.ProjectSpec) error {
 			}
 		}
 	}
+	if s.VCS != nil {
+		validateVCS(bad, *s.VCS)
+	}
 	if len(errs) > 0 {
 		return api.E(api.CodeInvalidSpec, "fix the spec and apply again", "%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+var (
+	repoRE   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	branchRE = regexp.MustCompile(`^[^\s~^:?*\[\\]+$`)
+)
+
+func validateVCS(bad func(string, ...any), v api.VCSSpec) {
+	if v.Provider != api.VCSGitHub {
+		bad("vcs.provider %q: only %q is supported", v.Provider, api.VCSGitHub)
+	}
+	if !repoRE.MatchString(v.Repo) {
+		bad("vcs.repo %q must be owner/name", v.Repo)
+	}
+	if v.DefaultBranch != "" && !branchRE.MatchString(v.DefaultBranch) {
+		bad("vcs.default_branch %q is not a branch name", v.DefaultBranch)
+	}
+	if r := v.Release; r != nil {
+		switch r.Convention {
+		case api.ReleasePlease, api.ReleaseConventional, api.ReleaseTags:
+		default:
+			bad("vcs.release.convention %q must be %s, %s or %s", r.Convention, api.ReleasePlease, api.ReleaseConventional, api.ReleaseTags)
+		}
+		if _, err := path.Match(r.TagPattern, ""); err != nil {
+			bad("vcs.release.tag_pattern %q: %v", r.TagPattern, err)
+		}
+	}
 }
 
 func checkDuration(bad func(string, ...any), what, v string) {

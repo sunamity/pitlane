@@ -132,6 +132,9 @@ type ProjectSpec struct {
 	Timeout    string               `json:"timeout,omitempty" yaml:"timeout,omitempty"`         // default 1h
 	OutputsMax string               `json:"outputs_max,omitempty" yaml:"outputs_max,omitempty"` // default 1MiB
 	Scopes     map[string]ScopeSpec `json:"scopes" yaml:"scopes"`
+	// VCS connects the project to its repository host for the Work view (work.list,
+	// releases.next). Optional.
+	VCS *VCSSpec `json:"vcs,omitempty" yaml:"vcs,omitempty"`
 }
 
 type Project struct {

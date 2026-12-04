@@ -192,7 +192,7 @@ func TestLogTailFromRollback(t *testing.T) {
 	}
 }
 
-// agents.list reads recent and active jobs through indexes only, never a scan of jobs.
+// agents.list and work.list read recent and active jobs through indexes only, never a scan of jobs.
 func TestAgentsQueryPlan(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "p.db"), LogDir: t.TempDir()})
@@ -200,7 +200,13 @@ func TestAgentsQueryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+agentsQuery, "default", 0, agentsMaxJobs)
+	checkPlan(t, s, agentsQuery, "default", 0, agentsMaxJobs)
+	checkPlan(t, s, workJobsQuery, "default", 0, "demo", workMaxJobs)
+}
+
+func checkPlan(t *testing.T, s *Store, query string, args ...any) {
+	t.Helper()
+	rows, err := s.db.QueryContext(context.Background(), `EXPLAIN QUERY PLAN `+query, args...)
 	if err != nil {
 		t.Fatal(err)
 	}

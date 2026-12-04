@@ -1,0 +1,158 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+// Pull requests (vcs_prs) and release state (vcs_release) are what the VCS sync last read, per
+// project and repository: a project whose vcs.repo changes starts afresh, and the old rows age
+// out (PurgeWork).
+
+func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.WorkUpdate) (bool, error) {
+	changed := 0
+	release := false
+	err := s.tx(ctx, func(t *txn) error {
+		now := ms(t.now)
+		for _, pr := range u.PRs {
+			body := toJSON(pr)
+			var old string
+			err := t.QueryRowContext(ctx, `SELECT body FROM vcs_prs WHERE org = ? AND project = ? AND repo = ? AND number = ?`,
+				org, project, repo, pr.Number).Scan(&old)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			var closed any
+			if pr.ClosedAt != nil {
+				closed = ms(*pr.ClosedAt)
+			}
+			if _, err := t.ExecContext(ctx, `INSERT INTO vcs_prs (org, project, repo, number, state, closed_at, body, synced_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org, project, repo, number) DO UPDATE SET
+				state = excluded.state, closed_at = excluded.closed_at, body = excluded.body, synced_at = excluded.synced_at`,
+				org, project, repo, pr.Number, pr.State, closed, body, now); err != nil {
+				return err
+			}
+			if old != body {
+				changed++
+			}
+		}
+		if u.Release != nil {
+			body := toJSON(u.Release)
+			var old, oldRepo string
+			err := t.QueryRowContext(ctx, `SELECT body, repo FROM vcs_release WHERE org = ? AND project = ?`, org, project).Scan(&old, &oldRepo)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `INSERT INTO vcs_release (org, project, repo, body, synced_at) VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT (org, project) DO UPDATE SET repo = excluded.repo, body = excluded.body, synced_at = excluded.synced_at`,
+				org, project, repo, body, now); err != nil {
+				return err
+			}
+			release = old != body || oldRepo != repo
+		}
+		if changed == 0 && !release {
+			return nil
+		}
+		return t.record(ctx, api.Event{Org: org, Type: api.EvWorkUpdated, Project: project,
+			Data: map[string]any{"repo": repo, "prs": changed, "release": release}})
+	})
+	return changed > 0 || release, err
+}
+
+func (s *Store) PullRequests(ctx context.Context, org, project, repo string) ([]api.PullRequest, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT body FROM vcs_prs WHERE org = ? AND project = ? AND repo = ? ORDER BY number DESC`, org, project, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []api.PullRequest{}
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		out = append(out, fromJSON[api.PullRequest](body))
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ReleaseState(ctx context.Context, org, project, repo string) (api.ReleaseState, bool, error) {
+	var body string
+	err := s.db.QueryRowContext(ctx, `SELECT body FROM vcs_release WHERE org = ? AND project = ? AND repo = ?`, org, project, repo).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.ReleaseState{}, false, nil
+	}
+	return fromJSON[api.ReleaseState](body), err == nil, err
+}
+
+// workJobsQuery reads a project's jobs for the Work view: created or finished since the cutoff,
+// or active, newest first. Each OR term carries org and project, like agentsQuery, so SQLite
+// answers it from the jobs_created, jobs_finished and jobs_state indexes.
+const workJobsQuery = `SELECT ` + jobCols + ` FROM jobs
+	WHERE (org = ?1 AND created_at >= ?2 AND project = ?3) OR (org = ?1 AND finished_at >= ?2 AND project = ?3)
+	OR (org = ?1 AND state IN ('queued', 'running') AND project = ?3)
+	ORDER BY seq DESC LIMIT ?4`
+
+// workMaxJobs caps the jobs the Work view joins.
+const workMaxJobs = 2000
+
+func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.WorkStage, error) {
+	var prs []api.PullRequest
+	if p.Spec.VCS != nil {
+		var err error
+		if prs, err = s.PullRequests(ctx, org, p.Name, p.Spec.VCS.Repo); err != nil {
+			return nil, err
+		}
+	}
+	now := s.now()
+	rows, err := s.db.QueryContext(ctx, workJobsQuery, org, ms(now.Add(-store.WorkWindow)), p.Name, workMaxJobs)
+	if err != nil {
+		return nil, err
+	}
+	var jobs, active []api.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var at []int
+	for i, j := range jobs {
+		if !api.Final(j.State) {
+			active, at = append(active, j), append(at, i)
+		}
+	}
+	if err := s.Annotate(ctx, org, active); err != nil {
+		return nil, err
+	}
+	for k, i := range at {
+		jobs[i] = active[k]
+	}
+	return store.BuildWork(p.Spec.VCS, prs, jobs, now), nil
+}
+
+func (s *Store) PurgeWork(ctx context.Context, org string, closedBefore, staleBefore time.Time) (int, error) {
+	n := 0
+	err := s.tx(ctx, func(t *txn) error {
+		res, err := t.ExecContext(ctx, `DELETE FROM vcs_prs WHERE org = ? AND (closed_at < ? OR synced_at < ?)`, org, ms(closedBefore), ms(staleBefore))
+		if err != nil {
+			return err
+		}
+		k, _ := res.RowsAffected()
+		n = int(k)
+		_, err = t.ExecContext(ctx, `DELETE FROM vcs_release WHERE org = ? AND synced_at < ?`, org, ms(staleBefore))
+		return err
+	})
+	return n, err
+}

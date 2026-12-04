@@ -128,6 +128,18 @@ type Store interface {
 	Purge(ctx context.Context, org string, before time.Time) (int, error)
 	Commits(ctx context.Context, org string) (map[string]map[string]bool, error)
 
+	// Work: what the VCS sync last read of a project's repository (architecture, "Work and
+	// VCS"), keyed by project and repo. PutWork upserts pull requests and replaces the release
+	// state, and when that changed anything emits work.updated, which wakes event streams but
+	// never lease polls. Work joins the stored pull requests of the project's vcs.repo with its
+	// jobs of the last WorkWindow and its active jobs (BuildWork). PurgeWork deletes pull
+	// requests closed before closedBefore, and rows not synced since staleBefore.
+	PutWork(ctx context.Context, org, project, repo string, u WorkUpdate) (bool, error)
+	PullRequests(ctx context.Context, org, project, repo string) ([]api.PullRequest, error)
+	ReleaseState(ctx context.Context, org, project, repo string) (api.ReleaseState, bool, error)
+	Work(ctx context.Context, org string, p api.Project) ([]api.WorkStage, error)
+	PurgeWork(ctx context.Context, org string, closedBefore, staleBefore time.Time) (int, error)
+
 	// Events and usage. Events returns events after since, oldest first; LatestEvents returns the
 	// newest limit events after since, newest first.
 	Events(ctx context.Context, org string, q EventQuery) ([]api.Event, error)
