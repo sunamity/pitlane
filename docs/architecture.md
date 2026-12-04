@@ -24,7 +24,7 @@ Pitlane is a self-hosted control plane for test runs. It knows **jobs** (a commi
  └────────────────────────────────────────────┘   └───────────────────────────────────────────┘
 ```
 
-- **`pitlane serve`**: the only stateful part. It listens only on its tailnet address and on loopback, never on a public interface.
+- **`pitlane serve`**: the only stateful part. It listens only on its tailnet address and on loopback, never on a public interface. Bound to a tailnet address, it also listens on `127.0.0.1` at the same port, where the CLI on the server host finds it: with no other server configured, the CLI reads `serve.yaml` for the port and for `admin.token` in `data_dir`. Invites carry `public_url`, or else the tailnet address the server listens on.
 - **`pitlane agent`**: one per machine, running natively on the host (launchd on macOS, systemd on Linux). It drives the local container runtime (OrbStack, Docker Desktop, Docker Engine or Podman) through its socket. The agent itself has no language toolchain.
 - **`pitlane` CLI** and **`pitlane mcp`**: thin clients of the same API, built into the same binary.
 
