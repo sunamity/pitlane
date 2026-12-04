@@ -5,12 +5,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/sched"
 	"gopkg.in/yaml.v3"
 )
 
@@ -221,66 +223,92 @@ func envHash(env map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// settingDurations is every duration setting: its default and its valid range. Zero ("0") is
+// valid for each one that can be turned off.
+func settingDurations(s *api.Settings) []struct {
+	name, def string
+	v         *string
+	min       time.Duration // least non-zero value
+	off       bool          // "0" turns it off
+	want      string
+} {
+	return []struct {
+		name, def string
+		v         *string
+		min       time.Duration
+		off       bool
+		want      string
+	}{
+		{"lease_ttl", "30s", &s.LeaseTTL, time.Second, false, "a duration of at least 1s"},
+		{"retention", "30d", &s.Retention, time.Hour, true, "0 (keep forever) or a duration of at least 1h, like 30d"},
+		{"reserve_after", "10m", &s.ReserveAfter, 0, true, "0 (off) or a duration like 10m"},
+		{"starve_after", "10m", &s.StarveAfter, 0, true, "0 (off) or a duration like 10m"},
+		{"hold_max", "15s", &s.HoldMax, 0, true, "0 (off) or a duration like 15s"},
+		{"fair_halflife", "1h", &s.FairHalflife, 0, true, "0 (off) or a duration like 1h"},
+		{"preempt_after", "2m", &s.PreemptAfter, 0, true, "0 (off) or a duration like 2m"},
+	}
+}
+
+// settingNumbers is every numeric setting: its default and its valid range. A zero value takes
+// the default.
+func settingNumbers(s *api.Settings) []struct {
+	name    string
+	v       any // *int or *float64
+	def     float64
+	lo, hi  float64
+	meaning string
+} {
+	return []struct {
+		name    string
+		v       any
+		def     float64
+		lo, hi  float64
+		meaning string
+	}{
+		{"max_attempts", &s.MaxAttempts, 2, 1, math.MaxInt32, ">= 1"},
+		{"profile_window", &s.ProfileWindow, DefaultProfileWindow, -1, 1000, "-1 (off) or 1..1000"},
+		{"memory_headroom", &s.MemoryHeadroom, 1.2, 1, 10, "between 1 and 10"},
+		{"cpu_overcommit", &s.CPUOvercommit, 1.25, 1, 4, "between 1 (off) and 4"},
+		{"pack_window", &s.PackWindow, 8, 1, 100, "1 (first fit) to 100"},
+	}
+}
+
 // NormalizeSettings fills defaults and validates.
 func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.Limits == nil {
 		s.Limits = map[string]int{}
 	}
-	if s.LeaseTTL == "" {
-		s.LeaseTTL = "30s"
-	}
-	if s.MaxAttempts == 0 {
-		s.MaxAttempts = 2
-	}
 	if s.LogMax == "" {
 		s.LogMax = "32MiB"
-	}
-	if s.Retention == "" {
-		s.Retention = "30d"
-	}
-	if s.ReserveAfter == "" {
-		s.ReserveAfter = "10m"
-	}
-	if s.ProfileWindow == 0 {
-		s.ProfileWindow = DefaultProfileWindow
-	}
-	if s.MemoryHeadroom == 0 {
-		s.MemoryHeadroom = 1.2
-	}
-	if s.CPUOvercommit == 0 {
-		s.CPUOvercommit = 1.25
-	}
-	if s.PackWindow == 0 {
-		s.PackWindow = 8
-	}
-	if s.HoldMax == "" {
-		s.HoldMax = "15s"
-	}
-	if s.FairHalflife == "" {
-		s.FairHalflife = "1h"
-	}
-	if s.PreemptAfter == "" {
-		s.PreemptAfter = "2m"
 	}
 	if s.Backfill == "" {
 		s.Backfill = "on"
 	}
 	var errs []string
-	if s.ProfileWindow < -1 || s.ProfileWindow > 1000 {
-		errs = append(errs, fmt.Sprintf("profile_window %d must be -1 (off) or 1..1000", s.ProfileWindow))
+	for _, d := range settingDurations(&s) {
+		if *d.v == "" {
+			*d.v = d.def
+		}
+		if v, err := api.ParseDuration(*d.v); err != nil || v < 0 || (v == 0 && !d.off) || (v > 0 && v < d.min) {
+			errs = append(errs, fmt.Sprintf("%s %q must be %s", d.name, *d.v, d.want))
+		}
 	}
-	if s.MemoryHeadroom < 1 || s.MemoryHeadroom > 10 {
-		errs = append(errs, fmt.Sprintf("memory_headroom %g must be between 1 and 10", s.MemoryHeadroom))
-	}
-	if s.CPUOvercommit < 1 || s.CPUOvercommit > 4 {
-		errs = append(errs, fmt.Sprintf("cpu_overcommit %g must be between 1 (off) and 4", s.CPUOvercommit))
-	}
-	if s.PackWindow < 1 || s.PackWindow > 100 {
-		errs = append(errs, fmt.Sprintf("pack_window %d must be 1 (first fit) to 100", s.PackWindow))
-	}
-	for name, v := range map[string]string{"hold_max": s.HoldMax, "fair_halflife": s.FairHalflife, "preempt_after": s.PreemptAfter} {
-		if d, err := api.ParseDuration(v); err != nil || d < 0 {
-			errs = append(errs, fmt.Sprintf("%s %q must be 0 (off) or a duration like 15s", name, v))
+	for _, n := range settingNumbers(&s) {
+		var v float64
+		switch p := n.v.(type) {
+		case *int:
+			if *p == 0 {
+				*p = int(n.def)
+			}
+			v = float64(*p)
+		case *float64:
+			if *p == 0 {
+				*p = n.def
+			}
+			v = *p
+		}
+		if v < n.lo || v > n.hi || (n.lo < 0 && v == 0) {
+			errs = append(errs, fmt.Sprintf("%s %g must be %s", n.name, v, n.meaning))
 		}
 	}
 	if s.Backfill != "on" && s.Backfill != "off" {
@@ -288,18 +316,6 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
 		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))
-	}
-	if d, err := api.ParseDuration(s.Retention); err != nil || (d != 0 && d < time.Hour) {
-		errs = append(errs, fmt.Sprintf("retention %q must be 0 (keep forever) or a duration of at least 1h, like 30d", s.Retention))
-	}
-	if d, err := api.ParseDuration(s.ReserveAfter); err != nil || d < 0 {
-		errs = append(errs, fmt.Sprintf("reserve_after %q must be 0 (off) or a duration like 10m", s.ReserveAfter))
-	}
-	if d, err := time.ParseDuration(s.LeaseTTL); err != nil || d < time.Second {
-		errs = append(errs, fmt.Sprintf("lease_ttl %q must be a duration of at least 1s", s.LeaseTTL))
-	}
-	if s.MaxAttempts < 1 {
-		errs = append(errs, "max_attempts must be >= 1")
 	}
 	for class, n := range s.Limits {
 		if !ValidName(class) || n < 0 {
@@ -312,91 +328,66 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	return s, nil
 }
 
-// LeaseTTL returns the settings' lease TTL (defaulting on garbage, which NormalizeSettings rejects).
-func LeaseTTL(s api.Settings) time.Duration {
-	if d, err := time.ParseDuration(s.LeaseTTL); err == nil && d >= time.Second {
-		return d
+// valid returns s normalized, or the defaults if s does not validate (stored settings always
+// do: PutSettings normalizes them).
+func valid(s api.Settings) api.Settings {
+	n, err := NormalizeSettings(s)
+	if err != nil {
+		n, _ = NormalizeSettings(api.Settings{})
 	}
-	return 30 * time.Second
+	return n
 }
 
-// LogMax returns the settings' per-job log cap in bytes (default 32MiB).
+// duration parses a setting NormalizeSettings accepted.
+func duration(v string) time.Duration {
+	d, _ := api.ParseDuration(v)
+	return d
+}
+
+// LeaseTTL returns the settings' lease TTL.
+func LeaseTTL(s api.Settings) time.Duration { return duration(valid(s).LeaseTTL) }
+
+// LogMax returns the settings' per-job log cap in bytes.
 func LogMax(s api.Settings) int64 {
-	if n, err := api.ParseSize(s.LogMax); err == nil && n >= 64<<10 {
-		return n
-	}
-	return 32 << 20
+	n, _ := api.ParseSize(valid(s).LogMax)
+	return n
 }
 
 // Retention returns how long finished jobs are kept; 0 means forever.
-func Retention(s api.Settings) time.Duration {
-	if d, err := api.ParseDuration(s.Retention); err == nil && (d == 0 || d >= time.Hour) {
-		return d
-	}
-	return 30 * 24 * time.Hour
-}
-
-// ReserveAfter returns how long a job may wait before the scheduler reserves a machine for it;
-// 0 means never.
-func ReserveAfter(s api.Settings) time.Duration {
-	if d, err := api.ParseDuration(s.ReserveAfter); err == nil && d >= 0 {
-		return d
-	}
-	return 10 * time.Minute
-}
+func Retention(s api.Settings) time.Duration { return duration(valid(s).Retention) }
 
 // DefaultProfileWindow is how many recent successful runs a usage profile keeps by default.
 const DefaultProfileWindow = 20
 
-// Sched is the scheduling part of the settings, parsed. Garbage (which NormalizeSettings
-// rejects) falls back to the defaults.
+// Sched is the scheduling part of the settings, parsed.
 type Sched struct {
-	Limits         map[string]int
-	ReserveAfter   time.Duration
-	ProfileWindow  int // 0 = learning off
+	sched.Policy
+	ProfileWindow  int // successful runs an estimate learns from; -1: learning off
 	MemoryHeadroom float64
-	CPUOvercommit  float64
-	PackWindow     int
-	HoldMax        time.Duration
-	FairHalflife   time.Duration
-	PreemptAfter   time.Duration
-	Backfill       bool
+	FairHalflife   time.Duration // 0: fair share off
 }
+
+// Learning reports whether costs are learned from measured runs.
+func (s Sched) Learning() bool { return s.ProfileWindow > 0 }
 
 // SchedSettings parses the scheduling settings.
 func SchedSettings(s api.Settings) Sched {
-	n, _ := NormalizeSettings(s)
-	dur := func(v string, def time.Duration) time.Duration {
-		if d, err := api.ParseDuration(v); err == nil && d >= 0 {
-			return d
-		}
-		return def
-	}
-	out := Sched{
-		Limits:         n.Limits,
-		ReserveAfter:   ReserveAfter(n),
+	n := valid(s)
+	return Sched{
+		Policy: sched.Policy{
+			Limits:        n.Limits,
+			CPUOvercommit: n.CPUOvercommit,
+			PackWindow:    n.PackWindow,
+			HoldMax:       duration(n.HoldMax),
+			StarveAfter:   duration(n.StarveAfter),
+			ReserveAfter:  duration(n.ReserveAfter),
+			PreemptAfter:  duration(n.PreemptAfter),
+			Backfill:      n.Backfill == "on",
+		},
 		ProfileWindow:  n.ProfileWindow,
 		MemoryHeadroom: n.MemoryHeadroom,
-		CPUOvercommit:  n.CPUOvercommit,
-		PackWindow:     n.PackWindow,
-		HoldMax:        dur(n.HoldMax, 15*time.Second),
-		FairHalflife:   dur(n.FairHalflife, time.Hour),
-		PreemptAfter:   dur(n.PreemptAfter, 2*time.Minute),
-		Backfill:       n.Backfill != "off",
+		FairHalflife:   duration(n.FairHalflife),
 	}
-	if out.ProfileWindow < 0 || out.ProfileWindow > 1000 {
-		out.ProfileWindow = 0
-	}
-	if out.MemoryHeadroom < 1 || out.MemoryHeadroom > 10 {
-		out.MemoryHeadroom = 1.2
-	}
-	if out.CPUOvercommit < 1 || out.CPUOvercommit > 4 {
-		out.CPUOvercommit = 1.25
-	}
-	if out.PackWindow < 1 || out.PackWindow > 100 {
-		out.PackWindow = 8
-	}
-	return out
 }
 
 // ProfileKey names the usage profile a job's runs feed: project/scope, plus 12 hex digits of

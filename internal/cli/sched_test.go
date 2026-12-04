@@ -51,11 +51,11 @@ func TestSchedulingCommands(t *testing.T) {
 	f.Canned["settings.get"] = api.Settings{LeaseTTL: "30s", MaxAttempts: 2, CPUOvercommit: 1.25, PackWindow: 8}
 	f.Canned["settings.put"] = api.Settings{}
 	expect(0, "settings", "set", "--cpu-overcommit", "1", "--pack-window", "1", "--preempt-after", "0", "--backfill", "off",
-		"--profile-window", "-1", "--hold-max", "5s", "--fair-halflife", "30m", "--memory-headroom", "1.5")
+		"--profile-window", "-1", "--hold-max", "5s", "--fair-halflife", "30m", "--memory-headroom", "1.5", "--starve-after", "5m")
 	var put api.Settings
 	json.Unmarshal(f.CallsOf("settings.put")[0].Body, &put)
 	if put.CPUOvercommit != 1 || put.PackWindow != 1 || put.PreemptAfter != "0" || put.Backfill != "off" || put.ProfileWindow != -1 ||
-		put.HoldMax != "5s" || put.FairHalflife != "30m" || put.MemoryHeadroom != 1.5 || put.LeaseTTL != "30s" {
+		put.HoldMax != "5s" || put.FairHalflife != "30m" || put.MemoryHeadroom != 1.5 || put.LeaseTTL != "30s" || put.StarveAfter != "5m" {
 		t.Fatalf("settings.put %+v", put)
 	}
 	expect(ExitUsage, "settings", "--pack-window", "2")

@@ -3,6 +3,7 @@ package store
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -129,6 +130,34 @@ func TestNormalizeSettings(t *testing.T) {
 	}
 	if _, err := NormalizeSettings(api.Settings{Limits: map[string]int{"full": -1}}); err == nil {
 		t.Error("negative limit accepted")
+	}
+	if s.StarveAfter != "10m" || s.CPUOvercommit != 1.25 || s.PackWindow != 8 || s.ProfileWindow != DefaultProfileWindow || s.Backfill != "on" {
+		t.Errorf("scheduling defaults: %+v", s)
+	}
+	for _, bad := range []api.Settings{{StarveAfter: "-1m"}, {LeaseTTL: "0"}, {Retention: "10m"}, {ProfileWindow: -2},
+		{CPUOvercommit: 0.5}, {PackWindow: 101}, {MemoryHeadroom: 11}, {Backfill: "maybe"}, {MaxAttempts: -1}} {
+		if _, err := NormalizeSettings(bad); err == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+	for _, off := range []api.Settings{{StarveAfter: "0"}, {Retention: "0"}, {ProfileWindow: -1}, {PreemptAfter: "0"}} {
+		if _, err := NormalizeSettings(off); err != nil {
+			t.Errorf("off rejected: %+v: %v", off, err)
+		}
+	}
+}
+
+func TestSchedSettings(t *testing.T) {
+	s := SchedSettings(api.Settings{StarveAfter: "5m", ProfileWindow: -1, PackWindow: 1})
+	if s.StarveAfter != 5*time.Minute || s.ReserveAfter != 10*time.Minute || s.Learning() || s.PackWindow != 1 || !s.Backfill ||
+		s.HoldMax != 15*time.Second || s.FairHalflife != time.Hour {
+		t.Fatalf("%+v", s)
+	}
+	if d := SchedSettings(api.Settings{StarveAfter: "garbage", PackWindow: 3}); d.PackWindow != 8 || d.StarveAfter != 10*time.Minute {
+		t.Fatalf("invalid settings fall back to the defaults: %+v", d)
+	}
+	if LeaseTTL(api.Settings{LeaseTTL: "1m"}) != time.Minute || Retention(api.Settings{Retention: "0"}) != 0 || LogMax(api.Settings{}) != 32<<20 {
+		t.Fatal("helpers")
 	}
 }
 

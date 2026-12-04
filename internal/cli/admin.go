@@ -264,7 +264,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	maxAttempts := cf.Int("max-attempts", 0, "attempts before a job is lost")
 	logMax := cf.String("log-max", "", "per-job log cap, e.g. 32MiB")
 	retention := cf.String("retention", "", "keep finished jobs and unused mirror commits this long, e.g. 30d (0 = forever)")
-	reserveAfter := cf.String("reserve-after", "", "reserve a machine for a job queued this long, e.g. 10m (0 = never)")
+	reserveAfter := cf.String("reserve-after", "", "without durations, reserve a machine for a job queued this long, e.g. 10m (0 = never)")
+	starveAfter := cf.String("starve-after", "", "serve a job queued this long in order, ahead of fair share and packing (0 = never)")
 	profileWindow := cf.Int("profile-window", 0, "learn costs from this many recent successful runs (-1 = declared costs only)")
 	headroom := cf.Float64("memory-headroom", 0, "multiply the p90 of measured peak memory by this (>= 1)")
 	overcommit := cf.Float64("cpu-overcommit", 0, "schedule CPU up to this multiple of a budget (1 = none)")
@@ -276,7 +277,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
-	schedFlags := *profileWindow != 0 || *headroom != 0 || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
+	schedFlags := *profileWindow != 0 || *headroom != 0 || *overcommit != 0 || *packWindow != 0 || *holdMax != "" || *starveAfter != "" ||
 		*fairHalflife != "" || *preemptAfter != "" || *backfill != ""
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
@@ -314,7 +315,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 			s.MaxAttempts = *maxAttempts
 		}
 		for _, f := range []struct{ val, dst *string }{{logMax, &s.LogMax}, {retention, &s.Retention}, {reserveAfter, &s.ReserveAfter},
-			{holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill}} {
+			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
 			}
@@ -350,8 +351,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, "limits:        %s\nlease_ttl:     %s\nmax_attempts:  %d\nlog_max:       %s\nretention:     %s\nreserve_after: %s\n",
 		dash(strings.Join(ls, " ")), dash(s.LeaseTTL), s.MaxAttempts, dash(s.LogMax), dash(s.Retention), dash(s.ReserveAfter))
-	fmt.Fprintf(a.Stdout, "profile_window: %d\nmemory_headroom: %g\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\n",
-		s.ProfileWindow, s.MemoryHeadroom, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill))
+	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\n",
+		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill))
 	return 0
 }
 

@@ -43,16 +43,7 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 		return nil, err
 	}
 	sn.views = views
-	state := &sched.State{Now: now, Classes: running.classes, Policy: sched.Policy{
-		Limits:        sn.set.Limits,
-		CPUOvercommit: sn.set.CPUOvercommit,
-		PackWindow:    sn.set.PackWindow,
-		HoldMax:       sn.set.HoldMax,
-		StarveAfter:   sn.set.ReserveAfter, // until starve_after is its own setting
-		ReserveAfter:  sn.set.ReserveAfter,
-		PreemptAfter:  sn.set.PreemptAfter,
-		Backfill:      sn.set.Backfill,
-	}}
+	state := &sched.State{Now: now, Classes: running.classes, Policy: sn.set.Policy}
 
 	// Queue.
 	rows, err := t.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, created_at, queued_at, project,
@@ -192,7 +183,7 @@ func mapsKeys[V any](m map[string]V) func(func(string) bool) {
 
 // estimate learns a profile key's estimate from its last profile_window successful runs.
 func estimate(ctx context.Context, q querier, org, key string, set store.Sched) (*sched.Estimate, error) {
-	if set.ProfileWindow <= 0 || key == "" {
+	if !set.Learning() || key == "" {
 		return nil, nil
 	}
 	samples, err := profileSamples(ctx, q, org, key, set.ProfileWindow)
@@ -330,7 +321,7 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 	}
 	set := store.SchedSettings(st)
 	window := set.ProfileWindow
-	if window <= 0 {
+	if !set.Learning() {
 		window = store.DefaultProfileWindow // learning is off; still show what was measured
 	}
 	q := `SELECT profile_key, project, scope, MAX(seq) FROM jobs WHERE org = ? AND profile_key != '' AND u_samples > 0
@@ -377,7 +368,7 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 		}
 		e := sched.Learn(samples, set.MemoryHeadroom)
 		p.Estimate = *apiEstimate(&e)
-		p.Active = e.Usable() && set.ProfileWindow > 0
+		p.Active = e.Usable() && set.Learning()
 		cost := declared
 		if p.Active {
 			cost = sched.SchedCost(declared, &e)

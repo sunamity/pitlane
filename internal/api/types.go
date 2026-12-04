@@ -128,13 +128,16 @@ type Settings struct {
 	// kept, e.g. "30d" or "720h"; "0" keeps them forever. Default "30d".
 	Retention string `json:"retention"`
 	// ReserveAfter is how long the first queued job may wait before one machine stops taking jobs
-	// queued behind it, so it is not starved by smaller jobs (architecture §3); "0" disables.
-	// Default "10m".
+	// queued behind it, so it is not starved by smaller jobs (architecture §3), when the jobs it
+	// waits on have neither an estimate nor a timeout; "0" disables. Default "10m".
 	ReserveAfter string `json:"reserve_after"`
 
 	// Smart scheduling (architecture §3). A zero value takes the default; each field says how
 	// to turn its behaviour off.
 
+	// StarveAfter is how long a job may wait before it is served in order within its priority,
+	// ahead of fair share, packing and backfill. Default "10m"; "0" turns it off.
+	StarveAfter string `json:"starve_after"`
 	// ProfileWindow is how many recent successful runs of a scope its learned estimate uses.
 	// Default 20; -1 turns learning off (declared costs only).
 	ProfileWindow int `json:"profile_window"`
