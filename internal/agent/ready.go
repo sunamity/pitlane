@@ -278,6 +278,9 @@ func (j *job) serviceRunning(ctx context.Context, id string) bool {
 func (a *Agent) checkHelperImage(ctx context.Context) {
 	a.helperChecked.Do(func() {
 		img := a.cfg.HelperImage
+		// Not cut short by a cancelled job: the check runs once, so it must give an answer.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
 		out, code, err := a.runCapture(ctx, docker.ContainerConfig{
 			Image:      img,
 			Entrypoint: []string{},
