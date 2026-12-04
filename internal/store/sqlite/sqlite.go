@@ -315,6 +315,13 @@ func fromJSON[T any](s string) T {
 	return v
 }
 
+func emptyIfNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 var idEncoding = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
 
 // newID returns prefix + 16 random base32 characters.

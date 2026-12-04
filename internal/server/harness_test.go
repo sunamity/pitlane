@@ -88,6 +88,12 @@ func (h *harness) do(method, path, token string, body any) (*http.Response, []by
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	return h.send(req)
+}
+
+// send sends a prepared request and reads the whole response.
+func (h *harness) send(req *http.Request) (*http.Response, []byte) {
+	h.t.Helper()
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		h.t.Fatal(err)
@@ -123,14 +129,20 @@ func (h *harness) call(method, path, token string, body, out any) *http.Response
 func (h *harness) fail(method, path, token string, body any, code string) (api.Error, *http.Response) {
 	h.t.Helper()
 	resp, data := h.do(method, path, token, body)
+	return h.wantError(method+" "+path, resp, data, code), resp
+}
+
+// wantError expects data to be an api.Error with the code (and its status).
+func (h *harness) wantError(what string, resp *http.Response, data []byte, code string) api.Error {
+	h.t.Helper()
 	var e api.Error
 	if err := json.Unmarshal(data, &e); err != nil {
-		h.t.Fatalf("%s %s: not a JSON error (%d): %s", method, path, resp.StatusCode, data)
+		h.t.Fatalf("%s: not a JSON error (%d): %s", what, resp.StatusCode, data)
 	}
 	if e.Code != code || resp.StatusCode != api.E(code, "", "").Status {
-		h.t.Fatalf("%s %s: got %d %+v, want %s", method, path, resp.StatusCode, e, code)
+		h.t.Fatalf("%s: got %d %+v, want %s", what, resp.StatusCode, e, code)
 	}
-	return e, resp
+	return e
 }
 
 func (h *harness) token(name string, scopes ...string) string {

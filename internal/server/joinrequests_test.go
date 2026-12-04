@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,16 +38,7 @@ func (h *harness) poll(id, secret string, waitMs int) (*http.Response, []byte) {
 	if secret != "" {
 		req.Header.Set(api.HeaderRequestSecret, secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return resp, data
+	return h.send(req)
 }
 
 func (h *harness) pollStatus(id, secret string, waitMs int) api.JoinRequestStatus {
@@ -67,11 +57,7 @@ func (h *harness) pollStatus(id, secret string, waitMs int) api.JoinRequestStatu
 func (h *harness) pollFails(id, secret, code string) {
 	h.t.Helper()
 	resp, data := h.poll(id, secret, 0)
-	var e api.Error
-	json.Unmarshal(data, &e)
-	if e.Code != code || resp.StatusCode != api.StatusOf(code) {
-		h.t.Fatalf("poll: %d %s, want %s", resp.StatusCode, data, code)
-	}
+	h.wantError("poll "+id, resp, data, code)
 }
 
 func TestJoinRequestApprove(t *testing.T) {

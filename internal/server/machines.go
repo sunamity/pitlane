@@ -224,12 +224,12 @@ func (s *Server) machinesRequestStatus(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, id := c.r.Context(), c.r.PathValue("id")
+	ctx, id, secretHash := c.r.Context(), c.r.PathValue("id"), hashSecret(secret)
 	var out api.JoinRequestStatus
 	err = s.poll(ctx, wait, func() (bool, error) {
 		token := newSecret("plm_")
-		st, err := s.store.CollectJoin(ctx, c.org(), id, hashSecret(secret), hashSecret(token))
-		if st.State == api.RequestJoined {
+		st, err := s.store.CollectJoin(ctx, c.org(), id, secretHash, hashSecret(token))
+		if err == nil && st.State == api.RequestJoined {
 			st.Token = token
 			s.log.Info("machine joined", "machine", st.Machine.Name, "platform", st.Machine.Platform, "verify", st.Verify)
 		}

@@ -50,10 +50,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 			rows.Close()
 			return nil, info, err
 		}
-		m.Labels, m.LastSeen = fromJSON[[]string](labels), fromMs(seen)
-		if m.Labels == nil {
-			m.Labels = []string{}
-		}
+		m.Labels, m.LastSeen = emptyIfNil(fromJSON[[]string](labels)), fromMs(seen)
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, sched: sched.Machine{Name: m.Name, State: m.State,
 			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, Labels: m.Labels}}
@@ -144,9 +141,7 @@ func validBudget(b api.Budget) error {
 }
 
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
-	if labels == nil {
-		labels = []string{}
-	}
+	labels = emptyIfNil(labels)
 	return s.tx(ctx, func(t *txn) error {
 		if _, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by) VALUES (?, ?, ?, ?, ?)`,
 			hash, org, ms(expires), toJSON(labels), actor); err != nil {
@@ -195,10 +190,7 @@ func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, t
 	if err != nil {
 		return api.Machine{}, err
 	}
-	labels := slices.Compact(slices.Sorted(slices.Values(req.Labels)))
-	if labels == nil {
-		labels = []string{}
-	}
+	labels := emptyIfNil(slices.Compact(slices.Sorted(slices.Values(req.Labels))))
 	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, labels, platform, version, state, last_seen, joined_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, toJSON(labels),
 		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now)); err != nil {

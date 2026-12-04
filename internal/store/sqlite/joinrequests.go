@@ -72,16 +72,12 @@ func checkAsk(req api.JoinAsk) (api.JoinAsk, error) {
 			return req, api.E(api.CodeBadRequest, "", "%q is longer than %d characters", f[:maxAskField]+"…", maxAskField)
 		}
 	}
-	req.Labels = emptyLabels(req.Labels)
+	req.Labels = emptyIfNil(req.Labels)
 	return req, nil
 }
 
-func emptyLabels(l []string) []string {
-	if l == nil {
-		return []string{}
-	}
-	return l
-}
+// askAgain is the next step for a machine whose request is gone.
+const askAgain = "ask to join again (re-run the installer or `pitlane machine join`)"
 
 const joinRequestCols = `id, verify, state, name, cpus, memory, labels, platform, version, install_id, source, created_at, expires_at, decided_by`
 
@@ -94,7 +90,7 @@ func scanJoinRequest(row interface{ Scan(...any) error }, now time.Time) (api.Ma
 	if err != nil {
 		return r, err
 	}
-	r.Labels = emptyLabels(fromJSON[[]string](labels))
+	r.Labels = emptyIfNil(fromJSON[[]string](labels))
 	r.CreatedAt, r.ExpiresAt = fromMs(created), fromMs(expires)
 	if (r.State == api.RequestPending || r.State == api.RequestApproved) && !now.Before(r.ExpiresAt) {
 		r.State = api.RequestExpired
@@ -245,7 +241,10 @@ func (s *Store) ApproveJoin(ctx context.Context, org, ref string, o api.ApproveR
 		}
 		// The machine polls at least every minute; a request approved just before it expires
 		// still gets picked up.
-		r.State, r.DecidedBy, r.ExpiresAt = api.RequestApproved, actor, maxTime(r.ExpiresAt, t.now.Add(approvalGrace))
+		r.State, r.DecidedBy = api.RequestApproved, actor
+		if grace := t.now.Add(approvalGrace); grace.After(r.ExpiresAt) {
+			r.ExpiresAt = grace
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, name = ?, cpus = ?, memory = ?, labels = ?, decided_by = ?, expires_at = ?
 			WHERE id = ?`, r.State, r.Name, r.Budget.CPUs, r.Budget.Memory, toJSON(r.Labels), actor, ms(r.ExpiresAt), r.ID); err != nil {
 			return err
@@ -256,20 +255,13 @@ func (s *Store) ApproveJoin(ctx context.Context, org, ref string, o api.ApproveR
 	return out, err
 }
 
-func maxTime(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
-}
-
 // undecided refuses a decision on a request that is no longer pending.
 func undecided(r api.MachineRequest) error {
 	switch r.State {
 	case api.RequestPending:
 		return nil
 	case api.RequestExpired:
-		return api.E(api.CodeJoinExpired, "the machine asks again (re-run the installer or `pitlane machine join`)", "join request %s expired", r.Verify)
+		return api.E(api.CodeJoinExpired, askAgain, "join request %s expired", r.Verify)
 	}
 	return api.E(api.CodeConflict, "machines.requests", "join request %s is %s already", r.Verify, r.State)
 }
@@ -282,10 +274,8 @@ func (s *Store) RejectJoin(ctx context.Context, org, ref, actor string) (api.Mac
 			return err
 		}
 		// An approval can be taken back until the machine has collected its token.
-		if r.State != api.RequestApproved {
-			if err := undecided(r); err != nil {
-				return err
-			}
+		if err := undecided(r); err != nil && r.State != api.RequestApproved {
+			return err
 		}
 		r.State, r.DecidedBy = api.RequestRejected, actor
 		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, decided_by = ? WHERE id = ?`, r.State, actor, r.ID); err != nil {
@@ -297,31 +287,44 @@ func (s *Store) RejectJoin(ctx context.Context, org, ref, actor string) (api.Mac
 	return out, err
 }
 
+// pollable reads the request id for its machine's poll: pending or approved, or the error the
+// machine gets for any other state. An unknown id and a wrong secret get the same answer.
+func pollable(ctx context.Context, q querier, now time.Time, org, id, secretHash string) (api.MachineRequest, error) {
+	r, err := scanJoinRequest(q.QueryRowContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests
+		WHERE org = ? AND id = ? AND secret_hash = ?`, org, id, secretHash), now)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return r, api.E(api.CodeJoinExpired, askAgain, "join request %q is unknown or expired", id)
+	case err != nil:
+		return r, err
+	}
+	switch r.State {
+	case api.RequestRejected:
+		return r, api.E(api.CodeJoinRejected, "ask the server's admin", "join request %s was rejected by %s", r.Verify, r.DecidedBy)
+	case api.RequestExpired:
+		return r, api.E(api.CodeJoinExpired, askAgain, "join request %s expired", r.Verify)
+	case api.RequestReplaced:
+		return r, api.E(api.CodeJoinExpired, askAgain, "join request %s was replaced by a newer one from this machine", r.Verify)
+	case api.RequestJoined:
+		return r, api.E(api.CodeConflict, "if this machine lost its token: pitlane machine remove "+r.Name+", then ask to join again",
+			"join request %s was collected already", r.Verify)
+	}
+	return r, nil
+}
+
 func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash, tokenHash string) (api.JoinRequestStatus, error) {
+	// A pending request is answered with a plain read: machines poll while they wait, and a write
+	// transaction would hold the only connection for nothing.
+	r, err := pollable(ctx, s.db, s.now(), org, id, secretHash)
+	if err != nil || r.State == api.RequestPending {
+		return api.JoinRequestStatus{State: r.State, Verify: r.Verify}, err
+	}
 	var out api.JoinRequestStatus
-	err := s.tx(ctx, func(t *txn) error {
-		r, err := scanJoinRequest(t.QueryRowContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests
-			WHERE org = ? AND id = ? AND secret_hash = ?`, org, id, secretHash), t.now)
-		if errors.Is(err, sql.ErrNoRows) {
-			// The same answer for an unknown id and a wrong secret.
-			return api.E(api.CodeJoinExpired, "ask to join again (re-run the installer or `pitlane machine join`)",
-				"join request %q is unknown or expired", id)
-		}
-		if err != nil {
-			return err
-		}
-		switch r.State {
-		case api.RequestPending:
+	err = s.tx(ctx, func(t *txn) error {
+		r, err := pollable(ctx, t, t.now, org, id, secretHash) // again: another poll may have collected it
+		if err != nil || r.State != api.RequestApproved {
 			out = api.JoinRequestStatus{State: r.State, Verify: r.Verify}
-			return nil
-		case api.RequestRejected:
-			return api.E(api.CodeJoinRejected, "ask the server's admin", "join request %s was rejected by %s", r.Verify, r.DecidedBy)
-		case api.RequestExpired, api.RequestReplaced:
-			return api.E(api.CodeJoinExpired, "ask to join again (re-run the installer or `pitlane machine join`)",
-				"join request %s %s", r.Verify, map[string]string{api.RequestExpired: "expired", api.RequestReplaced: "was replaced by a newer one from this machine"}[r.State])
-		case api.RequestJoined:
-			return api.E(api.CodeConflict, "if this machine lost its token: pitlane machine remove "+r.Name+", then ask to join again",
-				"join request %s was collected already", r.Verify)
+			return err
 		}
 		m, err := t.addMachine(ctx, org, api.JoinRequest{Name: r.Name, Budget: r.Budget, Labels: r.Labels,
 			Platform: r.Platform, Version: r.Version}, tokenHash)

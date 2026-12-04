@@ -85,7 +85,8 @@ type JoinAsk struct {
 }
 
 // JoinAskResult is machines.request's answer. Secret is shown only here: it lets the machine
-// poll this request, nothing else.
+// poll this request, nothing else. ExpiresAt is when an undecided request lapses, for clients that
+// wait that long or say so.
 type JoinAskResult struct {
 	ID        string    `json:"id"`
 	Secret    string    `json:"secret"`

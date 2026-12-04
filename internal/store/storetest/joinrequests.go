@@ -178,7 +178,8 @@ func testJoinRequestLimits(t *testing.T, e *env) {
 	_, err := e.s.RequestJoin(e.ctx, org, ask("one-more"), "100.64.0.1", "s")
 	e.wantCode(err, api.CodeBusy)
 	// Decided requests still count against their address within the hour.
-	e.must2(e.s.RejectJoin(e.ctx, org, e.pending()[0].ID, "admin"))
+	_, err = e.s.RejectJoin(e.ctx, org, e.pending()[0].ID, "admin")
+	e.must(err)
 	_, err = e.s.RequestJoin(e.ctx, org, ask("one-more"), "100.64.0.1", "s")
 	e.wantCode(err, api.CodeBusy)
 	e.clock.Advance(store.JoinRequestWindow + time.Second)
@@ -195,9 +196,4 @@ func testJoinRequestLimits(t *testing.T, e *env) {
 	e.settings(func(s *api.Settings) { s.JoinRequests = "off" })
 	_, err = e.s.RequestJoin(e.ctx, org, ask("off"), "100.64.3.1", "s")
 	e.wantCode(err, api.CodeJoinRequestsOff)
-}
-
-func (e *env) must2(_ any, err error) {
-	e.t.Helper()
-	e.must(err)
 }
