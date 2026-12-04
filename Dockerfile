@@ -23,10 +23,11 @@ WORKDIR /src
 COPY go.mod go.sum* ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
+# -X for a symbol that does not exist is a no-op; the version lives in internal/cli.Version.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/pitlane ./cmd/pitlane
+    go build -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/sunamity/pitlane/internal/cli.Version=$VERSION" -o /out/pitlane ./cmd/pitlane
 
 FROM debian:bookworm-slim
 RUN apt-get update \

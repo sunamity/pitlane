@@ -44,7 +44,7 @@ pitlane run --project web-app --scope unit           # streams the log, exits wi
 pitlane run --project web-app -- npm test -- -t login   # any command, on a scope with allow_command
 ```
 
-Exit codes: the job's own code when it ran; 130 cancelled; 3 not taken; 4 lost; 2 usage or server error.
+Exit codes: the job's own code when it ran; 130 cancelled; 3 not taken; 4 lost; 2 usage or server error, or a job that ended in `error` (`pitlane help exit-codes`).
 
 ## For agents
 

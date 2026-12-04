@@ -109,13 +109,13 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 
 | Exit | Meaning |
 | --- | --- |
-| the job's own code | the job ran (0 passed, anything else failed; a timeout is usually 124) |
-| 2 | usage error or server error |
+| the job's own code | the job ran (0 passed, anything else failed; a failed job without a code gives 1; a timeout is usually 124) |
+| 2 | usage, client or server error, or the job ended in state `error` |
 | 3 | not taken: declined or withdrawn (hand-off) |
 | 4 | lost |
 | 130 | cancelled (including by SIGINT or SIGTERM to the CLI) |
 
-A test can exit 2, 3 or 4 by itself. When the distinction matters, read `--result-file` or the job's `state` and `exit_code`, not the process status.
+A test can exit 2, 3, 4 or 130 by itself. When the distinction matters, read `--result-file` or the job's `state` and `exit_code`, not the process status.
 
 ## 2. Labels
 
@@ -174,7 +174,7 @@ What the flags do (each of `--if-idle`, `--claim-timeout`, `--race-cmd`, `--decl
 | `--on-start CMD` | Runs once when a machine starts the job, with `PITLANE_JOB_ID` and `PITLANE_MACHINE` set. Use it to mirror "running remotely" into the queue's record. |
 | `--log FILE` | Appends the job log (including `[pitlane] …` lines) to FILE as it streams. |
 | `--out-dir DIR` | On finish, writes the files the job put in `$PITLANE_OUT`. |
-| `--result-file FILE` | On finish, writes exactly one line: `exit <n>`, `declined <reason>`, `lost`, `cancelled` or `error <reason>`. |
+| `--result-file FILE` | On finish, writes exactly one line: `exit <n>`, `declined <reason>` (reason: `no_idle_machine`, `no_capacity`, `claim_timeout`, `race`, `requeued`, `withdrawn`), `lost`, `cancelled` or `error <reason>`. |
 | `--commit SHA` | Instead of `--snapshot`, if the queue already pinned a commit. |
 
 Withdrawing can lose a race: a machine may claim the job at the same moment. Then withdraw returns `not_queued` and `submit` keeps following the job to its end. The result file then says `exit <n>`, and you must not also run the job locally.

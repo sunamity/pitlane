@@ -3,11 +3,11 @@
 > Self-hosted, technology-agnostic control plane for test runs. Jobs (project + scope + commit) run in a fresh container from the project's own image on whichever joined machine has free capacity. Everything, setup included, is available as HTTP API, MCP tools (`pitlane mcp`) and a JSON CLI generated from one operation table.
 
 Key facts for agents:
-- Run tests remotely like local ones: `pitlane run --project P --scope S` (or `pitlane run --project P -- <cmd>` on an `allow_command` scope). It ships the dirty work tree as a snapshot, streams the log, and exits with the job's exit code. 130 = cancelled, 3 = not taken, 4 = lost, 2 = usage/server error.
+- Run tests remotely like local ones: `pitlane run --project P --scope S` (or `pitlane run --project P -- <cmd>` on an `allow_command` scope). It ships the dirty work tree as a snapshot, streams the log, and exits with the job's exit code. 130 = cancelled, 3 = not taken, 4 = lost, 2 = usage/server error or job state `error` (`pitlane help exit-codes`).
 - Over MCP, prefer the `jobs_run` tool (snapshot + submit + wait + log tail), then `jobs_wait`/`logs_tail`.
 - Label every job you submit: `requester`, `session`, `source`, `branch`, `pr`. Filter and cancel by label.
 - Errors are `{"code","message","next"}`. Branch on `code` and call `next`.
-- The contract is machine-readable: `pitlane schema` (offline) or `GET /v1/schema` lists every operation, event type and error code.
+- The contract is machine-readable: `pitlane schema` (offline; operations, event types, error codes, exit codes, result-file lines) or `GET /v1/schema`.
 - Token scopes: `submit` (coding agents), `operate` (cancel any job, drain machines), `admin` (projects, tokens, invites).
 
 ## Docs
