@@ -17,16 +17,16 @@ import (
 // Config is the machine agent's file (default ~/.config/pitlane/agent.yaml), written by
 // `pitlane machine join`.
 type Config struct {
-	Server      string     `yaml:"server"`                 // server base URL
-	Token       string     `yaml:"token"`                  // machine token from machines.join
-	Name        string     `yaml:"name"`                   // machine name (unique per server)
-	Budget      api.Budget `yaml:"budget"`                 // {cpus, memory} this machine lends to jobs
-	Labels      []string   `yaml:"labels,omitempty"`       // extra labels; linux and the arch are added
+	Server string     `yaml:"server"`           // server base URL
+	Token  string     `yaml:"token"`            // machine token from machines.join
+	Name   string     `yaml:"name"`             // machine name (unique per server)
+	Budget api.Budget `yaml:"budget"`           // {cpus, memory} this machine lends to jobs
+	Labels []string   `yaml:"labels,omitempty"` // extra labels; linux and the arch are added
 	// HelperImage fills mirror and workspace volumes, and is the base image builds get as
 	// PITLANE_BASE. Default DefaultHelperImage(), loaded from the server.
 	HelperImage string `yaml:"helper_image,omitempty"`
-	DockerHost  string     `yaml:"docker_host,omitempty"`  // unix:///path or tcp://; default discovered
-	WorkDir     string     `yaml:"work_dir,omitempty"`     // default ~/.pitlane/agent
+	DockerHost  string `yaml:"docker_host,omitempty"` // unix:///path or tcp://; default discovered
+	WorkDir     string `yaml:"work_dir,omitempty"`    // default ~/.pitlane/agent
 	// InstallID is this install's random id, generated at join (or on first start). Everything
 	// the agent creates is labelled dev.pitlane.install=<id>, and it only ever lists or removes
 	// objects carrying both its name and this id, so two installs that share a name and a
