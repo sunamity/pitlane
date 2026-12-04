@@ -150,7 +150,7 @@ func (r *Relay) Negotiate(ctx context.Context, org, project, commit string) (api
 	}
 	if res.Present {
 		// The client will submit it without uploading: keep it from being pruned meanwhile.
-		if err := r.Touch(org, project, commit); err != nil {
+		if err := r.Touch(ctx, org, project, commit); err != nil {
 			return res, err
 		}
 	}
@@ -227,15 +227,37 @@ func (r *Relay) Upload(ctx context.Context, org, project string, body io.Reader)
 	return commits, r.touchLocked(dir, commits...)
 }
 
-// Touch records that the server just saw commit (e.g. a submit for it), so Prune keeps it for
-// another retention period even if no job uses it yet.
-func (r *Relay) Touch(org, project string, commits ...string) error {
+// Touch records that the server just saw these commits (a negotiate that found one, a submit),
+// so Prune keeps them for another retention period even if no job uses them yet. A commit that
+// is in the mirror only as an ancestor of an uploaded head also gets its own ref, so it no longer
+// depends on that head's ref. Commits the mirror lacks are ignored.
+func (r *Relay) Touch(ctx context.Context, org, project string, commits ...string) error {
 	dir := r.dir(org, project)
 	if !exists(dir) {
 		return nil
 	}
 	defer r.lock(dir)()
-	return r.touchLocked(dir, commits...)
+	present, err := knownCommits(ctx, dir, commits)
+	if err != nil {
+		return err
+	}
+	if err := ensureRefs(ctx, dir, present); err != nil {
+		return err
+	}
+	return r.touchLocked(dir, present...)
+}
+
+// ensureRefs gives each commit a refs/pitlane/c/<sha> ref (a no-op for those that have one).
+func ensureRefs(ctx context.Context, dir string, commits []string) error {
+	if len(commits) == 0 {
+		return nil
+	}
+	var updates strings.Builder
+	for _, c := range commits {
+		fmt.Fprintf(&updates, "update %s%s %s\n", knownPrefix, c, c)
+	}
+	_, err := git(ctx, dir, strings.NewReader(updates.String()), "update-ref", "--stdin")
+	return err
 }
 
 func (r *Relay) touchLocked(dir string, commits ...string) error {
@@ -289,6 +311,16 @@ func (r *Relay) Prune(ctx context.Context, org, project string, keep map[string]
 	defer r.lock(dir)()
 	seen, err := readSeen(dir)
 	if err != nil {
+		return 0, err
+	}
+	// A job's commit may be in the mirror only as an ancestor of an uploaded head (no ref of its
+	// own): give every kept commit a ref first, so dropping the head's ref cannot collect it.
+	wanted := slices.Sorted(maps.Keys(keep))
+	present, err := knownCommits(ctx, dir, wanted)
+	if err != nil {
+		return 0, err
+	}
+	if err := ensureRefs(ctx, dir, present); err != nil {
 		return 0, err
 	}
 	out, err := git(ctx, dir, nil, "for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", "refs/pitlane/")

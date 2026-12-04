@@ -77,3 +77,53 @@ func TestPrune(t *testing.T) {
 		t.Fatalf("projects %v", ps)
 	}
 }
+
+// A job may name a commit that is only an ancestor of an uploaded head (submit --commit <older>:
+// negotiate says present, nothing is uploaded), so it has no ref of its own. Pruning the head
+// must not collect it while a job uses it.
+func TestPruneKeepsAncestorWithoutRef(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	r, err := New(filepath.Join(base, "git"), filepath.Join(base, "tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	r.Now = func() time.Time { return now }
+	src := gittest.New(t)
+	c1 := src.Commit()
+	src.Commit()
+	if _, err := r.Upload(ctx, "default", "demo", bytes.NewReader(src.Bundle("HEAD"))); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(60 * 24 * time.Hour)
+	if _, err := r.Prune(ctx, "default", "demo", map[string]bool{c1: true}, now.Add(-30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := r.Has(ctx, "default", "demo", c1); !ok {
+		t.Fatal("a commit a job uses was collected because only its descendant had a ref")
+	}
+}
+
+// Touch gives a present commit its own ref, so it no longer depends on a descendant's ref.
+func TestTouchCreatesRef(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	r, err := New(filepath.Join(base, "git"), filepath.Join(base, "tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := gittest.New(t)
+	c1 := src.Commit()
+	src.Commit()
+	if _, err := r.Upload(ctx, "default", "demo", bytes.NewReader(src.Bundle("HEAD"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Touch(ctx, "default", "demo", c1, strings.Repeat("0", 40)); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := git(ctx, r.dir("default", "demo"), nil, "for-each-ref", "--format=%(refname)", knownPrefix)
+	if !strings.Contains(out, knownPrefix+c1) || strings.Contains(out, strings.Repeat("0", 40)) {
+		t.Fatalf("refs:\n%s", out)
+	}
+}
