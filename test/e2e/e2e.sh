@@ -43,6 +43,7 @@ MARKER=snap-$RANDOM-$$
 SERVER_PID=
 AGENT_PID=
 TERM_PID=
+REQ_PID=
 mkdir -p "$TMP/bin" "$E2E_HOME" "$LOGS"
 
 # Every pitlane call sees only the temp HOME and never the caller's PITLANE_SERVER/PITLANE_TOKEN.
@@ -148,6 +149,7 @@ cleanup() {
     done
   fi
   stop "$TERM_PID"
+  stop "$REQ_PID"
   stop "$AGENT_PID"
   stop "$SERVER_PID"
   local label=label=dev.pitlane.agent=$MACHINE
@@ -219,6 +221,45 @@ grep -qF "helper_image: $IMAGE" "$AGENT_CFG" || die "machine join did not keep -
 "${PLENV[@]}" "$PL" agent --config "$AGENT_CFG" >"$LOGS/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_for "machine $MACHINE online" 60 machine_online
+
+log "machine (join request, approved by an admin)"
+# A second machine with its own HOME joins without a code; no agent runs for it.
+REQ_HOME=$TMP/home-req
+REQ_MACHINE=e2e-req
+mkdir -p "$REQ_HOME"
+env -u PITLANE_SERVER -u PITLANE_TOKEN -u PITLANE_JOIN_CODE HOME="$REQ_HOME" XDG_CONFIG_HOME="$REQ_HOME/.config" \
+  timeout "$STEP_TIMEOUT" "$PL" machine join --server "$URL" --name "$REQ_MACHINE" --cpus 1 --memory 1GiB \
+  --label asked --no-service --helper-image "$IMAGE" --wait 3m >"$LOGS/join-req.out" 2>"$LOGS/join-req.err" &
+REQ_PID=$!
+pending_verify() {
+  pl machine requests --json | python3 -c 'import json, sys
+rs = [r for r in json.load(sys.stdin) if r["name"] == sys.argv[1]]
+print(rs[0]["verify"] if rs else "")' "$REQ_MACHINE"
+}
+request_listed() { [[ -n $(pending_verify) ]]; }
+wait_for "join request listed" 60 request_listed
+VERIFY=$(pending_verify)
+contains join-req "verification code $VERIFY"
+expect 0 approve pl machine approve "$VERIFY" --label approved
+contains approve "Approved $VERIFY"
+got=0
+wait "$REQ_PID" || got=$?
+REQ_PID=
+[[ $got == 0 ]] || {
+  cat "$LOGS/join-req.out" "$LOGS/join-req.err" >&2
+  die "join with approval: exit $got"
+}
+ok "join with approval: exit 0"
+REQ_CFG=$REQ_HOME/.config/pitlane/agent.yaml
+grep -qF "name: $REQ_MACHINE" "$REQ_CFG" || die "join with approval: $REQ_CFG lacks the machine name"
+grep -qF -- "- approved" "$REQ_CFG" || die "join with approval: $REQ_CFG lacks the label the admin set"
+expect 0 machines-req pl machines --json
+contains machines-req "\"$REQ_MACHINE\""
+expect 0 requests-empty pl machine requests
+contains requests-empty "No pending join requests."
+expect 0 events-req pl events --json
+contains events-req machine.approved
+expect 0 remove-req pl machine remove "$REQ_MACHINE"
 
 log "fixture repo (dirty work tree)"
 mkdir -p "$REPO"
