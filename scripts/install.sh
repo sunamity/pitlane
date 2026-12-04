@@ -4,6 +4,9 @@
 #   curl -fsSL http://pitlane.example.ts.net:7420/install.sh |
 #     PITLANE_JOIN_CODE=<code from `pitlane machine invite`> sh -s -- --server http://pitlane.example.ts.net:7420
 #
+# Without a join code the machine asks to join: it shows a verification code and waits until an
+# admin approves it (`pitlane machine approve CODE`).
+#
 # Secrets (the join code, a Tailscale auth key) are taken from the environment, so they never
 # show on a command line (ps); this script hands the code to `pitlane machine join` the same way.
 #
@@ -31,9 +34,11 @@ RELEASE_NS=pitlane-release
 
 usage() {
 	cat <<'EOF'
-Usage: PITLANE_JOIN_CODE=CODE install.sh --server URL [options]
+Usage: [PITLANE_JOIN_CODE=CODE] install.sh --server URL [options]
 
-  PITLANE_JOIN_CODE   (environment) the one-time join code from `pitlane machine invite`
+  PITLANE_JOIN_CODE   (environment) the one-time join code from `pitlane machine invite`.
+                      Without one, the machine asks to join, shows a verification code and
+                      waits for an admin to approve it (`pitlane machine approve CODE`)
   TS_AUTHKEY          (environment) sign in to Tailscale with this auth key instead of a
                       browser. Use a reusable, non-ephemeral key of YOUR OWN tailnet (an auth key
                       only works there), optionally tagged, e.g. tag:pitlane-machine. An
@@ -46,6 +51,7 @@ Usage: PITLANE_JOIN_CODE=CODE install.sh --server URL [options]
   --cpus N            CPUs jobs may use at once (default: all)
   --memory SIZE       memory jobs may use at once, e.g. 16GiB (default: half the RAM)
   --label L           machine label, for scopes with `requires` (repeatable)
+  --wait DURATION     without a join code: how long to wait for the approval (default 30m)
   --ts-authkey KEY    the Tailscale auth key as an argument (prefer TS_AUTHKEY)
   --share-link URL    Tailscale share link to the server machine, from the server's admin, for
                       when your machine is in another tailnet: opened in the browser to accept
@@ -153,7 +159,7 @@ parse_args() {
 	# nothing this script starts (brew, official installers) inherits them.
 	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-}
 	unset PITLANE_JOIN_CODE TS_AUTHKEY
-	SERVER='' NAME='' CPUS='' MEMORY='' LABELS='' SHARE_LINK=''
+	SERVER='' NAME='' CPUS='' MEMORY='' LABELS='' SHARE_LINK='' WAIT=''
 	YES=0 NO_SERVICE=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
 	while [ $# -gt 0 ]; do
 		case $1 in
@@ -170,6 +176,7 @@ parse_args() {
 		--cpus) need_value "$@" && CPUS=$2 && shift ;;
 		--memory) need_value "$@" && MEMORY=$2 && shift ;;
 		--label) need_value "$@" && LABELS=${LABELS:+$LABELS,}$2 && shift ;;
+		--wait) need_value "$@" && WAIT=$2 && shift ;;
 		--ts-authkey) need_value "$@" && TSKEY=$2 && shift ;;
 		--share-link) need_value "$@" && SHARE_LINK=$2 && shift ;;
 		--yes | -y) YES=1 ;;
@@ -195,7 +202,6 @@ parse_args() {
 		CODE=
 		read -r CODE || [ -n "$CODE" ] || die "--code -: no join code on stdin"
 	fi
-	[ "$VERIFY_ONLY" = 1 ] || [ -n "$CODE" ] || die "a join code is required: PITLANE_JOIN_CODE=<code> (get one with \`pitlane machine invite\`; see --help)"
 	case $SERVER in
 	http://* | https://*) ;;
 	*://*) die "--server must be an http:// or https:// URL" ;;
@@ -690,9 +696,19 @@ join() {
 	[ -n "$LABELS" ] && set -- "$@" --label "$LABELS"
 	[ -n "$DOCKER_HOST_FLAG" ] && set -- "$@" --docker-host "$DOCKER_HOST_FLAG"
 	[ "$NO_SERVICE" = 1 ] && set -- "$@" --no-service
+	# join (re)installs the agent service, which restarts the agent on this binary and config.
+	if [ -z "$CODE" ]; then
+		# No code: join asks to join, prints the verification code and waits for an admin. An
+		# already joined machine (--skip-if-joined) makes no request.
+		[ -n "$WAIT" ] && set -- "$@" --wait "$WAIT"
+		step "Joining with approval (no join code): pitlane $*"
+		say "    Unless it has joined already, it shows a verification code below: an admin approves it in"
+		say "    Pitlane (Machines, Pending) or with \`pitlane machine approve CODE\` after checking it matches."
+		run "$BIN" "$@" || die "pitlane machine join failed (see above)"
+		return 0
+	fi
 	step "Joining: PITLANE_JOIN_CODE=<code> pitlane $*"
 	# The code goes in the environment of this one command, not on its command line.
-	# join (re)installs the agent service, which restarts the agent on this binary and config.
 	PITLANE_JOIN_CODE=$CODE
 	export PITLANE_JOIN_CODE
 	run "$BIN" "$@"

@@ -42,6 +42,11 @@ machine)
 		echo "join-code=${PITLANE_JOIN_CODE:-}" >>"$STUB_LOG"
 		if [ -f "$STUB_STATE/joined" ]; then
 			echo "Already joined as \"box\" (agent config x); the join code was not used."
+		elif [ -z "${PITLANE_JOIN_CODE:-}" ]; then
+			echo "Waiting for approval… verification code KITE-4821"
+			[ -f "$STUB_STATE/reject" ] && { echo "pitlane: join_rejected: join request KITE-4821 was rejected by admin" >&2; exit 2; }
+			: >"$STUB_STATE/joined"
+			echo "Joined as \"box\" (6 cpus, 16GiB)."
 		else
 			: >"$STUB_STATE/joined"
 			echo "Joined as \"box\" (6 cpus, 16GiB)."
@@ -652,9 +657,40 @@ func TestInstallCodeFromStdin(t *testing.T) {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 	mustContain(t, "calls", e.calls(), "join-code=plj_stdin\n")
-	// No code anywhere.
-	if code, out = e.install(shells(t)[0], "--server", e.url); code == 0 || !strings.Contains(out, "a join code is required: PITLANE_JOIN_CODE=<code>") {
-		t.Fatalf("no code: exit %d:\n%s", code, out)
+}
+
+// Without a code the installer joins in request mode: join shows the verification code and waits
+// for an admin; an already joined machine makes no request; a rejection stops the installer.
+func TestInstallJoinRequest(t *testing.T) {
+	for _, sh := range shells(t) {
+		t.Run(filepath.Base(sh), func(t *testing.T) {
+			e := newEnv(t, "linux", "amd64")
+			e.touch("docker-up")
+			code, out := e.install(sh, "--server", e.url, "--no-service", "--wait", "5m")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			mustContain(t, "output", out, "Joining with approval (no join code): pitlane machine join --server "+e.url+" --skip-if-joined --no-service --wait 5m",
+				"pitlane machine approve CODE", "verification code KITE-4821", "Joined as", "Pitlane machine ready.")
+			mustContain(t, "calls", e.calls(), "pitlane machine join --server "+e.url+" --skip-if-joined --no-service --wait 5m\njoin-code=\n", "pitlane doctor\n")
+
+			// Again: --skip-if-joined keeps the join, no new request.
+			code, out = e.install(sh, "--server", e.url, "--no-service")
+			if code != 0 || strings.Contains(out, "KITE-4821") {
+				t.Fatalf("rerun exit %d:\n%s", code, out)
+			}
+			mustContain(t, "rerun", out, "Already joined")
+
+			// Rejected: the installer stops before doctor.
+			r := newEnv(t, "linux", "amd64")
+			r.touch("docker-up")
+			r.touch("reject")
+			code, out = r.install(sh, "--server", r.url, "--no-service")
+			if code == 0 || strings.Contains(r.calls(), "pitlane doctor") {
+				t.Fatalf("rejected: exit %d:\n%s\n%s", code, out, r.calls())
+			}
+			mustContain(t, "rejected", out, "join_rejected", "pitlane machine join failed")
+		})
 	}
 }
 
