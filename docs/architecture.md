@@ -54,6 +54,8 @@ Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a l
 2. has `requires` labels the machine has;
 3. respects the global **class limits** (e.g. `full: 1`: at most one full suite at a time anywhere, whichever machine runs it).
 
+A job that does not fit is skipped, so smaller jobs behind it can use the remaining capacity (backfill). So that backfill never starves a big job, a **reservation** applies once the first job in serving order has been queued longer than `reserve_after` (setting, default 10 min), its class limit is open, it fits no machine right now, and some online machine's whole budget could fit it: exactly one such machine, the one closest to fitting it, stops taking jobs queued behind it. As that machine's running jobs finish, the big job fits there and runs. Other machines, and jobs ahead of the big one (higher priority), are not affected; a job no machine could ever fit, or one held by its class limit, reserves nothing.
+
 So a bigger machine runs more jobs at once, a busy machine stops asking, and adding or closing a laptop adds or removes capacity with no reconfiguration. A machine can be **drained** (`machines.drain`: finish current jobs, take no new ones) or **paused**. Day one uses CPU, memory and labels. Battery, power and thermal signals come later as an agent-side policy: below a threshold the agent reports zero free capacity.
 
 ## 4. Execution: a fresh container per job

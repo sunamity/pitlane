@@ -153,3 +153,87 @@ func TestHeartbeatInterval(t *testing.T) {
 		t.Errorf("6s ttl: %v", got)
 	}
 }
+
+func named(name string, cpus float64, usedCPUs float64) Machine {
+	return Machine{Name: name, State: Active, Online: true, Budget: Resources{cpus, 64 * gib}, Used: Resources{usedCPUs, 0}}
+}
+
+func TestReservationStopsBackfillOnOneMachine(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	big := Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Queued: t0}
+	small := Job{ID: "small", Seq: 2, Need: Resources{1, gib}, Queued: t0.Add(time.Minute)}
+	queue := []Job{small, big}
+	m1 := named("m1", 4, 2)     // could fit big once its jobs finish: 2 cpus short
+	m3 := named("m3", 4, 3)     // could fit big too, but is further from it
+	tiny := named("tiny", 2, 0) // can never fit big
+	all := []Machine{m1, m3, tiny}
+	after := 10 * time.Minute
+
+	// Not waiting long enough yet: plain backfill.
+	if j, ok := PickReserving(m1, all, queue, nil, nil, t0.Add(5*time.Minute), after); !ok || j.ID != "small" {
+		t.Fatalf("before reserve_after: %v %v", j, ok)
+	}
+	now := t0.Add(11 * time.Minute)
+	if res, holder, ok := Reservation(all, queue, nil, nil, now, after); !ok || res.ID != "big" || holder != "m1" {
+		t.Fatalf("reservation: %v %q %v", res, holder, ok)
+	}
+	// The holder takes nothing behind big; the others still backfill.
+	if j, ok := PickReserving(m1, all, queue, nil, nil, now, after); ok {
+		t.Fatalf("holder backfilled %v", j)
+	}
+	for _, m := range []Machine{m3, tiny} {
+		if j, ok := PickReserving(m, all, queue, nil, nil, now, after); !ok || j.ID != "small" {
+			t.Fatalf("%s: %v %v", m.Name, j, ok)
+		}
+	}
+	// Once the holder's jobs finish, it takes big.
+	m1.Used = Resources{}
+	all[0] = m1
+	if j, ok := PickReserving(m1, all, queue, nil, nil, now, after); !ok || j.ID != "big" {
+		t.Fatalf("holder with room: %v %v", j, ok)
+	}
+	// Jobs ahead of the starving one (higher priority) are not held back.
+	m1.Used = Resources{2, 0}
+	all[0] = m1
+	urgent := Job{ID: "urgent", Priority: 5, Seq: 3, Need: Resources{1, gib}, Queued: now}
+	if j, ok := PickReserving(m1, all, append(queue, urgent), nil, nil, now, after); !ok || j.ID != "urgent" {
+		t.Fatalf("higher priority job: %v %v", j, ok)
+	}
+}
+
+func TestReservationLiveness(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now, after := t0.Add(time.Hour), 10*time.Minute
+	small := Job{ID: "small", Seq: 2, Need: Resources{1, gib}, Queued: t0}
+	m1 := named("m1", 4, 2)
+	cases := []struct {
+		name    string
+		big     Job
+		all     []Machine
+		running map[string]int
+		limits  map[string]int
+	}{
+		{"no machine could ever fit it", Job{ID: "big", Seq: 1, Need: Resources{16, gib}, Queued: t0}, []Machine{m1}, nil, nil},
+		{"its class is at its limit", Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Class: "full", Queued: t0}, []Machine{m1},
+			map[string]int{"full": 1}, map[string]int{"full": 1}},
+		{"the only machine that could fit it is offline", Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Queued: t0},
+			[]Machine{m1, {Name: "off", State: Active, Budget: Resources{8, 64 * gib}}}, nil, nil},
+		{"it lacks a label every machine lacks", Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Requires: []string{"gpu"}, Queued: t0},
+			[]Machine{m1}, nil, nil},
+		{"it fits a machine right now", Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Queued: t0},
+			[]Machine{m1, named("free", 4, 0)}, nil, nil},
+		{"reservation disabled", Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Queued: t0}, []Machine{m1}, nil, nil},
+	}
+	for i, c := range cases {
+		a := after
+		if i == len(cases)-1 {
+			a = 0
+		}
+		if c.name == "the only machine that could fit it is offline" {
+			c.big.Need = Resources{6, gib}
+		}
+		if j, ok := PickReserving(m1, c.all, []Job{c.big, small}, c.running, c.limits, now, a); !ok || j.ID != "small" {
+			t.Errorf("%s: m1 must keep backfilling, got %v %v", c.name, j, ok)
+		}
+	}
+}

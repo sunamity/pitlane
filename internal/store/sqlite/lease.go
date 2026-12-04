@@ -33,7 +33,13 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (*api.Lease, err
 		if err != nil {
 			return err
 		}
-		pick, ok := sched.Pick(v.sched, queue, running.classes, st.Limits)
+		all := make([]sched.Machine, 0, len(views))
+		for _, mv := range views {
+			m := mv.sched
+			m.Online = t.now.Sub(mv.api.LastSeen) < store.OnlineWindow
+			all = append(all, m)
+		}
+		pick, ok := sched.PickReserving(v.sched, all, queue, running.classes, st.Limits, t.now, store.ReserveAfter(st))
 		if !ok {
 			return nil
 		}
@@ -64,7 +70,7 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (*api.Lease, err
 }
 
 func queuedJobs(ctx context.Context, q querier, org string) ([]sched.Job, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires FROM jobs
+	rows, err := q.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, created_at FROM jobs
 		WHERE org = ? AND state = 'queued' ORDER BY priority DESC, seq`, org)
 	if err != nil {
 		return nil, err
@@ -74,9 +80,11 @@ func queuedJobs(ctx context.Context, q querier, org string) ([]sched.Job, error)
 	for rows.Next() {
 		var j sched.Job
 		var requires string
-		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires); err != nil {
+		var created int64
+		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &created); err != nil {
 			return nil, err
 		}
+		j.Queued = fromMs(created)
 		j.Requires = fromJSON[[]string](requires)
 		out = append(out, j)
 	}

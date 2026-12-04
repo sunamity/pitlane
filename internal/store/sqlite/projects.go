@@ -161,6 +161,7 @@ func (s *Store) PutSettings(ctx context.Context, org string, in api.Settings, ac
 			return err
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvSettingsChanged, Actor: actor,
-			Data: map[string]any{"limits": in.Limits, "lease_ttl": in.LeaseTTL, "max_attempts": in.MaxAttempts}})
+			Data: map[string]any{"limits": in.Limits, "lease_ttl": in.LeaseTTL, "max_attempts": in.MaxAttempts,
+				"log_max": in.LogMax, "retention": in.Retention, "reserve_after": in.ReserveAfter}})
 	})
 }

@@ -255,15 +255,18 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		set = args[0] == "set"
 		args = args[1:]
 	}
-	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N]   (--limit class= removes a limit)")
+	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N] [--log-max SIZE] [--retention D] [--reserve-after D]   (--limit class= removes a limit)")
 	limits := kv{}
 	cf.Var(limits, "limit", "class limit class=N (repeatable)")
 	leaseTTL := cf.String("lease-ttl", "", "lease TTL, e.g. 30s")
 	maxAttempts := cf.Int("max-attempts", 0, "attempts before a job is lost")
+	logMax := cf.String("log-max", "", "per-job log cap, e.g. 32MiB")
+	retention := cf.String("retention", "", "keep finished jobs and unused mirror commits this long, e.g. 30d (0 = forever)")
+	reserveAfter := cf.String("reserve-after", "", "reserve a machine for a job queued this long, e.g. 10m (0 = never)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
-	if !set && (len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0) {
+	if !set && (len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
 	c, err := a.client(cf.c)
@@ -298,6 +301,11 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		if *maxAttempts > 0 {
 			s.MaxAttempts = *maxAttempts
 		}
+		for _, f := range []struct{ val, dst *string }{{logMax, &s.LogMax}, {retention, &s.Retention}, {reserveAfter, &s.ReserveAfter}} {
+			if *f.val != "" {
+				*f.dst = *f.val // the server validates
+			}
+		}
 		if err := c.Do(ctx, "settings.put", nil, nil, s, &s); err != nil {
 			return a.fail(cf.c, err)
 		}
@@ -315,7 +323,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	for _, k := range keys {
 		ls = append(ls, fmt.Sprintf("%s=%d", k, s.Limits[k]))
 	}
-	fmt.Fprintf(a.Stdout, "limits:       %s\nlease_ttl:    %s\nmax_attempts: %d\n", dash(strings.Join(ls, " ")), dash(s.LeaseTTL), s.MaxAttempts)
+	fmt.Fprintf(a.Stdout, "limits:        %s\nlease_ttl:     %s\nmax_attempts:  %d\nlog_max:       %s\nretention:     %s\nreserve_after: %s\n",
+		dash(strings.Join(ls, " ")), dash(s.LeaseTTL), s.MaxAttempts, dash(s.LogMax), dash(s.Retention), dash(s.ReserveAfter))
 	return 0
 }
 

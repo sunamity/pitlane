@@ -78,7 +78,7 @@ var Ops = []Op{
 	{Name: "projects.apply", Method: "POST", Path: "/v1/projects/{project}/apply", Scope: ScopeAdmin, Summary: "Validate and store a new project version (dry_run shows the diff only). Queued jobs keep their frozen spec.", Query: []Param{{"project", "string", "project name"}}, In: ApplyRequest{}, Out: ApplyResult{}, MCP: true},
 	{Name: "projects.history", Method: "GET", Path: "/v1/projects/{project}/history", Scope: ScopeSubmit, Summary: "All versions of a project, newest first.", Query: []Param{{"project", "string", "project name"}}, Out: []Project{}, MCP: true},
 	{Name: "projects.rollback", Method: "POST", Path: "/v1/projects/{project}/rollback", Scope: ScopeAdmin, Summary: "Re-apply an earlier version as a new version.", Query: []Param{{"project", "string", "project name"}}, In: RollbackRequest{}, Out: ApplyResult{}, MCP: true},
-	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeSubmit, Summary: "Server settings: class limits, lease TTL, max attempts.", Out: Settings{}, MCP: true},
+	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeSubmit, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, reservation delay.", Out: Settings{}, MCP: true},
 	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},
 
 	// access

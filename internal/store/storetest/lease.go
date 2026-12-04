@@ -353,3 +353,46 @@ func testLogCap(t *testing.T, e *env) {
 		t.Fatalf("log is %d bytes, cap 64KiB", len(log))
 	}
 }
+
+// After reserve_after, a big job that fits nowhere stops one machine (the closest to fitting it)
+// from backfilling smaller jobs, until it can take the big one.
+func testReservation(t *testing.T, e *env) {
+	e.project()
+	m1 := e.join("m1", 8, "32GiB")
+	m2 := e.join("m2", 2, "4GiB") // can never fit the big job
+	touch := func() {
+		e.must(e.s.TouchMachine(e.ctx, org, m1, api.Budget{CPUs: 8, Memory: "32GiB"}, nil, "test"))
+		e.must(e.s.TouchMachine(e.ctx, org, m2, api.Budget{CPUs: 2, Memory: "4GiB"}, nil, "test"))
+	}
+	finish := func(l *api.Lease) {
+		t.Helper()
+		e.must(e.s.Report(e.ctx, org, m1, l.JobID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
+	}
+	var running []*api.Lease
+	for i := 0; i < 3; i++ { // m1: 6 of 8 cpus busy
+		e.submit("unit")
+		running = append(running, e.claim(m1))
+	}
+	big := e.submit("full") // 4 cpus
+	e.submit("unit")
+	e.submit("unit")
+	e.clock.Advance(5 * time.Minute)
+	touch()
+	l := e.claim(m1)
+	if l == nil || l.JobID == big.ID {
+		t.Fatalf("before reserve_after m1 backfills a unit job: %+v", l)
+	}
+	finish(l)                        // m1: 6 of 8 busy again
+	e.clock.Advance(6 * time.Minute) // big has waited 11 minutes
+	touch()
+	if l := e.claim(m1); l != nil {
+		t.Fatalf("m1 holds the reservation for the big job but backfilled %+v", l)
+	}
+	if l := e.claim(m2); l == nil || l.JobID == big.ID {
+		t.Fatalf("m2 keeps backfilling: %+v", l)
+	}
+	finish(running[0]) // m1: 4 of 8 busy: the big job fits
+	if l := e.claim(m1); l == nil || l.JobID != big.ID {
+		t.Fatalf("m1 takes the big job once it fits: %+v", l)
+	}
+}

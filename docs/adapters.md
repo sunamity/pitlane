@@ -79,7 +79,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
 | `machine.removed` | a machine was forgotten | |
 | `project.applied` | a new project version | `version` |
-| `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts` |
+| `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` |
 | `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
 
 Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.
