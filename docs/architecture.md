@@ -59,17 +59,17 @@ Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a l
 
 A job's declared cost is its scope's `cost` **plus the cost of each of its services** (default 0.5 cpus / 512 MiB per service), frozen at submit. The container's hard limits stay the declared cost, so a job can always burst up to it.
 
-**Measured costs.** While a job runs, the agent samples the job container and its service containers every 2 s (`/containers/{id}/stats`): peak memory (the highest summed working set, since cgroup v2 keeps no maximum), average and p95 CPU in cores, and wall time. It reports them with the result, and with every lease poll it reports the memory its jobs use right now. The server keeps a **profile** per project scope (and per command hash for `allow_command` submissions) from the last `profile_window` successful runs (default 20; a run needs 3 samples to count):
+**Measured costs.** While a job runs, the agent samples the job container and its service containers every 2 s (`/containers/{id}/stats`): peak memory (the highest summed working set, since cgroup v2 keeps no maximum), average and p95 CPU in cores, and wall time. It reports them with the result, and with every lease poll it reports the memory each running job uses right now; the server counts each running job as the larger of that and its scheduled memory, so a job that ended drops out at once. The server keeps a **profile** per project scope (and per command hash for `allow_command` submissions) from the last `profile_window` successful runs (default 20; a run needs 3 samples to count):
 
 - estimated memory = p90 of the peaks × `memory_headroom` (default 1.2);
 - estimated CPU = p75 of the average CPU;
-- estimated duration = p75 of the wall time, and p90 where a conservative guess is needed.
+- estimated duration = p75 of the time from lease to result (image pull, checkout and services included, as the scheduler predicts from the lease), and p90 where a conservative guess is needed.
 
 From 3 runs on, the scheduling cost is the smaller of the declared cost and the estimate, per dimension, but at least 0.25 CPU and 128 MiB; with fewer runs it is the declared cost. It is frozen on the job when a machine leases it. `profiles.list` (`pitlane profiles`) shows the estimates against the declared costs, and `doctor` warns when a scope declares more than twice what it measures ("lower cost in project config").
 
-**Order.** Jobs are served by priority (higher first). Within a priority, jobs that have waited `reserve_after` (default 10 min) come first, oldest first. The rest are ordered by **fair share**: each requester (the job label `requester`, else the submitting token's name) is charged its CPU-seconds, decayed with a half-life of `fair_halflife` (default 1 h), and running jobs are charged for their predicted duration from the moment they start. Repeatedly the oldest job of the least-charged requester goes next, so one requester's burst is interleaved with everyone else's instead of served whole.
+**Order.** Jobs are served by priority (higher first). Within a priority, jobs that have waited `reserve_after` (default 10 min) come first, oldest first. The rest are ordered by **fair share**: each requester (the job label `requester`, else the submitting token's name) is charged the CPU-seconds of its attempts when they end (scheduling cost × run time), decayed with a half-life of `fair_halflife` (default 1 h), and its running jobs for their predicted duration from the moment they start. Repeatedly the oldest job of the least-charged requester goes next, so one requester's burst is interleaved with everyone else's instead of served whole.
 
-**Backfill.** The **head job** is the first job in serving order whose class limit is open, that some online machine could fit once idle, but that fits no machine right now. Its **shadow time** is the earliest time a machine is predicted to have room for it, from the running jobs' start times plus their estimated durations (re-predicted with p90, then the timeout, if a job overruns). That machine takes jobs queued behind the head only if they are predicted (p90) to end by the shadow time, or fit in the room the head leaves there at that time. Every other machine backfills freely, and jobs ahead of the head are unaffected. When the running jobs' durations are not known, the **reservation** rule applies instead: once the head has waited `reserve_after`, the one machine closest to fitting it takes nothing queued behind it. A job no machine could ever fit, or one held by its class limit, reserves nothing. `backfill: off` keeps only the reservation rule.
+**Backfill.** The **head job** is the first job in serving order whose class limit is open, that some online machine could fit once idle, but that fits no machine right now. Its **shadow time** is the earliest time a machine is predicted to have room for it, from the running jobs' lease times plus their estimated durations. A job that runs past p90 is predicted to end shortly (a quarter of its estimate, at least 30 s, rolling forward, never past its timeout). That machine takes jobs queued behind the head only if they are predicted (p90) to end by the shadow time, or fit in the room the head leaves there at that time. Every other machine backfills freely, and jobs ahead of the head are unaffected. When the running jobs' durations are not known, the **reservation** rule applies instead: once the head has waited `reserve_after`, the one machine closest to fitting it takes nothing queued behind it. A job no machine could ever fit, or one held by its class limit, reserves nothing. `backfill: off` keeps only the reservation rule.
 
 **Packing.** Among the first `pack_window` jobs (default 8) of the highest priority that fit the polling machine, it takes the one with the best score:
 
@@ -102,15 +102,18 @@ The other machine must either be waiting now and pick this very job itself, or (
 | `backfill` | `on` | `off`: reservation rule only |
 | `reserve_after` | `10m` | `0`: no reservation, no strict order for old jobs |
 
-**What the simulator shows.** Three machines (16, 8 and 4 CPUs), about 100 jobs in bursts from three requesters with padded declared costs, a few urgent and preemptible jobs, CPU contention and memory ramp-up modelled; mean of 5 seeds:
+**What the simulator shows.** Three machines (16, 8 and 4 CPUs), about 100 jobs in bursts from three requesters with padded declared costs, a few urgent and preemptible jobs; a 20 s setup per job, CPU contention and memory ramp-up modelled; mean of 5 seeds:
 
 | Scheduler | Makespan | Mean wait | Longest wait | CPU used | Urgent jobs' mean wait |
 | --- | --- | --- | --- | --- | --- |
-| first fit, FIFO | 3h28m | 33m | 3h12m | 49% | 10m |
-| first fit + `reserve_after` (v0.1) | 3h03m | 56m | 2h46m | 56% | 4m |
-| this scheduler, defaults | 2h25m | 20m | 2h02m | 71% | 1m |
+| first fit, FIFO | 3h35m | 34m | 3h23m | 48% | 10m |
+| first fit + `reserve_after` (v0.1) | 3h09m | 58m | 2h55m | 54% | 4m |
+| first fit + learned costs | 2h33m | 28m | 2h23m | 67% | 3m |
+| this scheduler, defaults | 2h26m | 24m | 2h02m | 71% | 1m |
 
-No class limit, memory admission or priority rule was broken. In a stream of small jobs, a machine-sized job waits 2 min instead of the 3 h first fit gives it; two requesters bursting one after the other each get half the machines while both wait. The trade-off: a job scheduled by its estimate can still use up to its declared memory, so a run far above its history can push a machine past its budget; the admission rule (scheduled or actual memory, whichever is larger, plus the new job's estimate) is what the scheduler guarantees.
+Learned costs bring most of the gain; packing, backfill, fair share, holds and preemption add the rest, mostly for waits. No class limit, memory admission or priority rule was broken. In a stream of small jobs, a machine-sized job waits 2 min instead of the 3 h first fit gives it; two requesters bursting one after the other each get half the machines while both wait. The trade-off: a job scheduled by its estimate can still use up to its declared memory, so a run far above its history can push a machine past its budget; the admission rule (for each running job its scheduled or measured memory, whichever is larger, plus the new job's estimate) is what the scheduler guarantees.
+
+A lease poll reruns the scheduler only when something it decides on has changed (jobs, machines, settings, measured usage; not log bytes) or a hold ends.
 
 So a bigger machine runs more jobs at once, a busy machine stops asking, and adding or closing a laptop adds or removes capacity with no reconfiguration. A machine can be **drained** (`machines.drain`: finish current jobs, take no new ones) or **paused**. Battery, power and thermal signals come later as an agent-side policy: below a threshold the agent reports zero free capacity.
 
