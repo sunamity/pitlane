@@ -110,16 +110,7 @@ func (s *State) roomSoonest(j Job) (time.Time, bool) {
 	if sh := s.shadow; sh != nil && !sh.Fallback && sh.Head.ID == j.ID {
 		return sh.At, true
 	}
-	var best time.Time
-	found := false
-	for i := range s.Machines {
-		m := &s.Machines[i]
-		if !s.everFits(m, j) {
-			continue
-		}
-		if at, _, ok := s.roomAt(m, m.Used, s.releases(m), j.Need); ok && (!found || at.Before(best)) {
-			best, found = at, true
-		}
-	}
-	return best, found
+	used, rel := s.current()
+	k, at, _, _ := s.soonest(j, used, rel)
+	return at, k >= 0
 }

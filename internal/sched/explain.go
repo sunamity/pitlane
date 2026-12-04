@@ -35,12 +35,8 @@ func (s *State) Explain() map[string]Wait {
 			picks[s.Machines[i].Name] = d.Job
 		}
 	}
-	// The plan: per machine, what it holds now and what it frees over time.
-	used := make([]Resources, len(s.Machines))
-	rel := make([][]release, len(s.Machines))
-	for k := range s.Machines {
-		used[k], rel[k] = s.Machines[k].Used, s.releases(&s.Machines[k])
-	}
+	// The plan: per machine, what it holds and what it frees over time, as jobs are placed.
+	used, rel := s.current()
 	place := func(k int, j Job, at time.Time) {
 		used[k] = used[k].add(j.Need)
 		r := release{holds: j.Need}
@@ -73,15 +69,7 @@ func (s *State) Explain() map[string]Wait {
 		case sh != nil && !sh.Fallback && sh.Head.ID == j.ID:
 			k, w.Start = slices.IndexFunc(s.Machines, func(m Machine) bool { return m.Name == sh.Machine }), sh.At
 		default:
-			for n := range s.Machines {
-				m := &s.Machines[n]
-				if !s.everFits(m, j) {
-					continue
-				}
-				if at, _, ok := s.roomAt(m, used[n], rel[n], j.Need); ok && (k < 0 || at.Before(w.Start)) {
-					k, w.Start = n, at
-				}
-			}
+			k, w.Start, _, _ = s.soonest(j, used, rel)
 		}
 		if k >= 0 {
 			w.Machine = s.Machines[k].Name

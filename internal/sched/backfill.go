@@ -115,32 +115,49 @@ func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources
 	return time.Time{}, Resources{}, false
 }
 
+// current is what each machine (by index) holds now and frees over time.
+func (s *State) current() ([]Resources, [][]release) {
+	used := make([]Resources, len(s.Machines))
+	rel := make([][]release, len(s.Machines))
+	for k := range s.Machines {
+		used[k], rel[k] = s.Machines[k].Used, s.releases(&s.Machines[k])
+	}
+	return used, rel
+}
+
+// soonest is the machine (index into Machines) predicted to have room for j first, given what
+// each holds (used) and frees over time (rel), when, and the room left there then; k is -1 when
+// no end it would wait on is known. able reports whether any machine could ever fit j.
+func (s *State) soonest(j Job, used []Resources, rel [][]release) (k int, at time.Time, extra Resources, able bool) {
+	k = -1
+	for n := range s.Machines {
+		m := &s.Machines[n]
+		if !s.everFits(m, j) {
+			continue
+		}
+		able = true
+		if t, x, ok := s.roomAt(m, used[n], rel[n], j.Need); ok && (k < 0 || t.Before(at)) {
+			k, at, extra = n, t, x
+		}
+	}
+	return k, at, extra, able
+}
+
 // computeShadow finds the head job and its shadow (EASY backfill). If what the head waits on
 // has no predicted end, it falls back to the reserve_after reservation.
 func (s *State) computeShadow() *Shadow {
 	if s.Policy.Backfill {
+		used, rel := s.current()
 		for _, j := range s.order {
 			if !s.classOpen(j.Class) || s.fitsSomewhere(j) {
 				continue
 			}
-			var best *Shadow
-			able := false
-			for i := range s.Machines {
-				m := &s.Machines[i]
-				if !s.everFits(m, j) {
-					continue
-				}
-				able = true
-				at, extra, ok := s.roomAt(m, m.Used, s.releases(m), j.Need)
-				if ok && (best == nil || at.Before(best.At)) {
-					best = &Shadow{Head: j, Machine: m.Name, At: at, Extra: extra}
-				}
-			}
+			k, at, extra, able := s.soonest(j, used, rel)
 			if !able {
 				continue // no machine could ever run it: reserving would only idle capacity
 			}
-			if best != nil {
-				return best
+			if k >= 0 {
+				return &Shadow{Head: j, Machine: s.Machines[k].Name, At: at, Extra: extra}
 			}
 			break // the head waits on unknown ends: fall back
 		}
