@@ -264,7 +264,7 @@ The **Work** page (`pitlane work`, `pitlane release next`, `work.list`, `release
    - **Commit statuses**.
 
    Set an expiry you will notice: `doctor` warns from 14 days before it.
-2. **The token file**, readable by the server's user only. The token is never sent through the API or stored in the database:
+2. **The token file**, owned by the server's user and readable by it only (mode 0600): the server refuses any other, and `doctor` says why. The token is never sent through the API or stored in the database:
 
    ```sh
    sudo install -m 0600 -o pitlane -g pitlane /dev/null /etc/pitlane/github.token
@@ -289,7 +289,11 @@ The **Work** page (`pitlane work`, `pitlane release next`, `work.list`, `release
 
 The server polls; it takes no webhooks, so it needs only outbound HTTPS to `api.github.com`. It reads open pull requests every minute and closed ones (of the last 14 days) and the release every 5 minutes; opening the Work page refreshes the open pull requests (at most every 15 s), and the rest when it is over a minute old. Requests are conditional (ETags): an unchanged answer costs nothing of the token's hourly rate limit. Below 50 requests left, or when GitHub asks it to wait, the sync pauses until the limit resets and the page says so. Without a token, or with one GitHub refuses, the page says "GitHub not connected" and shows Pitlane's own jobs.
 
-`github_api_url` in serve.yaml replaces `https://api.github.com`: for GitHub Enterprise Server (`https://github.example.com/api/v3`), and for tests against a stand-in.
+`github_api_url` in serve.yaml replaces `https://api.github.com`: for GitHub Enterprise Server (`https://github.example.com/api/v3`), and for tests against a stand-in. It must be an absolute https URL without credentials, query or fragment (plain http is accepted only for a loopback address).
+
+**Who sees pull requests.** A project's pull requests (the Work page, `work.list`, `releases.next`, also over MCP) are shown to the `operate` scope and above by default: titles, authors and branches of a private repository are not for every `read` login. Set `expose: read` in the project's `vcs` to show them to every login. A `read` login opening Work for a project it may not see is told so; with no project to see, the page is not in its sidebar.
+
+A repository with more than 1000 open (or recently closed) pull requests is read in part, most recently updated first: the page and `doctor` say "more pull requests than the sync reads".
 
 ### The UI through a tunnel, behind Cloudflare Access
 
@@ -410,6 +414,8 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 | Job `failed` with `out of memory` (exit 137) | It needs more than its declared memory | Raise the scope's `cost.memory` |
 | Log ends in `[pitlane] log truncated` | The job printed more than `log_max` | Print less, write reports to `$PITLANE_OUT`, or raise `log_max` |
 | Work page: "GitHub not connected" | `pitlane doctor` (`github token`, `github <project>`) | Set `github_token_file` and check the file is readable by the server's user; give the token read access to the repository (§6) |
+| Work page: "Work is not shown to this login", or `forbidden` from `work.list` | The project's `vcs.expose` (default `operate`) | Use an operate login, or set `vcs.expose: read` in the project |
+| `doctor`: "github_token_file is open to the group or others" or "belongs to uid" | `ls -l` the file | `chmod 600` it and `chown` it to the server's user |
 | Work page: checks counted from commit statuses only | `pitlane doctor` warns "check runs are not readable" | Grant the token **Checks: read** |
 | `forbidden` | `pitlane tokens` | Use a token with the right scope |
 | `commit_missing` from an adapter | | Upload first (`git.negotiate` + `git.upload`), or use `pitlane submit --snapshot`/`--commit` |
