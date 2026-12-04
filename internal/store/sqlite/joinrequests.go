@@ -14,12 +14,8 @@ import (
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-// Bounds on what an unauthenticated join request may store.
-const (
-	maxAskLabels  = 32
-	maxAskField   = 64 // characters of a label, the platform, the version, the install id
-	approvalGrace = 10 * time.Minute
-)
+// approvalGrace keeps a request approved just before it expires collectable.
+const approvalGrace = 10 * time.Minute
 
 // verifyWords are the first half of verification codes (WORD-1234): short, distinct when read
 // aloud, nothing that reads as a judgement.
@@ -64,12 +60,12 @@ func checkAsk(req api.JoinAsk) (api.JoinAsk, error) {
 	if err := validBudget(req.Budget); err != nil {
 		return req, err
 	}
-	if len(req.Labels) > maxAskLabels {
-		return req, api.E(api.CodeBadRequest, "", "at most %d labels", maxAskLabels)
+	if len(req.Labels) > store.MaxJoinAskLabels {
+		return req, api.E(api.CodeBadRequest, "", "at most %d labels", store.MaxJoinAskLabels)
 	}
 	for _, f := range append([]string{req.Platform, req.Version, req.InstallID, req.Budget.Memory}, req.Labels...) {
-		if len(f) > maxAskField {
-			return req, api.E(api.CodeBadRequest, "", "%q is longer than %d characters", f[:maxAskField]+"…", maxAskField)
+		if len(f) > store.MaxJoinAskField {
+			return req, api.E(api.CodeBadRequest, "", "%q is longer than %d characters", f[:store.MaxJoinAskField]+"…", store.MaxJoinAskField)
 		}
 	}
 	req.Labels = emptyIfNil(req.Labels)
@@ -175,13 +171,10 @@ func (t *txn) freeVerify(ctx context.Context, org string) (string, error) {
 	return "", errors.New("no free verification code") // 600,000 codes for at most a few hundred rows
 }
 
-// emitRequest emits a join request event. It changes nothing the scheduler decides on, so lease
-// polls are not woken (the transaction changes nothing else).
+// emitRequest records a join request event, which changes nothing the scheduler decides on.
 func (t *txn) emitRequest(ctx context.Context, org, typ, actor string, r api.MachineRequest) error {
-	err := t.emit(ctx, api.Event{Org: org, Type: typ, Actor: actor, Data: map[string]any{
+	return t.record(ctx, api.Event{Org: org, Type: typ, Actor: actor, Data: map[string]any{
 		"request": r.ID, "verify": r.Verify, "name": r.Name, "platform": r.Platform, "source": r.Source}})
-	t.sched = false
-	return err
 }
 
 func (s *Store) JoinRequests(ctx context.Context, org string) ([]api.MachineRequest, error) {

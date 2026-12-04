@@ -117,7 +117,7 @@ func testJoinRequests(t *testing.T, e *env) {
 	e.wantCode(err, api.CodeBadRequest)
 	_, err = e.s.RequestJoin(e.ctx, org, api.JoinAsk{Name: "x", Budget: api.Budget{CPUs: 0, Memory: "1GiB"}}, "a", "s")
 	e.wantCode(err, api.CodeBadRequest)
-	_, err = e.s.RequestJoin(e.ctx, org, api.JoinAsk{Name: "x", Budget: api.Budget{CPUs: 1, Memory: "1GiB"}, Version: strings.Repeat("v", 65)}, "a", "s")
+	_, err = e.s.RequestJoin(e.ctx, org, api.JoinAsk{Name: "x", Budget: api.Budget{CPUs: 1, Memory: "1GiB"}, Version: strings.Repeat("v", store.MaxJoinAskField+1)}, "a", "s")
 	e.wantCode(err, api.CodeBadRequest)
 
 	// The same install from the same address replaces its pending request.

@@ -194,6 +194,10 @@ const (
 	MaxPendingJoinRequests   = 20
 	MaxJoinRequestsPerSource = 5
 	JoinRequestWindow        = time.Hour
+	// What an unauthenticated join request may store: labels, and characters of a label, the
+	// platform, the version, the install id or the memory size.
+	MaxJoinAskLabels = 32
+	MaxJoinAskField  = 64
 )
 
 // OnlineWindow is how recently a machine must have called in to count as online.

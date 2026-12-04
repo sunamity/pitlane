@@ -696,19 +696,18 @@ join() {
 	[ -n "$LABELS" ] && set -- "$@" --label "$LABELS"
 	[ -n "$DOCKER_HOST_FLAG" ] && set -- "$@" --docker-host "$DOCKER_HOST_FLAG"
 	[ "$NO_SERVICE" = 1 ] && set -- "$@" --no-service
-	# join (re)installs the agent service, which restarts the agent on this binary and config.
-	if [ -z "$CODE" ]; then
+	[ -n "$WAIT" ] && set -- "$@" --wait "$WAIT"
+	if [ -n "$CODE" ]; then
+		step "Joining: PITLANE_JOIN_CODE=<code> pitlane $*"
+	else
 		# No code: join asks to join, prints the verification code and waits for an admin. An
 		# already joined machine (--skip-if-joined) makes no request.
-		[ -n "$WAIT" ] && set -- "$@" --wait "$WAIT"
 		step "Joining with approval (no join code): pitlane $*"
 		say "    Unless it has joined already, it shows a verification code below: an admin approves it in"
 		say "    Pitlane (Machines, Pending) or with \`pitlane machine approve CODE\` after checking it matches."
-		run "$BIN" "$@" || die "pitlane machine join failed (see above)"
-		return 0
 	fi
-	step "Joining: PITLANE_JOIN_CODE=<code> pitlane $*"
 	# The code goes in the environment of this one command, not on its command line.
+	# join (re)installs the agent service, which restarts the agent on this binary and config.
 	PITLANE_JOIN_CODE=$CODE
 	export PITLANE_JOIN_CODE
 	run "$BIN" "$@"

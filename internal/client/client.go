@@ -23,7 +23,7 @@ type Client struct {
 	Token     string
 	HTTP      *http.Client
 	UserAgent string
-	Header    http.Header // extra headers on every request (e.g. api.HeaderRequestSecret)
+	Header    http.Header // extra headers sent with every request
 }
 
 // New returns a client for a resolved config.
@@ -340,8 +340,12 @@ func (c *Client) RequestJoin(ctx context.Context, r api.JoinAsk) (api.JoinAskRes
 
 // JoinRequestStatus long-polls a join request (up to waitMs) with its secret.
 func (c *Client) JoinRequestStatus(ctx context.Context, id, secret string, waitMs int64) (api.JoinRequestStatus, error) {
-	sc := *c
-	sc.Header = http.Header{http.CanonicalHeaderKey(api.HeaderRequestSecret): {secret}}
+	sc := *c // the secret goes with this call only
+	sc.Header = c.Header.Clone()
+	if sc.Header == nil {
+		sc.Header = http.Header{}
+	}
+	sc.Header.Set(api.HeaderRequestSecret, secret)
 	var out api.JoinRequestStatus
 	q := url.Values{"wait_ms": {strconv.FormatInt(waitMs, 10)}}
 	return out, sc.Do(ctx, "machines.request_status", map[string]string{"id": id}, q, nil, &out)
