@@ -121,10 +121,28 @@ func (s *Server) gitUpload(c *call) (any, error) {
 	return api.UploadResult{Commits: emptyIfNil(commits)}, nil
 }
 
-func (s *Server) projectsList(c *call) (any, error) { return s.store.Projects(c.r.Context(), c.org()) }
+// shownProject is a project as a caller sees it: env values redacted for read-only callers.
+func shownProject(c *call, p api.Project) api.Project {
+	if !api.SeesSecrets(c.p.Scopes) {
+		p.Spec = api.RedactSpec(p.Spec)
+	}
+	return p
+}
+
+func (s *Server) projectsList(c *call) (any, error) {
+	ps, err := s.store.Projects(c.r.Context(), c.org())
+	for i := range ps {
+		ps[i] = shownProject(c, ps[i])
+	}
+	return ps, err
+}
 
 func (s *Server) projectsGet(c *call) (any, error) {
-	return s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
+	p, err := s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
+	if err != nil {
+		return nil, err
+	}
+	return shownProject(c, p), nil
 }
 
 func (s *Server) projectsHistory(c *call) (any, error) {
@@ -133,7 +151,8 @@ func (s *Server) projectsHistory(c *call) (any, error) {
 		return nil, err
 	}
 	out := make([]api.ProjectVersion, len(hist))
-	for i, p := range hist { // newest first
+	for i, p := range hist { // newest first; redacted before the YAML and the diffs are made
+		p = shownProject(c, p)
 		out[i] = api.ProjectVersion{Project: p, YAML: store.RenderYAML(p.Spec)}
 	}
 	for i := range out {
