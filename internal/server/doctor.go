@@ -7,6 +7,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/gitrelay"
+	"github.com/sunamity/pitlane/internal/sched"
 )
 
 const minFreeDisk = 1 << 30
@@ -34,7 +35,7 @@ func (s *Server) doctor(c *call) (any, error) {
 	if free, err := freeBytes(s.opts.DataDir); err != nil {
 		add("disk", false, err.Error(), "check "+s.opts.DataDir)
 	} else {
-		add("disk", free >= minFreeDisk, api.FormatSize(free)+" free in "+s.opts.DataDir, "free space on the data_dir volume (logs and git mirrors live there)")
+		add("disk", free >= minFreeDisk, api.FormatMem(free)+" free in "+s.opts.DataDir, "free space on the data_dir volume (logs and git mirrors live there)")
 	}
 
 	v, err := gitrelay.Version(ctx)
@@ -86,21 +87,21 @@ const costPadding = 2.0
 
 // costCheck warns about scopes whose declared cost is far above what their runs measure: the
 // scheduler already packs by the estimate, but the declared cost is what a machine's container
-// limits and the cost before a scope has three runs.
+// limits and the cost before a scope has sched.MinSamples runs.
 func costCheck(profiles []api.Profile) api.Check {
 	var padded []string
 	for _, p := range profiles {
-		if p.Estimate.Samples < 3 {
+		if !p.Active {
 			continue
 		}
 		e, d := p.Estimate, p.Declared
-		if d.CPUs > costPadding*max(e.CPUs, 0.25) || float64(d.Memory) > costPadding*float64(max(e.Memory, 128<<20)) {
+		if d.CPUs > costPadding*max(e.CPUs, sched.Floor.CPUs) || float64(d.Memory) > costPadding*float64(max(e.Memory, sched.Floor.Mem)) {
 			name := p.Project + "/" + p.Scope
 			if p.CommandHash != "" {
 				name += " (command " + p.CommandHash + ")"
 			}
 			padded = append(padded, fmt.Sprintf("%s declares %g cpus / %s, measured %.2g / %s",
-				name, d.CPUs, api.FormatSize(d.Memory), e.CPUs, api.FormatSize(e.Memory)))
+				name, d.CPUs, api.FormatMem(d.Memory), e.CPUs, api.FormatMem(e.Memory)))
 		}
 	}
 	if len(padded) == 0 {

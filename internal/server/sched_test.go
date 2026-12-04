@@ -33,11 +33,11 @@ func TestProfilesEndpoint(t *testing.T) {
 
 func TestCostCheck(t *testing.T) {
 	ok := api.Profile{Project: "demo", Scope: "unit", Declared: api.Resources{CPUs: 2, Memory: 4 << 30},
-		Estimate: api.Estimate{CPUs: 1.5, Memory: 3 << 30, Samples: 5}}
+		Estimate: api.Estimate{CPUs: 1.5, Memory: 3 << 30, Samples: 5}, Active: true}
 	padded := api.Profile{Project: "demo", Scope: "full", Declared: api.Resources{CPUs: 8, Memory: 32 << 30},
-		Estimate: api.Estimate{CPUs: 1, Memory: 4 << 30, Samples: 5}}
+		Estimate: api.Estimate{CPUs: 1, Memory: 4 << 30, Samples: 5}, Active: true}
 	young := padded
-	young.Scope, young.Estimate.Samples = "new", 2
+	young.Scope, young.Estimate.Samples, young.Active = "new", 2, false
 	if c := costCheck([]api.Profile{ok, young}); !c.OK || c.Warn {
 		t.Fatalf("no warning: %+v", c)
 	}

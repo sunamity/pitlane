@@ -476,14 +476,14 @@ func (a *App) printJob(j api.Job) {
 	row("image", dash(j.Spec.Image))
 	row("cost", fmt.Sprintf("%g cpus, %s%s", j.Spec.Cost.CPUs, dash(j.Spec.Cost.Memory), map[bool]string{true: ", class " + j.Spec.Cost.Class}[j.Spec.Cost.Class != ""]))
 	if j.SchedCost != nil {
-		row("scheduled as", fmt.Sprintf("%g cpus, %s (with services; min of declared and estimate)", j.SchedCost.CPUs, api.FormatSize(j.SchedCost.Memory)))
+		row("scheduled as", fmt.Sprintf("%g cpus, %s (with services; min of declared and estimate)", j.SchedCost.CPUs, api.FormatMem(j.SchedCost.Memory)))
 	}
 	if e := j.Estimate; e != nil {
-		row("estimate", fmt.Sprintf("%.2f cpus, %s, %s (p90 %s) from %d runs", e.CPUs, api.FormatSize(e.Memory),
+		row("estimate", fmt.Sprintf("%.2f cpus, %s, %s (p90 %s) from %d runs", e.CPUs, api.FormatMem(e.Memory),
 			secs(e.DurationS), secs(e.DurationP90), e.Samples))
 	}
 	if u := j.Usage; u != nil {
-		row("measured", fmt.Sprintf("peak %s, %.2f cpus average (p95 %.2f), %s", api.FormatSize(u.PeakMemory), u.AvgCPUs, u.P95CPUs,
+		row("measured", fmt.Sprintf("peak %s, %.2f cpus average (p95 %.2f), %s", api.FormatMem(u.PeakMemory), u.AvgCPUs, u.P95CPUs,
 			secs(float64(u.DurationMs)/1000)))
 	}
 	if j.WaitReason != "" {
@@ -647,7 +647,7 @@ func (a *App) cmdOutputs(ctx context.Context, args []string) int {
 func jobReason(j api.Job) string {
 	r := j.WaitReason
 	if j.EstimatedStart != nil && r != "" && !strings.HasPrefix(r, "starts ") {
-		r += "; starts ~" + time.Until(*j.EstimatedStart).Round(time.Minute).String()
+		r += "; starts ~" + api.FormatWait(time.Until(*j.EstimatedStart))
 	}
 	return r
 }

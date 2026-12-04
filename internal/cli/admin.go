@@ -22,6 +22,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/jsonschema"
+	"github.com/sunamity/pitlane/internal/sched"
 	"gopkg.in/yaml.v3"
 )
 
@@ -827,13 +828,13 @@ func (a *App) cmdProfiles(ctx context.Context, args []string) int {
 		if p.CommandHash != "" {
 			scope += " (" + p.CommandHash + ")"
 		}
-		sched := fmt.Sprintf("%g cpu / %s", p.SchedCost.CPUs, api.FormatSize(p.SchedCost.Memory))
+		cost := fmt.Sprintf("%g cpu / %s", p.SchedCost.CPUs, api.FormatMem(p.SchedCost.Memory))
 		if !p.Active {
-			sched += " (declared; learning needs 3 runs)"
+			cost += fmt.Sprintf(" (declared; learning needs %d runs)", sched.MinSamples)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%d\t%g cpu / %s\t%.2f cpu / %s\t%s / %s\t%s\n", p.Project, scope, p.Estimate.Samples,
-			p.Declared.CPUs, api.FormatSize(p.Declared.Memory), p.Estimate.CPUs, api.FormatSize(p.Estimate.Memory),
-			secs(p.Estimate.DurationS), secs(p.Estimate.DurationP90), sched)
+			p.Declared.CPUs, api.FormatMem(p.Declared.Memory), p.Estimate.CPUs, api.FormatMem(p.Estimate.Memory),
+			secs(p.Estimate.DurationS), secs(p.Estimate.DurationP90), cost)
 	}
 	tw.Flush()
 	return 0

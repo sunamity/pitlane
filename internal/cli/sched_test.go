@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
@@ -39,9 +40,11 @@ func TestSchedulingCommands(t *testing.T) {
 
 	f.Canned["profiles.list"] = []api.Profile{{Project: "p", Scope: "unit", Declared: api.Resources{CPUs: 4, Memory: 8 << 30},
 		Estimate: api.Estimate{CPUs: 0.8, Memory: 2 << 30, DurationS: 60, DurationP90: 75, Samples: 7}, Active: true,
-		SchedCost: api.Resources{CPUs: 0.8, Memory: 2 << 30}}}
+		SchedCost: api.Resources{CPUs: 0.8, Memory: 2 << 30}}, {Project: "p", Scope: "new", Declared: api.Resources{CPUs: 1, Memory: 1536 << 20},
+		Estimate: api.Estimate{CPUs: 0.2, Memory: 300 << 20, Samples: 2}, SchedCost: api.Resources{CPUs: 1, Memory: 1536 << 20}}}
 	out = expect(0, "profiles", "--project", "p")
-	if !strings.Contains(out, "unit") || !strings.Contains(out, "4 cpu / 8GiB") || !strings.Contains(out, "0.8 cpu / 2GiB") {
+	if !strings.Contains(out, "unit") || !strings.Contains(out, "4 cpu / 8GiB") || !strings.Contains(out, "0.8 cpu / 2GiB") ||
+		!strings.Contains(out, "1.5GiB (declared; learning needs 3 runs)") || !strings.Contains(out, "300MiB") {
 		t.Fatalf("profiles: %s", out)
 	}
 	if q := f.CallsOf("profiles.list")[0].Query["project"]; len(q) != 1 || q[0] != "p" {
@@ -59,4 +62,14 @@ func TestSchedulingCommands(t *testing.T) {
 		t.Fatalf("settings.put %+v", put)
 	}
 	expect(ExitUsage, "settings", "--pack-window", "2")
+}
+
+func TestJobReason(t *testing.T) {
+	at := time.Now().Add(10*time.Minute + 20*time.Second)
+	if got := jobReason(api.Job{WaitReason: "behind fair share", EstimatedStart: &at}); got != "behind fair share; starts ~10m" {
+		t.Fatalf("%q", got)
+	}
+	if got := jobReason(api.Job{WaitReason: "starts ~10m on m", EstimatedStart: &at}); got != "starts ~10m on m" {
+		t.Fatalf("%q", got)
+	}
 }
