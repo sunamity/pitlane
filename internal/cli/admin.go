@@ -746,6 +746,40 @@ func pingSocket(ctx context.Context, path string) error {
 	return nil
 }
 
+// buildsCheck says whether, and how bounded, this machine builds project images (the agent's
+// buildRefusal): in a VM (macOS, Windows) the VM is the cap; on Linux only under cgroup_parent,
+// whose pids.max it reads, or with allow_unbounded_builds.
+func (a *App) buildsCheck(cfg *agent.Config) api.Check {
+	ck := api.Check{Name: "image builds", OK: true}
+	switch {
+	case a.GOOS != "linux":
+		ck.Detail = "builds run in the container runtime's VM; its CPU and memory limits bound them"
+	case cfg.CgroupParent != "":
+		root := a.CgroupRoot
+		if root == "" {
+			root = "/sys/fs/cgroup"
+		}
+		b, err := os.ReadFile(filepath.Join(root, filepath.Clean("/"+cfg.CgroupParent), "pids.max"))
+		switch pids := strings.TrimSpace(string(b)); {
+		case err != nil:
+			ck.Warn, ck.Detail = true, "builds run under "+cfg.CgroupParent+", but its pids.max cannot be read ("+err.Error()+")"
+			ck.Next = "check the slice exists and has TasksMax= (docs/operations.md, memory cap)"
+		case pids == "max":
+			ck.Warn, ck.Detail = true, "builds run under "+cfg.CgroupParent+", which has no process limit (pids.max is max)"
+			ck.Next = "add TasksMax= to the slice"
+		default:
+			ck.Detail = "builds run under " + cfg.CgroupParent + " (pids.max " + pids + ")"
+		}
+	case cfg.AllowUnboundedBuilds:
+		ck.Warn, ck.Detail = true, "allow_unbounded_builds: builds run without a pids limit or capability drop, and nothing caps them as a whole"
+		ck.Next = "set cgroup_parent to a slice with TasksMax= and MemoryMax= instead"
+	default:
+		ck.Warn, ck.Detail = true, "this machine builds no images (no cgroup_parent): it loads the images other machines build"
+		ck.Next = "to build here, set cgroup_parent to a slice with TasksMax= and MemoryMax= (or allow_unbounded_builds: true)"
+	}
+	return ck
+}
+
 func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 	var out []api.Check
 	out = append(out, api.Check{Name: "agent config", OK: true, Detail: fmt.Sprintf("%s: machine %q, server %s", a.Env.AgentConfigPath(), cfg.Name, cfg.Server)})
@@ -795,6 +829,7 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 		}
 		out = append(out, cg)
 	}
+	out = append(out, a.buildsCheck(cfg))
 
 	if _, err := a.LookPath("tailscale"); err == nil {
 		ts := api.Check{Name: "tailscale"}

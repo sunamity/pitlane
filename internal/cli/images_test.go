@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sunamity/pitlane/internal/agent"
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
 )
@@ -41,5 +44,35 @@ func TestImagesCommand(t *testing.T) {
 	calls := f.CallsOf("images.delete")
 	if len(calls) != 1 || calls[0].Path["key"] != key || calls[0].Query["platform"][0] != "linux-amd64" || !strings.Contains(ta.out.String(), "deleted pitlane.local/app:"+key) {
 		t.Fatalf("images delete: %+v %s", calls, ta.out.String())
+	}
+}
+
+// doctor says which case of image builds applies on a machine.
+func TestBuildsCheck(t *testing.T) {
+	ta := newTestApp(t, nil)
+	ta.GOOS = "darwin"
+	if c := ta.buildsCheck(&agent.Config{}); !c.OK || c.Warn || !strings.Contains(c.Detail, "VM") {
+		t.Errorf("macOS: %+v", c)
+	}
+	ta.GOOS = "linux"
+	if c := ta.buildsCheck(&agent.Config{}); !c.Warn || !strings.Contains(c.Detail, "builds no images") {
+		t.Errorf("Linux without cgroup_parent: %+v", c)
+	}
+	if c := ta.buildsCheck(&agent.Config{AllowUnboundedBuilds: true}); !c.Warn || !strings.Contains(c.Detail, "allow_unbounded_builds") {
+		t.Errorf("allow_unbounded_builds: %+v", c)
+	}
+	root := t.TempDir()
+	ta.CgroupRoot = root
+	if c := ta.buildsCheck(&agent.Config{CgroupParent: "pitlane.slice"}); !c.Warn || !strings.Contains(c.Detail, "cannot be read") {
+		t.Errorf("no slice: %+v", c)
+	}
+	os.MkdirAll(filepath.Join(root, "pitlane.slice"), 0o755)
+	os.WriteFile(filepath.Join(root, "pitlane.slice", "pids.max"), []byte("max\n"), 0o644)
+	if c := ta.buildsCheck(&agent.Config{CgroupParent: "pitlane.slice"}); !c.Warn || !strings.Contains(c.Detail, "no process limit") {
+		t.Errorf("pids.max max: %+v", c)
+	}
+	os.WriteFile(filepath.Join(root, "pitlane.slice", "pids.max"), []byte("4096\n"), 0o644)
+	if c := ta.buildsCheck(&agent.Config{CgroupParent: "pitlane.slice"}); c.Warn || !strings.Contains(c.Detail, "pids.max 4096") {
+		t.Errorf("bounded: %+v", c)
 	}
 }

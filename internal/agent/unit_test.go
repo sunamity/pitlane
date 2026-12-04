@@ -9,11 +9,14 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -774,5 +777,25 @@ func TestVolumeNamesAreUnambiguous(t *testing.T) {
 	}
 	if !slices.Contains(api.ReservedMounts, pathWorkspace) {
 		t.Errorf("%s is not in api.ReservedMounts", pathWorkspace)
+	}
+}
+
+// On Linux a machine builds images only under cgroup_parent or with allow_unbounded_builds.
+func TestBuildRefusal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the Linux rule")
+	}
+	for _, c := range []struct {
+		cfg  Config
+		want bool // refused
+	}{
+		{Config{}, true},
+		{Config{CgroupParent: "pitlane.slice"}, false},
+		{Config{AllowUnboundedBuilds: true}, false},
+	} {
+		a := &Agent{cfg: &c.cfg, logger: log.New(io.Discard, "", 0)}
+		if got := a.buildRefusal() != ""; got != c.want {
+			t.Errorf("%+v: refused %v, want %v", c.cfg, got, c.want)
+		}
 	}
 }

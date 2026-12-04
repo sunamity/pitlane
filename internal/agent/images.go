@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,17 @@ const LabelImage = "dev.pitlane.image"
 
 // imageWait is how long one wait for another machine's build long-polls the server.
 const imageWait = 30 * time.Second
+
+// noBuilderWaitDefault is how long a machine that may not build an image waits for another
+// machine to start building it before the job fails.
+const noBuilderWaitDefault = 10 * time.Minute
+
+func (a *Agent) noBuilderWait() time.Duration {
+	if a.noBuilderWaitFor > 0 {
+		return a.noBuilderWaitFor
+	}
+	return noBuilderWaitDefault
+}
 
 func imagePath(key, platform, leaf string) string {
 	p := "/v1/images/" + url.PathEscape(key) + "/" + api.PlatformSlug(platform)
@@ -61,6 +73,7 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 	defer mu.Unlock()
 
 	waiting := ""
+	var refusedSince time.Time
 	for {
 		info, err := j.imageInfo(ctx, key)
 		if err != nil && !isCode(err, api.CodeNotFound) {
@@ -99,8 +112,32 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 				return nil, err
 			}
 		}
-		lease, err := j.leaseImage(ctx, key)
+		refusal := a.buildRefusal()
+		var lease api.ImageLease
+		if refusal == "" {
+			lease, err = j.leaseImage(ctx, key)
+			if e, ok := asAPIError(err); ok && e.Code == api.CodeBuildRefused {
+				refusal, err = e.Message, nil
+			}
+		}
 		switch {
+		case refusal != "":
+			// Another machine has to build it: wait while one does; give up when none has
+			// started within noBuilderWait.
+			if info.State == api.ImageBuilding || refusedSince.IsZero() {
+				refusedSince = time.Now()
+			}
+			if waiting != refusal {
+				waiting = refusal
+				j.logf("%s; waiting for another machine to build %s", refusal, tag)
+			}
+			if time.Since(refusedSince) > a.noBuilderWait() {
+				return nil, fmt.Errorf("image %s is not built, and no machine that may build it did within %s (%s)", tag, a.noBuilderWait(), refusal)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
 		case err == nil:
 			return j.buildImage(ctx, b, key, tag, wsVol, lease)
 		case isCode(err, api.CodeImageBuilding):
@@ -120,6 +157,24 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 			return nil, context.Cause(ctx)
 		}
 	}
+}
+
+// buildRefusal says why this machine may not build images, "" when it may. Builds run in the
+// runtime's classic builder, which takes resource limits but no pids limit, capability drop or
+// no-new-privileges. On a Linux host, cgroup_parent (a slice with TasksMax= and MemoryMax=) is
+// what bounds them, so a build needs it, or allow_unbounded_builds. On macOS and Windows the
+// runtime runs in a VM whose limits are the cap: builds are allowed, with a warning once.
+func (a *Agent) buildRefusal() string {
+	switch {
+	case runtime.GOOS != "linux":
+		a.vmBuildWarning.Do(func() {
+			a.logf("warning: image builds run in the container runtime's VM without a pids limit or capability drop; the VM's CPU and memory are their cap")
+		})
+		return ""
+	case a.cfg.CgroupParent != "" || a.cfg.AllowUnboundedBuilds:
+		return ""
+	}
+	return "this machine builds no images without cgroup_parent (a slice with TasksMax= and MemoryMax= bounds builds) or allow_unbounded_builds: true in its agent config"
 }
 
 // imageInfo is the image as the server knows it (machine.image_info); not_found when the server
@@ -241,9 +296,16 @@ func (j *job) loadOnce(ctx context.Context, key, tag string, wait time.Duration)
 	return &api.JobImage{Tag: tag, Source: api.ImageSourceLoaded, BuiltBy: builtBy}, nil
 }
 
+// leaseImage asks for the build lease, saying which base this machine would build on.
 func (j *job) leaseImage(ctx context.Context, key string) (api.ImageLease, error) {
 	var l api.ImageLease
-	resp, err := j.a.mc.do(ctx, "POST", imagePath(key, j.a.platform, "lease"), j.imageQuery(), nil, "")
+	a := j.a
+	req := api.ImageLeaseRequest{BaseRef: a.cfg.HelperImage, Version: Version}
+	if ii, err := a.dk.ImageInspect(ctx, a.cfg.HelperImage); err == nil {
+		req.BaseID = ii.ID
+	}
+	body, _ := json.Marshal(req)
+	resp, err := a.mc.do(ctx, "POST", imagePath(key, a.platform, "lease"), j.imageQuery(), bytes.NewReader(body), "application/json")
 	if err != nil {
 		return l, err
 	}

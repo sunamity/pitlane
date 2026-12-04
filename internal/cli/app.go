@@ -63,6 +63,8 @@ type App struct {
 	LookPath func(string) (string, error)
 	// SystemUnitDir is where root installs the systemd unit (/etc/systemd/system).
 	SystemUnitDir string
+	// CgroupRoot is where doctor reads cgroup_parent's pids.max (default /sys/fs/cgroup).
+	CgroupRoot string
 	// DockerSockets overrides the default container runtime sockets doctor tries.
 	DockerSockets []string
 	// EnsureImage makes sure the helper image ref is present on the Docker daemon at host (""

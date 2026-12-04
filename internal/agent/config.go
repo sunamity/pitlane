@@ -42,6 +42,11 @@ type Config struct {
 	// budget (operations.md) and the jobs together can never take more, whatever each one does
 	// between heartbeats. Default: none (the runtime's default parent).
 	CgroupParent string `yaml:"cgroup_parent,omitempty"`
+	// AllowUnboundedBuilds lets a Linux machine without cgroup_parent build project images.
+	// Image builds run in the runtime's classic builder, which takes no pids limit, capability
+	// drop or no-new-privileges; cgroup_parent (a slice with TasksMax= and MemoryMax=) is what
+	// bounds them. Without either, the machine loads images others build. Logged at start.
+	AllowUnboundedBuilds bool `yaml:"allow_unbounded_builds,omitempty"`
 }
 
 // Defaults for the optional config fields.

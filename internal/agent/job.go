@@ -248,10 +248,12 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	if err := j.ensureHelper(ctx); err != nil {
 		return j.fail(ctx, err)
 	}
-	image, uid, owned := spec.Image, "", false
+	image, uid, owned, ownedID := spec.Image, "", false, ""
 	if b := spec.ImageBuild; b != nil {
 		image = b.Tag(a.platform)
-		owned, _ = a.dk.ImageExists(ctx, image)
+		if ii, err := a.dk.ImageInspect(ctx, image); err == nil {
+			owned, ownedID = true, ii.ID
+		}
 	} else {
 		if err := j.ensureImage(ctx, image); err != nil {
 			return j.fail(ctx, err)
@@ -313,6 +315,10 @@ func (j *job) execute(ctx context.Context) *api.Report {
 			return j.fail(ctx, err)
 		}
 		j.image = im
+		// The copy that set the owner may have been replaced (the server has another image).
+		if ii, err := a.dk.ImageInspect(ctx, image); err != nil || ii.ID != ownedID {
+			owned = false
+		}
 		if !owned {
 			if uid := j.workspaceOwner(ctx, image); uid != "" {
 				if _, err := j.helper(ctx, []docker.Mount{{Type: "volume", Source: wsVol, Target: pathWorkspace}},

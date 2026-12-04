@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,12 +79,13 @@ func TestBaseLoaderVerifies(t *testing.T) {
 
 // pitlaneServer is a real `pitlane serve` in-process, for agents that talk to it.
 type pitlaneServer struct {
-	t      *testing.T
-	url    string
-	admin  string
-	srv    *server.Server
-	dlDir  string
-	client *http.Client
+	truncateNext atomic.Bool
+	t            *testing.T
+	url          string
+	admin        string
+	srv          *server.Server
+	dlDir        string
+	client       *http.Client
 }
 
 func newPitlaneServer(t *testing.T) *pitlaneServer {
@@ -98,12 +101,30 @@ func newPitlaneServer(t *testing.T) *pitlaneServer {
 		t.Fatal(err)
 	}
 	admin, _ := os.ReadFile(srv.AdminTokenPath())
-	ts := httptest.NewServer(srv.Handler())
+	ps := &pitlaneServer{t: t, admin: string(admin), srv: srv, dlDir: dl}
+	h := srv.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// truncateNext cuts the next image download short: the machine must try again.
+		if r.Method == "GET" && imageDownload.MatchString(r.URL.Path) && ps.truncateNext.Swap(false) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(rec.Code)
+			w.Write(rec.Body.Bytes()[:rec.Body.Len()/2])
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	done := make(chan struct{})
 	go func() { defer close(done); srv.Run(ctx) }()
 	t.Cleanup(func() { cancel(); ts.Close(); <-done; srv.Close() })
-	return &pitlaneServer{t: t, url: ts.URL, admin: string(admin), srv: srv, dlDir: dl, client: ts.Client()}
+	ps.url, ps.client = ts.URL, ts.Client()
+	return ps
 }
+
+var imageDownload = regexp.MustCompile(`^/v1/images/[0-9a-f]{32}/linux-[a-z0-9]+$`)
 
 // call sends body (nil, []byte raw, or JSON) with the admin token and decodes a 2xx into out.
 func (p *pitlaneServer) call(method, path string, body, out any) {
@@ -201,7 +222,7 @@ func TestAgentBuildsAndSharesImages(t *testing.T) {
 	arch := docker.GoArch(info.Architecture)
 	suffix := randHex(4)
 	agents := map[string]docker.Selector{}
-	for _, n := range []string{"a", "b"} {
+	for _, n := range []string{"a", "b", "c"} {
 		agents[n], _ = docker.Select(map[string]string{LabelAgent: "pi" + n + "-" + suffix, LabelInstall: "inst-" + n + "-" + suffix})
 	}
 	t.Cleanup(func() {
@@ -223,7 +244,12 @@ func TestAgentBuildsAndSharesImages(t *testing.T) {
 	// The base image of a "release": the test helper image, saved under pitlane-base:<version>
 	// into the server's downloads with a signed SHA256SUMS, then removed here.
 	helperImg, _ := buildImages(t, dk, agents["a"], arch, suffix)
-	base := "pitlane-base:v0.0.0-t" + suffix
+	// The agents run the release v0.0.0-t<suffix>, whose default base image is this one: only
+	// a machine on the default base of the key's release may build.
+	oldVersion := Version
+	Version = "v0.0.0-t" + suffix
+	t.Cleanup(func() { Version = oldVersion })
+	base := DefaultHelperImage()
 	run(t, ".", "docker", "tag", helperImg, base)
 	t.Cleanup(func() {
 		// Only exact tags, and only of images carrying this test's labels.
@@ -266,6 +292,7 @@ USER builder
 		Scopes: map[string]api.ScopeSpec{
 			"unit":   {Command: `cat /hello.txt /built.txt; id -u; touch ws-owned && echo ws-writable`, Cost: small},
 			"broken": {Build: &api.ImageBuildSpec{Context: "ci", Dockerfile: "docker/broken.Dockerfile"}, Command: "true", Cost: small},
+			"lonely": {Build: &api.ImageBuildSpec{Context: "ci", Dockerfile: "docker/broken.Dockerfile", Args: map[string]string{"WHY": "nobody builds it"}}, Command: "true", Cost: small},
 		},
 	}}, nil)
 	bundle := filepath.Join(t.TempDir(), "b.bundle")
@@ -273,10 +300,12 @@ USER builder
 	b, _ := os.ReadFile(bundle)
 	ps.call("POST", "/v1/projects/imgs/git/upload", b, nil)
 
+	// Machines a and b may build (this test's daemon has no cgroup slice: allow_unbounded_builds);
+	// c may not.
 	startAgent := func(n string) context.CancelFunc {
 		sel := agents[n].Labels()
 		a, err := New(&Config{Server: ps.url, Token: ps.join(sel[LabelAgent]), Name: sel[LabelAgent], Budget: api.Budget{CPUs: 8, Memory: "8GiB"},
-			HelperImage: base, WorkDir: t.TempDir(), InstallID: sel[LabelInstall]})
+			WorkDir: t.TempDir(), InstallID: sel[LabelInstall], AllowUnboundedBuilds: n != "c"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,6 +313,7 @@ USER builder
 		a.heartbeat = 300 * time.Millisecond
 		a.releaseKey = pub
 		a.Grace = 5 * time.Second
+		a.noBuilderWaitFor = 3 * time.Second
 		actx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); a.Run(actx) }()
@@ -301,7 +331,7 @@ USER builder
 		t.Fatalf("jobs: %s %s\n--- log 1:\n%s\n--- log 2:\n%s", job1.State, job2.State, log1, log2)
 	}
 	tag := job1.Spec.ImageBuild.Tag("linux/" + arch)
-	t.Cleanup(func() { dk.ImageRemove(context.Background(), agents["a"], tag) })
+	t.Cleanup(func() { dk.ImageUntag(context.Background(), agents["a"], tag) }) // exact tag, in pitlane.local/
 	if job1.Image == nil || job2.Image == nil {
 		t.Fatalf("no image origin: %+v %+v", job1.Image, job2.Image)
 	}
@@ -344,11 +374,13 @@ USER builder
 	}
 	stopB := startAgent("b")
 	defer stopB()
+	ps.truncateNext.Store(true) // the first download breaks off: tried again
 	job3, log3 := ps.wait(ps.submit("unit", commit))
 	if job3.State != api.StatePassed || job3.Image == nil || job3.Image.Source != api.ImageSourceLoaded || job3.Image.BuiltBy != agents["a"].Labels()[LabelAgent] {
 		t.Fatalf("job on machine B: %s %+v\n%s", job3.State, job3.Image, log3)
 	}
-	if !strings.Contains(log3, "loading image "+tag+" from the server") || !strings.Contains(log3, "greeting=hi") {
+	if !strings.Contains(log3, "loading image "+tag+" from the server") || !strings.Contains(log3, "greeting=hi") ||
+		!strings.Contains(log3, "failed (attempt 1 of 3)") {
 		t.Errorf("machine B's log:\n%s", log3)
 	}
 	// The image is on the machine now: its non-root user owns the workspace from the checkout
@@ -359,9 +391,35 @@ USER builder
 		t.Fatalf("job with the image already here: %s %+v\n%s", job5.State, job5.Image, log5)
 	}
 
+	// A local copy that is not the server's image (another ID) is replaced by the server's.
+	if _, err := dk.EnsureImage(ctx, "alpine:3.20", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := dk.ImageTag(ctx, "alpine:3.20", tag); err != nil {
+		t.Fatal(err)
+	}
+	job6, log6 := ps.wait(ps.submit("unit", commit))
+	if job6.State != api.StatePassed || job6.Image == nil || job6.Image.Source != api.ImageSourceLoaded ||
+		!strings.Contains(log6, "removing this machine's copy of "+tag+": it is not the image the server has") {
+		t.Fatalf("job after a foreign local copy: %s %+v\n%s", job6.State, job6.Image, log6)
+	}
+	// Deleted on the server: the machine's copy is no longer trusted; it is built again.
+	ps.call("DELETE", "/v1/images/"+job1.Spec.ImageBuild.Keys["linux/"+arch], nil, &[]api.Image{})
+	job7, log7 := ps.wait(ps.submit("unit", commit))
+	if job7.State != api.StatePassed || job7.Image == nil || job7.Image.Source != api.ImageSourceBuilt ||
+		!strings.Contains(log7, "removing this machine's copy of "+tag+": the server no longer has it") {
+		t.Fatalf("job after a delete: %s %+v\n%s", job7.State, job7.Image, log7)
+	}
+
 	var evs []api.Event
 	ps.call("GET", "/v1/events/list?types=image.built,image.loaded", nil, &evs)
-	if len(evs) != 2 || evs[0].Type != api.EvImageBuilt || evs[1].Type != api.EvImageLoaded || evs[1].JobID != job3.ID {
+	count := map[string]int{}
+	for _, e := range evs {
+		count[e.Type]++
+	}
+	// Loaded: job3 twice (the test's proxy cut the first download short after the server had
+	// sent it whole) and job6; built: by a, and by b after the delete.
+	if count[api.EvImageBuilt] != 2 || count[api.EvImageLoaded] != 3 || evs[0].Type != api.EvImageBuilt || evs[1].JobID != job3.ID {
 		t.Errorf("image events: %+v", evs)
 	}
 
@@ -378,6 +436,16 @@ USER builder
 		if im.Key == job4.Spec.ImageBuild.Keys["linux/"+arch] && im.State != api.ImageMissing {
 			t.Errorf("a failed build left the lease: %+v", im)
 		}
+	}
+
+	// A Linux machine without cgroup_parent (or allow_unbounded_builds) builds nothing: it waits
+	// for another machine, and gives up when none builds.
+	stopB()
+	stopC := startAgent("c")
+	defer stopC()
+	job8, log8 := ps.wait(ps.submit("lonely", commit))
+	if job8.State != api.StateError || !strings.Contains(job8.Reason, "no machine that may build it did") || !strings.Contains(log8, "builds no images without cgroup_parent") {
+		t.Fatalf("job on a machine that may not build: %s %q\n%s", job8.State, job8.Reason, log8)
 	}
 }
 
