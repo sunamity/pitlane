@@ -60,8 +60,11 @@ func TestResolve(t *testing.T) {
 	if spec.Env["A"] != "scope" || spec.Env["B"] != "submit" || spec.Env["CI"] != "true" {
 		t.Errorf("env merge: %v", spec.Env)
 	}
-	if key != "example/unit/"+commit {
+	if !strings.HasPrefix(key, "example/unit/"+commit+"/env:") {
 		t.Errorf("key %q", key)
+	}
+	if _, plain, _ := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: commit}); plain != "example/unit/"+commit {
+		t.Errorf("key without submit env %q", plain)
 	}
 
 	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Command: "rm -rf /"}); !api.IsCode(err, api.CodeCommandRefused) {
@@ -124,5 +127,37 @@ func TestNormalizeSettings(t *testing.T) {
 	}
 	if _, err := NormalizeSettings(api.Settings{Limits: map[string]int{"full": -1}}); err == nil {
 		t.Error("negative limit accepted")
+	}
+}
+
+func TestDedupeKeyEnv(t *testing.T) {
+	p := api.Project{Name: "example", Version: 1, Spec: validSpec()}
+	commit := strings.Repeat("b", 40)
+	key := func(env map[string]string, labels map[string]string) string {
+		t.Helper()
+		_, k, err := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: commit, Env: env, Labels: labels})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	a := key(map[string]string{"X": "1", "Y": "2"}, nil)
+	if b := key(map[string]string{"Y": "2", "X": "1"}, map[string]string{"requester": "bob"}); a != b {
+		t.Errorf("same env (any order, other labels) must give the same key: %q %q", a, b)
+	}
+	for _, env := range []map[string]string{
+		{"X": "1"},
+		{"X": "1", "Y": "3"},
+		{"X": "1Y2"},
+		{"X": "1\nY=2"},
+		{"X=1": "", "Y": "2"},
+		{"": "X1Y2"},
+	} {
+		if k := key(env, nil); k == a {
+			t.Errorf("env %q collides with %q", env, a)
+		}
+	}
+	if key(map[string]string{"X": "1Y", "": "2"}, nil) == key(map[string]string{"X": "1", "Y": "2"}, nil) {
+		t.Error("length-prefixed encoding must keep keys and values apart")
 	}
 }

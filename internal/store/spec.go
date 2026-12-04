@@ -188,13 +188,36 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 	case req.DedupeKey != nil:
 		key = *req.DedupeKey
 	default:
-		key = p.Name + "/" + req.Scope + "/" + req.Commit
-		if req.Command != "" {
-			sum := sha256.Sum256([]byte(req.Command))
-			key += "/" + hex.EncodeToString(sum[:])
-		}
+		key = DefaultDedupeKey(p.Name, req.Scope, req.Commit, req.Command, req.Env)
 	}
 	return spec, key, nil
+}
+
+// DefaultDedupeKey is project/scope/commit, plus a hash of a custom command and a hash of the
+// submission's env (the extra env on top of the project's and scope's, all keys in order) when
+// either is given. Two submissions join only if they ask for the same run. Project and scope env
+// change only with a new project version, which, like the image, does not split dedupe. Labels
+// are metadata and never part of the key.
+func DefaultDedupeKey(project, scope, commit, command string, env map[string]string) string {
+	key := project + "/" + scope + "/" + commit
+	if command != "" {
+		sum := sha256.Sum256([]byte(command))
+		key += "/" + hex.EncodeToString(sum[:])
+	}
+	if len(env) > 0 {
+		key += "/env:" + envHash(env)
+	}
+	return key
+}
+
+// envHash hashes env in key order. Each key and value is length-prefixed, so no choice of
+// characters in a value ("=", newlines, NUL) can make two different envs encode alike.
+func envHash(env map[string]string) string {
+	h := sha256.New()
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		fmt.Fprintf(h, "%d:%s%d:%s", len(k), k, len(env[k]), env[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // NormalizeSettings fills defaults and validates.

@@ -144,6 +144,14 @@ func requestID(id string) sub { return func(s *store.Submission) { s.Request.Req
 func ifIdle(waiting ...string) sub {
 	return func(s *store.Submission) { s.Request.IfIdle = true; s.Waiting = waiting }
 }
+func withEnv(k, v string) sub {
+	return func(s *store.Submission) {
+		if s.Request.Env == nil {
+			s.Request.Env = map[string]string{}
+		}
+		s.Request.Env[k] = v
+	}
+}
 func dedupeKey(k string) sub { return func(s *store.Submission) { s.Request.DedupeKey = &k } }
 
 func (e *env) submitErr(scope string, opts ...sub) (api.SubmitResult, error) {

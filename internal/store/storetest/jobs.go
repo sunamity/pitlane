@@ -46,6 +46,20 @@ func testSubmitAndDedupe(t *testing.T, e *env) {
 		t.Fatalf("custom commands: %s %s %+v", a.ID, b.ID, a2)
 	}
 
+	// The submit env is part of the default key; labels are not.
+	x1 := e.submit("unit", onCommit(c), withEnv("MODE", "x"))
+	if x1.ID == j.ID || x1.DedupeKey == j.DedupeKey {
+		t.Fatalf("different env must not join: %+v", x1)
+	}
+	x2, err := e.submitErr("unit", onCommit(c), withEnv("MODE", "x"), label("requester", "carol"))
+	e.must(err)
+	if !x2.Joined || x2.Job.ID != x1.ID {
+		t.Fatalf("same env with other labels must join: %+v", x2)
+	}
+	if y := e.submit("unit", onCommit(c), withEnv("MODE", "y")); y.ID == x1.ID {
+		t.Fatal("another env value is another job")
+	}
+
 	_, err = e.s.Cancel(e.ctx, org, j.ID, "", "alice", true)
 	e.must(err)
 	if n := e.submit("unit", onCommit(c)); n.ID == j.ID {

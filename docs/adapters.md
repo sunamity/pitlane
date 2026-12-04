@@ -47,7 +47,7 @@ States: `queued → running → passed | failed | cancelled | error`, plus `with
 
 A job's spec (image, command, env, cost, services) is frozen when it is submitted. Applying a new project version never changes a queued job.
 
-Dedupe: by default an identical active job (same project, scope, commit and command) is joined, and `SubmitResult.joined` is `true`. Pass `dedupe_key: ""` to never join. Hand-off jobs never join and are never joined.
+Dedupe: by default an identical active job (same project, scope, commit, command and extra submit env) is joined, and `SubmitResult.joined` is `true`. Labels are not part of the key: a joined job keeps the labels of whoever submitted it first. Pass `dedupe_key: ""` to never join. Hand-off jobs never join and are never joined.
 
 ### Events
 

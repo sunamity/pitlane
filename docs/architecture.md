@@ -35,7 +35,7 @@ A job is: project, scope, commit, labels, priority and optional keys. Everything
 | Field | Purpose |
 | --- | --- |
 | `labels` | Free-form key/values from the submitter (`requester`, `branch`, `pr`, `thread`, …). Filter, cancel and prioritize by label. Pitlane never interprets them. |
-| `dedupe_key` | Default `project/scope/commit` (plus the command for `allow_command` scopes). A matching queued or running job is joined, not duplicated. A **hand-off** submission (one that may withdraw its job, §7) gets no dedupe key and is never joined, so withdrawing it never takes a job away from someone else. |
+| `dedupe_key` | Default `project/scope/commit`, plus a hash of the command for `allow_command` scopes and a hash of the submission's extra env (`--env`, `--env-file`) when given. A matching queued or running job is joined, not duplicated. Labels are metadata and never part of the key: two submissions that differ only in labels join, and the joined job keeps the first submitter's labels. A **hand-off** submission (one that may withdraw its job, §7) gets no dedupe key and is never joined, so withdrawing it never takes a job away from someone else. |
 | `supersede_key` | e.g. `branch=foo`. A new job cancels older jobs with the same key whose commit is an ancestor of the new commit. |
 | `run` | Groups jobs submitted together (lint + unit + integration); the run's status aggregates them. |
 | `priority` | Integer; higher goes first; FIFO within a priority. `jobs.prioritize` moves a job to the front. |
