@@ -83,9 +83,10 @@ type Store interface {
 	// Machine protocol. Claim asks the scheduler for a job for machine.
 	Claim(ctx context.Context, org, machine string) (Claimed, error)
 	// AppendLog stores attempt log bytes at offset and extends the lease: the job's heartbeat.
-	// mem is the memory the job's containers use now (0: not measured). The reply says whether
+	// mem is the memory the job's containers use now (0: not measured), phase what the attempt
+	// does now (api.Phase*; "": not reported; a change emits job.phase). The reply says whether
 	// to stop the job. On a conflict the reply still carries the accepted count.
-	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64) (api.LogReply, error)
+	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64, phase string) (api.LogReply, error)
 	Report(ctx context.Context, org, machine, id, lease string, r api.Report) error
 	// LeasedJob returns the job if lease is its current lease on machine (stale_lease otherwise).
 	LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error)

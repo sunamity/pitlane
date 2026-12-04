@@ -104,7 +104,15 @@ func TestServeMain(t *testing.T) {
 		t.Fatalf("admin.token: %v", err)
 	}
 
-	// ui_listen serves the UI, not the installer's endpoints.
+	// ui_listen serves the UI, not the installer's endpoints. It starts listening just after the
+	// API does, so wait for it too.
+	waitUntil(t, func() bool {
+		resp, err := client.Get("http://" + uiAddr + "/")
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err == nil
+	})
 	for path, want := range map[string]int{"/": 200, "/healthz": 404} {
 		resp, err := client.Get("http://" + uiAddr + path)
 		if err != nil || resp.StatusCode != want {

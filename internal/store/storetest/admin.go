@@ -261,7 +261,7 @@ func testUsage(t *testing.T, e *env) {
 	start := e.clock.Now()
 	j := e.submit("unit")
 	l := e.claim(m)
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("0123456789"), 0)
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("0123456789"), 0, "")
 	e.must(err)
 	e.clock.Advance(10 * time.Second)
 	exit := 0

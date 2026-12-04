@@ -77,6 +77,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `job.finished` | any final state | `state`, `attempt`, `reason`, `exit_code` (when there is one) |
 | `job.cancel_requested` | cancel on a running job (the machine stops it at its next heartbeat) | `reason` |
 | `job.prioritized` | moved to the front | `priority` |
+| `job.phase` | a running attempt moved on: `setup` (images, checkout), `services` (starting services, waiting for their readiness checks), `running` (the command) | `phase`, `attempt` |
 | `machine.invited` | a join code was created (never the code itself) | `expires_at`, `labels` |
 | `machine.requested` | a machine without a code asked to join (no actor) | `request`, `verify`, `name`, `platform`, `source` |
 | `machine.approved`, `machine.rejected` | an admin decided a join request (`machine.joined` follows an approval once the machine collects its token) | `request`, `verify` (digits hidden: `KITE-····`), `name`, `platform`, `source` (`verify` and `source` are `••••` below admin) |

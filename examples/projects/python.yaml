@@ -28,6 +28,8 @@ scopes:
       postgres:
         image: postgres:17-alpine
         env: { POSTGRES_USER: test, POSTGRES_PASSWORD: test, POSTGRES_DB: test }
+        ready:                  # the tests start once this passes (checked every 1s, up to 60s)
+          command: [pg_isready, -U, test, -d, test]
   run:
     allow_command: true
     cost: { cpus: 2, memory: 2GiB }

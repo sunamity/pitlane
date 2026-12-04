@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -132,5 +133,54 @@ func TestExplainedJobsAndLeaseWake(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the submit did not wake the lease poll")
+	}
+}
+
+// A heartbeat's phase is the running job's phase, with one job.phase event per change; the
+// next lease starts without one. An unknown phase is refused.
+func TestHeartbeatPhase(t *testing.T) {
+	h := newHarness(t)
+	h.applyDemo()
+	_, mtok := h.joinMachine("worker")
+	src := gittest.New(t)
+	c1 := src.Commit()
+	h.call("POST", "/v1/projects/demo/git/upload", h.admin, src.Bundle("HEAD"), &api.UploadResult{})
+	var sub api.SubmitResult
+	h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1}, &sub)
+	var l api.Lease
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+	if l.JobID != sub.Job.ID || l.Org != api.DefaultOrg {
+		t.Fatalf("lease: %+v", l)
+	}
+	logPath := "/v1/jobs/" + l.JobID + "/attempt/log?lease=" + l.LeaseID + "&offset=0"
+	var got api.Job
+	h.call("GET", "/v1/jobs/"+l.JobID, h.admin, nil, &got)
+	if got.Phase != "" {
+		t.Fatalf("phase before any heartbeat: %q", got.Phase)
+	}
+	for _, p := range []string{api.PhaseSetup, api.PhaseSetup, api.PhaseServices} {
+		h.call("POST", logPath+"&phase="+p, mtok, []byte{}, &api.LogReply{})
+	}
+	h.call("GET", "/v1/jobs/"+l.JobID, h.admin, nil, &got)
+	if got.Phase != api.PhaseServices {
+		t.Fatalf("phase %q, want services", got.Phase)
+	}
+	var evs []api.Event
+	h.call("GET", "/v1/events/list?job="+l.JobID+"&limit=50", h.admin, nil, &evs)
+	var phases []string
+	for _, e := range evs {
+		if e.Type == api.EvJobPhase {
+			phases = append(phases, fmt.Sprint(e.Data["phase"]))
+		}
+	}
+	if strings.Join(phases, ",") != "setup,services" {
+		t.Errorf("job.phase events %v: one per change", phases)
+	}
+	h.fail("POST", logPath+"&phase=sleeping", mtok, []byte{}, api.CodeBadRequest)
+	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, mtok, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
+	got = api.Job{}
+	h.call("GET", "/v1/jobs/"+l.JobID, h.admin, nil, &got)
+	if got.State != api.StatePassed || got.Phase != "" {
+		t.Errorf("finished job: state %s phase %q", got.State, got.Phase)
 	}
 }

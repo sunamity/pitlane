@@ -5,7 +5,8 @@
 #
 # It is two things at once:
 #   - the helper image: the machine agent runs short-lived `pitlane helper haves|checkout`
-#     containers from it to fill the per-project git mirror and the job workspace volumes;
+#     containers from it to fill the per-project git mirror and the job workspace volumes, and
+#     probes services' tcp and http readiness from it with bash, timeout and curl;
 #   - a ready-made project image for scripts that need nothing beyond bash, git and curl.
 #
 # Any image with a POSIX shell can be a project image (`FROM node`, `FROM python`, your own…);

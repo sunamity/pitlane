@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -351,7 +352,11 @@ func (s *Server) machineLog(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data, max(mem, 0))
+	phase := c.r.URL.Query().Get("phase")
+	if phase != "" && !slices.Contains(api.Phases, phase) {
+		return nil, api.E(api.CodeBadRequest, "", "phase %q must be one of %s", phase, strings.Join(api.Phases, ", "))
+	}
+	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data, max(mem, 0), phase)
 	if api.IsCode(err, api.CodeConflict) {
 		c.w.Header().Set(api.HeaderAccepted, strconv.FormatInt(reply.Accepted, 10))
 	}

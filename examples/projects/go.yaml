@@ -25,7 +25,7 @@ scopes:
     env:
       REDIS_ADDR: redis:6379
     services:
-      redis: { image: "redis:7-alpine" }
+      redis: { image: "redis:7-alpine", ready: { tcp: 6379 } }   # the tests start once a connect succeeds
   run:
     allow_command: true
     cost: { cpus: 2, memory: 2GiB }

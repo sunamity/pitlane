@@ -1,4 +1,5 @@
-# Fixture project for web/e2e. __IMAGE__ is replaced with the base image the run uses.
+# Fixture project for web/e2e. __IMAGE__ is replaced with the base image the run uses, and the
+# project name with one unique to the run.
 project: web-e2e
 image: __IMAGE__
 timeout: 10m
@@ -12,3 +13,17 @@ scopes:
   run:
     allow_command: true
     cost: { cpus: 1, memory: 256MiB }
+  # A service the job waits for: ready a few seconds after it starts.
+  services:
+    command: ./stream.sh
+    cost: { cpus: 0.5, memory: 128MiB }
+    caches:
+      scope-cache: /root/.cache/e2e
+    services:
+      db:
+        image: __IMAGE__
+        command: [sh, -c, "sleep 8; touch /tmp/ready; exec sleep 3600"]
+        cost: { cpus: 0.25, memory: 64MiB }
+        ready: { command: [test, -f, /tmp/ready], interval: 200ms }
+        caches:
+          db-data: { path: /data, per_job: true }   # a fresh volume per job: concurrent jobs never share it

@@ -295,6 +295,7 @@ ok "log written to --log"
 
 expect 0 run-svc in_repo pl run --project "$PROJECT" --scope svc --label e2e-case=svc
 contains run-svc "redis answered PONG"
+contains run-svc "[pitlane] service redis ready in"
 
 log "cancellation"
 # SIGTERM to a hand-off submit cancels its job and exits 130 (what a local queue does to abort).
