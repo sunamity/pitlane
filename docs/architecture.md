@@ -142,6 +142,8 @@ Recipes in the guide (generic, no product names):
 - Tokens are random, stored as SHA-256 hashes, scoped and revocable. Machine tokens come from one-time join codes.
 - The network layer (WireGuard via Tailscale) provides encryption and machine identity; Pitlane adds per-client authorization on top.
 - Job containers run the project's code with the project's privileges. A machine should only join a server whose projects it trusts. Containers get no host socket, and service containers are reachable only from the job's network.
+- **The agent only touches its own resources.** Every container, network and volume it creates carries `dev.pitlane.*` labels. Every list or delete it performs is filtered by those labels, and it never prunes. A test fails if any runtime delete call lacks the label filter.
+- **Isolated runtime (v0.2).** `pitlane machine join --isolated` gives Pitlane a container runtime of its own: a rootless Docker daemon on Linux, a separate VM (an OrbStack machine or Colima) on macOS. Even a bug in Pitlane then cannot reach other projects' containers or volumes on a shared development machine. This is the default for machines that also run other work.
 - No secrets in configs: secrets a job needs are references to `secrets` on the server, delivered only to the leased job. This lands after v0.1; v0.1 jobs get no secrets.
 
 ## 9. Web UI
@@ -174,7 +176,7 @@ It ships in its own PR, right after v0.1.
 - Projects as versioned resources, scoped tokens, join codes, `doctor`, the event stream.
 - `go test` for the scheduler and leases, an end-to-end test (server + agent + Docker + fixture repo) in CI, the multi-arch base image, and a macOS installer through `pitlane machine join`.
 
-**v0.2:** supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
+**v0.2:** an isolated runtime per machine (`--isolated`, the default on shared machines) and the label-only delete guard test (§8); supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
 
 **Right after v0.1:** the web UI (§9), in its own PR.
 
