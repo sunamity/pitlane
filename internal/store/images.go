@@ -31,9 +31,9 @@ type ImageInputs struct {
 }
 
 // imageKeyFormat versions the key: change it when what goes into a key changes.
-const imageKeyFormat = "pitlane-image-v1"
+const imageKeyFormat = "pitlane-image-v2"
 
-// ImageKey is the key of a build on one platform: 32 hex digits of a sha256 over the project, the
+// ImageKey is the key of a build on one platform: 32 hex digits of a sha256 over the org, the project, the
 // Dockerfile's path relative to the context, the context's git tree, the Dockerfile's blob when
 // it lies outside the context (inside, the tree covers it), the sorted args, the platform and
 // its base image. A change anywhere else in the repository leaves it alone.
@@ -41,6 +41,7 @@ func ImageKey(b api.ImageBuild, tree, dockerfileBlob, platform, base string) str
 	h := sha256.New()
 	field := func(s string) { fmt.Fprintf(h, "%d:%s", len(s), s) } // length-prefixed: no two inputs encode alike
 	field(imageKeyFormat)
+	field(b.Org)
 	field(b.Project)
 	rel, _ := b.DockerfileInContext()
 	field(rel)
@@ -113,9 +114,9 @@ func BuildPaths(s api.ProjectSpec) []string {
 }
 
 // freezeBuild resolves a build spec against the commit's objects into the per-platform keys.
-func freezeBuild(project string, spec api.ImageBuildSpec, in ImageInputs, commit string) (*api.ImageBuild, error) {
+func freezeBuild(org, project string, spec api.ImageBuildSpec, in ImageInputs, commit string) (*api.ImageBuild, error) {
 	n := normalizeBuild(spec)
-	b := &api.ImageBuild{Project: project, Context: n.Context, Dockerfile: n.Dockerfile, Args: maps.Clone(n.Args), Keys: map[string]string{}}
+	b := &api.ImageBuild{Org: org, Project: project, Context: n.Context, Dockerfile: n.Dockerfile, Args: maps.Clone(n.Args), Keys: map[string]string{}}
 	ctx, ok := in.Objects[b.Context]
 	if !ok || ctx.Type != "tree" {
 		return nil, api.E(api.CodeInvalidSpec, "fix build.context in the project, or submit a commit that has it",
@@ -142,6 +143,12 @@ func BuildTimeout(s api.Settings) time.Duration { return duration(valid(s).Build
 // ImageMax is the image_max setting in bytes.
 func ImageMax(s api.Settings) int64 {
 	n, _ := api.ParseSize(valid(s).ImageMax)
+	return n
+}
+
+// ImagesTotalMax is the images_total_max setting in bytes (0: no cap).
+func ImagesTotalMax(s api.Settings) int64 {
+	n, _ := api.ParseSize(valid(s).ImagesTotalMax)
 	return n
 }
 

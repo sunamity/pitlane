@@ -85,14 +85,14 @@ func TestResolveBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := spec.ImageBuild
-	if b == nil || b.Context != "ci" || b.Dockerfile != "ci/Dockerfile" || b.Project != "example" || spec.Image != "pitlane.local/example" {
+	if b == nil || b.Context != "ci" || b.Dockerfile != "ci/Dockerfile" || b.Project != "example" || spec.Image != "pitlane.local/default/example" || b.Org != "default" {
 		t.Fatalf("frozen build: %+v image %q", b, spec.Image)
 	}
 	amd, arm := b.Keys["linux/amd64"], b.Keys["linux/arm64"]
 	if !api.ValidImageKey(amd) || !api.ValidImageKey(arm) || amd == arm {
 		t.Fatalf("keys per platform: %v", b.Keys)
 	}
-	if got := b.Tag("linux/amd64"); got != "pitlane.local/example:"+amd {
+	if got := b.Tag("linux/amd64"); got != "pitlane.local/default/example:"+amd {
 		t.Errorf("tag %q", got)
 	}
 	keyWith := func(mod func(*api.ProjectSpec, *ImageInputs)) string {
@@ -146,7 +146,7 @@ func TestResolveBuild(t *testing.T) {
 		t.Error("a Dockerfile outside the context does not change the key")
 	}
 	// Stable: the same inputs give the same key, release after release of this code.
-	if k := ImageKey(api.ImageBuild{Project: "p", Context: ".", Dockerfile: "Dockerfile"}, "t", "", "linux/amd64", "b"); k != stableKey {
+	if k := ImageKey(api.ImageBuild{Org: "o", Project: "p", Context: ".", Dockerfile: "Dockerfile"}, "t", "", "linux/amd64", "b"); k != stableKey {
 		t.Errorf("ImageKey changed: %s (bump imageKeyFormat if that is intended, then update stableKey)", k)
 	}
 
@@ -178,7 +178,7 @@ func TestResolveBuild(t *testing.T) {
 	}
 }
 
-const stableKey = "f66ed4fb217fc3d8c31d1205bd36c648"
+const stableKey = "75b36cd8312439ced3e8141a5cc62fb6"
 
 func TestBuildPaths(t *testing.T) {
 	s := buildSpec()
@@ -209,5 +209,32 @@ func TestExampleProjects(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s: %v", f, err)
 		}
+	}
+}
+
+// Names Pitlane makes itself cannot be pulled as a project's image.
+func TestReservedImages(t *testing.T) {
+	for _, ref := range []string{"pitlane.local/default/app:abc", "pitlane-base", "pitlane-base:v1.2.3", "docker.io/library/pitlane-base:latest",
+		"pitlane-base@sha256:" + strings.Repeat("a", 64), "PITLANE.LOCAL/x/y:z"} {
+		s := validSpec()
+		s.Image = ref
+		if err := ValidateSpec(s); err == nil || !strings.Contains(err.Error(), "Pitlane reserves") {
+			t.Errorf("%s: %v", ref, err)
+		}
+	}
+	for _, ref := range []string{"pitlane-base-extra:1", "registry.example.com/pitlane-base:1", "alpine:3.20", "node:22"} {
+		s := validSpec()
+		s.Image = ref
+		if err := ValidateSpec(s); err != nil {
+			t.Errorf("%s refused: %v", ref, err)
+		}
+	}
+	// Services too.
+	s := validSpec()
+	sc := s.Scopes["unit"]
+	sc.Services = map[string]api.Service{"db": {Image: "pitlane-base:dev"}}
+	s.Scopes["unit"] = sc
+	if err := ValidateSpec(s); err == nil || !strings.Contains(err.Error(), "service db: image") {
+		t.Errorf("service image: %v", err)
 	}
 }

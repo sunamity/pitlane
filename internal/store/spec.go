@@ -124,12 +124,24 @@ func ValidateSpec(s api.ProjectSpec) error {
 	return nil
 }
 
-// checkImage checks an image/build pair: at most one of them, the build's paths valid. It reports
-// whether one was given.
+// orgOf is the project's org (DefaultOrg for a project record without one).
+func orgOf(p api.Project) string {
+	if p.Org == "" {
+		return api.DefaultOrg
+	}
+	return p.Org
+}
+
+// checkImage checks an image/build pair: at most one of them, the build's paths valid, the image
+// not a name Pitlane reserves. It reports whether one was given.
 func checkImage(bad func(string, ...any), what, image string, build *api.ImageBuildSpec) bool {
 	hasImage := strings.TrimSpace(image) != ""
 	if hasImage && build != nil {
 		bad("%s: give image or build, not both", what)
+	}
+	if hasImage && api.ReservedImage(image) {
+		bad("%s: image %q is a name Pitlane reserves (pitlane.local/… for built images, pitlane-base for the machines' base image); "+
+			"build on the base with build: and ARG PITLANE_BASE / FROM ${PITLANE_BASE}", what, image)
 	}
 	if build != nil {
 		checkBuild(bad, what, build)
@@ -363,12 +375,13 @@ func Resolve(p api.Project, req api.SubmitRequest, in ImageInputs) (api.JobSpec,
 			svc.Cost = &c
 			svc.Env = maps.Clone(svc.Env)
 			svc.Command = slices.Clone(svc.Command)
+			svc.ImageBuild = nil // only ever set here, from build
 			if svc.Build != nil {
-				b, err := freezeBuild(p.Name, *svc.Build, in, req.Commit)
+				b, err := freezeBuild(orgOf(p), p.Name, *svc.Build, in, req.Commit)
 				if err != nil {
 					return api.JobSpec{}, "", err
 				}
-				svc.Build, svc.ImageBuild, svc.Image = nil, b, api.ImageRepo(p.Name)
+				svc.Build, svc.ImageBuild, svc.Image = nil, b, api.ImageRepo(orgOf(p), p.Name)
 			}
 			svc.Caches = maps.Clone(svc.Caches)
 			if svc.Ready != nil { // frozen with its defaults, like the cost, and within the job's timeout (checked at apply since this version)
@@ -395,11 +408,11 @@ func Resolve(p api.Project, req api.SubmitRequest, in ImageInputs) (api.JobSpec,
 	}
 	var imageBuild *api.ImageBuild
 	if build != nil {
-		b, err := freezeBuild(p.Name, *build, in, req.Commit)
+		b, err := freezeBuild(orgOf(p), p.Name, *build, in, req.Commit)
 		if err != nil {
 			return api.JobSpec{}, "", err
 		}
-		image, imageBuild = api.ImageRepo(p.Name), b
+		image, imageBuild = api.ImageRepo(orgOf(p), p.Name), b
 	}
 	spec := api.JobSpec{
 		Image:       image,
@@ -521,6 +534,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.ImageMax == "" {
 		s.ImageMax = "8GiB"
 	}
+	if s.ImagesTotalMax == "" {
+		s.ImagesTotalMax = "50GiB"
+	}
 	if s.JoinRequests == "" {
 		s.JoinRequests = "on"
 	}
@@ -568,6 +584,14 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if n, err := api.ParseSize(s.ImageMax); err != nil || n < 1<<20 {
 		errs = append(errs, fmt.Sprintf("image_max %q must be a size of at least 1MiB", s.ImageMax))
+	}
+	if n, err := api.ParseSize(s.ImagesTotalMax); err != nil || (n != 0 && n < 1<<20) {
+		errs = append(errs, fmt.Sprintf("images_total_max %q must be 0 (no cap) or a size of at least 1MiB", s.ImagesTotalMax))
+	}
+	for _, l := range s.BuildLabels {
+		if !ValidName(l) {
+			errs = append(errs, fmt.Sprintf("build_labels: %q is not a label", l))
+		}
 	}
 	for class, n := range s.Limits {
 		if !ValidName(class) || n < 0 {

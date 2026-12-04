@@ -25,9 +25,10 @@ type ImageBuildSpec struct {
 
 // ImageBuild is a build frozen into a job spec at submit. The image key differs per platform
 // (each platform's base image is part of it), so the machine picks the key of its container
-// runtime's platform; the image's tag is ImageTag(project, key), a local name that is never
-// pulled from or pushed to a registry.
+// runtime's platform; the image's tag is ImageTag(org, project, key), a local name that is
+// never pulled from or pushed to a registry.
 type ImageBuild struct {
+	Org        string            `json:"org"`
 	Project    string            `json:"project"`
 	Context    string            `json:"context"`    // normalized: "." or a clean relative path
 	Dockerfile string            `json:"dockerfile"` // path in the repository
@@ -41,7 +42,7 @@ func (b ImageBuild) Tag(platform string) string {
 	if key == "" {
 		return ""
 	}
-	return ImageTag(b.Project, key)
+	return ImageTag(b.Org, b.Project, key)
 }
 
 // DockerfileInContext is the Dockerfile's path relative to the context, and whether it lies
@@ -78,18 +79,42 @@ var ImagePlatforms = []string{"linux/amd64", "linux/arm64"}
 
 var notRepoChar = regexp.MustCompile(`[^a-z0-9]+`)
 
-// ImageRepo is the repository of a project's built images: pitlane.local/<project>, the project
-// name reduced to what a Docker repository name allows.
-func ImageRepo(project string) string {
-	name := strings.Trim(notRepoChar.ReplaceAllString(strings.ToLower(project), "-"), "-")
+// ImageRepo is the repository of a project's built images: pitlane.local/<org>/<project>, the
+// names reduced to what a Docker repository name allows. The key is unique across orgs and
+// projects too (both are part of it).
+func ImageRepo(org, project string) string {
+	return ImageRegistry + "/" + repoName(org) + "/" + repoName(project)
+}
+
+func repoName(s string) string {
+	name := strings.Trim(notRepoChar.ReplaceAllString(strings.ToLower(s), "-"), "-")
 	if name == "" {
 		name = "x"
 	}
-	return ImageRegistry + "/" + name
+	return name
 }
 
 // ImageTag is the local tag of a project's image with key.
-func ImageTag(project, key string) string { return ImageRepo(project) + ":" + key }
+func ImageTag(org, project, key string) string { return ImageRepo(org, project) + ":" + key }
+
+// ReservedImage reports whether an image reference names what only Pitlane makes: its built
+// images (pitlane.local/…) or its base image (pitlane-base, which machines load from their
+// server). A project that pulled such a name would get whatever a registry or another project
+// put there.
+func ReservedImage(ref string) bool {
+	r := strings.ToLower(strings.TrimSpace(ref))
+	for _, p := range []string{"docker.io/library/", "docker.io/", "index.docker.io/library/", "index.docker.io/"} {
+		r = strings.TrimPrefix(r, p)
+	}
+	if strings.HasPrefix(r, ImageRegistry+"/") {
+		return true
+	}
+	repo, _, _ := strings.Cut(r, "@")
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		repo = repo[:i]
+	}
+	return repo == BaseImageRepo
+}
 
 // PlatformSlug turns linux/amd64 into linux-amd64, the form in URLs and file names.
 func PlatformSlug(platform string) string { return strings.ReplaceAll(platform, "/", "-") }
@@ -139,6 +164,17 @@ type Image struct {
 	BuiltAt   *time.Time `json:"built_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"` // first asked for
 	LastUsed  time.Time  `json:"last_used"`  // last submitted, built or loaded
+}
+
+// ImageLeaseRequest is what machine.image_lease takes: the base image the machine would build
+// on. Only a machine whose base is the one the image key was computed for may build: the
+// default helper image of its release (BaseRef "pitlane-base:<Version>"), with BaseID the ID
+// of the release's base image tar the server serves (or, when the server serves none, the
+// server's own version).
+type ImageLeaseRequest struct {
+	BaseRef string `json:"base_ref"` // the machine's helper_image
+	BaseID  string `json:"base_id"`  // its image ID
+	Version string `json:"version"`  // the agent's version
 }
 
 // ImageLease is a granted build lease (machine.image_lease): this machine builds the image and

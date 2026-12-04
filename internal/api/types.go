@@ -309,6 +309,12 @@ type Settings struct {
 	// whatever their age.
 	// Default 3.
 	ImageKeep int `json:"image_keep"`
+	// ImagesTotalMax caps the disk all stored images take together: past it, the least recently
+	// used go first (never one an unfinished job needs). Default "50GiB"; "0" no cap.
+	ImagesTotalMax string `json:"images_total_max"`
+	// BuildLabels limits who builds images: only machines with every one of these labels get a
+	// build lease (others load what they build). Empty: any machine.
+	BuildLabels []string `json:"build_labels,omitempty"`
 	// JoinRequests lets a machine without a join code ask to join, for an admin to approve
 	// (machines.request). Default "on"; "off" refuses such requests (join_requests_disabled).
 	JoinRequests string `json:"join_requests"`
