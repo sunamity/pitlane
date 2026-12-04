@@ -261,13 +261,15 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	imageMax := cf.String("image-max", "", "largest image a machine may upload, e.g. 8GiB")
 	imageRetention := cf.String("image-retention", "", "keep images used within this long, e.g. 14d (0 = keep every image)")
 	imageKeep := cf.Int("image-keep", 0, "keep each project's newest N image keys per platform whatever their age")
+	imagesTotalMax := cf.String("images-total-max", "", "cap on all stored images together, e.g. 50GiB (0 = no cap)")
+	buildLabels := cf.String("build-labels", "", "only machines with all these labels build images, comma-separated (none = any machine)")
 	joinRequests := cf.String("join-requests", "", "let machines without a join code ask to join, for an admin to approve: on or off")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
 	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
 		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" ||
-		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0
+		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *buildLabels != ""
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "" || *joinRequests != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
@@ -305,7 +307,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		}
 		for _, f := range []struct{ val, dst *string }{{logMax, &s.LogMax}, {retention, &s.Retention}, {reserveAfter, &s.ReserveAfter},
 			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill},
-			{buildTimeout, &s.BuildTimeout}, {imageMax, &s.ImageMax}, {imageRetention, &s.ImageRetention}, {joinRequests, &s.JoinRequests}} {
+			{buildTimeout, &s.BuildTimeout}, {imageMax, &s.ImageMax}, {imageRetention, &s.ImageRetention}, {joinRequests, &s.JoinRequests},
+			{imagesTotalMax, &s.ImagesTotalMax}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
 			}
@@ -318,6 +321,13 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		}
 		if *imageKeep != 0 {
 			s.ImageKeep = *imageKeep
+		}
+		switch *buildLabels {
+		case "":
+		case "none":
+			s.BuildLabels = nil
+		default:
+			s.BuildLabels = strings.Split(*buildLabels, ",")
 		}
 		if *headroom != 0 {
 			s.MemoryHeadroom = *headroom
@@ -357,8 +367,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\nmemory_limit_factor: %s\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\njoin_requests: %s\n",
 		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill), dash(s.JoinRequests))
-	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\n",
-		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep)
+	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
+		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
 	return 0
 }
 

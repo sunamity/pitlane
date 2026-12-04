@@ -28,6 +28,12 @@ IMAGE=${E2E_IMAGE:-pitlane-base:e2e}
 MACHINE=${WEB_E2E_MACHINE:-web-e2e-$$-$RANDOM}
 # The project too: its mirror and cache volumes are named after it, not after the machine.
 PROJECT=web-e2e-$$-$RANDOM
+# The binaries run version $VERSION, whose default base image is pitlane-base:$VERSION: the image
+# under that exact tag (only a machine on its release's default base builds images). The fixture
+# project pulls the same image under a name of its own (pitlane-base is reserved).
+VERSION=web-e2e-$$-$RANDOM
+HELPER=pitlane-base:$VERSION
+PROJECT_IMAGE=pitlane-web-e2e-project:$VERSION
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-web-e2e.XXXXXX")
 PL=$TMP/bin/pitlane
@@ -86,6 +92,7 @@ cleanup() {
   docker images -q --filter "$label" | sort -u | xargs -r docker rmi -f >/dev/null 2>&1
   [[ $(docker image inspect -f '{{.Id}}' pitlane-base:latest 2>/dev/null) == $(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) ]] &&
     docker rmi pitlane-base:latest >/dev/null 2>&1
+  docker rmi "$HELPER" "$PROJECT_IMAGE" >/dev/null 2>&1 # this run's exact tags; the image stays under $IMAGE
   rm -rf "$TMP" 2>/dev/null || docker run --rm -v "$TMP:/t" "$IMAGE" sh -c 'rm -rf /t/* /t/.[!.]*' >/dev/null 2>&1
   rm -rf "$TMP" 2>/dev/null
   exit "$status"
@@ -94,11 +101,13 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 log "build"
-(cd "$ROOT" && go build -o "$PL" ./cmd/pitlane)
+(cd "$ROOT" && go build -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=$VERSION" -o "$PL" ./cmd/pitlane)
 if [[ ${E2E_SKIP_IMAGE_BUILD:-} != 1 ]]; then
   docker build -q -t "$IMAGE" --build-arg VERSION=e2e "$ROOT" >/dev/null
 fi
 docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE is missing"
+docker tag "$IMAGE" "$HELPER"
+docker tag "$IMAGE" "$PROJECT_IMAGE"
 
 log "server"
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
@@ -143,13 +152,13 @@ ADMIN=$(cat "$DATA/admin.token")
 pl login --server "$URL" --token "$ADMIN" >/dev/null
 
 log "project and machine"
-sed -e "s|__IMAGE__|$IMAGE|" -e "s|^project: web-e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
+sed -e "s|__IMAGE__|$PROJECT_IMAGE|" -e "s|^project: web-e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
 pl project apply "$TMP/project.yaml" >/dev/null
 CODE=$(pl machine invite --json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("invite", d)["code"])')
 pl machine join --server "$URL" --code "$CODE" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service >/dev/null
 AGENT_CFG=$HOME_DIR/.config/pitlane/agent.yaml
 sed -i.bak '/^helper_image:/d' "$AGENT_CFG"
-echo "helper_image: $IMAGE" >>"$AGENT_CFG"
+printf 'helper_image: %s\nallow_unbounded_builds: true\n' "$HELPER" >>"$AGENT_CFG" # no cgroup slice to bound builds here
 "${PLENV[@]}" "$PL" agent --config "$AGENT_CFG" >"$LOGS/agent.log" 2>&1 &
 AGENT_PID=$!
 machine_online() { pl machines --json | python3 -c 'import json, sys; sys.exit(0 if any(m["name"] == sys.argv[1] and m["online"] for m in json.load(sys.stdin)) else 1)' "$MACHINE"; }

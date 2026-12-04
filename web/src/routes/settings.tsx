@@ -59,6 +59,7 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "image_max", help: "Largest image a machine may upload to the server.", placeholder: "8GiB" },
       { key: "image_retention", help: "Images not used for this long are deleted from the server.", placeholder: "14d", off: "0 keeps them" },
       { key: "image_keep", help: "Each project's newest image keys per platform are kept, however old.", placeholder: "3", number: true },
+      { key: "images_total_max", help: "All stored images together; past it the least recently used go (never one a queued or running job needs).", placeholder: "50GiB", off: "0: no cap" },
     ],
   },
 ]

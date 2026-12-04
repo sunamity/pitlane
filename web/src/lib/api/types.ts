@@ -161,6 +161,9 @@ export interface Settings {
   image_max: string
   image_retention: string
   image_keep: number
+  images_total_max: string
+  /** Machines need every one of these labels to build images (others load them). */
+  build_labels?: string[] | null
 }
 
 /** images.list entry: one image of a project on one platform. */
@@ -173,6 +176,8 @@ export interface ProjectImage {
   building_on?: string
   size?: number
   sha256?: string
+  /** The stored image's IDs: a machine uses its own copy only when its ID is one of them. */
+  image_ids?: string[] | null
   built_by?: string
   built_job?: string
   built_at?: string | null

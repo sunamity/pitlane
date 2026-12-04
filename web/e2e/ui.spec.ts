@@ -153,7 +153,7 @@ test("the project page shows its built image per platform; the job says where it
 
   await page.goto("/images")
   await expect(page.locator(`[data-image^="${project}/"] [data-image-state="built"]`)).toHaveCount(1)
-  await expect(page.getByRole("button", { name: new RegExp(`^Delete pitlane\\.local/${project}:`) })).toBeVisible()
+  await expect(page.getByRole("button", { name: new RegExp(`^Delete pitlane\\.local/default/${project}:`) })).toBeVisible()
 })
 
 test("a read token sees everything and is offered no action", async ({ page }) => {

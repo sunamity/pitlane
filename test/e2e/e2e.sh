@@ -31,6 +31,10 @@ STEP_TIMEOUT=${E2E_STEP_TIMEOUT:-300}
 RUN_ID=${E2E_RUN_ID:-$$-$RANDOM}
 MACHINE=e2e-$RUN_ID
 PROJECT=e2e-$RUN_ID
+# The binaries run version e2e-$RUN_ID, whose default base image is pitlane-base:$VERSION: the
+# image above under that exact tag (only a machine on its release's default base builds images).
+VERSION=e2e-$RUN_ID
+HELPER=pitlane-base:$VERSION
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-e2e.XXXXXX")
 PL=$TMP/bin/pitlane
@@ -161,6 +165,7 @@ cleanup() {
   docker images -q --filter "$label" | sort -u | xargs -r docker rmi -f >/dev/null 2>&1
   [[ $(docker image inspect -f '{{.Id}}' pitlane-base:latest 2>/dev/null) == $(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) ]] &&
     docker rmi pitlane-base:latest >/dev/null 2>&1
+  docker rmi "$HELPER" >/dev/null 2>&1 # this run's exact tag; the image stays under $IMAGE
   if [[ ${E2E_KEEP:-} == 1 ]]; then
     echo "kept $TMP"
   elif ! rm -rf "$TMP" 2>/dev/null; then
@@ -179,13 +184,14 @@ for tool in go docker git python3 curl timeout; do
 done
 
 log "build"
-(cd "$ROOT" && go build -o "$PL" ./cmd/pitlane)
+(cd "$ROOT" && go build -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=$VERSION" -o "$PL" ./cmd/pitlane)
 expect 0 version pl version
 if [[ ${E2E_SKIP_IMAGE_BUILD:-} != 1 ]]; then
   docker build -t "$IMAGE" --build-arg VERSION=e2e "$ROOT"
 fi
 docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE is missing"
-ok "image $IMAGE"
+docker tag "$IMAGE" "$HELPER"
+ok "image $IMAGE (as $HELPER)"
 
 log "server"
 PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -220,9 +226,11 @@ print(d.get("invite", d)["code"])' "$LOGS/invite.out") || die "machine invite: n
 ok "invite code issued"
 # The image built above, not the published one: join pulls nothing, the agent uses it.
 # The code in the environment, as `pitlane machine invite` prints it (never on argv).
-PITLANE_JOIN_CODE="$CODE" expect 0 join pl machine join --server "$URL" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service --helper-image "$IMAGE"
+PITLANE_JOIN_CODE="$CODE" expect 0 join pl machine join --server "$URL" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service --helper-image "$HELPER"
 [[ -s $AGENT_CFG ]] || die "machine join did not write $AGENT_CFG"
-grep -qF "helper_image: $IMAGE" "$AGENT_CFG" || die "machine join did not keep --helper-image"
+grep -qF "helper_image: $HELPER" "$AGENT_CFG" || die "machine join did not keep --helper-image"
+# This throwaway runtime has no cgroup slice to bound image builds with.
+echo "allow_unbounded_builds: true" >>"$AGENT_CFG"
 "${PLENV[@]}" "$PL" agent --config "$AGENT_CFG" >"$LOGS/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_for "machine $MACHINE online" 60 machine_online

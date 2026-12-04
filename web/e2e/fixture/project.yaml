@@ -1,4 +1,4 @@
-# Fixture project for web/e2e. __IMAGE__ is replaced with the base image the run uses, and the
+# Fixture project for web/e2e. __IMAGE__ is replaced with the run's base image under a name of its own (pitlane-base is reserved), and the
 # project name with one unique to the run.
 project: web-e2e
 image: __IMAGE__

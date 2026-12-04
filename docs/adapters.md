@@ -121,6 +121,7 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `no_capacity` | 422 | No online machine could ever fit this cost or these labels → `machines.list`. |
 | `image_building` | 409 | Machine protocol only: another machine builds this image; wait with `GET /v1/images/{key}/{platform}?wait_ms=`. |
 | `too_large` | 413 | An image upload over `image_max`. |
+| `build_refused` | 403 | Machine protocol only: this machine may not build the image (not on the key's base, `build_labels`); it loads the image once another machine built it. |
 | `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. `machines.request`: this address asked too often (3 at once, then 5 an hour), has 2 requests pending, or 20 are pending overall; `machines.request_status`: 100 join request polls are open. `next` says what to do. |
 | `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
 
