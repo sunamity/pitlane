@@ -1,6 +1,9 @@
 package api
 
-import "regexp"
+import (
+	"regexp"
+	"time"
+)
 
 // HeaderAccepted carries LogReply.Accepted on a 409 conflict from machine.log (offset beyond what
 // the server holds), so the agent can resend from that offset. An empty heartbeat at offset 0 also
@@ -41,3 +44,86 @@ var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+
 // IsReleaseVersion reports whether v is a release tag (v1.2.3, v1.2.3-rc.1) rather than a
 // development build ("dev", a commit hash).
 func IsReleaseVersion(v string) bool { return releaseVersion.MatchString(v) }
+
+// Approve-on-join: a machine without a join code asks to join (machines.request, no token), shows
+// a verification code, and long-polls its request (machines.request_status) with the request
+// secret in HeaderRequestSecret. An admin approves (machines.approve) or rejects it. The first
+// poll after the approval creates the machine and receives its token, once.
+
+// HeaderRequestSecret carries the secret of a join request on machines.request_status.
+const HeaderRequestSecret = "X-Pitlane-Request-Secret"
+
+// Join request events. machine.requested has no actor (no token made the request); its data
+// carries the verification code, name, platform and source address.
+const (
+	EvMachineRequested = "machine.requested"
+	EvMachineApproved  = "machine.approved"
+	EvMachineRejected  = "machine.rejected"
+)
+
+// Join request states. A pending request past its expiry reads as expired; a request whose
+// machine took its token is joined; replaced is a pending request the same install asked again for.
+const (
+	RequestPending  = "pending"
+	RequestApproved = "approved"
+	RequestJoined   = "joined"
+	RequestRejected = "rejected"
+	RequestExpired  = "expired"
+	RequestReplaced = "replaced"
+)
+
+// JoinAsk asks to join without a code (machines.request, no auth).
+type JoinAsk struct {
+	Name     string   `json:"name"`
+	Budget   Budget   `json:"budget"`
+	Labels   []string `json:"labels,omitempty"`
+	Platform string   `json:"platform"`
+	Version  string   `json:"version"`
+	// InstallID is the agent install's id (agent.yaml install_id). A new request from the same
+	// install and address replaces its pending one.
+	InstallID string `json:"install_id,omitempty"`
+}
+
+// JoinAskResult is machines.request's answer. Secret is shown only here: it lets the machine
+// poll this request, nothing else.
+type JoinAskResult struct {
+	ID        string    `json:"id"`
+	Secret    string    `json:"secret"`
+	Verify    string    `json:"verify"` // e.g. KITE-4821, shown on the machine and to the admin
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// MachineRequest is a join request as admins see it (machines.requests).
+type MachineRequest struct {
+	ID        string    `json:"id"`
+	Verify    string    `json:"verify"`
+	State     string    `json:"state"` // pending | approved | joined | rejected | expired | replaced
+	Name      string    `json:"name"`  // the name it will join under (an approval may change it)
+	Budget    Budget    `json:"budget"`
+	Labels    []string  `json:"labels"`
+	Platform  string    `json:"platform"`
+	Version   string    `json:"version"`
+	InstallID string    `json:"install_id,omitempty"`
+	Source    string    `json:"source"` // the address the request came from
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	DecidedBy string    `json:"decided_by,omitempty"` // the admin token that approved or rejected it
+}
+
+// ApproveRequest approves a join request. Zero fields keep what the machine asked for; labels,
+// when given, replace its labels.
+type ApproveRequest struct {
+	Name   string   `json:"name,omitempty"`
+	Budget Budget   `json:"budget,omitempty"`
+	Labels []string `json:"labels,omitempty"`
+}
+
+// JoinRequestStatus is machines.request_status's answer: pending, or joined with the machine and
+// its token (on the first answer after the approval only). A rejected, expired or already
+// collected request is an error (join_rejected, join_expired, conflict).
+type JoinRequestStatus struct {
+	State   string   `json:"state"` // pending | joined
+	Verify  string   `json:"verify"`
+	Machine *Machine `json:"machine,omitempty"`
+	Token   string   `json:"token,omitempty"`
+}

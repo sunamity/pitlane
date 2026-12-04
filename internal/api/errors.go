@@ -41,15 +41,20 @@ const (
 	CodeInviteInvalid   = "invite_invalid"
 	CodeConflict        = "conflict"
 	CodeBusy            = "busy" // the server is at its limit for this kind of work; retry shortly
+	// Approve-on-join.
+	CodeJoinRequestsOff = "join_requests_disabled" // settings join_requests is off: use an invite
+	CodeJoinRejected    = "join_rejected"          // an admin rejected the join request
+	CodeJoinExpired     = "join_expired"           // the join request expired or was replaced
 	CodeInternal        = "internal"
 )
 
 var statusOf = map[string]int{
 	CodeBadRequest: 400, CodeInvalidSpec: 400, CodeCommandRefused: 400, CodeUnknownScope: 400,
 	CodeUnauthorized: 401, CodeInviteInvalid: 401,
-	CodeForbidden: 403,
-	CodeNotFound:  404, CodeUnknownProject: 404,
+	CodeForbidden: 403, CodeJoinRequestsOff: 403, CodeJoinRejected: 403,
+	CodeNotFound: 404, CodeUnknownProject: 404,
 	CodeStaleLease: 409, CodeNotQueued: 409, CodeNotWithdrawable: 409, CodeConflict: 409, CodeNoIdleMachine: 409,
+	CodeJoinExpired:   410,
 	CodeCommitMissing: 412, CodeNoCapacity: 422, CodeBusy: 429,
 	CodeInternal: 500,
 }

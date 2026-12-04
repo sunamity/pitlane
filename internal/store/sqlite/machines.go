@@ -158,15 +158,15 @@ func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time
 }
 
 func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error) {
-	name := strings.ToLower(strings.TrimSpace(req.Name))
-	if !store.ValidName(name) {
-		return api.Machine{}, api.E(api.CodeBadRequest, "", "machine name %q must match ^[a-z0-9][a-z0-9-_.]{0,62}$", req.Name)
+	name, err := machineName(req.Name)
+	if err != nil {
+		return api.Machine{}, err
 	}
 	if err := validBudget(req.Budget); err != nil {
 		return api.Machine{}, err
 	}
 	var out api.Machine
-	err := s.tx(ctx, func(t *txn) error {
+	err = s.tx(ctx, func(t *txn) error {
 		var expires int64
 		var used sql.NullInt64
 		var inviteLabels string
@@ -181,34 +181,43 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 		if _, err := t.ExecContext(ctx, `UPDATE invites SET used_at = ? WHERE hash = ?`, ms(t.now), codeHash); err != nil {
 			return err
 		}
-		if name, err = t.freeMachineName(ctx, org, name); err != nil {
-			return err
-		}
-		labels := append(slices.Clone(req.Labels), fromJSON[[]string](inviteLabels)...)
-		labels = slices.Compact(slices.Sorted(slices.Values(labels)))
-		if labels == nil {
-			labels = []string{}
-		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, labels, platform, version, state, last_seen, joined_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, toJSON(labels),
-			req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now)); err != nil {
-			return err
-		}
-		tokName := store.MachineTokenPrefix + name
-		if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, tokName); err != nil {
-			return err
-		}
-		tok := api.Token{Org: org, Name: tokName, Scopes: []string{api.ScopeMachine}}
-		if err := t.insertToken(ctx, tok, tokenHash, name, tokName); err != nil {
-			return err
-		}
-		if out, err = t.s.machine(ctx, t, org, name); err != nil {
-			return err
-		}
-		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineJoined, Actor: tokName, Machine: name,
-			Data: map[string]any{"budget": out.Budget, "labels": out.Labels, "platform": out.Platform, "version": out.Version}})
+		req.Name, req.Labels = name, append(slices.Clone(req.Labels), fromJSON[[]string](inviteLabels)...)
+		out, err = t.addMachine(ctx, org, req, tokenHash)
+		return err
 	})
 	return out, err
+}
+
+// addMachine creates a joined machine and its token, under req.Name or the next free variant of
+// it, and emits machine.joined: the end of an invite join and of an approved join request.
+func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, tokenHash string) (api.Machine, error) {
+	name, err := t.freeMachineName(ctx, org, req.Name)
+	if err != nil {
+		return api.Machine{}, err
+	}
+	labels := slices.Compact(slices.Sorted(slices.Values(req.Labels)))
+	if labels == nil {
+		labels = []string{}
+	}
+	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, labels, platform, version, state, last_seen, joined_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, toJSON(labels),
+		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now)); err != nil {
+		return api.Machine{}, err
+	}
+	tokName := store.MachineTokenPrefix + name
+	if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, tokName); err != nil {
+		return api.Machine{}, err
+	}
+	tok := api.Token{Org: org, Name: tokName, Scopes: []string{api.ScopeMachine}}
+	if err := t.insertToken(ctx, tok, tokenHash, name, tokName); err != nil {
+		return api.Machine{}, err
+	}
+	m, err := t.s.machine(ctx, t, org, name)
+	if err != nil {
+		return api.Machine{}, err
+	}
+	return m, t.emit(ctx, api.Event{Org: org, Type: api.EvMachineJoined, Actor: tokName, Machine: name,
+		Data: map[string]any{"budget": m.Budget, "labels": m.Labels, "platform": m.Platform, "version": m.Version}})
 }
 
 // freeMachineName returns name, or name-2, name-3… if it is taken.

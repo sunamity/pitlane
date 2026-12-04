@@ -78,6 +78,12 @@ CREATE TABLE IF NOT EXISTS machines (
 CREATE TABLE IF NOT EXISTS invites (
 	hash TEXT PRIMARY KEY, org TEXT NOT NULL, expires_at INTEGER NOT NULL, labels TEXT NOT NULL,
 	created_by TEXT NOT NULL, used_at INTEGER);
+CREATE TABLE IF NOT EXISTS join_requests (
+	id TEXT PRIMARY KEY, org TEXT NOT NULL, verify TEXT NOT NULL, secret_hash TEXT NOT NULL, state TEXT NOT NULL,
+	name TEXT NOT NULL, cpus REAL NOT NULL, memory TEXT NOT NULL, labels TEXT NOT NULL, platform TEXT NOT NULL,
+	version TEXT NOT NULL, install_id TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL, decided_by TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS join_requests_org ON join_requests (org, state);
 CREATE TABLE IF NOT EXISTS events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT, org TEXT NOT NULL, type TEXT NOT NULL, at INTEGER NOT NULL,
 	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,

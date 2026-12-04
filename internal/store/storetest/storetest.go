@@ -82,6 +82,9 @@ func Run(t *testing.T, open Factory) {
 		{"JobStats", testJobStats},
 		{"JobContext", testJobContext},
 		{"Agents", testAgents},
+		{"JoinRequests", testJoinRequests},
+		{"JoinRequestExpiry", testJoinRequestExpiry},
+		{"JoinRequestLimits", testJoinRequestLimits},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

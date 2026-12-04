@@ -107,6 +107,18 @@ type Store interface {
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 
+	// Join requests (approve-on-join). RequestJoin records a request from a machine without a
+	// code: source is the address it came from, secretHash the hash of the secret it polls with.
+	// It refuses when settings join_requests is off, and answers busy past MaxPendingJoinRequests
+	// or MaxJoinRequestsPerSource; it purges expired requests. CollectJoin answers the machine's
+	// poll; the first poll after an approval creates the machine with the token tokenHash, as
+	// Join does. ref is a request id or its verification code (any case).
+	RequestJoin(ctx context.Context, org string, req api.JoinAsk, source, secretHash string) (api.MachineRequest, error)
+	CollectJoin(ctx context.Context, org, id, secretHash, tokenHash string) (api.JoinRequestStatus, error)
+	JoinRequests(ctx context.Context, org string) ([]api.MachineRequest, error) // pending ones, oldest first
+	ApproveJoin(ctx context.Context, org, ref string, o api.ApproveRequest, actor string) (api.MachineRequest, error)
+	RejectJoin(ctx context.Context, org, ref, actor string) (api.MachineRequest, error)
+
 	// Retention. Purge deletes jobs that ended before `before` (row, outputs, log, request ids)
 	// and returns how many. Commits returns, per project, the commits of every job still stored
 	// (active or retained), which the git mirrors must keep.
@@ -173,6 +185,16 @@ type Session struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 }
+
+// Join request limits: requests expire (and are then purged) after JoinRequestTTL; at most
+// MaxPendingJoinRequests wait at once, and one source address makes at most
+// MaxJoinRequestsPerSource per JoinRequestWindow.
+const (
+	JoinRequestTTL           = 24 * time.Hour
+	MaxPendingJoinRequests   = 20
+	MaxJoinRequestsPerSource = 5
+	JoinRequestWindow        = time.Hour
+)
 
 // OnlineWindow is how recently a machine must have called in to count as online.
 const OnlineWindow = 2 * time.Minute
