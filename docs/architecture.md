@@ -238,12 +238,12 @@ Recipes in the guide (generic, no product names):
 - **Live.** One event stream per tab (`GET /v1/events`, started after the newest event) invalidates the browser's caches, and the pages re-read the API. The job log follows `logs.get` with byte offsets (a long-poll); the browser decodes and colours the ANSI itself.
 - **Views:**
   - **Queue:** running, queued (by predicted start, each with the scheduler's `wait_reason` and "starts ~3m on build-1") and recent jobs; filters by state, project, label and text; grouping by a label or the job's `branch` or `repo` (`?group=pr`), each group headed by its latest state; cancel and prioritize; a jobs-per-hour sparkline.
-  - **Job:** the submitter's title and markdown description, branch, repo and agent session, the live log (search, follow, download), attempts, details, outputs and the frozen spec; its cost declared, learned, scheduled and measured (peak memory, CPU).
+  - **Job:** the submitter's title and markdown description, branch, repo and agent session, the live log (search, follow, download), attempts, details, outputs and the frozen spec; its cost declared, learned, scheduled (with the containers' hard memory limit) and measured (peak memory, CPU), and how often it was preempted or killed for memory.
   - **Agents:** agent sessions from `agents.list`, live: agent, session title, model, link, branch, current job, counts and the newest jobs, each linking to the job and to the queue filtered to the session.
   - **Profiles:** `profiles.list`: learned against declared cost per scope, the runs counted out of `profile_window`, durations and what the scheduler counts.
   - **Machines:** capacity per machine and its running jobs; drain, pause, resume, remove; **Add machine** creates an invite and shows the install or join command.
   - **Projects:** configuration, version history with diffs and rollback, and a YAML editor with a dry-run preview.
-  - **Events** (with a type filter), **Settings** (every scheduling knob of §3, with how to turn it off), **Tokens** (the secret is shown once) and **Usage**.
+  - **Events** (with a type filter), **Settings** (every scheduling knob of §3, `memory_limit_factor` included, with how to turn it off), **Tokens** (the secret is shown once) and **Usage**.
 - **Serving.** Deep links (`/jobs/<id>`) get `index.html`; hashed files under `/assets/` are cached for a year, everything else is revalidated. Every response carries a Content-Security-Policy: scripts only from the server itself, `connect-src 'self'`, `frame-ancestors 'none'`; inline styles are allowed because the UI's component library (Radix) sets them.
 - **Build.** `make ui` (`npm ci && npm run typecheck && npm run build` in `web/`) rebuilds `web/dist`; CI fails when the committed copy differs. `web/e2e/run.sh` runs a real server and agent and drives the UI with Playwright.
 

@@ -43,11 +43,13 @@ function Row({ p, window }: { p: Profile; window?: number }) {
           <TooltipTrigger asChild>
             <span>
               {e.samples}
+              {e.passed < e.samples && <span className="text-muted-foreground"> ({e.passed} passed)</span>}
               {(window ?? 0) > 0 && <span className="text-muted-foreground"> / {window}</span>}
             </span>
           </TooltipTrigger>
           <TooltipContent>
-            {e.samples} successful {e.samples === 1 ? "run" : "runs"} with measurements{(window ?? 0) > 0 ? `; the estimate uses the last ${window} (profile_window)` : ""}
+            {e.samples} measured {e.samples === 1 ? "run" : "runs"}, {e.passed} passed: memory learns from all, CPU and duration from passed runs; used from 3 passed
+            {(window ?? 0) > 0 ? `; the last ${window} count (profile_window)` : ""}
           </TooltipContent>
         </Tooltip>
       </td>
@@ -71,7 +73,7 @@ function Row({ p, window }: { p: Profile; window?: number }) {
         <span className={cn(p.active ? "font-medium" : "text-muted-foreground")}>
           {formatCpus(p.sched_cost.cpus)} CPU · {formatBytes(p.sched_cost.memory)}
         </span>
-        {!p.active && <span className="ml-1.5 text-2xs text-muted-foreground">declared, learning</span>}
+        {!p.active && <span className="ml-1.5 text-2xs text-muted-foreground">declared, {e.passed} of 3 passed runs</span>}
         {padded && <span className="ml-1.5 rounded-[4px] bg-st-lost/12 px-1 text-2xs text-st-lost">over 2× declared</span>}
       </td>
     </tr>
@@ -95,7 +97,7 @@ export function ProfilesPage() {
           sub={
             window === -1
               ? "Learning is off (profile_window -1): jobs are scheduled at their declared cost."
-              : `What each scope used in its last ${window ?? 20} successful runs, against what it declares. From 3 runs on, the scheduler counts the smaller of the two.`
+              : `What each scope used in its last ${window ?? 20} measured runs, against what it declares. From 3 passed runs on, the scheduler counts the smaller of the two.`
           }
         >
           {projects.length > 1 && (

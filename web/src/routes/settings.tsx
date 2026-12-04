@@ -15,7 +15,7 @@ import { q } from "@/lib/api/queries"
 import type { Settings } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 
-type Field = { key: Exclude<keyof Settings, "limits">; help: string; placeholder: string; number?: boolean; off?: string }
+type Field = { key: Exclude<keyof Settings, "limits">; help: string; placeholder: string; number?: boolean; nullable?: boolean; off?: string }
 
 /** Every setting but the class limits, in two groups (docs/architecture.md §3 for scheduling). */
 const GROUPS: { title: string; fields: Field[] }[] = [
@@ -31,8 +31,16 @@ const GROUPS: { title: string; fields: Field[] }[] = [
   {
     title: "Scheduling",
     fields: [
-      { key: "profile_window", help: "Recent successful runs a scope's learned cost is taken from.", placeholder: "20", number: true, off: "-1: declared costs only" },
+      { key: "profile_window", help: "Recent measured runs a scope's learned cost is taken from: memory from passed and failed runs, CPU and duration from passed ones.", placeholder: "20", number: true, off: "-1: declared costs only" },
       { key: "memory_headroom", help: "Multiplies the p90 of measured peak memory.", placeholder: "1.2", number: true, off: "at least 1" },
+      {
+        key: "memory_limit_factor",
+        help: "A job scheduled below its declared memory gets a hard limit of its scheduling memory times this (never above declared); killed there, it runs again at its declared memory, and that attempt does not count. Empty: the default, 1.5.",
+        placeholder: "1.5",
+        number: true,
+        nullable: true,
+        off: "0: the declared limit",
+      },
       { key: "cpu_overcommit", help: "Scheduled CPU may add up to this multiple of a machine's budget; memory never is.", placeholder: "1.25", number: true, off: "1" },
       { key: "pack_window", help: "Fitting jobs, in serving order, a machine chooses among by fit.", placeholder: "8", number: true, off: "1: first fit" },
       { key: "hold_max", help: "Longest a job is left for a better-suited machine.", placeholder: "15s", off: "0" },
@@ -77,7 +85,10 @@ function EditDialog({ settings, open, onOpenChange }: { settings: Settings; open
       for (const [k, v] of limits) if (k.trim()) l[k.trim()] = Number(v)
       const out: Settings = { ...draft, limits: l }
       // Inputs give strings: numbers go back as numbers, so settings.put sees the same types.
-      for (const f of FIELDS) if (f.number) (out as unknown as Record<string, unknown>)[f.key] = Number(draft[f.key])
+      for (const f of FIELDS) {
+        const v = draft[f.key]
+        if (f.number) (out as unknown as Record<string, unknown>)[f.key] = f.nullable && (v === null || String(v).trim() === "") ? null : Number(v)
+      }
       return api.settingsPut(out)
     },
     onSuccess: () => {
@@ -179,7 +190,7 @@ export function SettingsPage() {
                 <div className="rounded-lg border bg-card">
                   {i === 0 && <Row k="limits" v={Object.entries(s.limits ?? {}).map(([c, n]) => `${c}: ${n}`).join(", ") || "none"} help="At most this many jobs of a class run at once, across all machines." />}
                   {g.fields.map((f) => (
-                    <Row key={f.key} k={f.key} v={String(s[f.key] ?? "")} help={f.help} off={f.off} />
+                    <Row key={f.key} k={f.key} v={s[f.key] == null ? `${f.placeholder} (default)` : String(s[f.key])} help={f.help} off={f.off} />
                   ))}
                 </div>
               </section>

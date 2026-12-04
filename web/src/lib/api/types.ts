@@ -84,6 +84,8 @@ export interface Settings {
   starve_after: string
   profile_window: number
   memory_headroom: number
+  /** null: the default (1.5); 0: containers keep their declared memory limit. */
+  memory_limit_factor: number | null
   cpu_overcommit: number
   pack_window: number
   hold_max: string
@@ -117,7 +119,8 @@ export interface Estimate {
   memory: number // bytes: p90 of peak memory x memory_headroom
   duration_s: number // p75 of wall time
   duration_p90_s: number
-  samples: number
+  samples: number // runs measured, passed or failed (memory learns from both)
+  passed: number // of which passed (CPU and duration); the estimate is used from 3 on
 }
 
 /** What the last attempt measured (api.JobUsage). */
@@ -172,6 +175,8 @@ export interface Job {
   preempt_requested?: boolean
   /** Times it was preempted and requeued. */
   preemptions?: number
+  /** Times it was killed for memory below its declared limit and requeued at its declared memory. */
+  oom_retries?: number
   /** Why a queued job waits: the scheduler's explanation. */
   wait_reason?: string
   /** When and where a queued job is predicted to start. */

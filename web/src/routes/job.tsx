@@ -43,15 +43,19 @@ function fromBase64(b64: string): Uint8Array {
  * attempt measured.
  */
 function CostTable({ job: j }: { job: Job }) {
+  const settings = useQuery(q.settings())
   const t = jobTotal(j.spec)
+  // The containers' hard memory limit when scheduled below declared (memory_limit_factor).
+  const factor = settings.data ? (settings.data.memory_limit_factor ?? 1.5) : 0
+  const limit = j.sched_cost && factor > 0 && j.sched_cost.memory < t.memory ? Math.min(t.memory, j.sched_cost.memory * factor) : undefined
   const e = j.estimate
   const u = j.usage
   const rows: { k: string; note?: string; cpu: string; mem: string; time?: string; strong?: boolean }[] = [
     { k: "Declared", note: Object.keys(j.spec.services ?? {}).length ? "incl. services" : undefined, cpu: formatCpus(t.cpus), mem: formatBytes(t.memory), time: j.spec.timeout_s ? `≤ ${formatDuration(j.spec.timeout_s * 1000)}` : undefined },
   ]
   if (e && e.samples > 0)
-    rows.push({ k: "Learned", note: `${e.samples} ${e.samples === 1 ? "run" : "runs"}`, cpu: formatCpus(e.cpus), mem: formatBytes(e.memory), time: `${formatDuration(e.duration_s * 1000)} · p90 ${formatDuration(e.duration_p90_s * 1000)}` })
-  if (j.sched_cost) rows.push({ k: "Scheduled", note: j.state === "queued" ? "if it started now" : "frozen at start", cpu: formatCpus(j.sched_cost.cpus), mem: formatBytes(j.sched_cost.memory), strong: true })
+    rows.push({ k: "Learned", note: e.passed < e.samples ? `${e.samples} runs, ${e.passed} passed` : `${e.samples} ${e.samples === 1 ? "run" : "runs"}`, cpu: formatCpus(e.cpus), mem: formatBytes(e.memory), time: `${formatDuration(e.duration_s * 1000)} · p90 ${formatDuration(e.duration_p90_s * 1000)}` })
+  if (j.sched_cost) rows.push({ k: "Scheduled", note: [j.state === "queued" ? "if it started now" : "frozen at start", limit && `hard limit ${formatBytes(limit)}`].filter(Boolean).join(" · "), cpu: formatCpus(j.sched_cost.cpus), mem: formatBytes(j.sched_cost.memory), strong: true })
   if (u && u.samples > 0)
     rows.push({ k: "Measured", note: `peak · avg (p95 ${formatCpus(u.p95_cpus)})`, cpu: formatCpus(u.avg_cpus), mem: formatBytes(u.peak_memory), time: formatDuration(u.duration_ms) })
   return (
@@ -71,9 +75,9 @@ function CostTable({ job: j }: { job: Job }) {
           <span className={cn("text-right tabular", r.strong && "font-medium")}>{r.mem}</span>
         </div>
       ))}
-      {!e?.samples && (
+      {(e?.passed ?? 0) < 3 && (
         <p className="border-t bg-subtle/50 px-2.5 py-1.5 text-2xs text-muted-foreground">
-          The scheduler learns this scope&apos;s cost from 3 successful runs; until then it counts the declared cost.
+          The scheduler uses this scope&apos;s learned cost from 3 passed runs; until then it counts the declared cost.
         </p>
       )}
     </div>
@@ -116,6 +120,7 @@ function Summary({ job: j, now }: { job: Job; now: number }) {
   }
   if (j.finished_at) parts.push(<>{formatAgo(j.finished_at, now)}</>)
   if (j.preemptions) parts.push(<span className="text-st-lost">preempted {j.preemptions}×</span>)
+  if (j.oom_retries) parts.push(<span className="text-st-lost">killed for memory {j.oom_retries}×, now at its declared memory</span>)
   if (j.title) parts.unshift(<span className="font-medium text-foreground/80">{j.project}/{j.scope}</span>)
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
