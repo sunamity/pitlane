@@ -208,12 +208,12 @@ docker login ghcr.io -u <your GitHub user>
 
 ## 6. Web UI
 
-`pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, a `submit` or `operate` token for people who run jobs, or a `read` token (`pitlane token create NAME --scope read`) for people who only watch: it sees everything a `submit` token sees and the UI offers it no actions. Machine tokens cannot log in.
+`pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, a `submit` or `operate` token for people who run jobs, or a `read` token (`pitlane token create NAME --scope read`) for people who only watch: it sees every page and live logs, with env values hidden (keys shown, values as `••••`), and the UI offers it no actions (what `read` sees: architecture.md §6). Machine tokens cannot log in.
 
 - **What it shows.** The queue (running jobs; queued jobs by predicted start, each with why it waits and e.g. "starts ~3m on build-1"; recent jobs; filters by state, project, label and text; grouping by a label, branch or repo, e.g. `/?group=pr`; counts and a 24 h chart), each job with its title, description, branch and agent session, live log (ANSI colours, search, follow, download), attempts, outputs and its cost declared, learned, scheduled and measured, the **Agents** page (agent sessions and their jobs), machines with their capacity, projects with their version history, diffs and a YAML editor, **Profiles** (learned against declared cost per scope), the event log, settings, tokens and usage. <kbd>⌘K</kbd> jumps to a job by id or title; `g q`, `g a`, `g m`, `g p` go to the queue, agents, machines and projects; `j`/`k`, Enter and `c` work in the queue.
 - **Same operations as the API.** The UI is a client of the public `/v1` API. Every button calls an operation with the logged-in token's scopes, so the UI can do nothing a token could not do with the CLI. A `submit` token sees no admin pages, a `read` login sees every page and no action, and the server refuses what they may not do (403) if requested directly.
 - **Live.** Pages update from the event stream; the job log streams as it is written.
-- **Sessions.** Logging in (`POST /v1/session`) stores a session (only a hash of its id) for 30 days after the last visit, in an HttpOnly, SameSite=Strict cookie (Secure when the server is reached over TLS). The cookie authenticates the API for the browser; every state-changing request also sends the session's CSRF token (`X-Pitlane-CSRF`), and cross-site requests are refused. **Log out** ends the session; revoking the token ends all of its sessions at once.
+- **Sessions.** Logging in (`POST /v1/session`) stores a session (only a hash of its id) for 30 days after the last visit, in an HttpOnly, SameSite=Strict cookie: `pitlane_session` over plain http on the tailnet, and `__Host-pitlane_session` (Secure, `Path=/`, no `Domain`) over TLS and always on `ui_listen`, since the tunnel in front of it terminates TLS. Forwarded-protocol headers (`X-Forwarded-Proto`, `Cf-Visitor`) are not trusted on the main address. The cookie authenticates the API for the browser; every state-changing request also sends the session's CSRF token (`X-Pitlane-CSRF`), and cross-site requests are refused. **Log out** ends the session; revoking the token ends all of its sessions at once.
 - **Add a machine** on the Machines page creates an invite and shows its one-line install command (the join code goes in `PITLANE_JOIN_CODE`), the ways onto the server's network, and the `gh` and join-only variants; set `public_url` in `serve.yaml` so it shows the address machines should use.
 
 The UI is embedded in the binary (`web/dist`, built from `web/` and committed); there is nothing else to deploy, and it loads nothing from other sites. Its Content-Security-Policy allows scripts only from the server. To change the UI, edit `web/src`, then `make ui` and commit `web/dist`; `cd web && PITLANE_DEV_SERVER=http://127.0.0.1:7420 npm run dev` serves it with live reload against a running server.
@@ -224,15 +224,17 @@ To reach the UI from outside the tailnet (a phone, a colleague without Tailscale
 
 ```yaml
 # serve.yaml
+public_url: http://pitlane.example.ts.net:7420   # machines join here; needed to add machines through the tunnel
 ui_listen: 127.0.0.1:3391              # loopback only; anything else is refused
 auth:
   cloudflare_access:
     team_domain: example.cloudflareaccess.com
     audience: <AUD tag of the Access application>
-    default_scope: read                # everyone the Access policy lets in; omit to admit only those listed
-    scopes:                            # emails, or groups when the assertion carries a groups claim
-      operate: [alice@example.com]
-      admin: [owner@example.com]
+    default_scope: read                # everyone the Access policy lets in: read, env values hidden
+    scopes:                            # who gets more, by email (or group: see below)
+      admin:
+        emails: [owner@example.com]
+    # apply_on_main: false             # true: also honour Access on the main (tailnet) address
 ```
 
 1. **Access application.** In Cloudflare Zero Trust, add a self-hosted application for the UI's hostname (e.g. `pitlane.example.com`) with a policy that admits your people. Copy its Application Audience (AUD) tag into `audience`; `team_domain` is your team's `<team>.cloudflareaccess.com`.
@@ -246,13 +248,19 @@ auth:
        service: http://127.0.0.1:3391
      - service: http_status:404
    ```
-3. Restart `pitlane serve` and open `https://pitlane.example.com/`. Access signs you in; the UI shows your email and "via Cloudflare Access" in the user menu, and **Log out** ends the Access session (`/cdn-cgi/access/logout`).
+3. Restart `pitlane serve` and open `https://pitlane.example.com/`. Access signs you in; the UI shows your email and "signed in via Cloudflare Access" in the user menu, and **Log out** ends the Access session (`/cdn-cgi/access/logout`).
 
-What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorization` cookie) must be an RS256 token signed by one of the team's keys (`https://<team_domain>/cdn-cgi/access/certs`, cached for an hour and refetched for an unknown key id at most every 10 s), for `audience`, issued by `https://<team_domain>`, and within `exp` and `nbf`. The email header Access also sends is never trusted on its own. The person is then a logged-in user named by the email, with the highest scope that lists the email or one of its groups, else `default_scope`; without one they get 403.
+What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorization` cookie) must be an RS256 token signed by one of the team's keys, for `audience`, issued by `https://<team_domain>`, and within `exp` and `nbf`. The email header Access also sends is never trusted on its own. The person is then a logged-in user named by the email, with the highest scope that lists the email or one of its groups, else `default_scope`; without one they get 403.
 
-- **Same rules as a token login.** A bearer token still wins, and a token login (`POST /v1/session`) works through the tunnel too. Writes need the CSRF token of `GET /v1/session` and must come from the UI's own origin, since the browser sends the assertion on its own.
+- **Scopes.** Each scope lists `emails:` and `groups:`; a plain list (`admin: [owner@example.com]`) is read as emails. Access puts no groups in its token by default: only when the identity provider's groups are configured as a custom OIDC claim or SAML attribute, and then best effort, since Access trims custom claims past about 1 KB, so a person in many groups may arrive without them. List people who need `operate` or `admin` by email; use groups only for scopes it is fine to miss.
+- **Signing keys.** They come from `https://<team_domain>/cdn-cgi/access/certs` (`certs_url` overrides it; it must be https, except on a loopback address for tests). They are refreshed in the background after an hour, and fetched when a token names an unknown key, one fetch at a time and at most once every 10 s, the first one included: a request whose key is known never waits, and an unknown key during those 10 s is refused at once. If the keys cannot be refreshed for 24 h, Pitlane stops trusting them and refuses every Access login (logged once as an error) until a fetch succeeds; token logins keep working.
+
+- **Access on `ui_listen` only.** Access logins count on `ui_listen`, where the tunnel points. The main (tailnet) address ignores the assertion unless `apply_on_main: true`, for a proxy in front of it.
+- **Access wins over a token session there.** A bearer token still wins over everything. But on `ui_listen` a valid Access login names the caller even when the browser still holds a token session (a shared browser): the menu says "signed in via Cloudflare Access", and the token session is ignored there, not ended. Without an assertion a token login (`POST /v1/session`) works on `ui_listen` as anywhere. Writes need the CSRF token of `GET /v1/session` and must come from the UI's own origin, since the browser sends the assertion on its own.
+- **What `read` sees.** Everyone Access admits gets `default_scope`. With `read` they see every page, live logs and outputs, but env values (project, scope, service and submit env) are shown as `••••`; tokens are admin only. Logs and outputs are not redacted: a job that prints a secret shows it to `read`.
+- **Adding machines.** An invite created through the tunnel uses `public_url`; without it, the server refuses ("set public_url in serve.yaml so machines know the server's tailnet address"), since the tunnel's host serves no installer.
 - **Only the UI.** `ui_listen` serves the UI and the `/v1` operations people use. Every `/v1` call there needs a login; the installer, downloads, `/healthz`, `/v1/schema`, joining and machine operations are not served on it, so machines cannot use the tunnel.
-- `ui_listen` without `auth` serves the same, with token login only. `auth` also applies on the main address, for a proxy in front of it.
+- `ui_listen` without `auth` serves the same, with token login only.
 
 ## 7. Drain, pause, remove
 
