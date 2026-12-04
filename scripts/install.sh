@@ -6,14 +6,25 @@
 #
 # It checks for Tailscale and a container runtime (and Homebrew on macOS), installs what is
 # missing after asking, signs in to Tailscale, starts the runtime, waits for the server, downloads
-# pitlane from the server (checksum verified), joins, and runs `pitlane doctor`. Re-running it is
-# safe. Run with --help for the options.
+# pitlane from the server, joins, and runs `pitlane doctor`. Re-running it is safe. Run with
+# --help for the options.
+#
+# Trust: the server's SHA256SUMS must carry a valid signature (SHA256SUMS.sig) by the release
+# key below, checked with ssh-keygen -Y verify, before the binary's checksum is compared. This
+# script itself comes from wherever you fetched it: piped from the server, you trust the server
+# for it; `gh release download` fetches it from the GitHub release. To check a downloaded copy
+# against the release signature: sh install.sh --verify-only --server URL.
 #
 # For tests only: PITLANE_BIN_DIR (install directory), PITLANE_APPS_DIR (instead of
 # /Applications), PITLANE_INSTALL_SOCKETS (colon-separated Docker sockets to try instead of
 # DEFAULT_SOCKETS), PITLANE_INSTALL_POLL and PITLANE_INSTALL_TIMEOUT (seconds).
 
 set -u
+
+# The release signing key: the trust root for the downloads. It equals
+# internal/build.ReleaseSigningKey (a test keeps them equal); a new key comes with a new release.
+RELEASE_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIjgmaXJsizk8HaCJYmZTwVkPW4t1928DCGf3a6dKXKv pitlane-release'
+RELEASE_NS=pitlane-release
 
 usage() {
 	cat <<'EOF'
@@ -34,6 +45,11 @@ Usage: install.sh --server URL --code CODE [options]
   --yes               install missing prerequisites without asking
   --no-service        do not install the agent service; run `pitlane agent` yourself
   --dry-run           show what would happen; change nothing
+  --verify-only       only check this script file, and the server's SHA256SUMS, against the
+                      release signature, then exit (needs --server; not with a piped script)
+  --insecure-skip-signature
+                      install although SHA256SUMS is unsigned or its signature does not verify
+                      (development builds only: the binary is then only as trusted as the server)
   -h, --help          this help
 
 Nothing is installed without your consent. Homebrew is never installed by this script.
@@ -127,7 +143,7 @@ need_value() {
 
 parse_args() {
 	SERVER='' CODE='' NAME='' CPUS='' MEMORY='' LABELS='' TS_AUTHKEY='' SHARE_LINK=''
-	YES=0 NO_SERVICE=0 DRY_RUN=0
+	YES=0 NO_SERVICE=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--*=*) # --opt=value is --opt value
@@ -148,6 +164,8 @@ parse_args() {
 		--yes | -y) YES=1 ;;
 		--no-service) NO_SERVICE=1 ;;
 		--dry-run) DRY_RUN=1 ;;
+		--verify-only) VERIFY_ONLY=1 ;;
+		--insecure-skip-signature) SKIP_SIG=1 ;;
 		-h | --help)
 			usage
 			exit 0
@@ -157,7 +175,8 @@ parse_args() {
 		shift
 	done
 	[ -n "$SERVER" ] || die "--server is required (see --help)"
-	[ -n "$CODE" ] || die "--code is required: get one with \`pitlane machine invite\` (see --help)"
+	[ "$VERIFY_ONLY" = 1 ] && [ "$SKIP_SIG" = 1 ] && die "--verify-only checks the signature; it cannot skip it"
+	[ "$VERIFY_ONLY" = 1 ] || [ -n "$CODE" ] || die "--code is required: get one with \`pitlane machine invite\` (see --help)"
 	case $SERVER in
 	http://* | https://*) ;;
 	*://*) die "--server must be an http:// or https:// URL" ;;
@@ -228,7 +247,7 @@ wait_server() {
 	server_help
 	if dry; then
 		say "    [dry-run] would wait for $SERVER/healthz"
-		say "    [dry-run] would download SHA256SUMS and pitlane-$OS-$ARCH from $SERVER/dl/, verify, install and join"
+		say "    [dry-run] would download SHA256SUMS, SHA256SUMS.sig and pitlane-$OS-$ARCH from $SERVER/dl/, verify, install and join"
 		step "Dry run done: nothing was changed."
 		exit 0
 	fi
@@ -514,6 +533,13 @@ install_prerequisites() {
 check_tools() {
 	have curl || die "curl is required"
 	have sha256sum || have shasum || die "sha256sum or shasum is required"
+	if [ "$SKIP_SIG" = 1 ]; then
+		warn "--insecure-skip-signature: the release signature is NOT checked."
+		warn "The pitlane binary is only as trustworthy as the server $SERVER and the network to it."
+		warn "Use this for development builds only."
+	else
+		have ssh-keygen || die "ssh-keygen (OpenSSH 8.0 or later) is required to verify the release signature; install the OpenSSH client and re-run"
+	fi
 }
 
 # ---- pitlane binary ----
@@ -527,6 +553,45 @@ sha256_of() {
 }
 
 dl() { curl -fsSL --retry 3 -o "$2" "$1" </dev/null; }
+
+# verify_sig FILE SIG: SIG is a valid signature of FILE by the release key (RELEASE_KEY).
+verify_sig() {
+	printf '%s %s\n' "$RELEASE_NS" "$RELEASE_KEY" >"$TMPD/allowed_signers"
+	ssh-keygen -Y verify -f "$TMPD/allowed_signers" -I "$RELEASE_NS" -n "$RELEASE_NS" -s "$2" <"$1" >"$TMPD/verify.out" 2>&1
+}
+
+# fetch_sums downloads SHA256SUMS and SHA256SUMS.sig from the server and verifies the signature
+# (unless --insecure-skip-signature).
+fetch_sums() {
+	dl "$SERVER/dl/SHA256SUMS" "$TMPD/SHA256SUMS" || die "the server has no SHA256SUMS. On the server, run: pitlane release fetch (see docs/operations.md)"
+	if [ "$SKIP_SIG" = 1 ]; then
+		warn "NOT verifying the signature of SHA256SUMS (--insecure-skip-signature)"
+		return 0
+	fi
+	dl "$SERVER/dl/SHA256SUMS.sig" "$TMPD/SHA256SUMS.sig" ||
+		die "the server has no SHA256SUMS.sig, so its release files are unsigned; not installing. On the server, run: pitlane release fetch (a signed release). For a development build only: --insecure-skip-signature"
+	if ! verify_sig "$TMPD/SHA256SUMS" "$TMPD/SHA256SUMS.sig"; then
+		sed 's/^/    /' "$TMPD/verify.out" >&2
+		die "the signature of SHA256SUMS from the server does not verify with the release key; not installing"
+	fi
+	say "    release signature verified (SHA256SUMS)"
+}
+
+# verify_only checks this script file against the signed SHA256SUMS of the server.
+verify_only() {
+	self=$0
+	if [ ! -f "$self" ] || ! grep -q '^RELEASE_KEY=' "$self" 2>/dev/null; then
+		die "--verify-only checks the script file itself: download it first, e.g. curl -fsSL -o install.sh $SERVER/install.sh && sh install.sh --verify-only --server $SERVER"
+	fi
+	step "Checking $self against the release signature of $SERVER"
+	fetch_sums
+	want=$(awk '$2 == "install.sh" || $2 == "*install.sh" { print $1; exit }' "$TMPD/SHA256SUMS")
+	[ -n "$want" ] || die "SHA256SUMS on the server has no line for install.sh"
+	got=$(sha256_of "$self")
+	[ "$got" = "$want" ] || die "$self does not match the release (SHA256SUMS: $want, this file: $got)"
+	say "    $self matches install.sh of the signed release"
+	say "This check runs inside the script it checks; for an independent check, verify by hand (docs/operations.md, Trust)."
+}
 
 can_sudo() {
 	have sudo || return 1
@@ -558,7 +623,7 @@ choose_bin_dir() {
 # already matches the server's SHA256SUMS.
 install_binary() {
 	asset=pitlane-$OS-$ARCH
-	dl "$SERVER/dl/SHA256SUMS" "$TMPD/SHA256SUMS" || die "the server has no SHA256SUMS. On the server, run: pitlane release fetch (see docs/operations.md)"
+	fetch_sums
 	want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$TMPD/SHA256SUMS")
 	[ -n "$want" ] || die "SHA256SUMS on the server has no line for $asset; not installing"
 	choose_bin_dir
@@ -648,6 +713,10 @@ main() {
 	TMPD=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-install.XXXXXX") || die "mktemp failed"
 	trap 'rm -rf "$TMPD"' EXIT
 	trap 'exit 130' INT TERM
+	if [ "$VERIFY_ONLY" = 1 ]; then
+		verify_only
+		exit 0
+	fi
 
 	step "Pitlane installer: server $SERVER, this machine $OS/$ARCH${NAME:+, name $NAME}"
 	dry && say "    dry run: nothing is installed or changed"

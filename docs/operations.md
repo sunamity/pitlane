@@ -8,7 +8,9 @@ Requirements: Linux (amd64 or arm64), `git`, Tailscale signed in to your tailnet
 
 ```sh
 # binary (or build it: go build -o pitlane ./cmd/pitlane)
-gh release download --repo sunamity/pitlane --pattern 'pitlane-linux-amd64' --pattern SHA256SUMS
+gh release download --repo sunamity/pitlane --pattern 'pitlane-linux-amd64' --pattern 'SHA256SUMS*'
+# the release signature first (allowed_signers: see "Trust" below), then the checksum
+ssh-keygen -Y verify -f allowed_signers -I pitlane-release -n pitlane-release -s SHA256SUMS.sig <SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
 sudo install -m 0755 pitlane-linux-amd64 /usr/local/bin/pitlane
 sudo apt-get install -y git
@@ -59,14 +61,29 @@ journalctl -u pitlane -f            # first start logs where the admin token was
 
 Invites and install commands carry `public_url`. Without it, they carry `http://<tailnet address>:<port>` when the server listens on a tailnet address (`listen: tailscale` or a tailnet IP). Only a loopback-only server (`listen: 127.0.0.1`) falls back to the address the invite request came in on, and the invite warns that other machines cannot reach it. Set `public_url` for a MagicDNS name.
 
-**Binaries for the machine installer.** The server hands out the installer (`GET /install.sh`) and the pitlane binaries (`GET /dl/pitlane-<os>-<arch>`, `GET /dl/SHA256SUMS`) to anything that reaches it, so a machine needs no GitHub access. Fetch the release files once per server version, with your own `gh` login:
+**Binaries for the machine installer.** The server hands out the installer (`GET /install.sh`) and the pitlane binaries (`GET /dl/pitlane-<os>-<arch>`, `GET /dl/SHA256SUMS`, `GET /dl/SHA256SUMS.sig`) to anything that reaches it, so a machine needs no GitHub access. Fetch the release files once per server version, with your own `gh` login:
 
 ```sh
 sudo GH_TOKEN="$(gh auth token)" pitlane release fetch      # this binary's version; --version vX.Y.Z for another
 sudo pitlane doctor                                         # "downloads: installer binaries in …"
 ```
 
-`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `install.sh` and `SHA256SUMS`, verifies each file against `SHA256SUMS`, and moves them into `downloads_dir` (readable by the `pitlane` user). `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those six release files into `downloads_dir` yourself. Only these six names are served: no listing, no other file of the data directory.
+`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `install.sh`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature of `SHA256SUMS` with the release key built into the binary and each file against `SHA256SUMS`, and only then moves them into `downloads_dir` (readable by the `pitlane` user). An unsigned or badly signed release is refused. `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those seven release files into `downloads_dir` yourself. Only these seven names are served: no listing, no other file of the data directory.
+
+### Trust
+
+Release files are signed. The release workflow signs `SHA256SUMS` with the release key (an OpenSSH ed25519 key, namespace `pitlane-release`) and attaches the signature as `SHA256SUMS.sig`. Its private half exists only as a GitHub Actions secret.
+
+- **Trust root:** the public key, built into the pitlane binary (`internal/build.ReleaseSigningKey`) and into the installer (`RELEASE_KEY` in `install.sh`). A test keeps the two, and the copy below, equal.
+
+  ```
+  pitlane-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIjgmaXJsizk8HaCJYmZTwVkPW4t1928DCGf3a6dKXKv pitlane-release
+  ```
+
+  Saved as `allowed_signers`, this line checks any release by hand: `ssh-keygen -Y verify -f allowed_signers -I pitlane-release -n pitlane-release -s SHA256SUMS.sig <SHA256SUMS`, then `sha256sum --ignore-missing -c SHA256SUMS`.
+- **What checks it:** `pitlane release fetch` (in Go, no `ssh-keygen` needed) before it moves any file, and the installer (with `ssh-keygen -Y verify`, part of OpenSSH on macOS and Linux) before it compares the binary's checksum. Both refuse a missing or invalid signature. `install.sh --insecure-skip-signature` exists for development builds only and warns loudly; the binary is then only as trustworthy as the server.
+- **The installer script itself** comes from where you fetch it. `curl … <server>/install.sh | sh` trusts the server for the script (it then checks the binaries against the release key it carries). `gh release download … -p install.sh` gets the script from the GitHub release. To check a downloaded copy against the signed release before running it: `curl -fsSL -o install.sh <server>/install.sh && sh install.sh --verify-only --server <server>`. That check runs inside the script it checks, so for an independent check verify `SHA256SUMS` by hand as above and compare `sha256sum install.sh`.
+- **Key rotation:** make a new key (`ssh-keygen -t ed25519 -C pitlane-release`), put its private half into the `PITLANE_RELEASE_SIGNING_KEY` secret, and replace the public key in `internal/build`, `install.sh` and this page in one commit. The next release is signed with the new key and carries it. Installers and binaries from before keep trusting the old key, so they refuse the new release's files: upgrade the server binary first (`release fetch` of the new version with the new binary), then machines get the new installer from the server.
 
 Everything else (projects, settings, tokens, machines) is data managed through the API. Only `serve.yaml` and the data directory live on disk.
 
@@ -137,7 +154,7 @@ A brand-new machine cannot fetch `install.sh` before it reaches the server, so t
 3. signs in to Tailscale, with `--ts-authkey` (one try; the key is never shown, a refused key stops the installer with Tailscale's answer) or interactively, waiting up to 5 minutes. It warns if the node is ephemeral, and opens `--share-link` in the browser;
 4. starts OrbStack (or Docker Desktop, Docker, or Podman's socket) and waits until it answers;
 5. waits for `<server>/healthz`, and says what to check if the server does not answer (share link, tailnet, address);
-6. downloads `SHA256SUMS` from the server. If the installed pitlane matches it, it is kept; otherwise it downloads `pitlane-<os>-<arch>` and verifies the checksum. It installs to `/usr/local/bin/pitlane` (with `sudo` if needed), or to `~/.local/bin` without write access or sudo, and says which;
+6. downloads `SHA256SUMS` and `SHA256SUMS.sig` from the server and verifies the signature with the release key it carries (see Trust); it refuses unsigned or badly signed files. If the installed pitlane matches `SHA256SUMS`, it is kept; otherwise it downloads `pitlane-<os>-<arch>` and verifies the checksum. It installs to `/usr/local/bin/pitlane` (with `sudo` if needed), or to `~/.local/bin` without write access or sudo, and says which;
 7. runs `pitlane machine join --skip-if-joined` with `--name`, `--cpus`, `--memory`, `--label` and `--no-service` passed through, and the container runtime it checked as `--docker-host`, then `pitlane doctor`, and prints a summary.
 
 Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not downloaded again. `machine join --skip-if-joined` asks the server whether it still accepts the machine's agent token (`GET /v1/machine`, which changes nothing):

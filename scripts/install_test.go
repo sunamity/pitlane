@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/server"
+	"github.com/sunamity/pitlane/scripts"
 )
 
 // The installer runs against the real server handler (GET /install.sh, /healthz, /dl/...),
@@ -97,7 +99,7 @@ esac`,
 
 // Real tools the installer needs besides the stubs.
 var basics = []string{"sh", "curl", "sed", "awk", "grep", "head", "id", "mktemp", "rm", "chmod", "cp", "mv", "mkdir",
-	"dirname", "sleep", "cat", "date", "sha256sum", "shasum", "perl", "printf", "env"}
+	"dirname", "sleep", "cat", "date", "sha256sum", "shasum", "perl", "printf", "env", "ssh-keygen"}
 
 type env struct {
 	t                                 *testing.T
@@ -105,8 +107,11 @@ type env struct {
 	dir, bin, apps, state, log, stubs string
 	vars                              map[string]string
 	gate                              atomic.Bool  // healthz answers only once state/server-up exists
-	tamper                            atomic.Bool  // SHA256SUMS does not match
+	tamper                            atomic.Bool  // SHA256SUMS is changed after signing
+	tamperBinary                      atomic.Bool  // the binary does not match the signed SHA256SUMS
+	noSig                             atomic.Bool  // no SHA256SUMS.sig on the server
 	binaryGets                        atomic.Int32 // GET /dl/pitlane-*
+	key                               string       // the throwaway release key the served installer trusts
 }
 
 func newEnv(t *testing.T, osName, arch string) *env {
@@ -159,6 +164,18 @@ func newEnv(t *testing.T, osName, arch string) *env {
 		sums.WriteString(hex.EncodeToString(sum[:]) + "  " + n + "\n")
 	}
 	os.WriteFile(filepath.Join(dl, "SHA256SUMS"), []byte(sums.String()), 0o644)
+	// A throwaway release key, made and used with the real ssh-keygen; the served installer
+	// trusts it instead of the release key.
+	keyFile := filepath.Join(e.dir, "release-key")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", keyFile).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v: %s", err, out)
+	}
+	if out, err := exec.Command("ssh-keygen", "-Y", "sign", "-q", "-f", keyFile, "-n", build.ReleaseNamespace, filepath.Join(dl, "SHA256SUMS")).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen -Y sign: %v: %s", err, out)
+	}
+	pub, _ := os.ReadFile(keyFile + ".pub")
+	e.key = strings.TrimSpace(string(pub))
+	installer := strings.Replace(string(scripts.Install), build.ReleaseSigningKey, e.key, 1)
 	h := srv.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" && e.gate.Load() && !e.exists("server-up") {
@@ -168,8 +185,18 @@ func newEnv(t *testing.T, osName, arch string) *env {
 		if strings.HasPrefix(r.URL.Path, "/dl/pitlane-") {
 			e.binaryGets.Add(1)
 		}
-		if r.URL.Path == "/dl/SHA256SUMS" && e.tamper.Load() {
+		switch {
+		case r.URL.Path == "/install.sh":
+			io.WriteString(w, installer)
+			return
+		case r.URL.Path == "/dl/SHA256SUMS" && e.tamper.Load():
 			io.WriteString(w, strings.Repeat("0", 64)+"  pitlane-"+osName+"-"+arch+"\n")
+			return
+		case r.URL.Path == "/dl/SHA256SUMS.sig" && e.noSig.Load():
+			http.NotFound(w, r)
+			return
+		case strings.HasPrefix(r.URL.Path, "/dl/pitlane-") && e.tamperBinary.Load():
+			io.WriteString(w, fakePitlane+"# evil\n")
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -308,16 +335,124 @@ func TestInstallLinuxReachableAndRerun(t *testing.T) {
 	}
 }
 
-func TestInstallChecksumMismatch(t *testing.T) {
-	e := newEnv(t, "linux", "arm64")
+// The installer refuses a tampered or unsigned SHA256SUMS, and a binary that does not match a
+// signed SHA256SUMS; nothing is installed or run.
+func TestInstallSignatureAndChecksum(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set  func(e *env)
+		want string
+	}{
+		"tampered sums": {func(e *env) { e.tamper.Store(true) }, "the signature of SHA256SUMS from the server does not verify"},
+		"unsigned":      {func(e *env) { e.noSig.Store(true) }, "the server has no SHA256SUMS.sig"},
+		"other key":     {func(e *env) { e.key = "" }, "does not verify"},
+		"binary":        {func(e *env) { e.tamperBinary.Store(true) }, "checksum mismatch for pitlane-linux-arm64"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, "linux", "arm64")
+			e.touch("docker-up")
+			tc.set(e)
+			var code int
+			var out string
+			if e.key == "" { // the installer as released, trusting the real release key
+				script, _ := filepath.Abs("install.sh")
+				code, out = e.runCmd(exec.Command(shells(t)[0], script, "--server", e.url, "--code", "c"))
+			} else {
+				code, out = e.install(shells(t)[0], "--server", e.url, "--code", "c")
+			}
+			if code == 0 || !strings.Contains(out, tc.want) {
+				t.Fatalf("exit %d, want %q:\n%s", code, tc.want, out)
+			}
+			if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil || strings.Contains(e.calls(), "pitlane ") {
+				t.Fatal("installed or ran a binary that failed its check")
+			}
+		})
+	}
+}
+
+// --insecure-skip-signature installs from an unsigned server, loudly.
+func TestInstallInsecureSkipSignature(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
 	e.touch("docker-up")
-	e.tamper.Store(true)
-	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c")
-	if code == 0 || !strings.Contains(out, "checksum mismatch for pitlane-linux-arm64") {
+	e.noSig.Store(true)
+	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--insecure-skip-signature")
+	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
-	if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil || strings.Contains(e.calls(), "pitlane ") {
-		t.Fatal("installed or ran a binary that failed its checksum")
+	mustContain(t, "output", out, "warning: --insecure-skip-signature: the release signature is NOT checked", "NOT verifying the signature", "checksum verified")
+	if strings.Contains(out, "release signature verified") {
+		t.Fatal("claimed a verified signature")
+	}
+}
+
+// --verify-only checks a downloaded installer against the signed SHA256SUMS.
+func TestInstallVerifyOnly(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	installer := filepath.Join(e.dir, "install.sh")
+	code, out := e.runCmd(exec.Command("curl", "-fsS", "-o", installer, e.url+"/install.sh"))
+	if code != 0 {
+		t.Fatal(out)
+	}
+	// The served SHA256SUMS does not list install.sh yet.
+	code, out = e.runCmd(exec.Command(shells(t)[0], installer, "--verify-only", "--server", e.url))
+	if code == 0 || !strings.Contains(out, "no line for install.sh") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	e.addSigned("install.sh", installer)
+	code, out = e.runCmd(exec.Command(shells(t)[0], installer, "--verify-only", "--server", e.url))
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	mustContain(t, "output", out, "release signature verified", "matches install.sh of the signed release")
+	if e.calls() != "" {
+		t.Fatalf("--verify-only ran %s", e.calls())
+	}
+	os.WriteFile(installer, append(must(os.ReadFile(installer)), "# changed\n"...), 0o644)
+	if code, out = e.runCmd(exec.Command(shells(t)[0], installer, "--verify-only", "--server", e.url)); code == 0 || !strings.Contains(out, "does not match the release") {
+		t.Fatalf("a changed installer: exit %d:\n%s", code, out)
+	}
+	// Piped, there is no file to check.
+	if code, out = e.install(shells(t)[0], "--verify-only", "--server", e.url); code == 0 || !strings.Contains(out, "download it first") {
+		t.Fatalf("piped: exit %d:\n%s", code, out)
+	}
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// addSigned adds a line for file (named name) to the server's SHA256SUMS and signs it again.
+func (e *env) addSigned(name, file string) {
+	e.t.Helper()
+	dl := server.DefaultDownloadsDir(filepath.Join(e.dir, "data"))
+	sum := sha256.Sum256(must(os.ReadFile(file)))
+	sums := filepath.Join(dl, "SHA256SUMS")
+	f, _ := os.OpenFile(sums, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(hex.EncodeToString(sum[:]) + "  " + name + "\n")
+	f.Close()
+	os.Remove(sums + ".sig")
+	if out, err := exec.Command("ssh-keygen", "-Y", "sign", "-q", "-f", filepath.Join(e.dir, "release-key"), "-n", build.ReleaseNamespace, sums).CombinedOutput(); err != nil {
+		e.t.Fatalf("ssh-keygen -Y sign: %v: %s", err, out)
+	}
+}
+
+// The installer trusts the same release key as `pitlane release fetch`.
+func TestInstallerReleaseKeyMatchesBuild(t *testing.T) {
+	want := "RELEASE_KEY='" + build.ReleaseSigningKey + "'\n"
+	if !strings.Contains(string(scripts.Install), want) {
+		t.Fatalf("scripts/install.sh must contain %q (internal/build.ReleaseSigningKey)", want)
+	}
+	if !strings.Contains(string(scripts.Install), "RELEASE_NS="+build.ReleaseNamespace+"\n") {
+		t.Fatal("scripts/install.sh RELEASE_NS differs from build.ReleaseNamespace")
+	}
+	doc, err := os.ReadFile("../docs/operations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), build.ReleaseNamespace+" "+build.ReleaseSigningKey+"\n") {
+		t.Fatal("docs/operations.md (Trust) must show internal/build.ReleaseSigningKey")
 	}
 }
 
@@ -481,7 +616,7 @@ func TestInstallDryRun(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
-	mustContain(t, "output", out, "dry run: nothing is installed", "checksum verified", "[dry-run] install pitlane-linux-amd64 as "+e.bin+"/pitlane",
+	mustContain(t, "output", out, "dry run: nothing is installed", "release signature verified", "checksum verified", "[dry-run] install pitlane-linux-amd64 as "+e.bin+"/pitlane",
 		"machine join --server "+e.url+" --code c --skip-if-joined", "Dry run done")
 	if _, err := os.Stat(e.bin); err == nil {
 		t.Fatal("a dry run created the bin dir")
