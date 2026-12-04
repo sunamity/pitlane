@@ -40,7 +40,7 @@ var Ops = []Op{
 	{Name: "health", Method: "GET", Path: "/healthz", Scope: ScopeNone, Summary: "Liveness probe; returns ok.", Body: "raw"},
 	{Name: "schema", Method: "GET", Path: "/v1/schema", Scope: ScopeNone, Summary: "The operation table, event types and error codes as JSON.", Out: map[string]any{}, MCP: true},
 	{Name: "install.script", Method: "GET", Path: "/install.sh", Scope: ScopeNone, Summary: "The machine installer (POSIX sh), the release's copy in downloads_dir if present: curl -fsSL <server>/install.sh | sh -s -- --server <server> --code <code>.", Body: "raw"},
-	{Name: "downloads.get", Method: "GET", Path: "/dl/{file}", Scope: ScopeNone, Summary: "A release binary (pitlane-<os>-<arch>), install.sh or SHA256SUMS from the server's downloads_dir, for the installer.", Query: []Param{{"file", "string", "pitlane-{darwin,linux}-{arm64,amd64}, install.sh or SHA256SUMS"}}, Body: "raw"},
+	{Name: "downloads.get", Method: "GET", Path: "/dl/{file}", Scope: ScopeNone, Summary: "A release binary (pitlane-<os>-<arch>), install.sh, SHA256SUMS or its signature SHA256SUMS.sig from the server's downloads_dir, for the installer.", Query: []Param{{"file", "string", "pitlane-{darwin,linux}-{arm64,amd64}, install.sh, SHA256SUMS or SHA256SUMS.sig"}}, Body: "raw"},
 	{Name: "doctor", Method: "GET", Path: "/v1/doctor", Scope: ScopeSubmit, Summary: "Server health checks with a next step for each failure.", Out: Doctor{}, MCP: true},
 
 	// jobs

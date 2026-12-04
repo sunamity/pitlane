@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/agent"
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
 	"github.com/sunamity/pitlane/internal/docker"
 	"github.com/sunamity/pitlane/internal/server"
@@ -313,11 +315,44 @@ func fakeRelease(t *testing.T, ta *testApp, files map[string]string) {
 	}
 }
 
-func releaseFiles(corrupt string) map[string]string {
+// releaseKey is a throwaway ed25519 key made with the real ssh-keygen, standing in for the
+// release signing key.
+type releaseKey struct {
+	t        *testing.T
+	key, pub string
+}
+
+func newReleaseKey(t *testing.T) releaseKey {
+	t.Helper()
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not found")
+	}
+	key := filepath.Join(t.TempDir(), "key")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v: %s", err, out)
+	}
+	pub, _ := os.ReadFile(key + ".pub")
+	return releaseKey{t: t, key: key, pub: strings.TrimSpace(string(pub))}
+}
+
+func (k releaseKey) sign(content string) string {
+	k.t.Helper()
+	f := filepath.Join(k.t.TempDir(), "SHA256SUMS")
+	os.WriteFile(f, []byte(content), 0o644)
+	if out, err := exec.Command("ssh-keygen", "-Y", "sign", "-q", "-f", k.key, "-n", build.ReleaseNamespace, f).CombinedOutput(); err != nil {
+		k.t.Fatalf("ssh-keygen -Y sign: %v: %s", err, out)
+	}
+	sig, _ := os.ReadFile(f + ".sig")
+	return string(sig)
+}
+
+// releaseFiles are the files of a release signed with k; corrupt names a file that is changed
+// after signing.
+func releaseFiles(k releaseKey, corrupt string) map[string]string {
 	files := map[string]string{}
 	var sums strings.Builder
 	for _, n := range api.DownloadFiles {
-		if n == "SHA256SUMS" {
+		if n == "SHA256SUMS" || n == "SHA256SUMS.sig" {
 			continue
 		}
 		files[n] = "binary " + n
@@ -328,6 +363,10 @@ func releaseFiles(corrupt string) map[string]string {
 		}
 	}
 	files["SHA256SUMS"] = sums.String()
+	files["SHA256SUMS.sig"] = k.sign(sums.String())
+	if corrupt == "SHA256SUMS" {
+		files["SHA256SUMS"] = strings.Replace(sums.String(), "install.sh", "install.sh.evil", 1)
+	}
 	return files
 }
 
@@ -341,12 +380,14 @@ func TestReleaseFetch(t *testing.T) {
 		t.Fatalf("without gh: %d %s", code, ta.errb.String())
 	}
 
-	fakeRelease(t, ta, releaseFiles(""))
+	k := newReleaseKey(t)
+	ta.ReleaseKey = k.pub
+	fakeRelease(t, ta, releaseFiles(k, ""))
 	if code := ta.run("release", "fetch", "--config", cfgPath, "--version", "v1.2.3"); code != 0 {
 		t.Fatalf("fetch: %s", ta.errb.String())
 	}
 	gh := ta.commands()[0]
-	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern install.sh") || !strings.Contains(gh, "--pattern SHA256SUMS") {
+	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern install.sh") || !strings.HasSuffix(gh, "--pattern SHA256SUMS") || !strings.Contains(gh, "--pattern SHA256SUMS.sig") {
 		t.Fatalf("gh call %q", gh)
 	}
 	dl := server.DefaultDownloadsDir(dir)
@@ -361,24 +402,36 @@ func TestReleaseFetch(t *testing.T) {
 		}
 	}
 
-	// A tampered binary is refused and nothing is replaced.
-	bad := newTestApp(t, nil)
+	// A tampered file, a tampered or unsigned SHA256SUMS, or a signature by another key is
+	// refused, and nothing is moved.
 	other := t.TempDir()
-	for _, corrupt := range []string{"pitlane-darwin-arm64", "install.sh"} {
-		fakeRelease(t, bad, releaseFiles(corrupt))
-		if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), "checksum mismatch for "+corrupt) {
-			t.Fatalf("tampered %s: %d %s", corrupt, code, bad.errb.String())
+	unsigned := releaseFiles(k, "")
+	delete(unsigned, "SHA256SUMS.sig")
+	shortSums := releaseFiles(k, "")
+	shortSums["SHA256SUMS"] = strings.Join(strings.Split(shortSums["SHA256SUMS"], "\n")[1:], "\n")
+	shortSums["SHA256SUMS.sig"] = k.sign(shortSums["SHA256SUMS"])
+	for name, tc := range map[string]struct {
+		files map[string]string
+		key   string
+		want  string
+	}{
+		"binary":          {releaseFiles(k, "pitlane-darwin-arm64"), k.pub, "checksum mismatch for pitlane-darwin-arm64"},
+		"installer":       {releaseFiles(k, "install.sh"), k.pub, "checksum mismatch for install.sh"},
+		"sums":            {releaseFiles(k, "SHA256SUMS"), k.pub, "does not match the signed file"},
+		"unsigned":        {unsigned, k.pub, "no SHA256SUMS.sig"},
+		"other key":       {releaseFiles(newReleaseKey(t), ""), k.pub, "made with another key"},
+		"built-in key":    {releaseFiles(k, ""), "", "made with another key"},
+		"signed, no line": {shortSums, k.pub, "no line for"},
+	} {
+		bad := newTestApp(t, nil)
+		bad.ReleaseKey = tc.key
+		fakeRelease(t, bad, tc.files)
+		if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), tc.want) {
+			t.Fatalf("%s: %d %s", name, code, bad.errb.String())
 		}
 		if ents, _ := os.ReadDir(other); len(ents) != 0 {
-			t.Fatalf("a failed fetch left %v", ents)
+			t.Fatalf("%s: a failed fetch left %v", name, ents)
 		}
-	}
-	// A binary missing from SHA256SUMS is refused too.
-	files := releaseFiles("")
-	files["SHA256SUMS"] = strings.Join(strings.Split(files["SHA256SUMS"], "\n")[1:], "\n")
-	fakeRelease(t, bad, files)
-	if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), "no line for") {
-		t.Fatalf("incomplete sums: %d %s", code, bad.errb.String())
 	}
 	// No repository known anywhere.
 	none := newTestApp(t, nil)

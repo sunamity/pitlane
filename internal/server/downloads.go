@@ -70,7 +70,7 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 	}
 	defer f.Close()
 	ctype := "application/octet-stream"
-	if name == "SHA256SUMS" || name == "install.sh" {
+	if name == "SHA256SUMS" || name == "SHA256SUMS.sig" || name == "install.sh" {
 		ctype = "text/plain; charset=utf-8"
 	}
 	c.w.Header().Set("Content-Type", ctype)

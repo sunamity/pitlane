@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/server"
 )
 
@@ -34,10 +35,11 @@ func (a *App) cmdRelease(ctx context.Context, args []string) int {
 	return ExitUsage
 }
 
-// releaseFetch downloads the release binaries, install.sh and SHA256SUMS with the gh CLI (its
-// existing login reaches a private repository), verifies each against SHA256SUMS, and moves them
-// into the server's downloads_dir, where GET /dl/{file} serves them and GET /install.sh serves
-// the release's installer.
+// releaseFetch downloads the release binaries, install.sh, SHA256SUMS and SHA256SUMS.sig with
+// the gh CLI (its existing login reaches a private repository), verifies the signature of
+// SHA256SUMS with the release key built into this binary and each file against SHA256SUMS, and
+// only then moves them into the server's downloads_dir, where GET /dl/{file} serves them and GET
+// /install.sh serves the release's installer.
 func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	cf := a.newFlags("release fetch", "[--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]")
 	version := cf.String("version", "", "release tag (default: this binary's version, or the latest release for a development build)")
@@ -96,10 +98,15 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 		return a.fail(cf.c, &api.Error{Code: "gh_failed", Message: fmt.Sprintf("gh %s: %v: %s", strings.Join(gh, " "), err, strings.TrimSpace(string(out))),
 			Next: "check `gh auth status` and that the release exists: gh release list --repo " + *repo})
 	}
-	if err := verifyRelease(tmp); err != nil {
+	key := a.ReleaseKey
+	if key == "" {
+		key = build.ReleaseSigningKey
+	}
+	if err := verifyRelease(tmp, key); err != nil {
 		return a.fail(cf.c, err)
 	}
-	// SHA256SUMS goes last: a reader that sees the new checksums also finds the new files.
+	// The signature and SHA256SUMS go last: a reader that sees the new checksums also finds the
+	// new files.
 	for _, name := range api.DownloadFiles {
 		if err := os.Chmod(filepath.Join(tmp, name), 0o644); err != nil {
 			return a.fail(cf.c, err)
@@ -116,15 +123,35 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	return 0
 }
 
-// verifyRelease checks that dir holds every download file and that each one matches its line
-// in SHA256SUMS.
-func verifyRelease(dir string) error {
-	sums, err := readSums(filepath.Join(dir, "SHA256SUMS"))
+// verifyRelease checks that SHA256SUMS in dir is signed by key (SHA256SUMS.sig), and that dir
+// holds every download file, each matching its line in SHA256SUMS.
+func verifyRelease(dir, key string) error {
+	sumsPath := filepath.Join(dir, "SHA256SUMS")
+	msg, err := os.ReadFile(sumsPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("the release has no SHA256SUMS")
+	}
+	if err != nil {
+		return err
+	}
+	sig, err := os.ReadFile(sumsPath + ".sig")
+	if errors.Is(err, os.ErrNotExist) {
+		return &api.Error{Code: "unsigned_release", Message: "the release has no SHA256SUMS.sig: it is not signed",
+			Next: "fetch a signed release (--version), or copy the files into the downloads dir yourself if you trust them"}
+	}
+	if err != nil {
+		return err
+	}
+	if err := build.VerifySSHSig(key, build.ReleaseNamespace, msg, sig); err != nil {
+		return &api.Error{Code: "bad_signature", Message: "SHA256SUMS of the release: " + err.Error(),
+			Next: "do not use these files; check the release on GitHub"}
+	}
+	sums, err := readSums(sumsPath)
 	if err != nil {
 		return err
 	}
 	for _, name := range api.DownloadFiles {
-		if name == "SHA256SUMS" {
+		if name == "SHA256SUMS" || name == "SHA256SUMS.sig" {
 			continue
 		}
 		want, ok := sums[name]
@@ -145,9 +172,6 @@ func verifyRelease(dir string) error {
 // readSums parses `sha256sum` output: "<hex>  <name>" (or "<hex> *<name>" in binary mode).
 func readSums(path string) (map[string]string, error) {
 	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("the release has no SHA256SUMS")
-	}
 	if err != nil {
 		return nil, err
 	}

@@ -64,6 +64,9 @@ type App struct {
 	// EnsureImage makes sure ref is present on the Docker daemon at host ("" = discover), pulling
 	// it if needed (with stored credentials as a fallback); pulled reports whether it pulled.
 	EnsureImage func(ctx context.Context, host, ref string) (pulled bool, err error)
+	// ReleaseKey is the public key release signatures must verify with (default
+	// build.ReleaseSigningKey).
+	ReleaseKey string
 	// ImageAccess reports whether ref is present on the Docker daemon at host, and if it is not,
 	// whether the registry serves it (err nil), without pulling anything.
 	ImageAccess func(ctx context.Context, host, ref string) (present bool, err error)
