@@ -113,6 +113,22 @@ func testWork(t *testing.T, e *env) {
 		t.Errorf("agent branch: %+v", it)
 	}
 
+	// An open pull request untouched for longer than the window still shows the jobs on its
+	// head commit.
+	oldJob := e.submit("unit", onBranch("feature/slow", "github.com/"+workRepo))
+	_, err = e.s.Cancel(e.ctx, org, oldJob.ID, "", "admin", false)
+	e.must(err)
+	e.clock.Advance(store.WorkWindow + 24*time.Hour)
+	e.must(e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: []api.PullRequest{
+		{Number: 9, Title: "feat: slow", HeadRef: "feature/slow", HeadSHA: oldJob.Commit, BaseRef: "main", State: api.PROpen, Checks: api.Checks{State: api.ChecksNone}},
+	}}))
+	stages, err = e.s.Work(e.ctx, org, p)
+	e.must(err)
+	if it := find("pr:9"); len(it.Jobs) != 1 || it.Jobs[0].ID != oldJob.ID {
+		t.Errorf("an old pull request's jobs: %+v", it)
+	}
+	e.clock.Advance(-(store.WorkWindow + 24*time.Hour))
+
 	// A merged PR leaves after the window; rows no sync wrote for long go too.
 	n, err := e.s.PurgeWork(e.ctx, org, merged.Add(time.Minute), e.clock.Now().Add(-time.Hour))
 	e.must(err)

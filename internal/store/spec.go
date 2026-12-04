@@ -122,12 +122,20 @@ var (
 	branchRE = regexp.MustCompile(`^[^\s~^:?*\[\\]+$`)
 )
 
+// dots reports a path segment that is "." or "..".
+func dots(s string) bool { return s == "." || s == ".." }
+
 func validateVCS(bad func(string, ...any), v api.VCSSpec) {
 	if v.Provider != api.VCSGitHub {
 		bad("vcs.provider %q: only %q is supported", v.Provider, api.VCSGitHub)
 	}
-	if !repoRE.MatchString(v.Repo) {
+	if owner, name, _ := strings.Cut(v.Repo, "/"); !repoRE.MatchString(v.Repo) || dots(owner) || dots(name) {
 		bad("vcs.repo %q must be owner/name", v.Repo)
+	}
+	switch v.Expose {
+	case "", api.ScopeRead, api.ScopeOperate:
+	default:
+		bad("vcs.expose %q must be read or operate (default operate)", v.Expose)
 	}
 	if v.DefaultBranch != "" && !branchRE.MatchString(v.DefaultBranch) {
 		bad("vcs.default_branch %q is not a branch name", v.DefaultBranch)

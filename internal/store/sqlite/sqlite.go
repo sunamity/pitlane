@@ -198,6 +198,7 @@ const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
 const addedIndexes = `
 DROP INDEX IF EXISTS jobs_profile;
 DROP INDEX IF EXISTS jobs_profile_passed;
+CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 `
 

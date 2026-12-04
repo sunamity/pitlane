@@ -1,9 +1,11 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -104,7 +106,14 @@ const workJobsQuery = `SELECT ` + jobCols + ` FROM jobs
 	OR (org = ?1 AND state IN ('queued', 'running') AND project = ?3)
 	ORDER BY seq DESC LIMIT ?4`
 
-// workMaxJobs caps the jobs the Work view joins.
+// workHeadJobsQuery reads the jobs on given commits (the open pull requests' heads), however
+// old: a pull request untouched for weeks still shows its passing jobs. ?3 is a JSON array of
+// commits; the jobs_commit index answers it.
+const workHeadJobsQuery = `SELECT ` + jobCols + ` FROM jobs
+	WHERE org = ?1 AND commit_sha IN (SELECT value FROM json_each(?3)) AND project = ?2
+	ORDER BY seq DESC LIMIT ?4`
+
+// workMaxJobs caps the jobs the Work view joins, per query.
 const workMaxJobs = 2000
 
 func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.WorkStage, error) {
@@ -116,23 +125,33 @@ func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.Work
 		}
 	}
 	now := s.now()
-	rows, err := s.db.QueryContext(ctx, workJobsQuery, org, ms(now.Add(-store.WorkWindow)), p.Name, workMaxJobs)
+	jobs, err := s.workJobs(ctx, workJobsQuery, org, ms(now.Add(-store.WorkWindow)), p.Name, workMaxJobs)
 	if err != nil {
 		return nil, err
 	}
-	var jobs, active []api.Job
-	for rows.Next() {
-		j, err := scanJob(rows)
+	var heads []string
+	for _, pr := range prs {
+		if pr.State == api.PROpen || pr.State == api.PRDraft {
+			heads = append(heads, pr.HeadSHA)
+		}
+	}
+	if len(heads) > 0 {
+		old, err := s.workJobs(ctx, workHeadJobsQuery, org, p.Name, toJSON(heads), workMaxJobs)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
-		jobs = append(jobs, j)
+		seen := map[string]bool{}
+		for _, j := range jobs {
+			seen[j.ID] = true
+		}
+		for _, j := range old {
+			if !seen[j.ID] {
+				jobs = append(jobs, j)
+			}
+		}
+		slices.SortFunc(jobs, func(a, b api.Job) int { return cmp.Compare(b.Seq, a.Seq) })
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	var active []api.Job
 	var at []int
 	for i, j := range jobs {
 		if !api.Final(j.State) {
@@ -146,6 +165,24 @@ func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.Work
 		jobs[i] = active[k]
 	}
 	return store.BuildWork(p.Spec.VCS, prs, jobs, now), nil
+}
+
+// workJobs runs one of the Work view's job queries.
+func (s *Store) workJobs(ctx context.Context, query string, args ...any) ([]api.Job, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []api.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
 }
 
 func (s *Store) PurgeWork(ctx context.Context, org string, closedBefore, staleBefore time.Time) (int, error) {

@@ -72,7 +72,12 @@ func TestBuildWorkStages(t *testing.T) {
 		pr(12, 12, api.PRClosed),                             // closed unmerged: not listed
 		pr(13, 13, api.PROpen),                               // failed then retried and passed: ready
 		pr(14, 14, api.PROpen, review(api.ReviewChangesRequested)),
-		pr(15, 15, api.PROpen), // only a job from another repository: building
+		pr(15, 15, api.PROpen),          // only a job from another repository: by its checks alone
+		pr(16, 16, api.PROpen, pending), // no job, checks pending
+		pr(17, 17, api.PROpen, failing), // no job, checks failing
+		pr(18, 18, api.PROpen, func(p *api.PullRequest) { p.Checks = api.Checks{State: api.ChecksNone} }), // no job, no checks
+		pr(19, 19, api.PROpen, review(api.ReviewRequired)),                                                // no job, green, awaiting review
+		pr(20, 20, api.PRMerged, merged, func(p *api.PullRequest) { p.BaseRef = "release/1.x"; p.ReleasedIn = "v1.2.0" }),
 	}
 	later := t0.Add(time.Minute)
 	jobs := []api.Job{ // newest first
@@ -95,10 +100,11 @@ func TestBuildWorkStages(t *testing.T) {
 		t.Fatalf("stages: %d", len(stages))
 	}
 	for key, want := range map[string]string{
-		"pr:1": api.StageBuilding, "pr:2": api.StageTesting, "pr:3": api.StageFailed, "pr:4": api.StageReady,
+		"pr:1": api.StageReady, "pr:2": api.StageTesting, "pr:3": api.StageFailed, "pr:4": api.StageReady,
 		"pr:5": api.StageFailed, "pr:6": api.StageTesting, "pr:7": api.StageBuilding, "pr:8": api.StageReady,
 		"pr:9": api.StageBuilding, "pr:10": api.StageMerged, "pr:11": api.StageReleased, "pr:12": "",
-		"pr:13": api.StageReady, "pr:14": api.StageBuilding, "pr:15": api.StageBuilding,
+		"pr:13": api.StageReady, "pr:14": api.StageBuilding, "pr:15": api.StageReady,
+		"pr:16": api.StageTesting, "pr:17": api.StageFailed, "pr:18": api.StageBuilding, "pr:19": api.StageBuilding, "pr:20": api.StageMerged,
 	} {
 		if got, _ := stageOf(t, stages, key); got != want {
 			t.Errorf("%s: stage %q, want %q", key, got, want)
@@ -124,9 +130,13 @@ func TestBuildWorkStages(t *testing.T) {
 	if it.Reason != "awaiting review" {
 		t.Errorf("review: %q", it.Reason)
 	}
-	_, it = stageOf(t, stages, "pr:1")
-	if it.Reason != "no Pitlane job for "+sha(1)[:7] || len(it.Jobs) != 0 {
-		t.Errorf("building: %+v", it)
+	for key, want := range map[string]string{
+		"pr:1": "checks only", "pr:16": "checks only: checks pending", "pr:17": "checks only: lint failing (+1)",
+		"pr:18": "no Pitlane job for " + sha(18)[:7], "pr:19": "awaiting review", "pr:20": "merged into release/1.x",
+	} {
+		if _, it := stageOf(t, stages, key); it.Reason != want {
+			t.Errorf("%s: reason %q, want %q", key, it.Reason, want)
+		}
 	}
 }
 
@@ -165,6 +175,28 @@ func TestBuildWorkBranches(t *testing.T) {
 	if st, it := stageOf(t, stages, "branch:dropped"); st != api.StageBuilding || it.Reason != "jobs cancelled" {
 		t.Errorf("dropped: %s %+v", st, it)
 	}
+	// A merged pull request's branch is not listed again while its jobs are on the merged head;
+	// a commit pushed after the merge lists it again. A closed one's likewise.
+	merged := pr(30, 90, api.PRMerged, func(p *api.PullRequest) { p.HeadRef = "feat/done" })
+	closed := pr(31, 91, api.PRClosed, func(p *api.PullRequest) { p.HeadRef = "feat/dropped" })
+	twice := BuildWork(vcs, []api.PullRequest{merged, closed}, []api.Job{
+		job("m1", "unit", api.StatePassed, 90, onBranch("feat/done")),
+		job("c1", "unit", api.StatePassed, 91, onBranch("feat/dropped")),
+	}, t0)
+	if st, _ := stageOf(t, twice, "branch:feat/done"); st != "" {
+		t.Error("a merged pull request's branch is listed twice")
+	}
+	if st, _ := stageOf(t, twice, "branch:feat/dropped"); st != "" {
+		t.Error("a closed pull request's branch is listed")
+	}
+	again := BuildWork(vcs, []api.PullRequest{merged}, []api.Job{
+		job("m2", "unit", api.StatePassed, 92, onBranch("feat/done")),
+		job("m1", "unit", api.StatePassed, 90, onBranch("feat/done")),
+	}, t0)
+	if st, _ := stageOf(t, again, "branch:feat/done"); st != api.StageReady {
+		t.Error("a merged branch with a new commit is not listed")
+	}
+
 	// Without vcs, every branch with jobs is listed except main and master.
 	plain := BuildWork(nil, nil, append(jobs, job("m1", "unit", api.StatePassed, 80, onBranch("main"))), t0)
 	if st, _ := stageOf(t, plain, "branch:trunk"); st != api.StageReady {

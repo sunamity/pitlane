@@ -149,16 +149,30 @@ func item(it api.WorkItem, latest []api.Job) api.WorkItem {
 	return it
 }
 
-// prStage adds the pull request's checks and review to the stage of its jobs.
-func prStage(pr api.PullRequest, latest []api.Job) (stage, reason string) {
+// prStage adds the pull request's checks and review to the stage of its jobs. A pull request
+// with no Pitlane job on its head commit is staged by its checks and review alone ("checks
+// only"), and stays building while it has no checks either. A pull request merged into another
+// branch than the default one is merged, with no release tracking: releases are cut from the
+// default branch.
+func prStage(pr api.PullRequest, latest []api.Job, defaultBranch string) (stage, reason string) {
 	if pr.State == api.PRMerged {
-		if pr.ReleasedIn != "" {
+		switch {
+		case defaultBranch != "" && pr.BaseRef != defaultBranch:
+			return api.StageMerged, "merged into " + pr.BaseRef
+		case pr.ReleasedIn != "":
 			return api.StageReleased, pr.ReleasedIn
 		}
 		return api.StageMerged, "awaiting release"
 	}
-	stage, reason = jobsStage(latest, pr.HeadSHA)
 	c := pr.Checks
+	stage, reason = jobsStage(latest, pr.HeadSHA)
+	prefix := ""
+	if len(latest) == 0 {
+		if c.State == api.ChecksNone || c.State == "" {
+			return stage, reason
+		}
+		prefix, reason = "checks only: ", "checks only"
+	}
 	switch {
 	case stage == api.StageTesting || stage == api.StageFailed:
 		return stage, reason
@@ -170,11 +184,11 @@ func prStage(pr api.PullRequest, latest []api.Job) (stage, reason string) {
 				r += fmt.Sprintf(" (+%d)", c.Failing-1)
 			}
 		}
-		return api.StageFailed, r
-	case stage == api.StageBuilding:
+		return api.StageFailed, prefix + r
+	case stage == api.StageBuilding && prefix == "":
 		return stage, reason
 	case c.State == api.ChecksPending:
-		return api.StageTesting, "checks pending"
+		return api.StageTesting, prefix + "checks pending"
 	case pr.Review == api.ReviewChangesRequested:
 		return api.StageBuilding, "changes requested"
 	case pr.Review == api.ReviewRequired:
@@ -182,7 +196,7 @@ func prStage(pr api.PullRequest, latest []api.Job) (stage, reason string) {
 	case pr.State == api.PRDraft:
 		return api.StageBuilding, "draft"
 	}
-	return api.StageReady, ""
+	return api.StageReady, reason
 }
 
 // BuildWork joins a project's pull requests with its jobs into stages. prs are the stored pull
@@ -212,18 +226,22 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 		}
 	}
 	byStage := map[string][]api.WorkItem{}
-	prBranches := map[string]bool{}
+	prBranches := map[string]bool{} // open pull requests' branches
+	prHeads := map[string]string{}  // merged and closed pull requests' branches: their last head commit
 	for _, pr := range prs {
 		if pr.State == api.PRClosed {
+			prHeads[pr.HeadRef] = pr.HeadSHA
 			continue
 		}
 		var shaJobs []api.Job
-		if pr.State != api.PRMerged {
+		if pr.State == api.PRMerged {
+			prHeads[pr.HeadRef] = pr.HeadSHA
+		} else {
 			prBranches[pr.HeadRef] = true
 			shaJobs = bySHA[pr.HeadSHA]
 		}
 		latest := latestPerScope(shaJobs)
-		stage, reason := prStage(pr, latest)
+		stage, reason := prStage(pr, latest, defaultBranch)
 		checks := pr.Checks
 		it := item(api.WorkItem{Key: fmt.Sprintf("pr:%d", pr.Number), Stage: stage, Reason: reason, Number: pr.Number, Title: pr.Title,
 			Author: pr.Author, URL: pr.URL, Branch: pr.HeadRef, Base: pr.BaseRef, HeadSHA: pr.HeadSHA, State: pr.State,
@@ -232,12 +250,14 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 		byStage[stage] = append(byStage[stage], it)
 	}
 
-	// Branches with jobs and no open pull request: their newest commit's jobs.
+	// Branches with jobs and no open pull request: their newest commit's jobs. A merged or
+	// closed pull request's branch is its item already, unless it got new commits since.
 	cutoff := now.Add(-WorkWindow)
 	for _, b := range branches {
 		onBranch := byBranch[b]
 		head := onBranch[0]
-		if prBranches[b] || b == defaultBranch || vcs == nil && (b == "main" || b == "master") || activity(head).Before(cutoff) && api.Final(head.State) {
+		if prBranches[b] || prHeads[b] == head.Commit || b == defaultBranch || vcs == nil && (b == "main" || b == "master") ||
+			activity(head).Before(cutoff) && api.Final(head.State) {
 			continue
 		}
 		var shaJobs []api.Job

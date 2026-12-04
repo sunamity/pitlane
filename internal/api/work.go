@@ -27,6 +27,18 @@ type VCSSpec struct {
 	Repo          string       `json:"repo" yaml:"repo"`                                         // owner/name
 	DefaultBranch string       `json:"default_branch,omitempty" yaml:"default_branch,omitempty"` // default "main"
 	Release       *ReleaseSpec `json:"release,omitempty" yaml:"release,omitempty"`
+	// Expose is the lowest scope that may read the project's pull requests (work.list,
+	// releases.next): "operate" (default) or "read". Titles, authors, branches and labels of a
+	// private repository are not for every read login.
+	Expose string `json:"expose,omitempty" yaml:"expose,omitempty"`
+}
+
+// ExposeScope is the lowest scope that may read the project's Work view.
+func (v VCSSpec) ExposeScope() string {
+	if v.Expose == "" {
+		return ScopeOperate
+	}
+	return v.Expose
 }
 
 // ReleaseSpec says how the project releases.
@@ -105,6 +117,9 @@ type Checks struct {
 	// StatusesOnly: the token cannot read check runs (no Checks permission), so only commit
 	// statuses are counted.
 	StatusesOnly bool `json:"statuses_only,omitempty"`
+	// Truncated: there are more checks than the sync reads (10 pages); the state is then
+	// failing or pending, never passing.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // PullRequest is the server's copy of a pull request.
@@ -206,6 +221,9 @@ type VCSStatus struct {
 	StatusesOnly bool `json:"statuses_only,omitempty"`
 	// RateLimitedUntil is set while the sync waits for the host's rate limit to reset.
 	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
+	// Truncated: the repository has more open (or recently closed) pull requests than the sync
+	// reads (10 pages of 100); the most recently updated are shown.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // Work is what work.list returns.
@@ -272,6 +290,9 @@ type NextRelease struct {
 	// Next is the next version: the release PR's (release-please) or the one the waiting
 	// changes lead to (conventional-commits); "" when unknown or nothing calls for a release.
 	Next string `json:"next,omitempty"`
+	// NextAtLeast: more commits wait than were read (Capped), so Next is a lower bound: the
+	// unread ones may call for a bigger bump (conventional-commits).
+	NextAtLeast bool `json:"next_at_least,omitempty"`
 	// NextNote says why Next is empty: "nothing to release", "no release PR open" or "tags only".
 	NextNote  string     `json:"next_note,omitempty"`
 	ReleasePR *ReleasePR `json:"release_pr,omitempty"`

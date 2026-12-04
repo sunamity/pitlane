@@ -202,9 +202,16 @@ func TestAgentsQueryPlan(t *testing.T) {
 	defer s.Close()
 	checkPlan(t, s, agentsQuery, "default", 0, agentsMaxJobs)
 	checkPlan(t, s, workJobsQuery, "default", 0, "demo", workMaxJobs)
+	checkPlanUses(t, s, "jobs_commit", workHeadJobsQuery, "default", "demo", `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
 }
 
 func checkPlan(t *testing.T, s *Store, query string, args ...any) {
+	t.Helper()
+	checkPlanUses(t, s, "jobs_created jobs_finished jobs_state", query, args...)
+}
+
+// checkPlanUses fails when the query plan scans jobs or does not use each named index.
+func checkPlanUses(t *testing.T, s *Store, indexes, query string, args ...any) {
 	t.Helper()
 	rows, err := s.db.QueryContext(context.Background(), `EXPLAIN QUERY PLAN `+query, args...)
 	if err != nil {
@@ -221,7 +228,11 @@ func checkPlan(t *testing.T, s *Store, query string, args ...any) {
 		plan = append(plan, detail)
 	}
 	all := strings.Join(plan, "\n")
-	if strings.Contains(all, "SCAN jobs") || !strings.Contains(all, "jobs_created") || !strings.Contains(all, "jobs_finished") || !strings.Contains(all, "jobs_state") {
+	bad := strings.Contains(all, "SCAN jobs")
+	for _, ix := range strings.Fields(indexes) {
+		bad = bad || !strings.Contains(all, ix)
+	}
+	if bad {
 		t.Fatalf("plan:\n%s", all)
 	}
 }
