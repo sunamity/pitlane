@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -588,7 +589,9 @@ func TestInstallAuthKeyRefused(t *testing.T) {
 		t.Fatalf("exit %d after %v:\n%s", code, time.Since(start), out)
 	}
 	mustContain(t, "output", out, "invalid key", "tailscale up with the auth key failed")
-	if n := strings.Count(e.calls(), "tailscale up"); n != 1 {
+	// Count invocations of tailscale itself; as a non-root user the installer runs it via sudo,
+	// and the sudo stub logs its own line before running it.
+	if n := len(regexp.MustCompile(`(?m)^tailscale up `).FindAllString(e.calls(), -1)); n != 1 {
 		t.Fatalf("tailscale up ran %d times:\n%s", n, e.calls())
 	}
 }
