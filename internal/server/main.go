@@ -124,6 +124,19 @@ func tailscaleIP(ctx context.Context) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
+// loopbackAlso returns 127.0.0.1:<port> when the server should also listen there: the main address is
+// a checked, non-loopback (tailnet) one. Never for --listen-unsafe.
+func loopbackAlso(addr string, unsafe bool) string {
+	if unsafe {
+		return ""
+	}
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || ap.Addr().IsLoopback() {
+		return ""
+	}
+	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), ap.Port()).String()
+}
+
 // Main runs `pitlane serve` until ctx is done. Flags: --config PATH, --listen-unsafe ADDR.
 func Main(ctx context.Context, args []string, build Build) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
@@ -186,9 +199,19 @@ func Main(ctx context.Context, args []string, build Build) error {
 		defer wg.Done()
 		srv.Run(runCtx)
 	}()
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 2)
 	go func() { serveErr <- hs.Serve(ln) }()
 	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir, "version", build.Version)
+	// Also answer on loopback, so the CLI on the server host (which defaults to 127.0.0.1 with the
+	// admin token file) works when the main address is the tailnet one.
+	if local := loopbackAlso(addr, *unsafeAddr != ""); local != "" {
+		if lln, err := net.Listen("tcp", local); err != nil {
+			log.Warn("not listening on loopback", "addr", local, "err", err)
+		} else {
+			go func() { serveErr <- hs.Serve(lln) }()
+			log.Info("pitlane serve listening", "addr", lln.Addr().String())
+		}
+	}
 
 	select {
 	case <-ctx.Done():

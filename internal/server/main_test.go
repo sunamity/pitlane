@@ -121,3 +121,19 @@ func TestServeMain(t *testing.T) {
 		t.Fatal("a missing explicit config must fail")
 	}
 }
+
+func TestLoopbackAlso(t *testing.T) {
+	for addr, want := range map[string]string{
+		"100.101.102.103:7420":     "127.0.0.1:7420",
+		"[fd7a:115c:a1e0::1]:7420": "127.0.0.1:7420",
+		"127.0.0.1:7420":           "",
+		"[::1]:7420":               "",
+	} {
+		if got := loopbackAlso(addr, false); got != want {
+			t.Errorf("loopbackAlso(%s) = %q, want %q", addr, got, want)
+		}
+	}
+	if got := loopbackAlso("100.101.102.103:7420", true); got != "" {
+		t.Errorf("unsafe: got %q", got)
+	}
+}
