@@ -216,6 +216,7 @@ Every operation exists in three forms generated from one definition: an HTTP end
 | Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke`, `session.me` (who am I), `session.get` / `session.create` / `session.delete` (the web UI's cookie session) |
 | Health | `doctor` (server and, on a machine, agent: runtime, tailnet, disk, image pulls, clock; warns about padded costs), `events.watch`, `audit.list` |
 | Scheduling | `profiles.list` (learned usage per scope against the declared cost) |
+| Work | `work.list` (pull requests and branches by stage, §10), `releases.next` (the next release) |
 
 Agent-friendly by rule:
 
@@ -224,7 +225,7 @@ Agent-friendly by rule:
 - **Idempotent writes.** Writes take an optional `request_id`; a retry returns the first result.
 - **Self-describing.** `pitlane schema` prints the operations and the event schema; the MCP tool list is generated from the same source.
 - **Least privilege.** Token scopes, each implying the ones before it: `read` (view, change nothing, no secrets: dashboards, people who only watch), `submit` (coding agents: run, wait, read their jobs), `operate` (cancel or prioritize any job, drain machines), `admin` (projects, tokens, invites, join approvals), `join` (one-time, a new machine). Every write is in the audit log with the token and the job labels.
-- **What `read` sees.** A `read` caller (token, web session, or a proxy login mapped to `read`) can call exactly: `session.me`, `session.get` / `session.create` / `session.delete`, `doctor`, `jobs.list`, `jobs.stats`, `jobs.get`, `jobs.wait`, `agents.list`, `logs.get`, `outputs.get`, `machines.list`, `projects.list`, `projects.get`, `projects.history`, `settings.get`, `profiles.list`, `events.watch` and `events.list`, besides the public operations anyone may call (`health`, `schema`, `install.script`, `downloads.get`, `machines.join` with a join code). In those answers every env **value** is replaced by `••••` and the keys stay: project and scope `env`, `services[*].env`, and a job's resolved `spec.env` (submit env included) and `spec.services[*].env`, in `projects.list`, `projects.get`, `projects.history` (its YAML and diffs are made from the redacted spec), `jobs.list`, `jobs.get` and `jobs.wait`; the env hash in a job's default `dedupe_key` is dropped too. Events carry no env; join request events hide their verification code and source address below admin. Settings are shown in full. Tokens are admin only. **Logs and outputs are not redacted**: `read` follows live logs and reads outputs, so a job that prints a secret shows it. `submit` and above see env values.
+- **What `read` sees.** A `read` caller (token, web session, or a proxy login mapped to `read`) can call exactly: `session.me`, `session.get` / `session.create` / `session.delete`, `doctor`, `jobs.list`, `jobs.stats`, `jobs.get`, `jobs.wait`, `agents.list`, `logs.get`, `outputs.get`, `machines.list`, `projects.list`, `projects.get`, `projects.history`, `settings.get`, `profiles.list`, `work.list` and `releases.next` (only for projects whose `vcs.expose` is `read`, or that have no `vcs`; §10), `events.watch` and `events.list`, besides the public operations anyone may call (`health`, `schema`, `install.script`, `downloads.get`, `machines.join` with a join code). In those answers every env **value** is replaced by `••••` and the keys stay: project and scope `env`, `services[*].env`, and a job's resolved `spec.env` (submit env included) and `spec.services[*].env`, in `projects.list`, `projects.get`, `projects.history` (its YAML and diffs are made from the redacted spec), `jobs.list`, `jobs.get` and `jobs.wait`; the env hash in a job's default `dedupe_key` is dropped too. Events carry no env; join request events hide their verification code and source address below admin. Settings are shown in full. Tokens are admin only. **Logs and outputs are not redacted**: `read` follows live logs and reads outputs, so a job that prints a secret shows it. `submit` and above see env values.
 
 ## 7. Adapters
 
@@ -255,11 +256,12 @@ Recipes in the guide (generic, no product names):
 
 `pitlane serve` also serves a web UI at `/` on the same address. It is a single-page app (React, TypeScript, Tailwind CSS and shadcn/ui components, built with Vite) in `web/`. The built files (`web/dist`) are committed and embedded in the binary with `go:embed` (package `web`), so `go build` needs no Node and there is nothing else to deploy.
 
-- **Same contract.** The UI calls the public `/v1` API from the browser, like any client. It has no private endpoints, so anything it can do, an agent can do too. The operations it needed are public and documented: `session.*` (log in and out, the CSRF token), `session.me` (who am I), `jobs.stats`, `agents.list`, `newest` and `job` on `events.list`, the scheduler's explanation on queued jobs, YAML in `projects.apply`, and YAML and diffs in `projects.history`.
+- **Same contract.** The UI calls the public `/v1` API from the browser, like any client. It has no private endpoints, so anything it can do, an agent can do too. The operations it needed are public and documented: `session.*` (log in and out, the CSRF token), `session.me` (who am I), `jobs.stats`, `agents.list`, `newest` and `job` on `events.list`, `work.list` and `releases.next`, the scheduler's explanation on queued jobs, YAML in `projects.apply`, and YAML and diffs in `projects.history`.
 - **Login.** Behind an authenticating proxy (§8), `GET /v1/session` already answers with the person's email and the scope serve.yaml maps them to, so there is no login page; the user menu shows "signed in via Cloudflare Access". Otherwise the login page posts a token to `POST /v1/session`, which sets an HttpOnly, SameSite=Strict session cookie: `__Host-pitlane_session` (Secure) over TLS and on `ui_listen`, else `pitlane_session`. Sessions are store data: a hash of the session id, bound to the hash of the token, expiring 30 days after the last visit; revoking the token deletes its sessions.
 - **Cookie auth on `/v1`.** A bearer token works as before and always wins. Without one, the session cookie, else the proxy's assertion, authenticates `/v1` (the event stream included). Such a state-changing request must also pass Go's cross-origin protection and carry the session's CSRF token in `X-Pitlane-CSRF` (from `GET /v1/session`). The actions the UI offers follow the scope (`api.ScopeAllows`): a `read` login sees every page (env values redacted, §6) and no action. The server enforces the same rule.
 - **Live.** One event stream per tab (`GET /v1/events`, started after the newest event) invalidates the browser's caches, and the pages re-read the API. The job log follows `logs.get` with byte offsets (a long-poll); the browser decodes and colours the ANSI itself.
 - **Views:**
+  - **Work:** pull requests and branches by stage, with checks, review, the latest job per scope and the agent session; the next release above them (§10).
   - **Queue:** running, queued (by predicted start, each with the scheduler's `wait_reason` and "starts ~3m on build-1") and recent jobs; filters by state, project, label and text; grouping by a label or the job's `branch` or `repo` (`?group=pr`), each group headed by its latest state; cancel and prioritize; a jobs-per-hour sparkline.
   - **Job:** the submitter's title and markdown description, branch, repo and agent session, the live log (search, follow, download), attempts, details, outputs and the frozen spec; its cost declared, learned, scheduled (with the containers' hard memory limit) and measured (peak memory, CPU), and how often it was preempted or killed for memory.
   - **Agents:** agent sessions from `agents.list`, live: agent, session title, model, link, branch, current job, counts and the newest jobs, each linking to the job and to the queue filtered to the session.
@@ -270,14 +272,73 @@ Recipes in the guide (generic, no product names):
 - **Serving.** Deep links (`/jobs/<id>`) get `index.html`; hashed files under `/assets/` are cached for a year, everything else is revalidated. Every response carries a Content-Security-Policy: scripts only from the server itself, `connect-src 'self'`, `frame-ancestors 'none'`; inline styles are allowed because the UI's component library (Radix) sets them.
 - **Build.** `make ui` (`npm ci && npm run typecheck && npm run build` in `web/`) rebuilds `web/dist`; CI fails when the committed copy differs. `web/e2e/run.sh` runs a real server and agent and drives the UI with Playwright.
 
-## 10. Design constraints
+## 10. Work and VCS
+
+The queue answers "what is running"; **Work** answers "where is each change": a project's pull requests and the branches it ran jobs for, by stage, synced with the repository host, with the next release above them. It is part of Pitlane, not an adapter: it reads the host with the server's own read-only token and joins what it reads with Pitlane's jobs, which no client could do without a token of its own. Integrations that act on the host (posting statuses, merging) stay adapters (§7).
+
+**Configuration.** A project names its repository (`vcs` in the project, optional):
+
+```yaml
+vcs:
+  provider: github            # only GitHub so far; a provider is an interface (internal/vcs), GitLab can follow
+  repo: example-org/app
+  default_branch: main         # default main
+  release:
+    convention: release-please # release-please | conventional-commits | tags (default tags)
+    tag_pattern: "v*"          # release tags, a glob; e.g. "web-v*" in a monorepo
+  expose: operate              # who may read the pull requests: operate (default) or read
+```
+
+**Who sees it.** Pull request titles, authors, branches and labels of a private repository are not for every read login. `work.list` and `releases.next` (over HTTP, MCP and the CLI alike) answer a caller below the project's `vcs.expose` scope (default `operate`) with `forbidden`, next "ask an admin to set vcs.expose: read". A project without `vcs` shows only its jobs' branches, which `read` sees anyway. The UI hides the Work page from a login that may see no project's, and says why when it is opened.
+
+The server reads its token from a file named in serve.yaml (`github_token_file`), at every sync, never from the API or the database. It refuses a file that the group or others may read or write, or that another user than the server's owns (on Windows the mode is not checked), and its errors never name the file to `read` callers. `github_api_url` replaces the API for GitHub Enterprise Server and tests: an absolute https URL without credentials, query or fragment; plain http only to a loopback address. Without a token, or with one the host refuses, Work still lists the branches of Pitlane's own jobs and says "GitHub not connected"; `doctor` reports whether the token is present, whether each repository and its check runs are readable, and the token's expiry (from the `github-authentication-token-expiration` header), warning 14 days ahead.
+
+**Sync.** The server sits on a tailnet and takes no inbound webhooks, so it polls, per project with `vcs`, in one background loop:
+
+- open pull requests every 60 s, closed and merged ones of the last 14 days and the release every 5 min; reading Work syncs the open pull requests again (at most every 15 s), and the closed ones and the release when they are over a minute old, so what people look at is fresh;
+- every request is conditional: responses are cached with their ETag and asked for again with `If-None-Match`; a 304 costs no rate limit. Comparisons are not cached (large, and the tag's moves with every merge), and cache entries unused for 30 min (old commits' checks) are dropped. Reviews are read again only when the pull request's `updated_at` moved;
+- lists are read page by page (100 each) while the `Link` header names a next page: open pull requests, check runs, statuses and reviews up to 10 pages; closed pull requests, newest updated first, until one was updated before the window. A repository with more open or recently closed pull requests than that is **truncated**: the most recently updated are shown, and the status, the page and `doctor` say so. A commit with more checks than 10 pages is never `passing`: `failing` if a read one fails, else `pending`;
+- a response over 16 MiB is an error, never cut short; a project's sync has 2 min, after which it fails and backs off;
+- `X-RateLimit-Remaining` below 50 (the `Reserve` left for people and other tools using the same token), an exhausted limit (403 or 429 with no requests left) or a `Retry-After` stop the sync until the reset, keeping what it read so far (the other pull requests keep their stored checks and review); a failure backs off from 5 s to 5 min. A 403 on check runs that is not a rate limit means the token lacks Checks: read: the sync counts commit statuses only, and says so in the status and in `doctor`.
+
+For each pull request it stores the number, title, author, head branch and commit, base branch, state (`open`, `draft`, `closed`, `merged`), merge time and commit, labels, the requested reviewers, the review decision and the checks on the head commit:
+
+- **Review**: from each reviewer's latest review that approved, requested changes or was dismissed: `changes_requested` if any requested changes, else `approved` if any approved, else `review_required` while reviewers are requested. REST does not say whether the branch requires a review, so a pull request nobody was asked to review counts as needing none.
+- **Checks**: check runs and commit statuses together. A check run passes when it completed as `success`, `neutral` or `skipped`, fails when it completed otherwise (`failure`, `timed_out`, `cancelled`, `action_required`, `startup_failure`, `stale`), and is pending until it completes; a status passes on `success`, is pending on `pending`, and fails on `failure` or `error`. The summary is `failing` if one fails, else `pending` if one is pending (or more were left unread), else `passing`, else `none`; with counts and the names of the failing ones.
+
+**Releases.** The latest release tag is the highest version among the tags matching `tag_pattern`.
+
+- **release-please**: the open release PR (label `autorelease: pending`, or a head branch starting `release-please--`) names the next version in its title. In a monorepo a component's release PR has a branch ending `--components--<name>`; the pattern names the component (`web-v*`: `web`), and only that component's release PR counts. A pattern without a component counts only a release PR of no component.
+- **conventional-commits**: the next version follows from the conventional commit subjects between the latest tag and the default branch (compare, at most 250 commits): a breaking change (`!` or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer in the body) bumps the major version, `feat` the minor, `fix` or `perf` the patch; nothing else needs a release. From a pre-release, a fix releases it (2.0.0-rc.1 → 2.0.0). With no tag yet, from the branch's newest 100 commits and 0.0.0. When more commits wait than were read, the next version is a lower bound (`next_at_least`, shown "≥ 1.5.0"). This assumes **squash merges**: a merged pull request is one change typed by its title, its squash commit (by merge commit, or `(#N)` ending the subject) is not listed again, but a breaking footer in that commit's body makes the change breaking. With merge commits, each commit of the pull request counts by its own subject.
+- **tags**: the latest tag only.
+
+A merged pull request is **released** once the latest tag contains its merge commit. Only pull requests merged into the default branch are tracked: one merged into another branch (a release branch, a stack) stays `merged`, with the reason "merged into <base>", and never counts as waiting. When the commits after the tag are all listed (release-please and conventional-commits, up to 250), a merge commit not among them is in the tag; otherwise compare `tag...merge` answers `behind` or `identical` (at most 30 comparisons per sync). The answer is recorded (the tag) and not asked again; a merge commit the tag does not contain is checked again only when a newer tag appears. The changes waiting for the next release are the merged pull requests not yet released plus the commits after the latest tag that came from none of them (by merge commit, or `(#N)` in a squash subject), grouped `feat`, `fix`, `other`.
+
+Everything is stored per project and repository (tables `vcs_prs`, `vcs_release`); a sync that changed something emits `work.updated` (which, unlike other events, wakes no lease poll). Merged and closed pull requests are deleted 14 days after they closed, and what no sync wrote for 7 days with them.
+
+**Stages.** `work.list` joins the stored pull requests with the project's jobs of the last 14 days, its active jobs, and the jobs on the head commits of its open pull requests however old (an indexed query by commit). A pull request's jobs are those on its **head commit**, from its repository when the job knows its `repo` (`host/owner/name` against `owner/name`). Of those, the latest of each scope counts (a cancelled rerun does not hide a result):
+
+| Stage | When |
+| --- | --- |
+| `building` | no Pitlane job on the head commit and no checks either (or all jobs were cancelled); also a draft, `changes_requested` or `review_required` pull request whose jobs and checks pass |
+| `testing` | a job on the head commit is queued or running (shown with its wait reason and predicted start, or its predicted end), or the jobs passed (or there are none) and checks are pending |
+| `failed` | the latest job of a scope failed (or ended in error or lost), or checks fail |
+| `ready` | every scope's latest job passed, checks pass (or there are none), and no review is outstanding |
+| `merged` | merged, not in the latest release tag (or merged into another branch than the default one) |
+| `released` | merged and contained in a release tag (the item names it) |
+
+A pull request with no Pitlane job on its head commit is staged by its checks and review alone, with the reason "checks only": failing checks → `failed`, pending → `testing`, passing and no review outstanding → `ready`. A branch with jobs and no pull request (an agent's work, say), other than the default branch, is an item too (a merged or closed pull request's branch only once it has a commit after the pull request's head): its newest commit's jobs give it `testing`, `failed`, `ready`, or `building` when they were cancelled; its link is the branch's page on the host. Each item names its **lead** job (running, else queued, else failed, else the newest), which the reason describes, and carries the agent session of its jobs' agent labels. Within a stage, items are ordered by their latest activity.
+
+`releases.next` (`GET /v1/projects/{project}/release`) returns the current and next version (or `next_note`: "nothing to release", "no release PR open", "tags only"), the release PR, the waiting changes by type and the release tags of the merged pull requests still stored. The **Work** page shows the stages as a list with counts per stage, the next release above it, and filters by author or agent and text; it refreshes on `work.updated` and on job events. `pitlane work` and `pitlane release next` print the same.
+
+## 11. Design constraints
 
 - **Orgs in the data model.** Every job, project, machine, token and event belongs to an `org`. A server has one implicit org today.
 - **A store interface.** The scheduler talks to a `Store` interface; SQLite is the implementation. The tests are written against the interface.
 - **Agents connect out.** Agents only make outbound HTTPS requests (long-poll leases, log uploads) and never accept connections, so they work behind NAT and firewalls. The tailnet-only bind is a server-side setting on top.
 - **Usage report.** The server keeps per-job resource usage (run time × cost, log and output bytes) for `usage.report`.
 
-## 11. Delivery plan
+## 12. Delivery plan
 
 **v0.1 (first PR):**
 - `serve`, `agent`, CLI and `mcp`, with jobs, labels, dedupe, priority, cost/labels/class-limit scheduling, fenced leases, git bundles, fresh container per job, services, caches and outputs.
@@ -290,7 +351,7 @@ Recipes in the guide (generic, no product names):
 
 **Later:** a shared build cache over the tailnet, and a cleaned-up history for the open-source release. A Homebrew tap when the repository is public: while it is private, a tap would need extra authentication plumbing, so machines install through the server (`GET /install.sh`, binaries fetched once with `pitlane release fetch`).
 
-## 12. Open questions
+## 13. Open questions
 
 1. **Container runtime on macOS.** OrbStack and Docker Desktop both expose a Docker socket; the agent talks to it through the Docker Engine API, with no CLI dependency. Is Podman support needed?
 2. **Services vs. in-image daemons.** Some stacks start their own databases inside the test container (e.g. a native Postgres runtime). Both work: `services` for sidecar images, or the image itself.

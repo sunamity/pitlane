@@ -10,6 +10,7 @@ import {
   CopyIcon,
   FolderGit2Icon,
   GaugeIcon,
+  GitPullRequestIcon,
   KeyRoundIcon,
   ListIcon,
   MonitorIcon,
@@ -28,6 +29,7 @@ import { useCopy } from "@/components/bits"
 import { q } from "@/lib/api/queries"
 import { isActive, type Job } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
+import { useWorkVisible } from "@/lib/work"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
@@ -73,6 +75,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   const { copy } = useCopy()
   const jobs = useQuery({ ...q.jobs({ limit: 200 }), enabled: open })
   const { canCancel, can } = useSession()
+  const workVisible = useWorkVisible()
   const [search, setSearch] = React.useState("")
 
   React.useEffect(() => {
@@ -139,6 +142,11 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               <Item onSelect={() => go("/")} value="Go to queue">
                 <ListIcon /> Go to Queue <Keys keys={["G", "Q"]} />
               </Item>
+              {workVisible && (
+                <Item onSelect={() => go("/work")} value="Go to work pull requests branches release">
+                  <GitPullRequestIcon /> Go to Work <Keys keys={["G", "W"]} />
+                </Item>
+              )}
               <Item onSelect={() => go("/agents")} value="Go to agents sessions">
                 <BotIcon /> Go to Agents <Keys keys={["G", "A"]} />
               </Item>

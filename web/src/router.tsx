@@ -13,6 +13,7 @@ import { QueuePage, type QueueSearch } from "@/routes/queue"
 import { SettingsPage } from "@/routes/settings"
 import { TokensPage } from "@/routes/tokens"
 import { UsagePage } from "@/routes/usage"
+import { WorkPage, type WorkSearch } from "@/routes/work"
 
 const str = (v: unknown) => (typeof v === "string" && v ? v : undefined)
 
@@ -33,6 +34,12 @@ const queue = createRoute({
   path: "/",
   component: QueuePage,
   validateSearch: (s: Record<string, unknown>): QueueSearch => ({ state: str(s.state), project: str(s.project), label: str(s.label), q: str(s.q), group: str(s.group) }),
+})
+const work = createRoute({
+  getParentRoute: () => app,
+  path: "/work",
+  component: WorkPage,
+  validateSearch: (s: Record<string, unknown>): WorkSearch => ({ project: str(s.project), stage: str(s.stage), who: str(s.who), q: str(s.q) }),
 })
 const job = createRoute({ getParentRoute: () => app, path: "/jobs/$id", component: JobPage })
 const machines = createRoute({
@@ -70,7 +77,7 @@ const settings = createRoute({ getParentRoute: () => app, path: "/settings", com
 const tokens = createRoute({ getParentRoute: () => app, path: "/tokens", component: TokensPage })
 const usage = createRoute({ getParentRoute: () => app, path: "/usage", component: UsagePage })
 
-const routeTree = root.addChildren([login, app.addChildren([queue, job, agents, machines, projects, project, profiles, events, settings, tokens, usage])])
+const routeTree = root.addChildren([login, app.addChildren([queue, work, job, agents, machines, projects, project, profiles, events, settings, tokens, usage])])
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true })
 

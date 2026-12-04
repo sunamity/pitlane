@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
+CREATE TABLE IF NOT EXISTS vcs_prs (
+	org TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, state TEXT NOT NULL,
+	closed_at INTEGER, body TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY (org, project, repo, number));
+CREATE TABLE IF NOT EXISTS vcs_release (
+	org TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, body TEXT NOT NULL, synced_at INTEGER NOT NULL,
+	PRIMARY KEY (org, project));
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -193,6 +199,7 @@ const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
 const addedIndexes = `
 DROP INDEX IF EXISTS jobs_profile;
 DROP INDEX IF EXISTS jobs_profile_passed;
+CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 `
 

@@ -68,6 +68,7 @@ func (s *Server) doctor(c *call) (any, error) {
 	if profiles, err := s.store.Profiles(ctx, org, ""); err == nil {
 		checks = append(checks, costCheck(profiles))
 	}
+	checks = append(checks, s.vcs.Doctor(ctx, projects, api.ScopeAllows(c.p.Scopes, api.ScopeOperate))...)
 	return api.Doctor{Checks: checks}, nil
 }
 

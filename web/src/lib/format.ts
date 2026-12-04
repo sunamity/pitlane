@@ -54,6 +54,15 @@ export function formatCpus(n: number): string {
   return String(Number(n.toFixed(n < 1 ? 2 : 1)))
 }
 
+/** Whether every word of the search `s` occurs in `hay` (case-insensitive): the text filters. */
+export function matchesWords(hay: string, s: string): boolean {
+  const h = hay.toLowerCase()
+  return s
+    .toLowerCase()
+    .split(/\s+/)
+    .every((t) => h.includes(t))
+}
+
 export const shortSha = (sha: string) => sha.slice(0, 7)
 
 export function plural(n: number, one: string, many = `${one}s`) {

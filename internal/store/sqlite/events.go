@@ -18,7 +18,7 @@ func (t *txn) emit(ctx context.Context, ev api.Event) error {
 }
 
 // record appends an event in the transaction and marks it as a change, but not one the
-// scheduler decides on (join requests): lease polls are not woken.
+// scheduler decides on (join requests, work.updated): lease polls are not woken.
 func (t *txn) record(ctx context.Context, ev api.Event) error {
 	t.changed = true
 	if ev.Labels == nil {
