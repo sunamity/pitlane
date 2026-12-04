@@ -48,6 +48,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `machines_list` | Capacity, labels, state and running jobs per machine. |
 | `machines_drain`, `machines_pause`, `machines_resume` | Machine operations (operate). |
 | `machines_invite`, `machines_remove` | Add or forget a machine (admin). |
+| `machines_requests`, `machines_approve`, `machines_reject` | Pending join requests from machines without a code; approve (by verification code or id, optionally overriding name, budget, labels) or reject them (admin). |
 | `projects_list`, `projects_get`, `projects_history` | Read project configs and versions. |
 | `projects_apply`, `projects_rollback` | Change project configs; `dry_run` shows the diff (admin). |
 | `settings_get`, `settings_put` | Class limits, lease TTL, max attempts, scheduling knobs (put: admin). |
