@@ -388,7 +388,7 @@ func (s *Store) Cancel(ctx context.Context, org, id, reason, actor string, owner
 		if err != nil {
 			return err
 		}
-		if ownerOnly && j.SubmittedBy != actor {
+		if ownerOnly && !api.SameSubmitter(j.SubmittedBy, actor) {
 			return api.E(api.CodeForbidden, "ask a token with operate scope", "job %s was submitted by %s; a submit token may only cancel its own jobs", id, j.SubmittedBy)
 		}
 		return t.cancel(ctx, j, reason, actor, &res)

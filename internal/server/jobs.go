@@ -156,7 +156,7 @@ func (s *Server) jobsWithdraw(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if j.SubmittedBy != c.p.Name && !api.ScopeAllows(c.p.Scopes, api.ScopeOperate) {
+	if !api.SameSubmitter(j.SubmittedBy, c.p.Name) && !api.ScopeAllows(c.p.Scopes, api.ScopeOperate) {
 		return nil, api.E(api.CodeForbidden, "ask a token with operate scope", "job %s was submitted by %s", id, j.SubmittedBy)
 	}
 	return s.store.Withdraw(c.r.Context(), c.org(), id, c.p.Name)

@@ -124,12 +124,13 @@ func testCancel(t *testing.T, e *env) {
 	q := e.submit("unit", label("branch", "x"))
 	_, err := e.s.Cancel(e.ctx, org, q.ID, "", "bob", true)
 	e.wantCode(err, api.CodeForbidden)
-	res, err := e.s.Cancel(e.ctx, org, q.ID, "", "alice", true)
+	// The submitter's own job, whatever the case of the name (an email from a proxy login).
+	res, err := e.s.Cancel(e.ctx, org, q.ID, "", "Alice", true)
 	e.must(err)
 	if len(res.Cancelled) != 1 || len(res.Stopping) != 0 {
 		t.Fatalf("queued cancel: %+v", res)
 	}
-	if j := e.job(q.ID); j.State != api.StateCancelled || j.FinishedAt == nil || j.Reason != "cancelled by alice" {
+	if j := e.job(q.ID); j.State != api.StateCancelled || j.FinishedAt == nil || j.Reason != "cancelled by Alice" {
 		t.Fatalf("queued job: %+v", j)
 	}
 
