@@ -1,6 +1,9 @@
 package server
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/vcs"
 )
@@ -15,6 +18,10 @@ func (s *Server) workProject(c *call, name string) (api.Project, error) {
 	if err != nil {
 		return api.Project{}, err
 	}
+	// The default is among the projects this caller may see.
+	if visible := slices.DeleteFunc(slices.Clone(ps), func(p api.Project) bool { return workHidden(c, p) != nil }); len(visible) > 0 {
+		ps = visible
+	}
 	p, ok := api.WorkProject(ps)
 	if !ok {
 		return api.Project{}, api.E(api.CodeUnknownProject, "projects.apply", "there are no projects yet")
@@ -22,11 +29,25 @@ func (s *Server) workProject(c *call, name string) (api.Project, error) {
 	return p, nil
 }
 
+// workHidden refuses a caller below the project's vcs.expose scope (default operate): the
+// pull requests of a private repository are not for every read login. A project without vcs
+// shows only Pitlane's own jobs, which read sees anyway.
+func workHidden(c *call, p api.Project) error {
+	if v := p.Spec.VCS; v != nil && !api.ScopeAllows(c.p.Scopes, v.ExposeScope()) {
+		return api.E(api.CodeForbidden, "ask an admin to set vcs.expose: read in project "+p.Name,
+			"the pull requests of project %s are visible to %s and above; %s has %s", p.Name, v.ExposeScope(), c.p.Name, strings.Join(c.p.Scopes, ","))
+	}
+	return nil
+}
+
 // workList is work.list: the project's pull requests and branches by stage. Reading it asks the
 // sync for fresh data (at most every few seconds); work.updated says when it has landed.
 func (s *Server) workList(c *call) (any, error) {
 	p, err := s.workProject(c, c.r.URL.Query().Get("project"))
 	if err != nil {
+		return nil, err
+	}
+	if err := workHidden(c, p); err != nil {
 		return nil, err
 	}
 	stages, err := s.store.Work(c.r.Context(), c.org(), p)
@@ -51,6 +72,9 @@ func (s *Server) releasesNext(c *call) (any, error) {
 	ctx, org := c.r.Context(), c.org()
 	p, err := s.store.Project(ctx, org, c.r.PathValue("project"))
 	if err != nil {
+		return nil, err
+	}
+	if err := workHidden(c, p); err != nil {
 		return nil, err
 	}
 	var spec api.VCSSpec

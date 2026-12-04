@@ -75,6 +75,9 @@ func vcsLine(st api.VCSStatus) string {
 	if st.StatusesOnly {
 		s += " · commit statuses only (the token cannot read check runs)"
 	}
+	if st.Truncated {
+		s += " · more pull requests than the sync reads: the most recently updated shown"
+	}
 	return s
 }
 
@@ -128,6 +131,9 @@ func (a *App) releaseNext(ctx context.Context, args []string) int {
 		return 0
 	}
 	next := cmp.Or(r.Next, r.NextNote, "?")
+	if r.NextAtLeast {
+		next = "≥ " + next
+	}
 	fmt.Fprintf(a.Stdout, "%s → %s (%s)\n", cmp.Or(r.LatestTag, "no release yet"), next, r.Convention)
 	if p := r.ReleasePR; p != nil {
 		fmt.Fprintf(a.Stdout, "release PR #%d %s (%s) %s\n", p.Number, p.Title, p.State, p.URL)
