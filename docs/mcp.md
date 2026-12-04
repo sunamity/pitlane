@@ -39,7 +39,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | --- | --- |
 | `jobs_run` | One call does it all: snapshots the repo at `repo_path` (dirty work tree included), uploads it, submits `project`/`scope` (or `command` on an `allow_command` scope), waits up to `wait_seconds`, and returns the job plus the last 200 log lines. Pass a `title` (one line) and a markdown `description` (what the change does, why, links) so people see what you are testing. **Start here.** |
 | `jobs_submit` | Queues a job for a commit already on the server (also with `title` and `description`). Use `jobs_run` when you have a local checkout. |
-| `agents_list` | Agent sessions active in the last `hours`: their jobs grouped by the token and its `session` label, else the token and its `agent` label, else the token, with the current job, counts and the newest jobs. |
+| `agents_list` | Agent sessions active in the last `hours`: their jobs grouped by the token and its `session` label, else `agent`, else the token, with the current job, counts and the newest jobs. |
 | `jobs_wait`, `jobs_get`, `jobs_list`, `jobs_stats` | Follow, read and find jobs. `jobs_list` filters by state, project and label; a queued job's `wait_reason` says why it has not started; `jobs_stats` counts jobs per state and what finished recently. |
 | `logs_tail`, `logs_get` | The last N lines of a log, or raw bytes from an offset. |
 | `outputs_get` | Files the job wrote to `$PITLANE_OUT`. |

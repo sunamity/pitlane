@@ -27,9 +27,8 @@ func (r AgentRow) lastActivity() time.Time {
 }
 
 // GroupAgents groups jobs, newest first, into agent sessions: by the submitting token and the
-// session label, else the token and the agent label, else the token alone. The token is part of
-// every key, so two submitters that pick the same session id (or agent name) never share a
-// session. Each session takes its descriptive labels from its newest job that has them. Sessions
+// session label, else the agent label, else the token. The token is part of a session's key, so
+// two submitters that pick the same session id never share a session. Each session takes its descriptive labels from its newest job that has them. Sessions
 // are ordered by last activity, newest first.
 func GroupAgents(rows []AgentRow) []api.AgentSession {
 	byKey := map[string]*api.AgentSession{}
@@ -39,7 +38,7 @@ func GroupAgents(rows []AgentRow) []api.AgentSession {
 		if s := r.Labels[api.LabelSession]; s != "" {
 			key = "session:" + s + "/" + key
 		} else if a := r.Labels[api.LabelAgent]; a != "" {
-			key = "agent:" + a + "/" + key
+			key = "agent:" + a
 		}
 		g := byKey[key]
 		if g == nil {

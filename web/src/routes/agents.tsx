@@ -203,7 +203,7 @@ export function AgentsPage() {
           )}
         </div>
         <p className="mt-4 text-xs text-muted-foreground">
-          Jobs are grouped by the token that submitted them and their <code className="font-mono">session</code> label, else <code className="font-mono">agent</code> label. Each card shows the five newest jobs.
+          Jobs are grouped by their <code className="font-mono">session</code> label (per token that submitted them), else <code className="font-mono">agent</code>, else the token. Each card shows the five newest jobs.
         </p>
       </div>
     </Page>

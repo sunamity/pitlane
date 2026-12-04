@@ -21,7 +21,7 @@ func onBranch(b, repo string) sub {
 	return func(s *store.Submission) { s.Request.Branch, s.Request.Repo = b, repo }
 }
 
-// testAgents: jobs grouped by token and session, else token and agent, else token; old finished jobs drop out,
+// testAgents: jobs grouped by token and session, else agent, else token; old finished jobs drop out,
 // active ones stay; branch and repo are stored and not part of the dedupe key.
 func testAgents(t *testing.T, e *env) {
 	e.project()
@@ -78,7 +78,7 @@ func testAgents(t *testing.T, e *env) {
 		s1.Current == nil || s1.Current.ID != a2.ID || s1.Running != 1 {
 		t.Fatalf("s1 %+v", s1)
 	}
-	if r := keys["agent:reviewer/token:bot"]; r.Token != "bot" || r.Current == nil || r.Current.ID != stale.ID || r.Queued != 1 || len(r.Jobs) != 1 {
+	if r := keys["agent:reviewer"]; r.Token != "bot" || r.Current == nil || r.Current.ID != stale.ID || r.Queued != 1 || len(r.Jobs) != 1 {
 		t.Fatalf("reviewer %+v", r)
 	}
 	if _, ok := keys["session:s-old/token:alice"]; ok {
