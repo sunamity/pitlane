@@ -1,5 +1,6 @@
 # Fixture project for test/e2e/e2e.sh. __IMAGE__ is replaced with the locally built base image.
 # Every scope must fit the e2e machine's budget (2 cpus, 2GiB), or its job would queue forever.
+# A service counts toward its scope's cost (default 0.5 cpus / 512MiB each).
 project: e2e
 image: __IMAGE__
 caches:

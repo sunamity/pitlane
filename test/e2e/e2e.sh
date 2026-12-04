@@ -10,6 +10,10 @@
 #   E2E_SKIP_IMAGE_BUILD=1  reuse an existing $E2E_IMAGE instead of building it
 #   E2E_IMAGE               base/helper image tag to build and use (default pitlane-base:e2e)
 #   E2E_STEP_TIMEOUT        seconds any single CLI call may take (default 300)
+#   DOCKER_HOST             the Docker daemon to use (the docker CLI and the agent both honour it)
+#   TMPDIR                  where the temp dir goes. The agent bind-mounts job directories from it,
+#                           so with a daemon in a VM or container it must be a path the daemon sees
+#                           at the same location.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
