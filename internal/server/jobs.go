@@ -38,7 +38,7 @@ func (s *Server) submit(c *call) (any, error) {
 		return nil, api.E(api.CodeCommitMissing, "git.negotiate + git.upload",
 			"commit %s is not in the server's mirror of %s", req.Commit, req.Project)
 	}
-	return s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Waiting: s.waitingMachines(c.org())})
+	return s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name})
 }
 
 func (s *Server) jobsList(c *call) (any, error) {
@@ -50,13 +50,27 @@ func (s *Server) jobsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx := store.WithWaiting(c.r.Context(), s.waitingMachines(c.org()))
-	return s.store.Jobs(ctx, c.org(), api.JobFilter{States: list(c, "state"), Project: c.r.URL.Query().Get("project"),
+	jobs, err := s.store.Jobs(c.r.Context(), c.org(), api.JobFilter{States: list(c, "state"), Project: c.r.URL.Query().Get("project"),
 		Labels: labels, Limit: int(min(limit, 1000))})
+	if err != nil {
+		return nil, err
+	}
+	return jobs, s.store.Annotate(c.r.Context(), c.org(), jobs)
 }
 
 func (s *Server) jobsGet(c *call) (any, error) {
-	return s.store.Job(store.WithWaiting(c.r.Context(), s.waitingMachines(c.org())), c.org(), c.r.PathValue("id"))
+	return s.shownJob(c, c.r.PathValue("id"))
+}
+
+// shownJob reads a job and adds the scheduler's view of it, as jobs.get shows it.
+func (s *Server) shownJob(c *call, id string) (api.Job, error) {
+	j, err := s.store.Job(c.r.Context(), c.org(), id)
+	if err != nil {
+		return j, err
+	}
+	js := []api.Job{j}
+	err = s.store.Annotate(c.r.Context(), c.org(), js)
+	return js[0], err
 }
 
 func (s *Server) jobsWait(c *call) (any, error) {
@@ -64,13 +78,15 @@ func (s *Server) jobsWait(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var j api.Job
+	id := c.r.PathValue("id")
 	err = s.poll(c.r.Context(), wait, func() (bool, error) {
-		var err error
-		j, err = s.store.Job(c.r.Context(), c.org(), c.r.PathValue("id"))
-		return api.Final(j.State), err
+		state, err := s.store.JobState(c.r.Context(), c.org(), id)
+		return api.Final(state), err
 	})
-	return j, err
+	if err != nil {
+		return nil, err
+	}
+	return s.shownJob(c, id)
 }
 
 func (s *Server) jobsCancel(c *call) (any, error) {

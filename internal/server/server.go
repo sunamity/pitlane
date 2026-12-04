@@ -101,9 +101,12 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if opts.DownloadsDir == "" {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
+	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
+		uploadWait: uploadSlotWait}
 	st, err := sqlite.Open(ctx, sqlite.Options{
-		Path:   filepath.Join(opts.DataDir, "pitlane.db"),
-		LogDir: filepath.Join(opts.DataDir, "logs"),
+		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
+		LogDir:  filepath.Join(opts.DataDir, "logs"),
+		Waiting: s.waitingMachines,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening the database: %w", err)
@@ -113,8 +116,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		st.Close()
 		return nil, err
 	}
-	return &Server{opts: opts, store: st, relay: relay, log: opts.Logger, waiting: map[string]int{},
-		gitSlots: make(chan struct{}, gitConcurrency), uploadWait: uploadSlotWait}, nil
+	s.store, s.relay = st, relay
+	return s, nil
 }
 
 // Close closes the store. Stop Run and the HTTP server first.
@@ -273,19 +276,20 @@ func (s *Server) waitingMachines(org string) []string {
 // poll calls check until it reports done, the store changes no more before wait, or ctx ends.
 // The change channel is taken before each check so no change is missed.
 func (s *Server) poll(ctx context.Context, wait time.Duration, check func() (bool, error)) error {
-	return s.pollUntil(ctx, wait, func() (bool, time.Time, error) {
+	return s.pollUntil(ctx, wait, s.store.Changes, func() (bool, time.Time, error) {
 		done, err := check()
 		return done, time.Time{}, err
 	})
 }
 
-// pollUntil is poll whose check may also name a time to check again without a change (a
-// scheduler hold that expires); zero means only a change.
-func (s *Server) pollUntil(ctx context.Context, wait time.Duration, check func() (bool, time.Time, error)) error {
+// pollUntil calls check until it reports done, changes() fires no more before wait, or ctx
+// ends. check may also name a time to check again without a change (a threshold of the
+// scheduler's rules); zero means only a change.
+func (s *Server) pollUntil(ctx context.Context, wait time.Duration, changes func() <-chan struct{}, check func() (bool, time.Time, error)) error {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
-		changed := s.store.Changes()
+		changed := changes()
 		done, recheck, err := check()
 		if done || err != nil {
 			return err

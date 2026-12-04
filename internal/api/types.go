@@ -256,6 +256,10 @@ type Job struct {
 	SchedCost *Resources `json:"sched_cost,omitempty"`
 	Estimate  *Estimate  `json:"estimate,omitempty"` // the learned estimate for its scope, if any
 	Usage     *JobUsage  `json:"usage,omitempty"`    // what the last attempt measured
+
+	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
+	// the server: the store reads it with the job and uses it to annotate; not part of the API.
+	ProfileKey string `json:"-"`
 }
 
 // JobFilter selects jobs for list and bulk cancel. Labels match all given key=value pairs.
@@ -363,11 +367,6 @@ type LeaseRequest struct {
 	Running []string `json:"running"` // job ids the agent is still running (lets the server spot drift)
 	WaitMs  int64    `json:"wait_ms"` // <= 60000
 	Version string   `json:"version"`
-	// JobMemory is the memory each running job's containers (job and services) use right now,
-	// by job id, in bytes, from container stats. The server counts each running job as the
-	// larger of this and its scheduled memory, and admits a job only if that sum plus the job's
-	// estimate fits the budget. A job that ends drops out, however old this report is.
-	JobMemory map[string]int64 `json:"job_memory,omitempty"`
 }
 
 // Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.
@@ -392,7 +391,10 @@ type Lease struct {
 	CPUOvercommit float64    `json:"cpu_overcommit,omitempty"`
 }
 
-// LogReply answers POST /v1/jobs/{id}/log?lease=&offset= (raw body; empty = plain heartbeat).
+// LogReply answers POST /v1/jobs/{id}/attempt/log?lease=&offset=&mem= (raw body; empty = plain
+// heartbeat). mem is the memory the job's containers use now: the server counts a running job
+// as the larger of it and its scheduled memory, and admits a job only if what the running jobs
+// hold plus its scheduling cost fits the budget.
 type LogReply struct {
 	Accepted int64 `json:"accepted"` // bytes of this attempt's log the server holds
 	Cancel   bool  `json:"cancel"`

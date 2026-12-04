@@ -156,6 +156,7 @@ func (s *Store) PutSettings(ctx context.Context, org string, in api.Settings, ac
 		return in, err
 	}
 	return in, s.tx(ctx, func(t *txn) error {
+		t.learned = true // profile_window and memory_headroom shape the estimates
 		if _, err := t.ExecContext(ctx, `INSERT INTO settings (org, body) VALUES (?, ?)
 			ON CONFLICT (org) DO UPDATE SET body = excluded.body`, org, toJSON(in)); err != nil {
 			return err

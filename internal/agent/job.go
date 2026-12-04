@@ -84,6 +84,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 		onCancel:  func() { cancel(errCancelled) },
 		onPreempt: func() { cancel(errPreempted) },
 		onStale:   func() { cancel(errStale) },
+		mem:       func() int64 { return a.memInUse(l.JobID) },
 	}
 	up.start() // the lease was granted just now: its TTL runs from here
 	upCtx, stopUp := context.WithCancel(context.Background())

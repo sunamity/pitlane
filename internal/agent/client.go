@@ -179,10 +179,13 @@ func (c *machineClient) Lease(ctx context.Context, req api.LeaseRequest) (*api.L
 }
 
 // Log appends p at offset of the attempt's log (an empty p is a plain heartbeat).
-func (c *machineClient) Log(ctx context.Context, jobID, lease string, offset int64, p []byte) (api.LogReply, error) {
+func (c *machineClient) Log(ctx context.Context, jobID, lease string, offset int64, p []byte, mem int64) (api.LogReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	q := url.Values{"lease": {lease}, "offset": {strconv.FormatInt(offset, 10)}}
+	if mem > 0 {
+		q.Set("mem", strconv.FormatInt(mem, 10))
+	}
 	resp, err := c.do(ctx, "POST", jobPath(jobID, "log"), q, bytes.NewReader(p), "application/octet-stream")
 	if err != nil {
 		return api.LogReply{}, err

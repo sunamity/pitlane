@@ -63,7 +63,7 @@ type fakeLog struct {
 	capBody   int // accept at most this many bytes per post (0 = all)
 }
 
-func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.LogReply, error) {
+func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte, _ int64) (api.LogReply, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, off)
@@ -200,7 +200,7 @@ type failingLog struct {
 	calls int
 }
 
-func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte) (api.LogReply, error) {
+func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte, _ int64) (api.LogReply, error) {
 	f.mu.Lock()
 	f.calls++
 	f.mu.Unlock()
@@ -470,16 +470,16 @@ func TestMachineClientErrors(t *testing.T) {
 	if l, err := c.Lease(ctx, api.LeaseRequest{WaitMs: 10}); l != nil || err != nil {
 		t.Fatalf("204 lease: %v %v", l, err)
 	}
-	_, err := c.Log(ctx, "j", "l", 5, nil)
+	_, err := c.Log(ctx, "j", "l", 5, nil, 0)
 	var lc *logConflict
 	if !errors.As(err, &lc) || lc.accepted != 0 || !isCode(err, api.CodeConflict) {
 		t.Fatalf("conflict: %#v", err)
 	}
-	_, err = c.Log(ctx, "j", "l", 7, nil)
+	_, err = c.Log(ctx, "j", "l", 7, nil, 0)
 	if !errors.As(err, &lc) || lc.accepted != 3 {
 		t.Fatalf("conflict with header: %#v", err)
 	}
-	if _, err := c.Log(ctx, "j", "l", 0, nil); !isCode(err, api.CodeStaleLease) || retryable(err) {
+	if _, err := c.Log(ctx, "j", "l", 0, nil, 0); !isCode(err, api.CodeStaleLease) || retryable(err) {
 		t.Fatalf("stale: %v", err)
 	}
 	if err := c.Report(ctx, "j", "l", api.Report{}); !retryable(err) || !isCode(err, api.CodeInternal) {
@@ -562,7 +562,7 @@ type blockingLog struct {
 	release chan struct{}
 }
 
-func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte) (api.LogReply, error) {
+func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte, mem int64) (api.LogReply, error) {
 	if len(p) > 0 {
 		select { // only the first post is announced; later ones pass once released
 		case f.entered <- struct{}{}:
@@ -570,7 +570,7 @@ func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte)
 		}
 		<-f.release
 	}
-	return f.fakeLog.Log(ctx, j, l, off, p)
+	return f.fakeLog.Log(ctx, j, l, off, p, mem)
 }
 
 func TestLogBufferWriteDuringPost(t *testing.T) {

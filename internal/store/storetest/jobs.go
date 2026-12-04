@@ -143,7 +143,7 @@ func testCancel(t *testing.T, e *env) {
 	if j := e.job(r.ID); j.State != api.StateRunning || !j.CancelReq {
 		t.Fatalf("running job: %+v", j)
 	}
-	reply, err := e.s.AppendLog(e.ctx, org, m, r.ID, l.LeaseID, 0, nil)
+	reply, err := e.s.AppendLog(e.ctx, org, m, r.ID, l.LeaseID, 0, nil, 0)
 	e.must(err)
 	if !reply.Cancel {
 		t.Fatal("heartbeat must carry the cancel flag")
@@ -168,7 +168,6 @@ func testCancel(t *testing.T, e *env) {
 		t.Fatalf("reaped cancel: %+v", j)
 	}
 
-	e.settings(func(s *api.Settings) { s.PackWindow = 1 }) // first fit: x1 before the bigger x2
 	x1 := e.submit("unit", label("branch", "y"))
 	x2 := e.submit("full", label("branch", "y"))
 	other := e.submit("unit", label("branch", "z"))
@@ -226,18 +225,19 @@ func testPrioritize(t *testing.T, e *env) {
 func testIfIdle(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m1", 2, "4GiB")
-	_, err := e.submitErr("unit", handoff, ifIdle())
-	e.wantCode(err, api.CodeNoIdleMachine)
-	_, err = e.submitErr("full", handoff, ifIdle(m))
+	_, err := e.submitErr("unit", handoff, ifIdle)
+	e.wantCode(err, api.CodeNoIdleMachine) // no machine waiting
+	e.setWaiting(m)
+	_, err = e.submitErr("full", handoff, ifIdle)
 	e.wantCode(err, api.CodeNoIdleMachine) // too big for m1
-	j, err := e.submitErr("unit", handoff, ifIdle(m))
+	j, err := e.submitErr("unit", handoff, ifIdle)
 	e.must(err)
 	if j.Job.State != api.StateQueued {
 		t.Fatalf("if_idle accepted: %+v", j)
 	}
 	_, err = e.s.SetMachineState(e.ctx, org, m, "paused", "ops")
 	e.must(err)
-	_, err = e.submitErr("unit", handoff, ifIdle(m))
+	_, err = e.submitErr("unit", handoff, ifIdle)
 	e.wantCode(err, api.CodeNoIdleMachine)
 }
 

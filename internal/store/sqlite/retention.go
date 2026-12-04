@@ -32,6 +32,7 @@ func (s *Store) Purge(ctx context.Context, org string, before time.Time) (int, e
 			if _, err := t.ExecContext(ctx, `DELETE FROM requests WHERE org = ? AND job_id = ?`, org, id); err != nil {
 				return err
 			}
+			t.learned = true // a purged run may have fed a profile
 			if _, err := t.ExecContext(ctx, `DELETE FROM jobs WHERE org = ? AND id = ?`, org, id); err != nil {
 				return err
 			}

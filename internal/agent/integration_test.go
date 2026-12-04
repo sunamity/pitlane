@@ -54,7 +54,7 @@ type fakeServer struct {
 	bundles  []int // status of each bundle answer (200 or 204)
 	lastReq  api.LeaseRequest
 	leaseReq int
-	maxMem   int64 // the most memory in use a lease poll reported
+	maxMem   int64 // the most memory in use a heartbeat reported
 }
 
 func (f *fakeServer) job(id string) *fakeJob {
@@ -124,11 +124,6 @@ func (f *fakeServer) handler() http.Handler {
 		}
 		f.mu.Lock()
 		f.lastReq, f.leaseReq = req, f.leaseReq+1
-		var inUse int64
-		for _, n := range req.JobMemory {
-			inUse += n
-		}
-		f.maxMem = max(f.maxMem, inUse)
 		f.mu.Unlock()
 		select {
 		case l := <-f.queue:
@@ -144,9 +139,11 @@ func (f *fakeServer) handler() http.Handler {
 			return
 		}
 		off, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		mem, _ := strconv.ParseInt(r.URL.Query().Get("mem"), 10, 64) // the heartbeat's measured memory
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		j.logPosts++
+		f.maxMem = max(f.maxMem, mem)
 		if off > int64(len(j.log)) {
 			n := len(j.log)
 			f.mu.Unlock()
@@ -539,7 +536,7 @@ echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commi
 	maxMem := fs.maxMem
 	fs.mu.Unlock()
 	if maxMem < 40e6 {
-		t.Errorf("lease polls reported at most %d bytes in use while U held 50 MB", maxMem)
+		t.Errorf("heartbeats reported at most %d bytes in use while U held 50 MB", maxMem)
 	}
 
 	// P: preempted by the server while running: stopped, reported as preempted, no outputs.

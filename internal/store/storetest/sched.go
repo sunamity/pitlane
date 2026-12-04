@@ -42,6 +42,7 @@ func (e *env) profiles() map[string]api.Profile {
 // job as min(declared, estimate). The container keeps the declared limit.
 func testProfiles(t *testing.T, e *env) {
 	e.project()
+	e.settings(func(s *api.Settings) { s.ProfileWindow = 20 })
 	m := e.join("m", 8, "32GiB")
 	for range 2 {
 		e.submit("unit")
@@ -59,7 +60,10 @@ func testProfiles(t *testing.T, e *env) {
 	if j.SchedCost != nil {
 		t.Fatalf("submit result is not annotated: %+v", j.SchedCost)
 	}
-	if got := e.job(j.ID); got.Estimate != nil || got.SchedCost == nil || got.SchedCost.CPUs != 2 {
+	if got := e.job(j.ID); got.SchedCost != nil || got.WaitReason != "" {
+		t.Fatalf("a plain read is not annotated: %+v", got)
+	}
+	if got := e.shown(j.ID); got.Estimate != nil || got.SchedCost == nil || got.SchedCost.CPUs != 2 {
 		t.Fatalf("queued with two samples: est %+v cost %+v", got.Estimate, got.SchedCost)
 	}
 	e.run(m, api.StatePassed, usage(gib, 0.5, time.Minute))
@@ -70,11 +74,11 @@ func testProfiles(t *testing.T, e *env) {
 		t.Fatalf("three samples: %+v", p)
 	}
 	j = e.submit("unit")
-	if got := e.job(j.ID); got.Estimate == nil || got.SchedCost.CPUs != 0.5 || got.WaitReason == "" {
+	if got := e.shown(j.ID); got.Estimate == nil || got.SchedCost.CPUs != 0.5 || got.WaitReason == "" {
 		t.Fatalf("queued job carries its estimate and scheduling cost: %+v %+v %q", got.Estimate, got.SchedCost, got.WaitReason)
 	}
 	l := e.claim(m)
-	if l == nil || l.SchedCost == nil || l.SchedCost.CPUs != 0.5 || l.SchedCost.Memory != wantMem || l.Spec.Cost.CPUs != 2 || l.CPUOvercommit != 1.25 {
+	if l == nil || l.SchedCost == nil || l.SchedCost.CPUs != 0.5 || l.SchedCost.Memory != wantMem || l.Spec.Cost.CPUs != 2 || l.CPUOvercommit != 1 {
 		t.Fatalf("lease: %+v", l)
 	}
 	if got := e.job(l.JobID); got.SchedCost == nil || got.SchedCost.CPUs != 0.5 || !strings.Contains(e.log(l.JobID), "scheduled as 0.5 cpus") {
@@ -112,19 +116,20 @@ func testProfiles(t *testing.T, e *env) {
 	}
 }
 
-// A running job counts as the larger of its scheduled and its measured memory; a job that
-// ended drops out even if the last report still lists it.
+// A running job holds the larger of its scheduled and its measured memory, reported with its
+// heartbeat; when it ends, what it held is free again.
 func testMemoryPressure(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m", 8, "16GiB")
 	e.submit("unit") // 4 GiB
 	a := e.claim(m)
-	e.submit("unit")
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{JobMemory: map[string]int64{a.JobID: 13 * gib, "unknown": 50 * gib}}))
+	queued := e.submit("unit")
+	_, err := e.s.AppendLog(e.ctx, org, m, a.JobID, a.LeaseID, 0, nil, 13*gib)
+	e.must(err)
 	if l := e.claim(m); l != nil {
 		t.Fatalf("13 GiB in use + 4 GiB exceeds 16 GiB: %+v", l)
 	}
-	if w := e.job(e.events(api.EvJobQueued)[1].JobID).WaitReason; w != "starts ~1h on m" { // a's timeout
+	if w := e.shown(queued.ID).WaitReason; w != "starts ~1h on m" { // a's timeout
 		t.Fatalf("wait reason: %q", w)
 	}
 	e.must(e.s.Report(e.ctx, org, m, a.JobID, a.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
@@ -133,7 +138,8 @@ func testMemoryPressure(t *testing.T, e *env) {
 		t.Fatal("the job that used 13 GiB ended: room again")
 	}
 	e.submit("unit")
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{JobMemory: map[string]int64{b.JobID: gib}}))
+	_, err = e.s.AppendLog(e.ctx, org, m, b.JobID, b.LeaseID, 0, nil, gib)
+	e.must(err)
 	if l := e.claim(m); l == nil {
 		t.Fatal("below its scheduled memory the schedule counts: 4 + 4 GiB fit")
 	}
@@ -148,7 +154,7 @@ func testPreemption(t *testing.T, e *env) {
 	spec.Scopes["batch"] = sc
 	_, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
 	e.must(err)
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1; s.MaxAttempts = 1 })
+	e.settings(func(s *api.Settings) { s.PreemptAfter = "2m"; s.MaxAttempts = 1 })
 	m := e.join("m", 4, "8GiB")
 
 	old := e.submit("batch") // preemptible by scope
@@ -166,13 +172,13 @@ func testPreemption(t *testing.T, e *env) {
 	if n, err := e.s.Preempt(e.ctx, org); err != nil || n != 0 {
 		t.Fatalf("before preempt_after: %d %v", n, err)
 	}
-	if w := e.job(urgent.ID).WaitReason; w != "starts ~59m on m" { // the younger job's timeout
+	if w := e.shown(urgent.ID).WaitReason; w != "starts ~59m on m" { // the younger job's timeout
 		t.Fatalf("wait reason: %q", w)
 	}
 	for range 5 { // heartbeats keep both leases
 		e.clock.Advance(25 * time.Second)
 		for _, l := range []*api.Lease{lOld, lYoung} {
-			_, err := e.s.AppendLog(e.ctx, org, m, l.JobID, l.LeaseID, 0, nil)
+			_, err := e.s.AppendLog(e.ctx, org, m, l.JobID, l.LeaseID, 0, nil, 0)
 			e.must(err)
 		}
 	}
@@ -188,7 +194,7 @@ func testPreemption(t *testing.T, e *env) {
 	if j := e.job(old.ID); j.PreemptReq {
 		t.Fatal("the older job keeps running")
 	}
-	reply, err := e.s.AppendLog(e.ctx, org, m, young.ID, lYoung.LeaseID, 0, nil)
+	reply, err := e.s.AppendLog(e.ctx, org, m, young.ID, lYoung.LeaseID, 0, nil, 0)
 	e.must(err)
 	if !reply.Preempt || reply.Cancel {
 		t.Fatalf("heartbeat carries the preempt flag: %+v", reply)
@@ -217,13 +223,13 @@ func testPreemption(t *testing.T, e *env) {
 	}
 	e.submit("unit", prio(5))
 	e.clock.Advance(3 * time.Minute)
-	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil)
+	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0)
 	e.must(err)
 	if n, _ := e.s.Preempt(e.ctx, org); n != 1 {
 		t.Fatalf("second preemption: %d", n)
 	}
 	e.clock.Advance(20 * time.Second)
-	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil)
+	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0)
 	e.must(err)
 	e.clock.Advance(15 * time.Second)
 	_, err = e.s.Reap(e.ctx, org)
@@ -239,20 +245,20 @@ func testPreemption(t *testing.T, e *env) {
 // A cancel wins over a preemption.
 func testPreemptCancel(t *testing.T, e *env) {
 	e.project()
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 })
+	e.settings(func(s *api.Settings) { s.PreemptAfter = "2m" })
 	m := e.join("m", 2, "8GiB")
 	v := e.submit("unit", func(s *store.Submission) { s.Request.Preemptible = true })
 	l := e.claim(m)
 	e.submit("unit", prio(5))
 	e.clock.Advance(3 * time.Minute)
-	_, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil)
+	_, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil, 0)
 	e.must(err)
 	if n, _ := e.s.Preempt(e.ctx, org); n != 1 {
 		t.Fatal("preempt")
 	}
 	_, err = e.s.Cancel(e.ctx, org, v.ID, "", "ops", false)
 	e.must(err)
-	reply, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil)
+	reply, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil, 0)
 	e.must(err)
 	if !reply.Cancel || reply.Preempt {
 		t.Fatalf("cancel wins: %+v", reply)
@@ -267,13 +273,13 @@ func testPreemptCancel(t *testing.T, e *env) {
 func testWaitReasons(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m", 2, "8GiB")
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 })
 	arm := e.submit("arm")
 	e.submit("unit")
 	e.claim(m)
 	unit := e.submit("unit")
 	jobs, err := e.s.Jobs(e.ctx, org, api.JobFilter{States: []string{api.StateQueued}})
 	e.must(err)
+	e.must(e.s.Annotate(e.ctx, org, jobs))
 	got := map[string]string{}
 	for _, j := range jobs {
 		got[j.ID] = j.WaitReason
@@ -281,7 +287,7 @@ func testWaitReasons(t *testing.T, e *env) {
 	if got[arm.ID] != "needs label arm64" || got[unit.ID] != "starts ~1h on m" { // the running job's timeout
 		t.Fatalf("reasons: %+v", got)
 	}
-	if j := e.job(arm.ID); j.EstimatedStart != nil {
+	if j := e.shown(arm.ID); j.EstimatedStart != nil {
 		t.Fatal("no machine can run it: no estimated start")
 	}
 }
@@ -290,7 +296,7 @@ func testWaitReasons(t *testing.T, e *env) {
 func testFairShareStore(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m", 2, "4GiB")
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 })
+	e.settings(func(s *api.Settings) { s.FairHalflife = "1h" })
 	var alice []api.Job
 	for range 3 {
 		alice = append(alice, e.submit("unit", by("alice")))
@@ -320,28 +326,134 @@ func testFairShareStore(t *testing.T, e *env) {
 	}
 }
 
-// The generation moves with scheduling changes, not with log bytes.
-func testGeneration(t *testing.T, e *env) {
+// SchedChanges fires with what scheduling decides on, not with log bytes or plain heartbeats;
+// a job's memory rising above what it held is a scheduling change.
+func testSchedChanges(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m", 8, "16GiB")
-	g0 := e.s.Generation()
+	fired := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+	ch := e.s.SchedChanges()
 	j := e.submit("unit")
-	g1 := e.s.Generation()
-	if g1 == g0 {
-		t.Fatal("submit must move the generation")
+	if !fired(ch) {
+		t.Fatal("submit is a scheduling change")
 	}
+	ch = e.s.SchedChanges()
 	l := e.claim(m)
-	g2 := e.s.Generation()
-	if g2 == g1 {
-		t.Fatal("claim must move the generation")
+	if !fired(ch) {
+		t.Fatal("claim is a scheduling change")
 	}
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("hello\n"))
+	ch = e.s.SchedChanges()
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("hello\n"), 3*gib)
 	e.must(err)
-	if e.s.Generation() != g2 {
-		t.Fatal("log bytes must not move the generation")
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, Version: "test"}))
+	if fired(ch) {
+		t.Fatal("log bytes, memory under the schedule and an unchanged touch are not scheduling changes")
 	}
+	_, err = e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 6, nil, 5*gib)
+	e.must(err)
+	if !fired(ch) {
+		t.Fatal("memory above the schedule (4 GiB) is a scheduling change")
+	}
+	ch = e.s.SchedChanges()
+	_, err = e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 6, nil, 4*gib)
+	e.must(err)
+	if fired(ch) {
+		t.Fatal("memory falling is not a scheduling change")
+	}
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 6, Memory: "16GiB"}}))
+	if !fired(ch) {
+		t.Fatal("a new budget is a scheduling change")
+	}
+	ch = e.s.SchedChanges()
 	e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
-	if e.s.Generation() == g2 {
-		t.Fatal("report must move the generation")
+	if !fired(ch) {
+		t.Fatal("report is a scheduling change")
+	}
+}
+
+// One stop request per running job. A preemption is delivered by the heartbeat only while its
+// job still needs the room, and withdrawn otherwise; once delivered it is final.
+func testStopRequest(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.PreemptAfter = "2m" })
+	m := e.join("m", 2, "8GiB")
+	v := e.submit("unit", func(s *store.Submission) { s.Request.Preemptible = true })
+	lv := e.claim(m)
+	urgent := e.submit("unit", prio(5))
+	e.clock.Advance(3 * time.Minute)
+	beat := func() api.LogReply {
+		t.Helper()
+		r, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0)
+		e.must(err)
+		return r
+	}
+	beat()
+	if n, _ := e.s.Preempt(e.ctx, org); n != 1 || !e.job(v.ID).PreemptReq {
+		t.Fatal("preemption requested")
+	}
+	// The urgent job is cancelled before the heartbeat: the request is withdrawn.
+	_, err := e.s.Cancel(e.ctx, org, urgent.ID, "", "ops", false)
+	e.must(err)
+	if r := beat(); r.Preempt || r.Cancel || e.job(v.ID).PreemptReq || !strings.Contains(e.log(v.ID), "preemption withdrawn") {
+		t.Fatalf("withdrawn: %+v", r)
+	}
+	err = e.s.Report(e.ctx, org, m, v.ID, lv.LeaseID, api.Report{State: api.StatePreempted})
+	e.wantCode(err, api.CodeBadRequest)
+
+	// Asked again for a new urgent job; delivered; then a machine frees up: still final.
+	e.submit("unit", prio(5))
+	e.clock.Advance(3 * time.Minute)
+	beat()
+	if n, _ := e.s.Preempt(e.ctx, org); n != 1 {
+		t.Fatal("second request")
+	}
+	if r := beat(); !r.Preempt {
+		t.Fatalf("delivered: %+v", r)
+	}
+	e.join("m2", 4, "8GiB")
+	if r := beat(); !r.Preempt {
+		t.Fatalf("a delivered preemption stays: %+v", r)
+	}
+	e.must(e.s.Report(e.ctx, org, m, v.ID, lv.LeaseID, api.Report{State: api.StatePreempted}))
+	if j := e.job(v.ID); j.State != api.StateQueued || j.Preemptions != 1 || j.PreemptReq {
+		t.Fatalf("requeued: %+v", j)
+	}
+}
+
+// The scheduler's inputs are cached between scheduling changes, and every change drops them.
+func testSnapshotCache(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m", 1, "8GiB")
+	j := e.submit("unit") // 2 cpus: does not fit
+	if l := e.claim(m); l != nil {
+		t.Fatal("too big")
+	}
+	if w := e.shown(j.ID).WaitReason; w != "no machine has 2 CPU" {
+		t.Fatalf("reason: %q", w)
+	}
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 2, Memory: "8GiB"}}))
+	if w := e.shown(j.ID).WaitReason; w != "starting" {
+		t.Fatalf("the new budget is seen: %q", w)
+	}
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 1, Memory: "8GiB"}}))
+	if l := e.claim(m); l != nil {
+		t.Fatal("budget lowered again")
+	}
+	e.settings(func(s *api.Settings) { s.CPUOvercommit = 2 })
+	if l := e.claim(m); l == nil || l.JobID != j.ID {
+		t.Fatalf("new settings are seen: %+v", l)
+	}
+	// A machine that stops calling goes offline without any change being written.
+	e.submit("unit")
+	e.clock.Advance(3 * time.Minute)
+	if w := e.shown(e.events(api.EvJobQueued)[1].JobID).WaitReason; w != "no machine online" {
+		t.Fatalf("offline: %q", w)
 	}
 }

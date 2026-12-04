@@ -32,7 +32,7 @@ func testClaimConcurrent(t *testing.T, e *env) {
 			go func() {
 				defer wg.Done()
 				for {
-					c, err := e.s.Claim(e.ctx, org, m, nil)
+					c, err := e.s.Claim(e.ctx, org, m)
 					l := c.Lease
 					if err != nil {
 						t.Error(err)
@@ -112,7 +112,7 @@ func testClaimRules(t *testing.T, e *env) {
 	if l := e.claim(big); l != nil && l.HeartbeatMs != 3000 {
 		t.Fatalf("heartbeat: %+v", l)
 	}
-	_, err = e.s.Claim(e.ctx, org, "ghost", nil)
+	_, err = e.s.Claim(e.ctx, org, "ghost")
 	e.wantCode(err, api.CodeNotFound)
 }
 
@@ -126,24 +126,24 @@ func testLogAndFencing(t *testing.T, e *env) {
 		t.Fatalf("lease: %+v", l)
 	}
 
-	r, err := e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello "))
+	r, err := e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello "), 0)
 	e.must(err)
 	if r.Accepted != 6 || r.Cancel {
 		t.Fatalf("append: %+v", r)
 	}
-	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello world\n"))
+	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 0, []byte("hello world\n"), 0)
 	e.must(err)
 	if r.Accepted != 12 {
 		t.Fatalf("resend keeps only the new suffix: %+v", r)
 	}
-	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 20, []byte("gap"))
+	r, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 20, []byte("gap"), 0)
 	e.wantCode(err, api.CodeConflict)
 	if r.Accepted != 12 {
 		t.Fatalf("conflict reply carries accepted: %+v", r)
 	}
-	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, "l-wrong", 12, []byte("x"))
+	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, "l-wrong", 12, []byte("x"), 0)
 	e.wantCode(err, api.CodeStaleLease)
-	_, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l.LeaseID, 12, []byte("x"))
+	_, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l.LeaseID, 12, []byte("x"), 0)
 	e.wantCode(err, api.CodeStaleLease)
 	_, err = e.s.LeasedJob(e.ctx, org, m1, j.ID, l.LeaseID)
 	e.must(err)
@@ -164,14 +164,14 @@ func testLogAndFencing(t *testing.T, e *env) {
 	if l2 == nil || l2.Attempt != 2 || l2.LeaseID == l.LeaseID {
 		t.Fatalf("second lease: %+v", l2)
 	}
-	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 12, []byte("late"))
+	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l.LeaseID, 12, []byte("late"), 0)
 	e.wantCode(err, api.CodeStaleLease)
 	e.wantCode(e.s.Report(e.ctx, org, m1, j.ID, l.LeaseID, api.Report{State: api.StatePassed}), api.CodeStaleLease)
 	_, err = e.s.LeasedJob(e.ctx, org, m1, j.ID, l.LeaseID)
 	e.wantCode(err, api.CodeStaleLease)
 
 	// The new attempt's offsets start at zero.
-	r, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l2.LeaseID, 0, []byte("again\n"))
+	r, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l2.LeaseID, 0, []byte("again\n"), 0)
 	e.must(err)
 	if r.Accepted != 6 {
 		t.Fatalf("attempt 2 accepted: %+v", r)
@@ -201,7 +201,7 @@ func testHeartbeatExtends(t *testing.T, e *env) {
 		t.Fatalf("lease_ttl_ms %d, want the settings' 30s", l.LeaseTTLMs)
 	}
 	e.clock.Advance(20 * time.Second)
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, nil)
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, nil, 0)
 	e.must(err)
 	e.clock.Advance(20 * time.Second)
 	if n, _ := e.s.Reap(e.ctx, org); n != 0 {
@@ -282,9 +282,8 @@ func testServiceCost(t *testing.T, e *env) {
 	if res.Project.Spec.Scopes["it"].Services["cache"].Cost != nil {
 		t.Fatal("the stored project must keep the service as written (no default filled in)")
 	}
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 }) // exact budgets
-	tight := e.join("tight", 2, "3GiB")                       // fits the job container alone, not with its services
-	roomy := e.join("roomy", 3, "4GiB")                       // fits 1 + 1 + 0.5 cpus, 1 + 1 + 0.5 GiB
+	tight := e.join("tight", 2, "3GiB") // fits the job container alone, not with its services
+	roomy := e.join("roomy", 3, "4GiB") // fits 1 + 1 + 0.5 cpus, 1 + 1 + 0.5 GiB
 	j, err := e.s.Submit(e.ctx, org, store.Submission{Request: api.SubmitRequest{Project: "svc", Scope: "it", Commit: e.commit()}, Actor: "alice"})
 	e.must(err)
 	if c := j.Job.Spec.Services["cache"].Cost; c == nil || c.CPUs != 0.5 || c.Memory != "512MiB" {
@@ -307,8 +306,9 @@ func testServiceCost(t *testing.T, e *env) {
 		}
 	}
 	// if_idle applies the same test.
+	e.setWaiting(tight)
 	_, err = e.s.Submit(e.ctx, org, store.Submission{Request: api.SubmitRequest{Project: "svc", Scope: "it", Commit: e.commit(), IfIdle: true},
-		Actor: "alice", Waiting: []string{tight}})
+		Actor: "alice"})
 	e.wantCode(err, api.CodeNoIdleMachine)
 }
 
@@ -326,7 +326,7 @@ func testLogCap(t *testing.T, e *env) {
 	post := func(n int) {
 		t.Helper()
 		data := []byte(strings.Repeat(string(chunk), n))
-		r, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, data)
+		r, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, data, 0)
 		e.must(err)
 		sent += int64(len(data))
 		if r.Accepted != sent {
@@ -337,7 +337,7 @@ func testLogCap(t *testing.T, e *env) {
 	post(40) // crosses 64KiB
 	post(40) // past the cap
 	e.clock.Advance(20 * time.Second)
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, nil) // heartbeat
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, nil, 0) // heartbeat
 	e.must(err)
 	e.clock.Advance(20 * time.Second)
 	if n, _ := e.s.Reap(e.ctx, org); n != 0 {
@@ -360,10 +360,6 @@ func testLogCap(t *testing.T, e *env) {
 // from backfilling smaller jobs, until it can take the big one.
 func testReservation(t *testing.T, e *env) {
 	e.project()
-	// Exact budgets: with the default CPU overcommit the big job would simply fit. Backfill off:
-	// with it, the running jobs' timeouts give the big job a shadow time and the reservation
-	// rule never applies.
-	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1; s.Backfill = "off" })
 	m1 := e.join("m1", 8, "32GiB")
 	m2 := e.join("m2", 2, "4GiB") // can never fit the big job
 	touch := func() {

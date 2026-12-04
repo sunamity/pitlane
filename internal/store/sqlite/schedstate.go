@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -16,59 +17,189 @@ import (
 // warmWindow is how recently a machine must have run a project to count as warm for it.
 const warmWindow = time.Hour
 
-// snapshot is everything the scheduler decides from, loaded in one transaction.
-type snapshot struct {
-	st     *sched.State
-	set    store.Sched
-	views  map[string]*machineView
-	est    map[string]*sched.Estimate // profile key -> estimate (nil: too few samples)
-	queued map[string]queuedRow
+// schedCache is what the store keeps per org between changes: the scheduler's inputs (until the
+// next scheduling change), the learned estimates (until measured usage or the settings change),
+// and when the preemption pass last found nothing to do.
+type schedCache struct {
+	base *base
+	est  map[string]*sched.Estimate // profile key -> estimate; nil: too few samples
+	// The preemption pass found nothing to do at preemptGen; nothing changes that before
+	// preemptNext (zero: only a scheduling change).
+	preemptGen  uint64
+	preemptNext time.Time
+	preemptIdle bool
 }
 
-type queuedRow struct {
-	declared sched.Resources
-	key      string
+// invalidate drops the cached inputs (and the estimates if learned). Called by a transaction
+// that changed them, while it still holds the database's only connection.
+func (s *Store) invalidate(learned bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gen++
+	for _, c := range s.cache {
+		c.base = nil
+		if learned {
+			c.est = nil
+		}
+	}
 }
 
-// loadSnapshot builds the scheduler's view of the org at t.now. waiting names the machines with
-// an open lease poll.
-func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, waiting []string) (*snapshot, error) {
+// orgCache returns the org's cache entry; hold s.mu.
+func (s *Store) orgCache(org string) *schedCache {
+	c := s.cache[org]
+	if c == nil {
+		c = &schedCache{}
+		s.cache[org] = c
+	}
+	return c
+}
+
+// base is the scheduler's inputs as loaded from the database: everything but what depends on
+// the clock, the machines' last calls and the open lease polls. It is shared and never changed
+// after it is built; state derives a fresh sched.State from it for each decision.
+type base struct {
+	settings api.Settings
+	set      store.Sched
+	views    map[string]*machineView
+	classes  map[string]int
+	queue    []sched.Job
+	declared map[string]sched.Resources // queued job -> declared cost
+	est      map[string]*sched.Estimate
+	warm     map[string]map[string]time.Time // machine -> project -> last finished (within warmWindow of loading)
+	running  []sched.Use                     // running jobs, for fair share
+	ended    map[string]fairRow              // decayed usage of ended attempts
+}
+
+type fairRow struct {
+	value float64
+	at    time.Time
+}
+
+// seenRow is a machine's state and last call, read fresh for every decision (calls are not
+// scheduling changes, but they decide whether the machine is online).
+type seenRow struct {
+	state string
+	last  time.Time
+}
+
+func machinesSeen(ctx context.Context, q querier, org string) (map[string]seenRow, error) {
+	rows, err := q.QueryContext(ctx, `SELECT name, state, last_seen FROM machines WHERE org = ?`, org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]seenRow{}
+	for rows.Next() {
+		var name string
+		var r seenRow
+		var last int64
+		if err := rows.Scan(&name, &r.state, &last); err != nil {
+			return nil, err
+		}
+		r.last = fromMs(last)
+		out[name] = r
+	}
+	return out, rows.Err()
+}
+
+// schedState is the scheduler's view of the org now: the cached inputs, the machines' last
+// calls (seen, read now if nil) and the open lease polls.
+func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRow) (*sched.State, *base, error) {
+	if seen == nil {
+		var err error
+		if seen, err = machinesSeen(ctx, t, org); err != nil {
+			return nil, nil, err
+		}
+	}
+	b, err := t.base(ctx, org)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b.state(t.now, seen, t.s.waiting(org)), b, nil
+}
+
+// state derives the scheduler's State at now.
+func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string) *sched.State {
+	st := &sched.State{Now: now, Classes: b.classes, Policy: b.set.Policy, Queue: slices.Clone(b.queue)}
+	for _, name := range slices.Sorted(maps.Keys(b.views)) {
+		m := b.views[name].sched // a copy; its Running slice is shared and never changed
+		if r, ok := seen[name]; ok {
+			m.State = r.state
+			m.Online = now.Sub(r.last) < store.OnlineWindow
+		}
+		m.Waiting = slices.Contains(waiting, name)
+		m.Warm = map[string]bool{}
+		for p, at := range b.warm[name] {
+			if now.Sub(at) < warmWindow {
+				m.Warm[p] = true
+			}
+		}
+		for _, r := range m.Running {
+			m.Warm[r.Project] = true
+		}
+		st.Machines = append(st.Machines, m)
+	}
+	if hl := b.set.FairHalflife; hl > 0 {
+		st.Fair = sched.FairUsage(b.running, now)
+		for k, r := range b.ended {
+			st.Fair[k] += sched.Decay(r.value, now.Sub(r.at), hl)
+		}
+	}
+	return st
+}
+
+// base returns the org's scheduler inputs, from the cache or loaded now.
+func (t *txn) base(ctx context.Context, org string) (*base, error) {
+	t.s.mu.Lock()
+	b, gen := t.s.orgCache(org).base, t.s.gen
+	t.s.mu.Unlock()
+	if b != nil {
+		return b, nil
+	}
+	b, err := t.loadBase(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	t.s.mu.Lock()
+	if t.s.gen == gen {
+		t.s.orgCache(org).base = b
+	}
+	t.s.mu.Unlock()
+	return b, nil
+}
+
+func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 	st, err := settings(ctx, t, org)
 	if err != nil {
 		return nil, err
 	}
-	sn := &snapshot{set: store.SchedSettings(st), est: map[string]*sched.Estimate{}, queued: map[string]queuedRow{}}
-	views, running, err := machineViews(ctx, t, org)
+	b := &base{settings: st, set: store.SchedSettings(st), declared: map[string]sched.Resources{},
+		warm: map[string]map[string]time.Time{}, ended: map[string]fairRow{}}
+	views, info, err := machineViews(ctx, t, org)
 	if err != nil {
 		return nil, err
 	}
-	sn.views = views
-	state := &sched.State{Now: now, Classes: running.classes, Policy: sn.set.Policy}
+	b.views, b.classes = views, info.classes
 
 	// Queue.
-	rows, err := t.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, created_at, queued_at, project,
-		profile_key, fair_key FROM jobs WHERE org = ? AND state = 'queued' ORDER BY priority DESC, seq`, org)
+	keyOf := map[string]string{}
+	rows, err := t.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, queued_at, project, profile_key,
+		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0) FROM jobs WHERE org = ? AND state = 'queued' ORDER BY priority DESC, seq`, org)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var j sched.Job
 		var requires, key string
-		var created, queuedAt int64
-		var declared sched.Resources
-		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &declared.CPUs, &declared.Mem, &j.Class, &requires, &created, &queuedAt,
-			&j.Project, &key, &j.Fair); err != nil {
+		var queued, timeout int64
+		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &queued, &j.Project,
+			&key, &j.Fair, &timeout); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		j.Queued = fromMs(created)
-		if queuedAt > 0 {
-			j.Queued = fromMs(queuedAt)
-		}
-		j.Requires = fromJSON[[]string](requires)
-		j.Need = declared
-		state.Queue = append(state.Queue, j)
-		sn.queued[j.ID] = queuedRow{declared: declared, key: key}
+		j.Queued, j.Requires, j.Timeout = fromMs(queued), fromJSON[[]string](requires), time.Duration(timeout)*time.Second
+		b.queue = append(b.queue, j)
+		b.declared[j.ID], keyOf[j.ID] = j.Need, key
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -76,145 +207,163 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 	}
 
 	// Estimates for every key queued or running.
-	keys := map[string]bool{}
-	for _, q := range sn.queued {
-		keys[q.key] = true
-	}
+	keys := slices.Collect(maps.Values(keyOf))
 	for _, v := range views {
 		for _, r := range v.running {
-			keys[r.key] = true
+			keys = append(keys, r.key)
 		}
 	}
-	for key := range keys {
-		e, err := estimate(ctx, t, org, key, sn.set)
-		if err != nil {
-			return nil, err
-		}
-		sn.est[key] = e
+	if b.est, err = t.s.estimates(ctx, t, org, b.set, keys); err != nil {
+		return nil, err
 	}
-	for i := range state.Queue {
-		j := &state.Queue[i]
-		q := sn.queued[j.ID]
-		if e := sn.est[q.key]; e != nil {
-			j.Need = sched.SchedCost(q.declared, e)
+	for i := range b.queue {
+		j := &b.queue[i]
+		if e := b.est[keyOf[j.ID]]; e != nil {
+			j.Need = sched.SchedCost(j.Need, e)
 			j.Est, j.EstP90 = e.Duration, e.DurationP90
 		}
 	}
+	for _, v := range views {
+		for _, row := range v.running {
+			r := row.run
+			if e := b.est[row.key]; e != nil {
+				r.Est, r.EstP90 = e.Duration, e.DurationP90
+			}
+			v.sched.Running = append(v.sched.Running, r)
+			b.running = append(b.running, sched.Use{Key: row.fair, CPUs: r.Need.CPUs, Start: r.Started, Est: r.Est})
+		}
+	}
 
-	// Warmth: which projects each machine ran within the warm window (running, or finished then).
-	warm := map[string]map[string]bool{}
-	rows, err = t.QueryContext(ctx, `SELECT machine, project FROM jobs WHERE org = ? AND state = 'running'
-		UNION SELECT machine, project FROM jobs WHERE org = ? AND finished_at >= ? AND machine != ''`, org, org, ms(now.Add(-warmWindow)))
+	// Warmth: the projects each machine finished lately (running ones are added per decision).
+	rows, err = t.QueryContext(ctx, `SELECT machine, project, MAX(finished_at) FROM jobs WHERE org = ? AND finished_at >= ?
+		AND machine != '' GROUP BY machine, project`, org, ms(t.now.Add(-warmWindow)))
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var m, p string
-		if err := rows.Scan(&m, &p); err != nil {
+		var at int64
+		if err := rows.Scan(&m, &p, &at); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if warm[m] == nil {
-			warm[m] = map[string]bool{}
+		if b.warm[m] == nil {
+			b.warm[m] = map[string]time.Time{}
 		}
-		warm[m][p] = true
+		b.warm[m][p] = fromMs(at)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	// Machines with their running jobs.
-	var uses []sched.Use
-	for _, name := range slices.Sorted(mapsKeys(views)) {
-		v := views[name]
-		m := v.sched
-		m.Online = now.Sub(v.api.LastSeen) < store.OnlineWindow
-		m.Waiting = slices.Contains(waiting, name)
-		m.Warm = warm[name]
-		for _, r := range v.running {
-			run := r.run
-			if e := sn.est[r.key]; e != nil {
-				run.Est, run.EstP90 = e.Duration, e.DurationP90
-			}
-			m.Running = append(m.Running, run)
-			uses = append(uses, sched.Use{Key: r.fair, CPUs: run.Need.CPUs, Start: run.Started, Est: run.Est})
-		}
-		state.Machines = append(state.Machines, m)
-	}
-
-	// Fair share: each requester's decayed CPU-seconds of ended attempts (fair_usage), plus
-	// its running jobs.
-	if hl := sn.set.FairHalflife; hl > 0 {
-		fair := sched.FairUsage(uses, now)
+	// Fair share: each requester's decayed CPU-seconds of ended attempts.
+	if b.set.FairHalflife > 0 {
 		rows, err := t.QueryContext(ctx, `SELECT key, value, at FROM fair_usage WHERE org = ?`, org)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var key string
-			var value float64
+			var r fairRow
 			var at int64
-			if err := rows.Scan(&key, &value, &at); err != nil {
+			if err := rows.Scan(&key, &r.value, &at); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			fair[key] += sched.Decay(value, now.Sub(fromMs(at)), hl)
+			r.at = fromMs(at)
+			b.ended[key] = r
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		state.Fair = fair
 	}
-	sn.st = state
-	return sn, nil
+	return b, nil
 }
 
-func mapsKeys[V any](m map[string]V) func(func(string) bool) {
-	return func(yield func(string) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
+// estimates returns the learned estimate of each key (nil: learning off or too few samples),
+// from the org's cache, loading the missing keys' windows in one query.
+func (s *Store) estimates(ctx context.Context, q querier, org string, set store.Sched, keys []string) (map[string]*sched.Estimate, error) {
+	out := map[string]*sched.Estimate{}
+	if !set.Learning() {
+		return out, nil
+	}
+	s.mu.Lock()
+	cached, gen := s.orgCache(org).est, s.gen
+	var missing []string
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if e, ok := cached[k]; ok {
+			out[k] = e
+		} else if !slices.Contains(missing, k) {
+			missing = append(missing, k)
 		}
 	}
-}
-
-// estimate learns a profile key's estimate from its last profile_window successful runs.
-func estimate(ctx context.Context, q querier, org, key string, set store.Sched) (*sched.Estimate, error) {
-	if !set.Learning() || key == "" {
-		return nil, nil
+	s.mu.Unlock()
+	if len(missing) == 0 {
+		return out, nil
 	}
-	samples, err := profileSamples(ctx, q, org, key, set.ProfileWindow)
+	samples, err := samplesByKey(ctx, q, org, missing, set.ProfileWindow)
 	if err != nil {
 		return nil, err
 	}
-	e := sched.Learn(samples, set.MemoryHeadroom)
-	if !e.Usable() {
-		return nil, nil
+	for _, k := range missing {
+		out[k] = nil
+		if e := sched.Learn(samples[k], set.MemoryHeadroom); e.Usable() {
+			out[k] = &e
+		}
 	}
-	return &e, nil
+	s.mu.Lock()
+	if s.gen == gen {
+		c := s.orgCache(org)
+		if c.est == nil {
+			c.est = map[string]*sched.Estimate{}
+		}
+		for _, k := range missing {
+			c.est[k] = out[k]
+		}
+	}
+	s.mu.Unlock()
+	return out, nil
 }
 
-func profileSamples(ctx context.Context, q querier, org, key string, window int) ([]sched.Sample, error) {
-	rows, err := q.QueryContext(ctx, `SELECT u_peak, u_cpu, u_ms FROM jobs WHERE org = ? AND profile_key = ? AND state = 'passed'
-		AND u_samples > 0 ORDER BY finished_at DESC LIMIT ?`, org, key, window)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []sched.Sample
-	for rows.Next() {
-		var s sched.Sample
-		var durMs int64
-		if err := rows.Scan(&s.PeakMem, &s.AvgCPUs, &durMs); err != nil {
+// samplesByKey returns the last window measured successful runs of each key, in one query.
+func samplesByKey(ctx context.Context, q querier, org string, keys []string, window int) (map[string][]sched.Sample, error) {
+	out := map[string][]sched.Sample{}
+	for start := 0; start < len(keys); start += 500 {
+		batch := keys[start:min(start+500, len(keys))]
+		args := []any{org}
+		for _, k := range batch {
+			args = append(args, k)
+		}
+		args = append(args, window)
+		rows, err := q.QueryContext(ctx, `SELECT profile_key, u_peak, u_cpu, u_ms FROM (
+			SELECT profile_key, u_peak, u_cpu, u_ms, ROW_NUMBER() OVER (PARTITION BY profile_key ORDER BY finished_at DESC) AS n
+			FROM jobs WHERE org = ? AND u_samples > 0 AND state = 'passed' AND profile_key IN (`+placeholders(len(batch))+`)
+		) WHERE n <= ?`, args...)
+		if err != nil {
 			return nil, err
 		}
-		s.Duration = time.Duration(durMs) * time.Millisecond
-		out = append(out, s)
+		for rows.Next() {
+			var key string
+			var s sched.Sample
+			var durMs int64
+			if err := rows.Scan(&key, &s.PeakMem, &s.AvgCPUs, &durMs); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			s.Duration = time.Duration(durMs) * time.Millisecond
+			out[key] = append(out[key], s)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func apiEstimate(e *sched.Estimate) *api.Estimate {
@@ -228,89 +377,66 @@ func apiResources(r sched.Resources) *api.Resources {
 	return &api.Resources{CPUs: r.CPUs, Memory: r.Mem}
 }
 
-// annotate adds the scheduler's view to jobs: the scheduling cost and estimate of each, and for
-// queued jobs why they wait and when they are predicted to start.
-func annotate(ctx context.Context, q querier, org string, now time.Time, waiting []string, jobs []api.Job) error {
+// Annotate adds the scheduler's view to jobs: the learned estimate of each, and for queued jobs
+// their scheduling cost, why they wait and when they are predicted to start.
+func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error {
 	if len(jobs) == 0 {
 		return nil
 	}
-	st, err := settings(ctx, q, org)
-	if err != nil {
-		return err
-	}
-	set := store.SchedSettings(st)
-	keys, err := profileKeys(ctx, q, org, jobs)
-	if err != nil {
-		return err
-	}
-	est := map[string]*sched.Estimate{}
-	var sn *snapshot // loaded only when a queued job needs explaining
-	var explain map[string]sched.Wait
-	need := map[string]sched.Resources{}
-	for i := range jobs {
-		j := &jobs[i]
-		key := keys[j.ID]
-		e, ok := est[key]
-		if !ok {
-			if e, err = estimate(ctx, q, org, key, set); err != nil {
+	return s.tx(ctx, func(t *txn) error {
+		var keys []string
+		queued := false
+		for _, j := range jobs {
+			keys = append(keys, j.ProfileKey)
+			queued = queued || j.State == api.StateQueued
+		}
+		var st *sched.State
+		var set store.Sched
+		if queued {
+			var b *base
+			var err error
+			if st, b, err = t.schedState(ctx, org, nil); err != nil {
 				return err
 			}
-			est[key] = e
-		}
-		j.Estimate = apiEstimate(e)
-		if j.State != api.StateQueued {
-			continue
-		}
-		if sn == nil {
-			if sn, err = loadSnapshot(ctx, q, org, now, waiting); err != nil {
+			set = b.set
+		} else {
+			raw, err := settings(ctx, t, org)
+			if err != nil {
 				return err
 			}
-			for _, qj := range sn.st.Queue {
-				need[qj.ID] = qj.Need
-			}
-			explain = sn.st.Explain()
+			set = store.SchedSettings(raw)
 		}
-		if n, ok := need[j.ID]; ok {
-			j.SchedCost = apiResources(n)
-		}
-		if w, ok := explain[j.ID]; ok {
-			j.WaitReason = w.Reason
-			if !w.Start.IsZero() {
-				at := w.Start.UTC()
-				j.EstimatedStart = &at
-			}
-		}
-	}
-	return nil
-}
-
-// profileKeys returns each job's profile key.
-func profileKeys(ctx context.Context, q querier, org string, jobs []api.Job) (map[string]string, error) {
-	out := map[string]string{}
-	for start := 0; start < len(jobs); start += 500 {
-		batch := jobs[start:min(start+500, len(jobs))]
-		args := []any{org}
-		for _, j := range batch {
-			args = append(args, j.ID)
-		}
-		rows, err := q.QueryContext(ctx, `SELECT id, profile_key FROM jobs WHERE +org = ? AND id IN (`+placeholders(len(batch))+`)`, args...) // +org: look up by id
+		est, err := s.estimates(ctx, t, org, set, keys)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		for rows.Next() {
-			var id, key string
-			if err := rows.Scan(&id, &key); err != nil {
-				rows.Close()
-				return nil, err
+		var explain map[string]sched.Wait
+		need := map[string]sched.Resources{}
+		if st != nil {
+			explain = st.Explain()
+			for _, q := range st.Queue {
+				need[q.ID] = q.Need
 			}
-			out[id] = key
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
+		for i := range jobs {
+			j := &jobs[i]
+			j.Estimate = apiEstimate(est[j.ProfileKey])
+			if j.State != api.StateQueued {
+				continue
+			}
+			if n, ok := need[j.ID]; ok {
+				j.SchedCost = apiResources(n)
+			}
+			if w, ok := explain[j.ID]; ok {
+				j.WaitReason = w.Reason
+				if !w.Start.IsZero() {
+					at := w.Start.UTC()
+					j.EstimatedStart = &at
+				}
+			}
 		}
-	}
-	return out, nil
+		return nil
+	})
 }
 
 // Profiles lists the learned usage of every project scope (and command) with measured runs.
@@ -324,8 +450,9 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 	if !set.Learning() {
 		window = store.DefaultProfileWindow // learning is off; still show what was measured
 	}
-	q := `SELECT profile_key, project, scope, MAX(seq) FROM jobs WHERE org = ? AND profile_key != '' AND u_samples > 0
-		AND state = 'passed'`
+	// The declared cost is the latest run's (MAX(seq) picks the row the bare columns come from).
+	q := `SELECT profile_key, project, scope, MAX(seq), cpus, mem FROM jobs WHERE org = ? AND profile_key != ''
+		AND u_samples > 0 AND state = 'passed'`
 	args := []any{org}
 	if project != "" {
 		q += ` AND project = ?`
@@ -337,41 +464,39 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 	}
 	type keyRow struct {
 		key, project, scope string
-		seq                 int64
+		declared            sched.Resources
 	}
 	var keys []keyRow
+	var names []string
 	for rows.Next() {
 		var k keyRow
-		if err := rows.Scan(&k.key, &k.project, &k.scope, &k.seq); err != nil {
+		var seq int64
+		if err := rows.Scan(&k.key, &k.project, &k.scope, &seq, &k.declared.CPUs, &k.declared.Mem); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		keys = append(keys, k)
+		keys, names = append(keys, k), append(names, k.key)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	samples, err := samplesByKey(ctx, s.db, org, names, window)
+	if err != nil {
+		return nil, err
+	}
 	out := []api.Profile{}
 	for _, k := range keys {
-		var declared sched.Resources
-		if err := s.db.QueryRowContext(ctx, `SELECT cpus, mem FROM jobs WHERE seq = ?`, k.seq).Scan(&declared.CPUs, &declared.Mem); err != nil {
-			return nil, err
-		}
-		samples, err := profileSamples(ctx, s.db, org, k.key, window)
-		if err != nil {
-			return nil, err
-		}
-		p := api.Profile{Project: k.project, Scope: k.scope, Declared: api.Resources{CPUs: declared.CPUs, Memory: declared.Mem}}
+		p := api.Profile{Project: k.project, Scope: k.scope, Declared: api.Resources{CPUs: k.declared.CPUs, Memory: k.declared.Mem}}
 		if _, hash, ok := strings.Cut(strings.TrimPrefix(k.key, k.project+"/"+k.scope), "/"); ok {
 			p.CommandHash = hash
 		}
-		e := sched.Learn(samples, set.MemoryHeadroom)
+		e := sched.Learn(samples[k.key], set.MemoryHeadroom)
 		p.Estimate = *apiEstimate(&e)
 		p.Active = e.Usable() && set.Learning()
-		cost := declared
+		cost := k.declared
 		if p.Active {
-			cost = sched.SchedCost(declared, &e)
+			cost = sched.SchedCost(k.declared, &e)
 		}
 		p.SchedCost = api.Resources{CPUs: cost.CPUs, Memory: cost.Mem}
 		out = append(out, p)

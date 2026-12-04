@@ -141,7 +141,7 @@ func (b *logBuffer) unsent() int64 {
 
 // logClient is the part of the machine protocol the uploader needs (an interface for tests).
 type logClient interface {
-	Log(ctx context.Context, jobID, lease string, offset int64, p []byte) (api.LogReply, error)
+	Log(ctx context.Context, jobID, lease string, offset int64, p []byte, mem int64) (api.LogReply, error)
 }
 
 // uploader posts the log to machine.log; every post (empty or not) is also the lease heartbeat.
@@ -163,6 +163,7 @@ type uploader struct {
 	onCancel  func()           // the server asked to stop the job
 	onPreempt func()           // the server asked to stop the job for a higher-priority one
 	onStale   func()           // the lease moved on or was lost: kill, no report
+	mem       func() int64     // the memory the job uses now, sent with each post (nil: none)
 
 	mu sync.Mutex // serialises sync calls (ticker and final flush)
 
@@ -240,7 +241,11 @@ func (u *uploader) sync(ctx context.Context) error {
 			return nil
 		}
 		sent := u.clock()
-		reply, err := u.c.Log(ctx, u.jobID, u.lease, off, p)
+		var mem int64
+		if u.mem != nil {
+			mem = u.mem()
+		}
+		reply, err := u.c.Log(ctx, u.jobID, u.lease, off, p, mem)
 		if err == nil {
 			u.ok(sent)
 		}
