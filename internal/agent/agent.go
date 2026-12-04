@@ -439,7 +439,10 @@ func (a *Agent) createContainer(ctx context.Context, name string, cfg docker.Con
 	cfg.HostConfig.CapDrop = []string{"ALL"}
 	cfg.HostConfig.CapAdd = append([]string(nil), containerCaps...)
 	cfg.HostConfig.SecurityOpt = []string{"no-new-privileges"}
-	return a.dk.ContainerCreate(ctx, name, cfg)
+	// Not cancelled with the job: a create abandoned halfway may still finish in the daemon after
+	// the job's cleanup listed its containers, leaving one that holds the workspace volume. Its
+	// id is always returned, so the caller removes it (the next step sees the cancellation).
+	return a.dk.ContainerCreate(context.WithoutCancel(ctx), name, cfg)
 }
 
 // sweep removes containers, networks and volumes this agent left behind (at startup it holds no
