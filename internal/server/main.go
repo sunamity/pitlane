@@ -260,6 +260,15 @@ func Main(ctx context.Context, args []string, build Build) error {
 	if err != nil {
 		return err
 	}
+	// Every listener is open before any serves: once the main address answers, ui_listen does
+	// too, and a ui_listen that cannot bind stops the server before it serves anything.
+	var uln net.Listener
+	if cfg.UIListen != "" {
+		if uln, err = net.Listen("tcp", cfg.UIListen); err != nil {
+			ln.Close()
+			return fmt.Errorf("ui_listen: %w", err)
+		}
+	}
 	// Request contexts derive from runCtx so long polls and event streams end at shutdown, which
 	// also happens when Serve fails.
 	runCtx, stop := context.WithCancel(ctx)
@@ -290,14 +299,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 
 	// The web UI and /v1 only, on loopback, for a tunnel.
 	var uiServer *http.Server
-	if cfg.UIListen != "" {
-		uln, err := net.Listen("tcp", cfg.UIListen)
-		if err != nil {
-			stop()
-			hs.Close()
-			wg.Wait()
-			return fmt.Errorf("ui_listen: %w", err)
-		}
+	if uln != nil {
 		uiServer = newServer(srv.UIHandler())
 		go func() { serveErr <- uiServer.Serve(uln) }()
 		log.Info("pitlane serve: web UI listening", "addr", uln.Addr().String(), "login", cmp.Or(loginName(opts.Login), "tokens"))
