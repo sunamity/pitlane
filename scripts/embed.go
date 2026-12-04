@@ -8,8 +8,3 @@ import _ "embed"
 //
 //go:embed install.sh
 var Install []byte
-
-// Uninstall is scripts/uninstall.sh.
-//
-//go:embed uninstall.sh
-var Uninstall []byte
