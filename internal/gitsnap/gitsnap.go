@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -245,4 +246,44 @@ func Resolve(ctx context.Context, dir, rev string) (string, error) {
 		return "", fmt.Errorf("%q is not a commit in %s", rev, dir)
 	}
 	return c, nil
+}
+
+// Where returns the checkout's branch and its origin remote as host/path without credentials,
+// for SubmitRequest.Branch and Repo. Either is "" when unknown: a detached HEAD, no origin, a
+// local remote, or any git error. It never fails.
+func Where(ctx context.Context, dir string) (branch, repo string) {
+	if b, err := git(ctx, dir, nil, nil, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && b != "HEAD" {
+		branch = b
+	}
+	if u, err := git(ctx, dir, nil, nil, "remote", "get-url", "origin"); err == nil {
+		repo = RemoteRepo(u)
+	}
+	return branch, repo
+}
+
+// RemoteRepo reduces a git remote URL to host/path: the scheme, user, password, port and a
+// trailing .git dropped. scp-like remotes (git@host:owner/name.git) work too. Local paths and
+// file:// URLs give "".
+func RemoteRepo(remote string) string {
+	remote = strings.TrimSpace(remote)
+	var host, path string
+	if u, err := url.Parse(remote); err == nil && u.Scheme != "" && u.Host != "" {
+		if u.Scheme == "file" {
+			return ""
+		}
+		host, path = u.Hostname(), u.Path
+	} else if at, rest, ok := strings.Cut(remote, ":"); ok && !strings.Contains(at, "/") && !strings.HasPrefix(rest, "//") {
+		// scp-like: [user@]host:path
+		if i := strings.LastIndex(at, "@"); i >= 0 {
+			at = at[i+1:]
+		}
+		host, path = at, rest
+	} else {
+		return ""
+	}
+	path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
+	if host == "" || path == "" {
+		return ""
+	}
+	return strings.ToLower(host) + "/" + path
 }

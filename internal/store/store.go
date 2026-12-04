@@ -69,6 +69,11 @@ type Store interface {
 	// actor's own jobs (submit scope).
 	Cancel(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error)
 	CancelMatching(ctx context.Context, org string, f api.JobFilter, reason, actor string) (api.CancelResult, error)
+	// JobStats counts jobs per state (every state present, zero included) and the jobs that
+	// finished since `since`, per state and per hour. f.States and f.Limit are ignored.
+	JobStats(ctx context.Context, org string, f api.JobFilter, since time.Time) (api.JobStats, error)
+	// Agents groups the jobs created or finished since, and the active ones, by agent session.
+	Agents(ctx context.Context, org string, since time.Time) ([]api.AgentSession, error)
 	Withdraw(ctx context.Context, org, id, actor string) (api.Job, error)
 	Prioritize(ctx context.Context, org, id, actor string) (api.Job, error)
 	Outputs(ctx context.Context, org, id string) (map[string][]byte, error)
@@ -108,9 +113,22 @@ type Store interface {
 	Purge(ctx context.Context, org string, before time.Time) (int, error)
 	Commits(ctx context.Context, org string) (map[string]map[string]bool, error)
 
-	// Events and usage.
-	Events(ctx context.Context, org string, since int64, types []string, limit int) ([]api.Event, error)
+	// Events and usage. Events returns events after since, oldest first; LatestEvents returns the
+	// newest limit events after since, newest first.
+	Events(ctx context.Context, org string, q EventQuery) ([]api.Event, error)
+	LatestEvents(ctx context.Context, org string, q EventQuery) ([]api.Event, error)
 	Usage(ctx context.Context, org string, from, until time.Time) (api.Usage, error)
+
+	// Web UI sessions. Only hashes of session ids are stored. A session is bound to the hash of
+	// the token it was opened with: revoking the token deletes its sessions. Session reads and
+	// writes are not state changes (they do not wake Changes waiters).
+	CreateSession(ctx context.Context, org string, sess Session) error
+	// Session returns the session with this id hash (code unauthorized if there is none).
+	Session(ctx context.Context, org, idHash string) (Session, error)
+	ExtendSession(ctx context.Context, org, idHash string, expires time.Time) error
+	DeleteSession(ctx context.Context, org, idHash string) error
+	// DeleteExpiredSessions removes sessions that expired before now.
+	DeleteExpiredSessions(ctx context.Context, org string, now time.Time) error
 
 	// Changes returns a channel closed at the next state change (job, machine, event, log bytes).
 	// Take it before reading state so a change in between is not missed.
@@ -137,6 +155,23 @@ type Touch struct {
 	Budget  api.Budget
 	Labels  []string
 	Version string
+}
+
+// EventQuery selects events: after Since, of the given types (all when empty), about one job
+// (all when empty), at most Limit (default and maximum 1000).
+type EventQuery struct {
+	Since int64
+	Types []string
+	Job   string
+	Limit int
+}
+
+// Session is a web UI login.
+type Session struct {
+	IDHash    string
+	TokenHash string
+	CreatedAt time.Time
+	ExpiresAt time.Time
 }
 
 // OnlineWindow is how recently a machine must have called in to count as online.

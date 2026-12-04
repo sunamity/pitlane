@@ -14,7 +14,9 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
       "args": ["mcp"],
       "env": {
         "PITLANE_SERVER": "http://pitlane.example.ts.net:7420",
-        "PITLANE_TOKEN": "<a submit-scoped token>"
+        "PITLANE_TOKEN": "<a submit-scoped token>",
+        "PITLANE_AGENT": "coder",
+        "PITLANE_SESSION": "<this session's id>"
       }
     }
   }
@@ -35,9 +37,10 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 
 | Tool | What it does |
 | --- | --- |
-| `jobs_run` | One call does it all: snapshots the repo at `repo_path` (dirty work tree included), uploads it, submits `project`/`scope` (or `command` on an `allow_command` scope), waits up to `wait_seconds`, and returns the job plus the last 200 log lines. **Start here.** |
-| `jobs_submit` | Queues a job for a commit already on the server. Use `jobs_run` when you have a local checkout. |
-| `jobs_wait`, `jobs_get`, `jobs_list` | Follow, read and find jobs. `jobs_list` filters by state, project and label. |
+| `jobs_run` | One call does it all: snapshots the repo at `repo_path` (dirty work tree included), uploads it, submits `project`/`scope` (or `command` on an `allow_command` scope), waits up to `wait_seconds`, and returns the job plus the last 200 log lines. Pass a `title` (one line) and a markdown `description` (what the change does, why, links) so people see what you are testing. **Start here.** |
+| `jobs_submit` | Queues a job for a commit already on the server (also with `title` and `description`). Use `jobs_run` when you have a local checkout. |
+| `agents_list` | Agent sessions active in the last `hours`: their jobs grouped by the token and its `session` label, else `agent`, else the token, with the current job, counts and the newest jobs. |
+| `jobs_wait`, `jobs_get`, `jobs_list`, `jobs_stats` | Follow, read and find jobs. `jobs_list` filters by state, project and label; a queued job's `wait_reason` says why it has not started; `jobs_stats` counts jobs per state and what finished recently. |
 | `logs_tail`, `logs_get` | The last N lines of a log, or raw bytes from an offset. |
 | `outputs_get` | Files the job wrote to `$PITLANE_OUT`. |
 | `jobs_cancel`, `jobs_withdraw` | Stop your own job, or take back a queued hand-off job. |
@@ -50,14 +53,15 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `settings_get`, `settings_put` | Class limits, lease TTL, max attempts, scheduling knobs (put: admin). |
 | `profiles_list` | Learned usage per scope against its declared cost, and the cost the scheduler uses. |
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
-| `events_list`, `usage_report`, `doctor`, `schema` | Audit trail, usage, health checks, the full contract. |
+| `events_list`, `usage_report`, `doctor`, `schema` | Audit trail (`job` selects one job's events), usage, health checks, the full contract. |
+| `session_me` | Who your token is: name, scopes and kind. |
 
 `tools/list` is authoritative: every tool carries a one-line summary and a JSON Schema for its arguments. A failed call returns `isError: true` with the error JSON `{"code","message","next"}`. Branch on `code`, and call the tool named in `next` when there is one. The error codes are listed in [adapters.md](adapters.md#errors).
 
 Tips for agents:
 
 - `jobs_run` with a small `wait_seconds` returns while the job still runs. Continue with `jobs_wait` and `logs_tail` instead of starting a new job.
-- Put your session id in `labels` (`{"session": "...", "requester": "..."}`) so you and others can find and cancel your jobs.
+- Say who you are, once, in the MCP server's environment: `PITLANE_AGENT`, `PITLANE_SESSION`, `PITLANE_SESSION_TITLE`, `PITLANE_MODEL` and `PITLANE_LINK` become the labels `agent`, `session`, `session_title`, `model` and `link` of every job `jobs_run` and `jobs_submit` submit (a label you pass wins). People then see your session on the web UI's **Agents** page, and you and others can find and cancel your jobs by label. `jobs_run` also records the checkout's branch and `origin` remote (without credentials) on the job. See [adapters.md](adapters.md#2-labels).
 - A `failed` job is a test failure to fix. `error` and `lost` are infrastructure problems: report them, and retry once at most.
 
 ## Token scopes per agent role
@@ -66,6 +70,7 @@ Every tool is listed regardless of the token, and calls beyond its scope return 
 
 | Role | Scope | Can |
 | --- | --- | --- |
+| Watcher or reporting agent | `read` | read jobs, logs, outputs, agents, machines, projects, settings and events; nothing else |
 | Coding agent (runs tests on its changes) | `submit` | run, submit, wait, read logs, outputs, jobs, machines and projects; cancel and withdraw its own jobs |
 | Orchestrator or on-call agent | `operate` | everything in `submit`, plus cancel any job, cancel by label, prioritize, drain/pause/resume machines |
 | Setup agent (projects, machines, tokens) | `admin` | everything, including project apply, settings, invites and tokens. Use a short-lived token and revoke it when done |

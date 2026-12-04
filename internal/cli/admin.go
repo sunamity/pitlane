@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +23,7 @@ import (
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/jsonschema"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 	"gopkg.in/yaml.v3"
 )
 
@@ -119,37 +120,17 @@ func (a *App) readSpec(path string) (api.ProjectSpec, error) {
 	if err != nil {
 		return spec, err
 	}
-	// YAML parses JSON too. A top-level `limits:` (as in the documented example) is a server
-	// setting, not part of the project: drop it with a hint instead of failing.
-	var doc yaml.Node
-	if err := yaml.Unmarshal(b, &doc); err != nil {
-		return spec, fmt.Errorf("%s: %w", path, err)
-	}
-	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
-		m := doc.Content[0]
-		for i := 0; i+1 < len(m.Content); i += 2 {
-			if m.Content[i].Value != "limits" {
-				continue
-			}
-			var limits map[string]string
-			_ = m.Content[i+1].Decode(&limits)
-			keys := make([]string, 0, len(limits))
-			for k, v := range limits {
-				keys = append(keys, "--limit "+k+"="+v)
-			}
-			sort.Strings(keys)
-			fmt.Fprintf(a.Stderr, "pitlane: note: `limits` is a server setting and is not applied with the project; use: pitlane settings set %s\n", strings.Join(keys, " "))
-			m.Content = append(m.Content[:i], m.Content[i+2:]...)
-			break
+	spec, limits, err := store.ParseSpec(b)
+	if len(limits) > 0 {
+		keys := make([]string, 0, len(limits))
+		for k, v := range limits {
+			keys = append(keys, "--limit "+k+"="+v)
 		}
+		sort.Strings(keys)
+		fmt.Fprintf(a.Stderr, "pitlane: note: `limits` is a server setting and is not applied with the project; use: pitlane settings set %s\n", strings.Join(keys, " "))
 	}
-	if b, err = yaml.Marshal(&doc); err != nil {
-		return spec, err
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	if err := dec.Decode(&spec); err != nil {
-		return spec, fmt.Errorf("%s: %w", path, err)
+	if err != nil {
+		return spec, fmt.Errorf("%s: %s", path, api.AsError(err).Message)
 	}
 	if spec.Project == "" {
 		return spec, fmt.Errorf("%s: `project:` is required", path)
@@ -398,7 +379,7 @@ func (a *App) cmdTokens(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdToken(ctx context.Context, args []string) int {
-	usage := "Usage: pitlane token create NAME --scope submit|operate|admin | token revoke NAME"
+	usage := "Usage: pitlane token create NAME --scope read|submit|operate|admin | token revoke NAME"
 	if len(args) == 0 {
 		fmt.Fprintln(a.Stderr, usage)
 		return ExitUsage
@@ -408,7 +389,7 @@ func (a *App) cmdToken(ctx context.Context, args []string) int {
 		cf := a.newFlags("token create", "NAME --scope s[,s]")
 		var scopes multi
 		scopes.split = true
-		cf.Var(&scopes, "scope", "submit, operate or admin (repeatable)")
+		cf.Var(&scopes, "scope", "read, submit, operate or admin (repeatable)")
 		pos, code, ok := a.parseExact(cf, args[1:], 1)
 		if !ok {
 			return code
@@ -820,6 +801,40 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 		out = append(out, svc)
 	}
 	return out
+}
+
+// ---- agents ----
+
+func (a *App) cmdAgents(ctx context.Context, args []string) int {
+	cf := a.newFlags("agents", "[--hours N]")
+	hours := cf.Int("hours", 0, "sessions active in the last N hours (default 24, max 168)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	sessions, err := c.Agents(ctx, *hours)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(sessions)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "SESSION\tAGENT\tMODEL\tBRANCH\tCURRENT\tPASSED\tFAILED\tLAST")
+	for _, s := range sessions {
+		current := "-"
+		if j := s.Current; j != nil {
+			current = j.ID + " " + j.State
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n", cmp.Or(s.SessionTitle, s.Session, s.Agent, s.Token), dash(s.Agent),
+			dash(s.Model), dash(s.Branch), current, s.Passed, s.Failed, ago(s.LastActivity))
+	}
+	tw.Flush()
+	return 0
 }
 
 // ---- profiles ----

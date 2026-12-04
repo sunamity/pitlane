@@ -190,3 +190,31 @@ func TestLogTailFromRollback(t *testing.T) {
 		t.Fatalf("log after append: %q (size %d) %v", b, size, err)
 	}
 }
+
+// agents.list reads recent and active jobs through indexes only, never a scan of jobs.
+func TestAgentsQueryPlan(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "p.db"), LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+agentsQuery, "default", 0, agentsMaxJobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	all := strings.Join(plan, "\n")
+	if strings.Contains(all, "SCAN jobs") || !strings.Contains(all, "jobs_created") || !strings.Contains(all, "jobs_finished") || !strings.Contains(all, "jobs_state") {
+		t.Fatalf("plan:\n%s", all)
+	}
+}

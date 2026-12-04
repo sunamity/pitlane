@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -87,8 +88,40 @@ func short(s string) string {
 	return s
 }
 
+// jobContext holds the --title, --description and --description-file flags of run and submit.
+type jobContext struct{ title, desc, descFile *string }
+
+func addJobContext(cf *cmdFlags) jobContext {
+	return jobContext{
+		title:    cf.String("title", "", "one line saying what the job is for (at most 120 characters)"),
+		desc:     cf.String("description", "", "markdown: what the change does, why it is tested, links (at most 8 KiB)"),
+		descFile: cf.String("description-file", "", "read the description from this file (- for stdin)"),
+	}
+}
+
+// resolve returns the title and description, reading --description-file.
+func (jc jobContext) resolve(a *App) (title, description string, err error) {
+	if *jc.desc != "" && *jc.descFile != "" {
+		return "", "", errors.New("--description and --description-file are exclusive")
+	}
+	description = *jc.desc
+	if *jc.descFile != "" {
+		var b []byte
+		if *jc.descFile == "-" {
+			b, err = io.ReadAll(io.LimitReader(a.Stdin, api.DescriptionMax+1))
+		} else {
+			b, err = os.ReadFile(*jc.descFile)
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("--description-file: %w", err)
+		}
+		description = string(b)
+	}
+	return *jc.title, description, nil
+}
+
 func (a *App) cmdRun(ctx context.Context, args []string) int {
-	cf := a.newFlags("run", "[--project P] [--scope S] [--label k=v]... [--priority N] [--detach] -- <command...>")
+	cf := a.newFlags("run", "[--project P] [--scope S] [--title T] [--description MD] [--label k=v]... [--priority N] [--detach] -- <command...>")
 	project := cf.String("project", "", "project (default: `project:` in ./.pitlane.yml)")
 	scope := cf.String("scope", "", "scope (default \"run\" when a command is given)")
 	labels := kv{}
@@ -96,9 +129,14 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
+	jc := addJobContext(cf)
 	cmdArgs, _, err := cf.parse(args, true)
 	if err != nil {
 		return exitForParse(err)
+	}
+	title, description, err := jc.resolve(a)
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
 	}
 	wd, _ := a.Getwd()
 	if *project == "" {
@@ -125,8 +163,10 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
+	branch, repo := gitsnap.Where(ctx, wd)
 	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
-		Labels: labels, Priority: *prio, Preemptible: *preemptible})
+		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repo,
+		Priority: *prio, Preemptible: *preemptible})
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -226,6 +266,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	declineRequeue := cf.Bool("decline-on-requeue", false, "withdraw the job if it is requeued (implies --handoff)")
 	onStart := cf.String("on-start", "", "run this (sh) once when the job starts; env PITLANE_JOB_ID, PITLANE_MACHINE")
 	requestID := cf.String("request-id", "", "idempotency key")
+	jc := addJobContext(cf)
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
@@ -258,6 +299,10 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 			return usage("%v", err)
 		}
 	}
+	title, description, err := jc.resolve(a)
+	if err != nil {
+		return usage("%v", err)
+	}
 	if *rev == "" && !*snapshot {
 		*rev = "HEAD"
 	}
@@ -272,8 +317,10 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	if err != nil {
 		return done(errOutcome(err, nil))
 	}
+	branch, repoName := gitsnap.Where(ctx, *repo)
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
-		Labels: labels, Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible}
+		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repoName,
+		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible}
 	if len(env) == 0 {
 		req.Env = nil
 	}
@@ -468,6 +515,9 @@ func (a *App) printJob(j api.Job) {
 	tw := a.table()
 	row := func(k string, v any) { fmt.Fprintf(tw, "%s:\t%v\n", k, v) }
 	row("id", j.ID)
+	if j.Title != "" {
+		row("title", j.Title)
+	}
 	row("state", j.State)
 	row("project", fmt.Sprintf("%s (version %d)", j.Project, j.ProjectVer))
 	row("scope", j.Scope)
@@ -503,6 +553,9 @@ func (a *App) printJob(j api.Job) {
 	if j.Reason != "" {
 		row("reason", j.Reason)
 	}
+	if j.WaitReason != "" {
+		row("waiting", j.WaitReason)
+	}
 	row("submitted", fmt.Sprintf("%s by %s", j.CreatedAt.Format(time.RFC3339), dash(j.SubmittedBy)))
 	if j.StartedAt != nil {
 		row("started", j.StartedAt.Format(time.RFC3339))
@@ -511,6 +564,9 @@ func (a *App) printJob(j api.Job) {
 		row("finished", j.FinishedAt.Format(time.RFC3339))
 	}
 	tw.Flush()
+	if j.Description != "" {
+		fmt.Fprintf(a.Stdout, "\n%s\n", j.Description)
+	}
 }
 
 func (a *App) cmdJob(ctx context.Context, args []string) int {

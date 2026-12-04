@@ -1,10 +1,13 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 func (s *Server) handlers() map[string]handler {
@@ -12,10 +15,16 @@ func (s *Server) handlers() map[string]handler {
 		"health":               s.health,
 		"install.script":       s.installScript,
 		"downloads.get":        s.downloadsGet,
+		"session.me":           s.sessionMe,
+		"session.get":          s.sessionGet,
+		"session.create":       s.sessionCreate,
+		"session.delete":       s.sessionDelete,
 		"schema":               s.schema,
 		"doctor":               s.doctor,
 		"jobs.submit":          s.submit,
 		"jobs.list":            s.jobsList,
+		"jobs.stats":           s.jobsStats,
+		"agents.list":          s.agentsList,
 		"jobs.get":             s.jobsGet,
 		"jobs.wait":            s.jobsWait,
 		"jobs.cancel":          s.jobsCancel,
@@ -112,14 +121,49 @@ func (s *Server) gitUpload(c *call) (any, error) {
 	return api.UploadResult{Commits: emptyIfNil(commits)}, nil
 }
 
-func (s *Server) projectsList(c *call) (any, error) { return s.store.Projects(c.r.Context(), c.org()) }
+// shownProject is a project as a caller sees it: env values redacted for read-only callers.
+func shownProject(c *call, p api.Project) api.Project {
+	if !api.SeesSecrets(c.p.Scopes) {
+		p.Spec = api.RedactSpec(p.Spec)
+	}
+	return p
+}
+
+func (s *Server) projectsList(c *call) (any, error) {
+	ps, err := s.store.Projects(c.r.Context(), c.org())
+	for i := range ps {
+		ps[i] = shownProject(c, ps[i])
+	}
+	return ps, err
+}
 
 func (s *Server) projectsGet(c *call) (any, error) {
-	return s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
+	p, err := s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
+	if err != nil {
+		return nil, err
+	}
+	return shownProject(c, p), nil
 }
 
 func (s *Server) projectsHistory(c *call) (any, error) {
-	return s.store.ProjectHistory(c.r.Context(), c.org(), c.r.PathValue("project"))
+	hist, err := s.store.ProjectHistory(c.r.Context(), c.org(), c.r.PathValue("project"))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.ProjectVersion, len(hist))
+	for i, p := range hist { // newest first; redacted before the YAML and the diffs are made
+		p = shownProject(c, p)
+		out[i] = api.ProjectVersion{Project: p, YAML: store.RenderYAML(p.Spec)}
+	}
+	for i := range out {
+		prev := ""
+		if i+1 < len(out) {
+			prev = out[i+1].YAML
+		}
+		name := out[i].Name
+		out[i].Diff = store.UnifiedDiff(fmt.Sprintf("%s@v%d", name, out[i].Version-1), fmt.Sprintf("%s@v%d", name, out[i].Version), prev, out[i].YAML)
+	}
+	return out, nil
 }
 
 func (s *Server) projectsApply(c *call) (any, error) {
@@ -128,13 +172,26 @@ func (s *Server) projectsApply(c *call) (any, error) {
 		return nil, err
 	}
 	name := c.r.PathValue("project")
+	note := ""
+	if req.YAML != "" {
+		spec, limits, err := store.ParseSpec([]byte(req.YAML))
+		if err != nil {
+			return nil, err
+		}
+		if len(limits) > 0 {
+			note = "`limits` is a server setting and was not applied with the project; set class limits in settings.put"
+		}
+		req.Spec = spec
+	}
 	if req.Spec.Project == "" {
 		req.Spec.Project = name
 	}
 	if req.Spec.Project != name {
 		return nil, api.E(api.CodeBadRequest, "", "spec.project %q does not match the path's project %q", req.Spec.Project, name)
 	}
-	return s.store.ApplyProject(c.r.Context(), c.org(), req.Spec, req.DryRun, c.p.Name)
+	res, err := s.store.ApplyProject(c.r.Context(), c.org(), req.Spec, req.DryRun, c.p.Name)
+	res.Note = note
+	return res, err
 }
 
 func (s *Server) projectsRollback(c *call) (any, error) {
@@ -184,11 +241,16 @@ func (s *Server) eventsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.store.Events(c.r.Context(), c.org(), since, list(c, "types"), int(min(max(limit, 1), 1000)))
+	limit = min(max(limit, 1), 1000)
+	q := store.EventQuery{Since: since, Types: list(c, "types"), Job: c.r.URL.Query().Get("job"), Limit: int(limit)}
+	if newest, _ := strconv.ParseBool(c.r.URL.Query().Get("newest")); newest {
+		return s.store.LatestEvents(c.r.Context(), c.org(), q)
+	}
+	return s.store.Events(c.r.Context(), c.org(), q)
 }
 
 func (s *Server) usageReport(c *call) (any, error) {
-	until := time.Now()
+	until := s.now()
 	from := until.Add(-30 * 24 * time.Hour)
 	if v := c.r.URL.Query().Get("from"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)

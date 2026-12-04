@@ -34,7 +34,8 @@ A job is: project, scope, commit, labels, priority and optional keys. Everything
 
 | Field | Purpose |
 | --- | --- |
-| `labels` | Free-form key/values from the submitter (`requester`, `branch`, `pr`, `thread`, …). Filter, cancel and prioritize by label. Pitlane never interprets them. |
+| `labels` | Free-form key/values from the submitter (`requester`, `pr`, `thread`, …). Filter, cancel and prioritize by label. Pitlane never interprets them. The standard agent labels `agent`, `session`, `session_title`, `model` and `link` say which coding agent session asked; the CLI and MCP tools fill them from `PITLANE_*` environment variables, and `agents.list` groups by them. |
+| `branch`, `repo` | Where the commit comes from: the checkout's branch and `origin` remote (`host/owner/name`, no credentials), filled by the CLI. Shown to people; not in the dedupe key. |
 | `dedupe_key` | Default `project/scope/commit`, plus a hash of the command for `allow_command` scopes and a hash of the submission's extra env (`--env`, `--env-file`) when given. A matching queued or running job is joined, not duplicated. Labels are metadata and never part of the key: two submissions that differ only in labels join, and the joined job keeps the first submitter's labels. A **hand-off** submission (one that may withdraw its job, §7) gets no dedupe key and is never joined, so withdrawing it never takes a job away from someone else. |
 | `supersede_key` | e.g. `branch=foo`. A new job cancels older jobs with the same key whose commit is an ancestor of the new commit. |
 | `run` | Groups jobs submitted together (lint + unit + integration); the run's status aggregates them. |
@@ -186,12 +187,12 @@ Every operation exists in three forms generated from one definition: an HTTP end
 
 | Area | Operations |
 | --- | --- |
-| Jobs | `jobs.run` (snapshot work tree, submit, wait), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
+| Jobs | `jobs.run` (snapshot work tree, submit, wait; a `title` and markdown `description` for people), `jobs.submit`, `jobs.wait`, `jobs.get`, `jobs.list` (filter by state/label/project), `jobs.stats` (counts per state, jobs finished per hour), `agents.list` (recent jobs grouped by agent session), `jobs.cancel` (by id or label), `jobs.prioritize`, `jobs.withdraw` |
 | Runs | `runs.submit`, `runs.get`, `runs.wait` |
 | Logs | `logs.tail`, `logs.get` (range, grep), `outputs.get` |
 | Machines | `machines.list`, `machines.invite` (one-time join code), `machines.drain`, `machines.pause`, `machines.resume`, `machines.remove` |
 | Projects | `projects.list`, `projects.get`, `projects.apply`, `projects.rollback`, `projects.history` |
-| Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke` |
+| Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke`, `session.me` (who am I), `session.get` / `session.create` / `session.delete` (the web UI's cookie session) |
 | Health | `doctor` (server and, on a machine, agent: runtime, tailnet, disk, image pulls, clock; warns about padded costs), `events.watch`, `audit.list` |
 | Scheduling | `profiles.list` (learned usage per scope against the declared cost) |
 
@@ -201,7 +202,8 @@ Agent-friendly by rule:
 - **Actionable errors.** Every error has a stable `code`, a human `message` and a `next` hint, e.g. `{"code":"no_capacity","message":"no online machine has label arm64","next":"machines.list"}`.
 - **Idempotent writes.** Writes take an optional `request_id`; a retry returns the first result.
 - **Self-describing.** `pitlane schema` prints the operations and the event schema; the MCP tool list is generated from the same source.
-- **Least privilege.** Token scopes: `submit` (coding agents: run, wait, read their jobs), `operate` (cancel or prioritize any job, drain machines), `admin` (projects, tokens), `join` (one-time, a new machine). Every write is in the audit log with the token and the job labels.
+- **Least privilege.** Token scopes, each implying the ones before it: `read` (view, change nothing, no secrets: dashboards, people who only watch), `submit` (coding agents: run, wait, read their jobs), `operate` (cancel or prioritize any job, drain machines), `admin` (projects, tokens), `join` (one-time, a new machine). Every write is in the audit log with the token and the job labels.
+- **What `read` sees.** A `read` caller (token, web session, or a proxy login mapped to `read`) can call exactly: `session.me`, `session.get` / `session.create` / `session.delete`, `doctor`, `jobs.list`, `jobs.stats`, `jobs.get`, `jobs.wait`, `agents.list`, `logs.get`, `outputs.get`, `machines.list`, `projects.list`, `projects.get`, `projects.history`, `settings.get`, `profiles.list`, `events.watch` and `events.list`, besides the public operations anyone may call (`health`, `schema`, `install.script`, `downloads.get`, `machines.join` with a join code). In those answers every env **value** is replaced by `••••` and the keys stay: project and scope `env`, `services[*].env`, and a job's resolved `spec.env` (submit env included) and `spec.services[*].env`, in `projects.list`, `projects.get`, `projects.history` (its YAML and diffs are made from the redacted spec), `jobs.list`, `jobs.get` and `jobs.wait`; the env hash in a job's default `dedupe_key` is dropped too. Events carry no env. Settings are shown in full. Tokens are admin only. **Logs and outputs are not redacted**: `read` follows live logs and reads outputs, so a job that prints a secret shows it. `submit` and above see env values.
 
 ## 7. Adapters
 
@@ -219,6 +221,7 @@ Recipes in the guide (generic, no product names):
 - Tokens are random, stored as SHA-256 hashes, scoped and revocable. Machine tokens come from one-time join codes.
 - The network layer (WireGuard via Tailscale) provides encryption and machine identity; Pitlane adds per-client authorization on top.
 - **Reaching the server.** A machine is either in the server's tailnet or, when people use their own Tailscale accounts, has the server machine shared into its tailnet (it keeps its `100.x` address). An ACL limits shared users to the Pitlane port. Job containers never join a tailnet.
+- **Proxy login.** People may also log in through an authenticating proxy in front of the UI: Cloudflare Access first (serve.yaml `auth.cloudflare_access`). The server verifies the proxy's signed assertion itself (RS256 against the team's published keys, audience, issuer, expiry) and never trusts a forwarded email header; serve.yaml maps emails and groups to a scope. A tunnel reaches a second, loopback-only listener (`ui_listen`) that serves only the UI and the `/v1` operations people use, never the installer, joining or machine operations. Assertions count only there (unless `apply_on_main`), and there a valid one wins over a token session. The signing keys are fetched one fetch at a time, outside the request path of known keys, at most every 10 s, and distrusted after 24 h without a successful refresh. The session cookie there is always Secure (`__Host-pitlane_session`), since the tunnel terminates TLS.
 - **Installer endpoints.** `GET /install.sh` and `GET /dl/{file}` need no token: they serve only the installer and the release binaries with `SHA256SUMS` and its signature `SHA256SUMS.sig`, by exact name. The installer verifies the signature with the release key it carries before it trusts a checksum, so a server cannot hand out a binary the release did not sign; the script piped from the server is still the server's (operations.md, Trust).
 - Job containers run the project's code with the project's privileges. A machine should only join a server whose projects it trusts. Containers get no host socket, and service containers are reachable only from the job's network.
 - **The agent only touches its own resources.** Every container, network and volume it creates carries `dev.pitlane.agent` and `dev.pitlane.install` labels. Its Docker client cannot list or delete without a selector holding both labels, and every delete first inspects the object and refuses one that lacks them. It never prunes. Tests fail if a list or delete request leaves without both labels, if a delete path skips the ownership check, or if agent code creates a container or a selector outside the two guarded functions.
@@ -228,19 +231,22 @@ Recipes in the guide (generic, no product names):
 
 ## 9. Web UI
 
-`pitlane serve` also serves a web UI at `/` on the same address. The UI is rendered on the server from Go templates, with htmx for interactions and the event stream for live updates. Assets are embedded in the binary, so there is no separate deployment and no JavaScript build step.
+`pitlane serve` also serves a web UI at `/` on the same address. It is a single-page app (React, TypeScript, Tailwind CSS and shadcn/ui components, built with Vite) in `web/`. The built files (`web/dist`) are committed and embedded in the binary with `go:embed` (package `web`), so `go build` needs no Node and there is nothing else to deploy.
 
-- **Same contract.** The UI calls the same operations as the CLI and MCP, through the server's own handlers. It has no private endpoints, so anything it can do, an agent can do too.
-- **Login.** You paste a token once and get an httpOnly session cookie. Which actions the UI offers follows the token's scope.
+- **Same contract.** The UI calls the public `/v1` API from the browser, like any client. It has no private endpoints, so anything it can do, an agent can do too. The operations it needed are public and documented: `session.*` (log in and out, the CSRF token), `session.me` (who am I), `jobs.stats`, `agents.list`, `newest` and `job` on `events.list`, the scheduler's explanation on queued jobs, YAML in `projects.apply`, and YAML and diffs in `projects.history`.
+- **Login.** Behind an authenticating proxy (§8), `GET /v1/session` already answers with the person's email and the scope serve.yaml maps them to, so there is no login page; the user menu shows "signed in via Cloudflare Access". Otherwise the login page posts a token to `POST /v1/session`, which sets an HttpOnly, SameSite=Strict session cookie: `__Host-pitlane_session` (Secure) over TLS and on `ui_listen`, else `pitlane_session`. Sessions are store data: a hash of the session id, bound to the hash of the token, expiring 30 days after the last visit; revoking the token deletes its sessions.
+- **Cookie auth on `/v1`.** A bearer token works as before and always wins. Without one, the session cookie, else the proxy's assertion, authenticates `/v1` (the event stream included). Such a state-changing request must also pass Go's cross-origin protection and carry the session's CSRF token in `X-Pitlane-CSRF` (from `GET /v1/session`). The actions the UI offers follow the scope (`api.ScopeAllows`): a `read` login sees every page (env values redacted, §6) and no action. The server enforces the same rule.
+- **Live.** One event stream per tab (`GET /v1/events`, started after the newest event) invalidates the browser's caches, and the pages re-read the API. The job log follows `logs.get` with byte offsets (a long-poll); the browser decodes and colours the ANSI itself.
 - **Views:**
-  - **Queue:** live, with filters by state, project and label; cancel and prioritize.
-  - **Job:** live log, attempts, machine, labels, exit code and outputs.
-  - **Machines:** capacity, labels and running jobs; drain, pause and resume; invite, which shows the one-line join command.
-  - **Projects:** current config, version history with diffs, and apply with a dry-run preview.
-  - **Settings and tokens.**
-  - **Events and usage.**
-
-It ships in its own PR, right after v0.1.
+  - **Queue:** running, queued (by predicted start, each with the scheduler's `wait_reason` and "starts ~3m on build-1") and recent jobs; filters by state, project, label and text; grouping by a label or the job's `branch` or `repo` (`?group=pr`), each group headed by its latest state; cancel and prioritize; a jobs-per-hour sparkline.
+  - **Job:** the submitter's title and markdown description, branch, repo and agent session, the live log (search, follow, download), attempts, details, outputs and the frozen spec; its cost declared, learned, scheduled (with the containers' hard memory limit) and measured (peak memory, CPU), and how often it was preempted or killed for memory.
+  - **Agents:** agent sessions from `agents.list`, live: agent, session title, model, link, branch, current job, counts and the newest jobs, each linking to the job and to the queue filtered to the session.
+  - **Profiles:** `profiles.list`: learned against declared cost per scope, the runs counted out of `profile_window`, durations and what the scheduler counts.
+  - **Machines:** capacity per machine and its running jobs; drain, pause, resume, remove; **Add machine** creates an invite and shows the install or join command.
+  - **Projects:** configuration, version history with diffs and rollback, and a YAML editor with a dry-run preview.
+  - **Events** (with a type filter), **Settings** (every scheduling knob of §3, `memory_limit_factor` included, with how to turn it off), **Tokens** (the secret is shown once) and **Usage**.
+- **Serving.** Deep links (`/jobs/<id>`) get `index.html`; hashed files under `/assets/` are cached for a year, everything else is revalidated. Every response carries a Content-Security-Policy: scripts only from the server itself, `connect-src 'self'`, `frame-ancestors 'none'`; inline styles are allowed because the UI's component library (Radix) sets them.
+- **Build.** `make ui` (`npm ci && npm run typecheck && npm run build` in `web/`) rebuilds `web/dist`; CI fails when the committed copy differs. `web/e2e/run.sh` runs a real server and agent and drives the UI with Playwright.
 
 ## 10. Design constraints
 

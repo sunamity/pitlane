@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,15 +11,31 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
+	"github.com/sunamity/pitlane/web"
 )
+
+// securityHeaders applies to every response, API and web UI alike. The CSP allows only this
+// origin's scripts; inline styles are allowed because Radix (the UI's dialog and menu library)
+// sets them.
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("X-Frame-Options", "DENY")
+		hd.Set("Referrer-Policy", "same-origin")
+		h.ServeHTTP(w, r)
+	})
+}
 
 // call is one authenticated request to an operation.
 type call struct {
-	w  http.ResponseWriter
-	r  *http.Request
-	p  store.Principal
-	op api.Op
+	who // the caller (zero for public operations)
+	w   http.ResponseWriter
+	r   *http.Request
+	op  api.Op
 }
 
 func (c *call) org() string { return c.p.Org }
@@ -38,21 +55,53 @@ const (
 	maxBundle = 4 << 30
 )
 
-// Handler returns the HTTP handler for every operation in api.Ops.
+// Handler returns the HTTP handler for every operation in api.Ops and the web UI.
 func (s *Server) Handler() http.Handler {
-	handlers := s.handlers()
+	return s.handler(func(api.Op) bool { return true })
+}
+
+// UIHandler serves ui_listen, the address a tunnel points at: the web UI and the /v1 operations
+// people use. Nothing a request without a login can reach is served except logging in: no
+// installer, downloads, schema or join, and no machine operations.
+func (s *Server) UIHandler() http.Handler {
+	h := s.handler(func(op api.Op) bool {
+		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || op.Login)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), uiListenerKey{}, true)))
+	})
+}
+
+type uiListenerKey struct{}
+
+// onUI reports whether the request came in on ui_listen (UIHandler), the listener a tunnel
+// points at. Only the handler sets it; no header or host name can.
+func onUI(r *http.Request) bool {
+	ui, _ := r.Context().Value(uiListenerKey{}).(bool)
+	return ui
+}
+
+func (s *Server) handler(serve func(api.Op) bool) http.Handler {
+	handlers := s.handlerMap
 	mux := http.NewServeMux()
 	for _, op := range api.Ops {
 		h, ok := handlers[op.Name]
 		if !ok {
 			panic("server: no handler for operation " + op.Name)
 		}
-		mux.Handle(op.Method+" "+op.Path, s.endpoint(op, h))
+		switch {
+		case serve(op):
+			mux.Handle(op.Method+" "+op.Path, s.endpoint(op, h))
+		case !strings.HasPrefix(op.Path, "/v1/"):
+			mux.Handle(op.Method+" "+op.Path, http.NotFoundHandler()) // not served here, and not a UI route
+		}
 	}
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.E(api.CodeNotFound, "GET /v1/schema", "no operation %s %s", r.Method, r.URL.Path))
 	})
-	return mux
+	mux.Handle("/dl/", http.NotFoundHandler()) // a downloads path that names no file is not a UI route
+	mux.Handle("/", web.Handler())
+	return securityHeaders(mux)
 }
 
 func (s *Server) endpoint(op api.Op, h handler) http.Handler {
@@ -66,14 +115,14 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 				writeError(w, api.E(api.CodeInternal, "", "internal error"))
 			}
 		}()
-		c := &call{w: w, r: r, op: op, p: store.Principal{Org: api.DefaultOrg}}
+		c := &call{w: w, r: r, op: op, who: who{p: store.Principal{Org: api.DefaultOrg}}}
 		if op.Scope != api.ScopeNone {
-			p, err := s.authenticate(r, op)
+			wh, err := s.authenticate(w, r, op)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
-			c.p = p
+			c.who = wh
 		}
 		out, err := h(c)
 		switch {
@@ -91,24 +140,108 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 	})
 }
 
-func (s *Server) authenticate(r *http.Request, op api.Op) (store.Principal, error) {
-	auth := r.Header.Get("Authorization")
-	secret, ok := strings.CutPrefix(auth, "Bearer ")
-	if !ok || strings.TrimSpace(secret) == "" {
-		return store.Principal{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
+// authenticate finds the caller: a bearer token, else the web session cookie, else a signed
+// assertion of the authenticating proxy (serve.yaml auth). A bearer token always wins and needs
+// nothing more. A request authenticated by what the browser sends on its own (the session
+// cookie, the proxy's assertion) that changes state must also come from this origin and carry
+// the CSRF token of GET /v1/session (X-Pitlane-CSRF).
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op) (who, error) {
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		secret, ok := strings.CutPrefix(auth, "Bearer ")
+		if !ok || strings.TrimSpace(secret) == "" {
+			return who{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "malformed Authorization header")
+		}
+		p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hashSecret(strings.TrimSpace(secret)))
+		if err != nil {
+			return who{}, err
+		}
+		return who{p: p, auth: "bearer"}, authorize(p, op)
 	}
-	p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hashSecret(strings.TrimSpace(secret)))
+	wh, err := s.browserCaller(w, r)
 	if err != nil {
-		return p, err
+		return who{}, err
 	}
+	if !safeMethod(r.Method) {
+		if err := s.checkCookieWrite(r, wh.csrf); err != nil {
+			return who{}, err
+		}
+	}
+	return wh, authorize(wh.p, op)
+}
+
+// who is an authenticated caller.
+type who struct {
+	p    store.Principal
+	auth string // "bearer", "session" or "proxy"
+	csrf string // for session and proxy callers
+	sess *Session
+	via  string // the proxy's name, for auth "proxy"
+}
+
+// browserCaller authenticates a request without a bearer token: by the session cookie or by the
+// proxy's assertion. The proxy's assertion counts only on ui_listen (the tunnel's listener), or
+// on the main listener too with apply_on_main. On ui_listen a valid assertion wins over a token
+// session: a shared browser may still hold someone's token session, but the person the proxy
+// signed in is the one at the keyboard. Elsewhere the session wins, and a session that is no
+// longer valid gives way to the assertion.
+func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, error) {
+	login := s.opts.Login
+	if login != nil && !onUI(r) && !login.ApplyOnMain {
+		login = nil
+	}
+	var (
+		id       proxyauth.Identity
+		asserted bool
+		idErr    error
+	)
+	if login != nil && onUI(r) {
+		if id, asserted, idErr = login.Identify(r); asserted && idErr == nil {
+			return s.proxyCaller(login, id)
+		}
+	}
+	sess, sessErr := s.cookieSession(w, r)
+	if sess != nil {
+		return who{p: sess.Principal, auth: "session", csrf: sess.CSRF, sess: sess}, nil
+	}
+	if sessErr != nil && !api.IsCode(sessErr, api.CodeUnauthorized) {
+		return who{}, sessErr
+	}
+	if login != nil && !asserted {
+		id, asserted, idErr = login.Identify(r)
+	}
+	if asserted {
+		if idErr != nil {
+			return who{}, api.E(api.CodeUnauthorized, "sign in through "+login.Name()+" again", "%s assertion rejected: %v", login.Name(), idErr)
+		}
+		return s.proxyCaller(login, id)
+	}
+	if sessErr != nil {
+		return who{}, sessErr
+	}
+	return who{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
+}
+
+// proxyCaller is the person a proxy's verified assertion names, with the scope serve.yaml maps
+// them to (403 without one).
+func (s *Server) proxyCaller(login *proxyauth.Login, id proxyauth.Identity) (who, error) {
+	scope := login.Scope(id)
+	if scope == "" {
+		return who{}, api.E(api.CodeForbidden, "ask an admin to add you to auth in serve.yaml", "%s has no access to this server", id.Email)
+	}
+	p := store.Principal{Org: api.DefaultOrg, Name: id.Email, Scopes: []string{scope}}
+	return who{p: p, auth: "proxy", csrf: s.proxyCSRF(id.Email), via: login.Name()}, nil
+}
+
+// authorize is the scope check of every operation.
+func authorize(p store.Principal, op api.Op) error {
 	if !api.ScopeAllows(p.Scopes, op.Scope) {
-		return p, api.E(api.CodeForbidden, "use a token with "+op.Scope+" scope (tokens.create)",
+		return api.E(api.CodeForbidden, "use a token with "+op.Scope+" scope (tokens.create)",
 			"%s needs scope %s; token %s has %s", op.Name, op.Scope, p.Name, strings.Join(p.Scopes, ","))
 	}
 	if op.Scope == api.ScopeMachine && p.Machine == "" {
-		return p, api.E(api.CodeForbidden, "pitlane machine join", "%s is for machine tokens", op.Name)
+		return api.E(api.CodeForbidden, "pitlane machine join", "%s is for machine tokens", op.Name)
 	}
-	return p, nil
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

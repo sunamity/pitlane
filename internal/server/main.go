@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/sunamity/pitlane/internal/proxyauth"
 )
 
 // DefaultConfigPath is where Main looks for serve.yaml.
@@ -34,6 +36,23 @@ type Config struct {
 	PublicURL    string `yaml:"public_url"`
 	DownloadsDir string `yaml:"downloads_dir"` // installer binaries; default <data_dir>/downloads
 	ReleaseRepo  string `yaml:"release_repo"`  // owner/name of the GitHub releases; default: the build's
+	// UIListen is a loopback IP:PORT that serves only the web UI and /v1, for a tunnel
+	// (e.g. Cloudflare Tunnel) to point at. Empty: none.
+	UIListen string     `yaml:"ui_listen"`
+	Auth     AuthConfig `yaml:"auth"`
+}
+
+// AuthConfig is serve.yaml auth: logging people in through an authenticating proxy.
+type AuthConfig struct {
+	CloudflareAccess *proxyauth.CloudflareAccessConfig `yaml:"cloudflare_access"`
+}
+
+// Login returns the proxy login configured, or nil.
+func (a AuthConfig) Login() *proxyauth.Login {
+	if a.CloudflareAccess == nil {
+		return nil
+	}
+	return a.CloudflareAccess.Login(nil)
 }
 
 // Downloads is the directory GET /dl/{file} serves from.
@@ -101,6 +120,16 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	cfg.Port = cmp.Or(cfg.Port, def.Port)
 	cfg.Listen = cmp.Or(cfg.Listen, def.Listen)
 	cfg.DataDir = cmp.Or(cfg.DataDir, def.DataDir)
+	if cfg.UIListen != "" {
+		if ap, err := netip.ParseAddrPort(cfg.UIListen); err != nil || !ap.Addr().Unmap().IsLoopback() || ap.Port() == 0 {
+			return cfg, fmt.Errorf("%s: ui_listen %q: want a loopback IP:PORT such as 127.0.0.1:3391 (a tunnel on this host connects to it)", path, cfg.UIListen)
+		}
+	}
+	if a := cfg.Auth.CloudflareAccess; a != nil {
+		if err := a.Validate(); err != nil {
+			return cfg, fmt.Errorf("%s: %w", path, err)
+		}
+	}
 	return cfg, nil
 }
 
@@ -184,6 +213,9 @@ func Main(ctx context.Context, args []string, build Build) error {
 		return err
 	}
 	log := slog.Default()
+	if a := cfg.Auth.CloudflareAccess; a != nil && cfg.UIListen == "" && !a.ApplyOnMain {
+		log.Warn("auth.cloudflare_access applies to nothing: Access logins count only on ui_listen, which is not set (or set apply_on_main: true)")
+	}
 
 	addr := *unsafeAddr
 	if addr == "" {
@@ -195,7 +227,8 @@ func Main(ctx context.Context, args []string, build Build) error {
 	}
 
 	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
-		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo)}
+		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo),
+		Login: cfg.Auth.Login()}
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr
 	}
@@ -220,18 +253,17 @@ func Main(ctx context.Context, args []string, build Build) error {
 	// also happens when Serve fails.
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	hs := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return runCtx },
+	newServer := func(h http.Handler) *http.Server {
+		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return runCtx }}
 	}
+	hs := newServer(srv.Handler())
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		srv.Run(runCtx)
 	}()
-	serveErr := make(chan error, 2)
+	serveErr := make(chan error, 3)
 	go func() { serveErr <- hs.Serve(ln) }()
 	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir, "version", build.Version)
 	// Also answer on loopback, so the CLI on the server host (which defaults to 127.0.0.1 with the
@@ -245,6 +277,21 @@ func Main(ctx context.Context, args []string, build Build) error {
 		}
 	}
 
+	// The web UI and /v1 only, on loopback, for a tunnel.
+	var uiServer *http.Server
+	if cfg.UIListen != "" {
+		uln, err := net.Listen("tcp", cfg.UIListen)
+		if err != nil {
+			stop()
+			hs.Close()
+			wg.Wait()
+			return fmt.Errorf("ui_listen: %w", err)
+		}
+		uiServer = newServer(srv.UIHandler())
+		go func() { serveErr <- uiServer.Serve(uln) }()
+		log.Info("pitlane serve: web UI listening", "addr", uln.Addr().String(), "login", cmp.Or(loginName(opts.Login), "tokens"))
+	}
+
 	select {
 	case <-ctx.Done():
 	case err = <-serveErr:
@@ -252,12 +299,21 @@ func Main(ctx context.Context, args []string, build Build) error {
 	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if hs.Shutdown(shutdown) != nil {
-		hs.Close()
+	for _, h := range []*http.Server{hs, uiServer} {
+		if h != nil && h.Shutdown(shutdown) != nil {
+			h.Close()
+		}
 	}
 	wg.Wait()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
 	return err
+}
+
+func loginName(l *proxyauth.Login) string {
+	if l == nil {
+		return ""
+	}
+	return l.Name() + " or tokens"
 }

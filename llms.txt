@@ -5,17 +5,19 @@
 Key facts for agents:
 - Run tests remotely like local ones: `pitlane run --project P --scope S` (or `pitlane run --project P -- <cmd>` on an `allow_command` scope). It ships the dirty work tree as a snapshot, streams the log, and exits with the job's exit code. 130 = cancelled, 3 = not taken, 4 = lost, 2 = usage/server error or job state `error` (`pitlane help exit-codes`).
 - Over MCP, prefer the `jobs_run` tool (snapshot + submit + wait + log tail), then `jobs_wait`/`logs_tail`.
-- Label every job you submit: `requester`, `session`, `source`, `branch`, `pr`. Filter and cancel by label.
+- Label every job you submit: `requester`, `source`, `pr`. Set `PITLANE_AGENT`, `PITLANE_SESSION`, `PITLANE_SESSION_TITLE`, `PITLANE_MODEL`, `PITLANE_LINK` in your environment and the CLI and MCP tools add them as the labels `agent`, `session`, `session_title`, `model`, `link`; the CLI also records the checkout's `branch` and `repo`. Filter and cancel by label; `agents.list` (`GET /v1/agents`) groups recent jobs by session.
+- Give every job a `title` (one line, ≤120 chars: what is being tested) and a markdown `description` (≤8 KiB: what the change does, why, links to the PR or issue): `--title`, `--description` / `--description-file` on `pitlane run` and `pitlane submit`, or the same fields in `jobs_run` / `jobs_submit`. People read them in the web UI.
+- `jobs.get` on a queued job says why it waits (`wait_reason`). `session.me` (`GET /v1/me`) says who your token is.
 - Errors are `{"code","message","next"}`. Branch on `code` and call `next`.
 - The contract is machine-readable: `pitlane schema` (offline; operations, event types, error codes, exit codes, result-file lines) or `GET /v1/schema`.
-- Token scopes: `submit` (coding agents), `operate` (cancel any job, drain machines), `admin` (projects, tokens, invites).
+- Token scopes: `read` (view only), `submit` (coding agents), `operate` (cancel any job, drain machines), `admin` (projects, tokens, invites).
 
 ## Docs
 
 - [README](README.md): what Pitlane is, quickstart
 - [Adapter guide](docs/adapters.md): HTTP, events (SSE), CLI `--json`, error codes, labels, hand-off from a local queue, agent-runtime and dashboard recipes, correctness checklist
 - [MCP](docs/mcp.md): client config, tool list, token scopes per agent role
-- [Operations](docs/operations.md): server install (systemd), bootstrap, projects, joining machines, drain/upgrade/backup, troubleshooting
+- [Operations](docs/operations.md): server install (systemd), bootstrap, the web UI at `/` (a React app embedded in the binary; it uses the public API with a session cookie), projects, joining machines, drain/upgrade/backup, troubleshooting
 - [Architecture](docs/architecture.md): design and rationale
 
 ## Contract

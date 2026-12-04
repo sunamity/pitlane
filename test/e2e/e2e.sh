@@ -25,7 +25,12 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FIXTURE=$ROOT/test/e2e/fixture
 IMAGE=${E2E_IMAGE:-pitlane-base:e2e}
 STEP_TIMEOUT=${E2E_STEP_TIMEOUT:-300}
-MACHINE=e2e # agent name; everything the agent creates is labelled dev.pitlane.agent=$MACHINE
+# The agent's name and the project are unique per run: everything the agent creates is labelled
+# dev.pitlane.agent=$MACHINE (cleanup selects exactly that), and mirror and cache volumes are named
+# after the project, so two runs on one Docker engine never touch each other's objects.
+RUN_ID=${E2E_RUN_ID:-$$-$RANDOM}
+MACHINE=e2e-$RUN_ID
+PROJECT=e2e-$RUN_ID
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-e2e.XXXXXX")
 PL=$TMP/bin/pitlane
@@ -194,10 +199,10 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$LOGS/schema.out" |
 contains schema jobs.submit
 
 log "project"
-sed "s|__IMAGE__|$IMAGE|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
+sed -e "s|__IMAGE__|$IMAGE|" -e "s|^project: e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
 expect 0 apply-dry-run pl project apply "$TMP/project.yaml" --dry-run
 expect 0 apply pl project apply "$TMP/project.yaml"
-expect 0 project-get pl project get e2e --json
+expect 0 project-get pl project get "$PROJECT" --json
 contains project-get '"allow_command"'
 
 log "machine"
@@ -228,16 +233,16 @@ echo "dirty" >>"$REPO/README.md"            # modified
 ok "repo at $(git -C "$REPO" rev-parse --short HEAD), dirty"
 
 log "jobs"
-expect 0 run-light in_repo pl run --project e2e --scope light --label e2e-case=light
+expect 0 run-light in_repo pl run --project "$PROJECT" --scope light --label e2e-case=light
 contains run-light "PITLANE_E2E_MARKER=$MARKER"
 contains run-light "[setup] ran"
 contains run-light "E2E_FROM_PROJECT=yes E2E_FROM_SCOPE=light"
 
-expect 7 run-fail in_repo pl run --project e2e --scope fail --label e2e-case=fail
-expect 5 run-command in_repo pl run --project e2e --label e2e-case=command -- sh -c 'exit 5'
+expect 7 run-fail in_repo pl run --project "$PROJECT" --scope fail --label e2e-case=fail
+expect 5 run-command in_repo pl run --project "$PROJECT" --label e2e-case=command -- sh -c 'exit 5'
 
 rm -rf "$TMP/handoff-out"
-expect 0 submit-handoff pl submit --project e2e --scope light --snapshot --repo "$REPO" --handoff \
+expect 0 submit-handoff pl submit --project "$PROJECT" --scope light --snapshot --repo "$REPO" --handoff \
   --label e2e-case=handoff --log "$TMP/handoff.log" --out-dir "$TMP/handoff-out" --result-file "$TMP/handoff.result"
 [[ $(cat "$TMP/handoff.result") == "exit 0" ]] || die "result file: '$(cat "$TMP/handoff.result")', want 'exit 0'"
 ok "result file says 'exit 0'"
@@ -246,12 +251,12 @@ ok "outputs written to --out-dir"
 grep -qF "PITLANE_E2E_MARKER=$MARKER" "$TMP/handoff.log" || die "--log lacks the job output"
 ok "log written to --log"
 
-expect 0 run-svc in_repo pl run --project e2e --scope svc --label e2e-case=svc
+expect 0 run-svc in_repo pl run --project "$PROJECT" --scope svc --label e2e-case=svc
 contains run-svc "redis answered PONG"
 
 log "cancellation"
 # SIGTERM to a hand-off submit cancels its job and exits 130 (what a local queue does to abort).
-"${PLENV[@]}" "$PL" submit --project e2e --scope slow --snapshot --repo "$REPO" --handoff \
+"${PLENV[@]}" "$PL" submit --project "$PROJECT" --scope slow --snapshot --repo "$REPO" --handoff \
   --label e2e-case=term --log "$LOGS/term.log" --result-file "$TMP/term.result" >"$LOGS/term.out" 2>&1 &
 TERM_PID=$!
 wait_for "slow job running" 120 job_is term running
@@ -264,7 +269,7 @@ ok "submit after SIGTERM: exit 130"
 ok "result file says 'cancelled'"
 wait_for "job cancelled on the server" 60 job_is term cancelled
 
-expect 0 run-detach in_repo pl run --project e2e --scope slow --detach --label e2e-case=cancel
+expect 0 run-detach in_repo pl run --project "$PROJECT" --scope slow --detach --label e2e-case=cancel
 wait_for "detached job running" 120 job_is cancel running
 JOB=$(job_field cancel id)
 expect 0 cancel pl cancel "$JOB"

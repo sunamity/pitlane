@@ -10,7 +10,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -18,15 +20,17 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/gitrelay"
+	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/internal/store/sqlite"
 )
 
 // Options configure New.
 type Options struct {
-	DataDir   string       // database, logs, git mirrors, admin.token
-	PublicURL string       // shown in invites; default: http://<ListenAddr> on a tailnet, else the URL the invite request came in on
-	Logger    *slog.Logger // default slog.Default()
+	DataDir   string           // database, logs, git mirrors, admin.token
+	PublicURL string           // shown in invites; default: http://<ListenAddr> on a tailnet, else the URL the invite request came in on
+	Logger    *slog.Logger     // default slog.Default()
+	Now       func() time.Time // clock of the server and its store; tests inject a fake one
 	// DownloadsDir holds the release binaries the installer downloads (GET /dl/{file});
 	// default <DataDir>/downloads.
 	DownloadsDir string
@@ -37,6 +41,8 @@ type Options struct {
 	// ListenAddr is the resolved listen address (IP:port). A tailnet address is the default
 	// public URL; Main leaves it empty for --listen-unsafe.
 	ListenAddr string
+	// Login, when set, logs people in through an authenticating proxy (serve.yaml auth).
+	Login *proxyauth.Login
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
@@ -46,12 +52,19 @@ type Server struct {
 	relay *gitrelay.Relay
 	log   *slog.Logger
 
+	handlerMap map[string]handler
+
 	mu      sync.Mutex
 	waiting map[string]int // "org/machine" -> open lease polls
 
 	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
 	gitSlots   chan struct{}
 	uploadWait time.Duration // uploadSlotWait; tests shorten it
+
+	// cop refuses cross-origin state-changing requests authenticated by the session cookie.
+	cop *http.CrossOriginProtection
+	// csrfKey keys the CSRF tokens of people the proxy logs in (proxyCSRF).
+	csrfKey []byte
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -92,6 +105,9 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 	if opts.DataDir == "" {
 		return nil, errors.New("server: DataDir is required")
 	}
@@ -102,10 +118,16 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
-		uploadWait: uploadSlotWait}
+		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection()}
+	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
+	if err != nil {
+		return nil, fmt.Errorf("the CSRF key: %w", err)
+	}
+	s.csrfKey = key
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
 		LogDir:  filepath.Join(opts.DataDir, "logs"),
+		Now:     opts.Now,
 		Waiting: s.waitingMachines,
 	})
 	if err != nil {
@@ -117,7 +139,22 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.store, s.relay = st, relay
+	s.handlerMap = s.handlers()
 	return s, nil
+}
+
+func (s *Server) now() time.Time { return s.opts.Now() }
+
+// loadOrCreateKey reads a 32-byte secret from path, creating it (mode 0600) when missing.
+func loadOrCreateKey(path string) ([]byte, error) {
+	if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+		return b, nil
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	b := make([]byte, 32)
+	rand.Read(b)
+	return b, os.WriteFile(path, b, 0o600)
 }
 
 // Close closes the store. Stop Run and the HTTP server first.

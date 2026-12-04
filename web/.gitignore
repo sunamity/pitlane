@@ -1,0 +1,5 @@
+node_modules
+*.local
+*.tsbuildinfo
+test-results
+playwright-report

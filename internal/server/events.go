@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // sseHeartbeat keeps idle event streams (and the proxies in between) alive.
@@ -44,7 +45,7 @@ func (s *Server) eventsWatch(c *call) (any, error) {
 	defer heartbeat.Stop()
 	for {
 		changed := s.store.Changes()
-		evs, err := s.store.Events(ctx, c.org(), since, types, ssePage)
+		evs, err := s.store.Events(ctx, c.org(), store.EventQuery{Since: since, Types: types, Job: c.r.URL.Query().Get("job"), Limit: ssePage})
 		if err != nil {
 			return written, nil // the stream is open; the client reconnects with Last-Event-ID
 		}

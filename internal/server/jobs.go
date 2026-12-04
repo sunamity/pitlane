@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/store"
@@ -55,22 +56,62 @@ func (s *Server) jobsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return jobs, s.store.Annotate(c.r.Context(), c.org(), jobs)
+	if err := s.store.Annotate(c.r.Context(), c.org(), jobs); err != nil {
+		return nil, err
+	}
+	if !api.SeesSecrets(c.p.Scopes) {
+		for i := range jobs {
+			jobs[i] = api.RedactJob(jobs[i])
+		}
+	}
+	return jobs, nil
 }
 
 func (s *Server) jobsGet(c *call) (any, error) {
 	return s.shownJob(c, c.r.PathValue("id"))
 }
 
-// shownJob reads a job and adds the scheduler's view of it, as jobs.get shows it.
+// shownJob reads a job and adds the scheduler's view of it, as jobs.get shows it, with env
+// values redacted for a read-only caller.
 func (s *Server) shownJob(c *call, id string) (api.Job, error) {
 	j, err := s.store.Job(c.r.Context(), c.org(), id)
 	if err != nil {
 		return j, err
 	}
 	js := []api.Job{j}
-	err = s.store.Annotate(c.r.Context(), c.org(), js)
-	return js[0], err
+	if err := s.store.Annotate(c.r.Context(), c.org(), js); err != nil {
+		return api.Job{}, err
+	}
+	if !api.SeesSecrets(c.p.Scopes) {
+		return api.RedactJob(js[0]), nil
+	}
+	return js[0], nil
+}
+
+// sinceHours reads hours (default 24, 1 to 168) as the start of a window ending now.
+func (s *Server) sinceHours(c *call) (time.Time, error) {
+	hours, err := queryInt(c, "hours", 24)
+	return s.now().Add(-time.Duration(min(max(hours, 1), 168)) * time.Hour), err
+}
+
+func (s *Server) agentsList(c *call) (any, error) {
+	since, err := s.sinceHours(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.Agents(c.r.Context(), c.org(), since)
+}
+
+func (s *Server) jobsStats(c *call) (any, error) {
+	labels, err := labelsParam(c)
+	if err != nil {
+		return nil, err
+	}
+	since, err := s.sinceHours(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.JobStats(c.r.Context(), c.org(), api.JobFilter{Project: c.r.URL.Query().Get("project"), Labels: labels}, since)
 }
 
 func (s *Server) jobsWait(c *call) (any, error) {
@@ -115,7 +156,7 @@ func (s *Server) jobsWithdraw(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if j.SubmittedBy != c.p.Name && !api.ScopeAllows(c.p.Scopes, api.ScopeOperate) {
+	if !api.SameSubmitter(j.SubmittedBy, c.p.Name) && !api.ScopeAllows(c.p.Scopes, api.ScopeOperate) {
 		return nil, api.E(api.CodeForbidden, "ask a token with operate scope", "job %s was submitted by %s", id, j.SubmittedBy)
 	}
 	return s.store.Withdraw(c.r.Context(), c.org(), id, c.p.Name)

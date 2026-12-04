@@ -451,3 +451,34 @@ func TestWriteResultAtomic(t *testing.T) {
 		t.Fatalf("temp files left: %d entries", len(ents))
 	}
 }
+
+// --title and --description(-file) go into the submit request; a description file of "-" is stdin.
+func TestSubmitTitleAndDescription(t *testing.T) {
+	s := newSubmit(t)
+	file := filepath.Join(t.TempDir(), "desc.md")
+	os.WriteFile(file, []byte("Adds **VAT** export.\n"), 0o600)
+	if code := s.ta.run("submit", "--project", "p", "--scope", "s", "--commit", sha, "--detach",
+		"--title", "Add VAT export", "--description-file", file); code != 0 {
+		t.Fatalf("code %d: %s", code, s.ta.errb.String())
+	}
+	var req api.SubmitRequest
+	json.Unmarshal(s.f.CallsOf("jobs.submit")[0].Body, &req)
+	if req.Title != "Add VAT export" || req.Description != "Adds **VAT** export.\n" {
+		t.Fatalf("request %+v", req)
+	}
+
+	s2 := newSubmit(t)
+	s2.ta.App.Stdin = strings.NewReader("from stdin")
+	if code := s2.ta.run("submit", "--project", "p", "--scope", "s", "--commit", sha, "--detach", "--description-file", "-"); code != 0 {
+		t.Fatalf("code %d: %s", code, s2.ta.errb.String())
+	}
+	req = api.SubmitRequest{}
+	json.Unmarshal(s2.f.CallsOf("jobs.submit")[0].Body, &req)
+	if req.Description != "from stdin" || req.Title != "" {
+		t.Fatalf("request %+v", req)
+	}
+	if code := s2.ta.run("submit", "--project", "p", "--scope", "s", "--commit", sha, "--detach",
+		"--description", "x", "--description-file", file); code != ExitUsage {
+		t.Fatalf("both description flags: code %d", code)
+	}
+}

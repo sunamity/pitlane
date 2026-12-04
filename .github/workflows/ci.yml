@@ -53,6 +53,59 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  web:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: web/dist matches the commit
+        run: |
+          if [ -n "$(git status --porcelain .)" ]; then
+            git status --porcelain .
+            echo "::error::web/dist is out of date: run make ui and commit web/dist"
+            exit 1
+          fi
+
+  web-e2e:
+    needs: [test, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: web
+      - name: web UI end-to-end (server + agent + Docker + Playwright)
+        env:
+          E2E_ALLOW_DEFAULT_DOCKER: "1" # a throwaway runner
+        run: web/e2e/run.sh
+
   e2e:
     needs: test
     runs-on: ubuntu-latest
@@ -73,7 +126,7 @@ jobs:
         run: test/e2e/e2e.sh
 
   image:
-    needs: [test, e2e]
+    needs: [test, e2e, web, web-e2e]
     # main only: tags are built and pushed (with `latest`) by release.yml
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

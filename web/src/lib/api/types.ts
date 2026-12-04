@@ -1,0 +1,400 @@
+// Wire types, mirrored by hand from internal/api (types.go, machine.go). Field names are the JSON
+// tags. Times are RFC 3339 strings. Go nil slices and maps can arrive as null or be omitted, so
+// readers use `?? []` / `?? {}`.
+
+export const JOB_STATES = ["queued", "running", "passed", "failed", "cancelled", "withdrawn", "lost", "error"] as const
+/** A known job state; the server may add more (e.g. "preempted"), so code must tolerate others. */
+export type KnownJobState = (typeof JOB_STATES)[number] | "preempted"
+export type JobState = KnownJobState | (string & {})
+
+export const FINAL_STATES: readonly string[] = ["passed", "failed", "cancelled", "withdrawn", "lost", "error"]
+export const isFinal = (state: string) => FINAL_STATES.includes(state)
+export const isActive = (state: string) => state === "queued" || state === "running"
+
+export type Scope = "read" | "submit" | "operate" | "admin" | "machine" | (string & {})
+
+/** The scopes a person's token or login can hold, lowest first; each implies the ones before. */
+export const PERSON_SCOPES = ["read", "submit", "operate", "admin"] as const
+
+export interface Cost {
+  cpus: number
+  memory: string
+  class?: string
+}
+
+export interface Service {
+  image: string
+  env?: Record<string, string> | null
+  command?: string[] | null
+  cost?: Cost | null
+}
+
+export interface ScopeSpec {
+  command?: string
+  allow_command?: boolean
+  cost: Cost
+  requires?: string[] | null
+  services?: Record<string, Service> | null
+  env?: Record<string, string> | null
+  timeout?: string
+}
+
+export interface ProjectSpec {
+  project: string
+  image: string
+  caches?: Record<string, string> | null
+  env?: Record<string, string> | null
+  setup?: string[] | null
+  timeout?: string
+  outputs_max?: string
+  scopes: Record<string, ScopeSpec> | null
+}
+
+export interface Project {
+  org: string
+  name: string
+  version: number
+  spec: ProjectSpec
+  applied_by: string
+  applied_at: string
+}
+
+/** projects.history entry: the version, its YAML and the diff against the version before. */
+export interface ProjectVersion extends Project {
+  yaml: string
+  diff: string
+}
+
+export interface ApplyResult {
+  project: Project
+  changed: boolean
+  diff: string
+  dry_run: boolean
+  note?: string
+}
+
+export interface Settings {
+  limits: Record<string, number> | null
+  lease_ttl: string
+  max_attempts: number
+  log_max: string
+  retention: string
+  reserve_after: string
+  // Smart scheduling (architecture §3).
+  starve_after: string
+  profile_window: number
+  memory_headroom: number
+  /** null: the default (1.5); 0: containers keep their declared memory limit. */
+  memory_limit_factor: number | null
+  cpu_overcommit: number
+  pack_window: number
+  hold_max: string
+  fair_halflife: string
+  preempt_after: string
+  backfill: string
+}
+
+export interface JobSpec {
+  image: string
+  caches?: Record<string, string> | null
+  env?: Record<string, string> | null
+  setup?: string[] | null
+  command: string
+  services?: Record<string, Service> | null
+  cost: Cost
+  requires?: string[] | null
+  timeout_s: number
+  outputs_max: number
+}
+
+/** An amount of CPU (cores) and memory (bytes): api.Resources. */
+export interface Resources {
+  cpus: number
+  memory: number
+}
+
+/** A cost learned from a scope's recent successful runs (api.Estimate). */
+export interface Estimate {
+  cpus: number // p75 of average CPU
+  memory: number // bytes: p90 of peak memory x memory_headroom
+  duration_s: number // p75 of wall time
+  duration_p90_s: number
+  samples: number // runs measured, passed or failed (memory learns from both)
+  passed: number // of which passed (CPU and duration); the estimate is used from 3 on
+}
+
+/** What the last attempt measured (api.JobUsage). */
+export interface JobUsage {
+  peak_memory: number
+  avg_cpus: number
+  p95_cpus: number
+  duration_ms: number
+  samples: number
+}
+
+/** profiles.list entry. */
+export interface Profile {
+  project: string
+  scope: string
+  command_hash?: string
+  declared: Resources
+  estimate: Estimate
+  active: boolean
+  sched_cost: Resources
+}
+
+export interface Job {
+  id: string
+  org: string
+  seq: number
+  project: string
+  scope: string
+  commit: string
+  project_version: number
+  spec: JobSpec
+  labels?: Record<string, string> | null
+  title?: string
+  description?: string
+  branch?: string
+  repo?: string
+  priority: number
+  dedupe_key?: string
+  handoff?: boolean
+  state: JobState
+  attempt: number
+  machine?: string
+  exit_code?: number | null
+  reason?: string
+  submitted_by: string
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  cancel_requested?: boolean
+  preemptible?: boolean
+  /** The machine was asked to stop it for a higher-priority job. */
+  preempt_requested?: boolean
+  /** Times it was preempted and requeued. */
+  preemptions?: number
+  /** Times it was killed for memory below its declared limit and requeued at its declared memory. */
+  oom_retries?: number
+  /** Why a queued job waits: the scheduler's explanation. */
+  wait_reason?: string
+  /** When and where a queued job is predicted to start. */
+  estimated_start?: string | null
+  estimated_machine?: string
+  /** What the scheduler counts it as taking: min(declared, estimate), floored; frozen at lease. */
+  sched_cost?: Resources | null
+  /** The learned estimate of its scope. */
+  estimate?: Estimate | null
+  /** What its last attempt measured. */
+  usage?: JobUsage | null
+}
+
+/** agents.list entry: an agent session and its recent jobs. */
+export interface AgentJob {
+  id: string
+  seq: number
+  project: string
+  scope: string
+  title?: string
+  state: JobState
+  branch?: string
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface AgentSession {
+  key: string
+  agent?: string
+  session?: string
+  session_title?: string
+  model?: string
+  link?: string
+  token: string
+  branch?: string
+  last_activity: string
+  current?: AgentJob | null
+  passed: number
+  failed: number
+  running: number
+  queued: number
+  jobs: AgentJob[] | null
+}
+
+export interface JobFilter {
+  states?: string[]
+  project?: string
+  labels?: Record<string, string>
+  limit?: number
+}
+
+export interface CancelResult {
+  cancelled: string[] | null
+  stopping: string[] | null
+}
+
+export interface Budget {
+  cpus: number
+  memory: string
+}
+
+export type MachineState = "active" | "draining" | "paused" | (string & {})
+
+export interface Machine {
+  org: string
+  name: string
+  budget: Budget
+  labels: string[] | null
+  platform: string
+  version: string
+  state: MachineState
+  online: boolean
+  waiting: boolean
+  jobs: string[] | null
+  free_cpus: number
+  free_memory: number // bytes
+  last_seen: string
+}
+
+/** machines.invite result. install_command and friends come from newer servers only. */
+export interface InviteResult {
+  code: string
+  expires_at: string
+  labels?: string[] | null
+  server: string
+  install_command?: string
+  gh_install_command?: string
+  join_command?: string
+  steps?: string[] | null
+  warning?: string
+}
+
+export interface Token {
+  org: string
+  name: string
+  scopes: Scope[] | null
+  created_at: string
+  token?: string
+}
+
+export const EVENT_TYPES = [
+  "job.queued",
+  "job.started",
+  "job.requeued",
+  "job.finished",
+  "job.cancel_requested",
+  "job.prioritized",
+  "job.preempted",
+  "machine.joined",
+  "machine.invited",
+  "machine.state",
+  "machine.removed",
+  "project.applied",
+  "settings.changed",
+  "token.created",
+  "token.revoked",
+] as const
+export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
+
+export interface PitlaneEvent {
+  seq: number
+  org: string
+  type: EventType
+  at: string
+  actor?: string
+  job_id?: string
+  machine?: string
+  project?: string
+  labels?: Record<string, string> | null
+  data?: Record<string, unknown> | null
+}
+
+export interface HourStat {
+  hour: string
+  passed: number
+  failed: number
+  other: number
+}
+
+export interface JobStats {
+  counts: Record<string, number> | null
+  since: string
+  finished: Record<string, number> | null
+  hourly: HourStat[] | null
+}
+
+export interface Usage {
+  since: string
+  until: string
+  jobs: number
+  job_seconds: number
+  cpu_seconds: number
+  gib_seconds: number
+  log_bytes: number
+  machines: number
+}
+
+export interface Me {
+  name: string
+  scopes: Scope[] | null
+  kind: "token" | "machine" | (string & {})
+  machine?: string
+  auth: "bearer" | "session" | "proxy" | (string & {})
+  /** The authenticating proxy, for auth "proxy" (e.g. "Cloudflare Access"). */
+  via?: string
+}
+
+export interface SessionInfo {
+  user: string
+  scopes: Scope[] | null
+  csrf: string
+  expires_at?: string
+  /** Set when an authenticating proxy logged the person in. */
+  via?: string
+  logout_url?: string
+}
+
+export interface ApiErrorBody {
+  code: string
+  message: string
+  next?: string
+}
+
+/** One read of logs.get: raw bytes plus the X-Pitlane-* headers. */
+export interface LogChunk {
+  bytes: Uint8Array
+  state: JobState
+  attempt: number
+  machine: string
+  size: number
+}
+
+/** Parses "6GiB", "512MiB", "1.5GiB" into bytes (api.ParseSize). */
+export function parseSize(s: string | number | undefined | null): number {
+  if (typeof s === "number") return s
+  if (!s) return 0
+  const m = /^([\d.]+)\s*(B|KiB|MiB|GiB|TiB|K|M|G|T)?$/.exec(s.trim())
+  if (!m) return 0
+  const mul: Record<string, number> = { B: 1, K: 1024, KiB: 1024, M: 1024 ** 2, MiB: 1024 ** 2, G: 1024 ** 3, GiB: 1024 ** 3, T: 1024 ** 4, TiB: 1024 ** 4 }
+  return Number(m[1]) * (mul[m[2] ?? "B"] ?? 1)
+}
+
+/** What a job takes from a machine: its own cost plus each service's (JobSpec.Total). */
+export function jobTotal(spec: JobSpec): { cpus: number; memory: number } {
+  let cpus = spec.cost.cpus
+  let memory = parseSize(spec.cost.memory)
+  for (const svc of Object.values(spec.services ?? {})) {
+    const c = svc.cost ?? { cpus: 0.5, memory: "512MiB" }
+    cpus += c.cpus
+    memory += parseSize(c.memory)
+  }
+  return { cpus, memory }
+}
+
+/** api.ScopeAllows: admin > operate > submit > read, each implying the ones below. */
+export function scopeAllows(scopes: readonly string[] | null | undefined, need: string): boolean {
+  if (!need) return true
+  const rank = (s: string) => (PERSON_SCOPES as readonly string[]).indexOf(s)
+  return (scopes ?? []).some((s) => s === need || (rank(need) >= 0 && rank(s) >= rank(need)))
+}

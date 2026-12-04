@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
@@ -51,11 +52,34 @@ func TestPublicAndAuth(t *testing.T) {
 	h.call("DELETE", "/v1/tokens/dev", h.admin, nil, nil)
 	h.fail("GET", "/v1/jobs", dev, nil, api.CodeUnauthorized)
 
+	// read sees what submit sees and changes nothing.
+	viewer := h.token("viewer", "read")
+	for _, p := range []string{"/v1/jobs", "/v1/agents", "/v1/machines", "/v1/projects", "/v1/settings", "/v1/profiles", "/v1/events/list", "/v1/doctor"} {
+		h.call("GET", p, viewer, nil, &json.RawMessage{})
+	}
+	h.fail("POST", "/v1/jobs", viewer, api.SubmitRequest{Project: "demo", Scope: "unit"}, api.CodeForbidden)
+	h.fail("POST", "/v1/projects/demo/git/negotiate", viewer, api.NegotiateRequest{}, api.CodeForbidden)
+	h.fail("POST", "/v1/jobs/j0000000000000000/cancel", viewer, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/tokens", viewer, nil, api.CodeForbidden)
+
 	h.joinMachine("worker")
 	var ms []api.Machine
 	h.call("GET", "/v1/machines", h.admin, nil, &ms)
 	if len(ms) != 1 || !slices.Contains(ms[0].Labels, "linux") || ms[0].Jobs == nil {
 		t.Fatalf("machines: %+v", ms)
+	}
+
+	// jobs.stats is its own route, not jobs.get with id "stats".
+	var st api.JobStats
+	h.call("GET", "/v1/jobs/stats?hours=3", h.admin, nil, &st)
+	if len(st.Counts) != len(api.AllStates) || len(st.Hourly) < 3 || st.Finished == nil {
+		t.Fatalf("jobs.stats: %+v", st)
+	}
+	h.fail("GET", "/v1/jobs/stats?label=nope", h.admin, nil, api.CodeBadRequest)
+	var evs []api.Event
+	h.call("GET", "/v1/events/list?newest=true&limit=2", h.admin, nil, &evs)
+	if len(evs) != 2 || evs[0].Seq <= evs[1].Seq {
+		t.Fatalf("events.list newest: %+v", evs)
 	}
 }
 

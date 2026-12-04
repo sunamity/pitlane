@@ -132,6 +132,7 @@ Only the machine joins a tailnet. Job containers never do; they reach the networ
 
 ```sh
 pitlane machine invite --label mac            # a one-time code (valid 24h; --ttl), and the commands below
+                                               # --cpus 6 --memory 16GiB put the machine's budget into them
 ```
 
 It prints a one-line install command for the new machine:
@@ -205,7 +206,63 @@ docker login ghcr.io -u <your GitHub user>
 - **Containers are hardened**: no `mount`, no device nodes, no raw sockets, `no-new-privileges` (so `sudo` in a job does not work) and at most `pids_limit` processes. Images that need more than `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE` will fail; run such steps at image build time.
 - **Network.** Jobs run on a Docker bridge network and can reach the LAN, the tailnet and the Pitlane server, like any process on the machine. If jobs must not reach those, firewall the machine or the runtime's bridge network (e.g. drop traffic from the Docker bridge subnet to the tailnet and LAN ranges, allowing only what tests need). An isolated job network with egress control is not built yet.
 
-## 6. Drain, pause, remove
+## 6. Web UI
+
+`pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, a `submit` or `operate` token for people who run jobs, or a `read` token (`pitlane token create NAME --scope read`) for people who only watch: it sees every page and live logs, with env values hidden (keys shown, values as `••••`), and the UI offers it no actions (what `read` sees: architecture.md §6). Machine tokens cannot log in.
+
+- **What it shows.** The queue (running jobs; queued jobs by predicted start, each with why it waits and e.g. "starts ~3m on build-1"; recent jobs; filters by state, project, label and text; grouping by a label, branch or repo, e.g. `/?group=pr`; counts and a 24 h chart), each job with its title, description, branch and agent session, live log (ANSI colours, search, follow, download), attempts, outputs and its cost declared, learned, scheduled and measured, the **Agents** page (agent sessions and their jobs), machines with their capacity, projects with their version history, diffs and a YAML editor, **Profiles** (learned against declared cost per scope), the event log, settings, tokens and usage. <kbd>⌘K</kbd> jumps to a job by id or title; `g q`, `g a`, `g m`, `g p` go to the queue, agents, machines and projects; `j`/`k`, Enter and `c` work in the queue.
+- **Same operations as the API.** The UI is a client of the public `/v1` API. Every button calls an operation with the logged-in token's scopes, so the UI can do nothing a token could not do with the CLI. A `submit` token sees no admin pages, a `read` login sees every page and no action, and the server refuses what they may not do (403) if requested directly.
+- **Live.** Pages update from the event stream; the job log streams as it is written.
+- **Sessions.** Logging in (`POST /v1/session`) stores a session (only a hash of its id) for 30 days after the last visit, in an HttpOnly, SameSite=Strict cookie: `pitlane_session` over plain http on the tailnet, and `__Host-pitlane_session` (Secure, `Path=/`, no `Domain`) over TLS and always on `ui_listen`, since the tunnel in front of it terminates TLS. Forwarded-protocol headers (`X-Forwarded-Proto`, `Cf-Visitor`) are not trusted on the main address. The cookie authenticates the API for the browser; every state-changing request also sends the session's CSRF token (`X-Pitlane-CSRF`), and cross-site requests are refused. **Log out** ends the session; revoking the token ends all of its sessions at once.
+- **Add a machine** on the Machines page creates an invite and shows its one-line install command (the join code goes in `PITLANE_JOIN_CODE`), the ways onto the server's network, and the `gh` and join-only variants; set `public_url` in `serve.yaml` so it shows the address machines should use.
+
+The UI is embedded in the binary (`web/dist`, built from `web/` and committed); there is nothing else to deploy, and it loads nothing from other sites. Its Content-Security-Policy allows scripts only from the server. To change the UI, edit `web/src`, then `make ui` and commit `web/dist`; `cd web && PITLANE_DEV_SERVER=http://127.0.0.1:7420 npm run dev` serves it with live reload against a running server.
+
+### The UI through a tunnel, behind Cloudflare Access
+
+To reach the UI from outside the tailnet (a phone, a colleague without Tailscale), put it behind a tunnel with single sign-on. Pitlane serves the UI and `/v1` on a second, loopback-only address for the tunnel, and logs people in from the identity provider's signed assertion. Machines and the CLI keep using the tailnet address.
+
+```yaml
+# serve.yaml
+public_url: http://pitlane.example.ts.net:7420   # machines join here; needed to add machines through the tunnel
+ui_listen: 127.0.0.1:3391              # loopback only; anything else is refused
+auth:
+  cloudflare_access:
+    team_domain: example.cloudflareaccess.com
+    audience: <AUD tag of the Access application>
+    default_scope: read                # everyone the Access policy lets in: read, env values hidden
+    scopes:                            # who gets more, by email (or group: see below)
+      admin:
+        emails: [owner@example.com]
+    # apply_on_main: false             # true: also honour Access on the main (tailnet) address
+```
+
+1. **Access application.** In Cloudflare Zero Trust, add a self-hosted application for the UI's hostname (e.g. `pitlane.example.com`) with a policy that admits your people. Copy its Application Audience (AUD) tag into `audience`; `team_domain` is your team's `<team>.cloudflareaccess.com`.
+2. **Tunnel.** On the server host: `cloudflared tunnel login`, `cloudflared tunnel create pitlane`, `cloudflared tunnel route dns pitlane pitlane.example.com`, then point the hostname at `ui_listen` in `/etc/cloudflared/config.yml` and install the service (`sudo cloudflared service install`):
+
+   ```yaml
+   tunnel: <tunnel id>
+   credentials-file: /etc/cloudflared/<tunnel id>.json
+   ingress:
+     - hostname: pitlane.example.com
+       service: http://127.0.0.1:3391
+     - service: http_status:404
+   ```
+3. Restart `pitlane serve` and open `https://pitlane.example.com/`. Access signs you in; the UI shows your email and "signed in via Cloudflare Access" in the user menu, and **Log out** ends the Access session (`/cdn-cgi/access/logout`).
+
+What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorization` cookie) must be an RS256 token signed by one of the team's keys, for `audience`, issued by `https://<team_domain>`, and within `exp` and `nbf`. The email header Access also sends is never trusted on its own. The person is then a logged-in user named by the email, with the highest scope that lists the email or one of its groups, else `default_scope`; without one they get 403.
+
+- **Scopes.** Each scope lists `emails:` and `groups:`; a plain list (`admin: [owner@example.com]`) is read as emails. Access puts no groups in its token by default: only when the identity provider's groups are configured as a custom OIDC claim or SAML attribute, and then best effort, since Access trims custom claims past about 1 KB, so a person in many groups may arrive without them. List people who need `operate` or `admin` by email; use groups only for scopes it is fine to miss.
+- **Signing keys.** They come from `https://<team_domain>/cdn-cgi/access/certs` (`certs_url` overrides it; it must be https, except on a loopback address for tests). They are refreshed in the background after an hour, and fetched when a token names an unknown key, one fetch at a time and at most once every 10 s, the first one included: a request whose key is known never waits, and an unknown key during those 10 s is refused at once. If the keys cannot be refreshed for 24 h, Pitlane stops trusting them and refuses every Access login (logged once as an error) until a fetch succeeds; token logins keep working.
+
+- **Access on `ui_listen` only.** Access logins count on `ui_listen`, where the tunnel points. The main (tailnet) address ignores the assertion unless `apply_on_main: true`, for a proxy in front of it.
+- **Access wins over a token session there.** A bearer token still wins over everything. But on `ui_listen` a valid Access login names the caller even when the browser still holds a token session (a shared browser): the menu says "signed in via Cloudflare Access", and the token session is ignored there, not ended. Without an assertion a token login (`POST /v1/session`) works on `ui_listen` as anywhere. Writes need the CSRF token of `GET /v1/session` and must come from the UI's own origin, since the browser sends the assertion on its own.
+- **What `read` sees.** Everyone Access admits gets `default_scope`. With `read` they see every page, live logs and outputs, but env values (project, scope, service and submit env) are shown as `••••`; tokens are admin only. Logs and outputs are not redacted: a job that prints a secret shows it to `read`.
+- **Adding machines.** An invite created through the tunnel uses `public_url`; without it, the server refuses ("set public_url in serve.yaml so machines know the server's tailnet address"), since the tunnel's host serves no installer.
+- **Only the UI.** `ui_listen` serves the UI and the `/v1` operations people use. Every `/v1` call there needs a login; the installer, downloads, `/healthz`, `/v1/schema`, joining and machine operations are not served on it, so machines cannot use the tunnel.
+- `ui_listen` without `auth` serves the same, with token login only.
+
+## 7. Drain, pause, remove
 
 ```sh
 pitlane machines                    # state, free capacity, running jobs
@@ -217,7 +274,7 @@ pitlane machine remove mbp-alice   # forget it and revoke its token; its running
 
 To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it, `remove` it, then on the machine run `pitlane machine leave`. This stops and removes the LaunchAgent or systemd unit and the agent config. Docker volumes (git mirrors and caches) stay; remove them with `docker volume ls -q --filter label=dev.pitlane.agent=mbp-alice | xargs docker volume rm`.
 
-## 7. Upgrade
+## 8. Upgrade
 
 - **Server:** install the new binary and `sudo systemctl restart pitlane`, then `sudo GH_TOKEN="$(gh auth token)" pitlane release fetch` so the installer hands out the same version. Agents retry with backoff. A restart shorter than the lease TTL goes unnoticed by running jobs; a longer one requeues them.
 - **Machines:** drain, re-run the install command, resume. On a machine that already joined, the installer replaces the binary and `machine join` restarts the agent; the join code is not used, so an expired one works. By hand: replace the binary, restart the agent, resume:
@@ -227,7 +284,7 @@ To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it
   On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. If you pin `helper_image`, move it to the matching `ghcr.io/sunamity/pitlane-base:<version>`.
 - Check with `pitlane version` and `pitlane machines` (each machine's `version`).
 
-## 8. Backup and restore
+## 9. Backup and restore
 
 All state lives in `data_dir` (`/var/lib/pitlane`):
 
@@ -237,20 +294,21 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 | `git/` | one bare mirror per project; snapshot commits of dirty work trees exist only here |
 | `logs/` | job logs |
 | `admin.token` | the bootstrap admin secret |
+| `csrf.key` | keys the CSRF tokens of people logged in through `auth` (without it, they reload the UI once) |
 
 Online backup (safe while the server runs; SQLite's backup API respects WAL):
 
 ```sh
 sudo install -d -o pitlane -m 0750 /var/backups/pitlane
 sudo -u pitlane sqlite3 /var/lib/pitlane/pitlane.db ".backup '/var/backups/pitlane/pitlane.db'"
-sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token
+sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token csrf.key
 ```
 
 Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl start pitlane`.
 
 Restore: stop the server, put the files back in `data_dir` (owned by `pitlane`), and start it. Machines keep working: their tokens are in the database.
 
-## 9. Disk use
+## 10. Disk use
 
 What grows, and what bounds it (settings via `pitlane settings`, agent fields in `agent.yaml`):
 
@@ -259,7 +317,7 @@ What grows, and what bounds it (settings via `pitlane settings`, agent fields in
 - **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
 - **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<project>`) and the project's cache volumes. It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; images and anything else are left to you.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 Start with `pitlane doctor`: on the server it checks the database, disk space, git, projects, online machines and the clock. On a machine it also checks the agent config, the Docker socket and Tailscale. Every failing check prints a `next` step.
 

@@ -1,0 +1,87 @@
+// The API, one function per operation (internal/api/ops.go), returning the operation's own types.
+import { json, raw, type Query } from "./http"
+import type {
+  AgentSession,
+  ApplyResult,
+  CancelResult,
+  InviteResult,
+  Job,
+  JobFilter,
+  JobStats,
+  LogChunk,
+  Machine,
+  Me,
+  PitlaneEvent,
+  Project,
+  Profile,
+  ProjectVersion,
+  SessionInfo,
+  Settings,
+  Token,
+  Usage,
+} from "./types"
+
+const enc = encodeURIComponent
+
+function labelQuery(labels?: Record<string, string>): string[] | undefined {
+  const l = Object.entries(labels ?? {}).map(([k, v]) => `${k}=${v}`)
+  return l.length ? l : undefined
+}
+
+// ---- session ----
+export const sessionGet = () => json<SessionInfo>("GET", "/v1/session", { quiet401: true })
+export const sessionCreate = (token: string) => json<SessionInfo>("POST", "/v1/session", { body: { token }, quiet401: true })
+export const sessionDelete = () => json<void>("DELETE", "/v1/session")
+export const me = () => json<Me>("GET", "/v1/me")
+
+// ---- jobs ----
+export const jobsList = (f: JobFilter = {}) =>
+  json<Job[] | null>("GET", "/v1/jobs", { query: { state: f.states, project: f.project, label: labelQuery(f.labels), limit: f.limit } }).then((j) => j ?? [])
+export const jobsStats = (f: { project?: string; labels?: Record<string, string>; hours?: number } = {}) =>
+  json<JobStats>("GET", "/v1/jobs/stats", { query: { project: f.project, label: labelQuery(f.labels), hours: f.hours } })
+export const agentsList = (hours?: number) => json<AgentSession[] | null>("GET", "/v1/agents", { query: { hours } }).then((a) => a ?? [])
+export const jobsGet = (id: string) => json<Job>("GET", `/v1/jobs/${enc(id)}`)
+export const jobsCancel = (id: string, reason?: string) => json<CancelResult>("POST", `/v1/jobs/${enc(id)}/cancel`, { body: { reason } })
+export const jobsPrioritize = (id: string) => json<Job>("POST", `/v1/jobs/${enc(id)}/prioritize`)
+export const outputsGet = (id: string) => json<Record<string, string> | null>("GET", `/v1/jobs/${enc(id)}/outputs`).then((o) => o ?? {})
+
+/** logs.get: bytes from offset; long-polls up to waitMs for more bytes or a state other than state. */
+export async function logsGet(id: string, offset: number, o: { waitMs?: number; state?: string; signal?: AbortSignal } = {}): Promise<LogChunk> {
+  const q: Query = { offset, wait_ms: o.waitMs, state: o.state }
+  const res = await raw("GET", `/v1/jobs/${enc(id)}/log`, { query: q, signal: o.signal })
+  const bytes = new Uint8Array(await res.arrayBuffer())
+  return {
+    bytes,
+    state: res.headers.get("X-Pitlane-State") ?? "",
+    attempt: Number(res.headers.get("X-Pitlane-Attempt") ?? 0),
+    machine: res.headers.get("X-Pitlane-Machine") ?? "",
+    size: Number(res.headers.get("X-Pitlane-Log-Size") ?? 0),
+  }
+}
+
+// ---- machines ----
+export const machinesList = () => json<Machine[] | null>("GET", "/v1/machines").then((m) => m ?? [])
+export const machinesInvite = (r: { labels: string[]; ttl: string; cpus?: number; memory?: string }) => json<InviteResult>("POST", "/v1/machines/invites", { body: r })
+export const machinesDrain = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/drain`)
+export const machinesPause = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/pause`)
+export const machinesResume = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/resume`)
+export const machinesRemove = (name: string) => json<void>("DELETE", `/v1/machines/${enc(name)}`)
+
+// ---- projects ----
+export const projectsList = () => json<Project[] | null>("GET", "/v1/projects").then((p) => p ?? [])
+export const projectsGet = (name: string) => json<Project>("GET", `/v1/projects/${enc(name)}`)
+export const projectsHistory = (name: string) => json<ProjectVersion[] | null>("GET", `/v1/projects/${enc(name)}/history`).then((h) => h ?? [])
+export const projectsApply = (name: string, yaml: string, dryRun: boolean) =>
+  json<ApplyResult>("POST", `/v1/projects/${enc(name)}/apply`, { body: { yaml, dry_run: dryRun } })
+export const projectsRollback = (name: string, version: number) => json<ApplyResult>("POST", `/v1/projects/${enc(name)}/rollback`, { body: { version } })
+
+// ---- settings, tokens, events, usage ----
+export const settingsGet = () => json<Settings>("GET", "/v1/settings")
+export const profilesList = (project?: string) => json<Profile[] | null>("GET", "/v1/profiles", { query: { project } }).then((p) => p ?? [])
+export const settingsPut = (s: Settings) => json<Settings>("PUT", "/v1/settings", { body: s })
+export const tokensList = () => json<Token[] | null>("GET", "/v1/tokens").then((t) => t ?? [])
+export const tokensCreate = (name: string, scopes: string[]) => json<Token>("POST", "/v1/tokens", { body: { name, scopes } })
+export const tokensRevoke = (name: string) => json<void>("DELETE", `/v1/tokens/${enc(name)}`)
+export const eventsList = (o: { since?: number; types?: string[]; job?: string; limit?: number; newest?: boolean } = {}) =>
+  json<PitlaneEvent[] | null>("GET", "/v1/events/list", { query: { since: o.since, types: o.types, job: o.job, limit: o.limit, newest: o.newest } }).then((e) => e ?? [])
+export const usageReport = (from?: string) => json<Usage>("GET", "/v1/usage", { query: { from } })

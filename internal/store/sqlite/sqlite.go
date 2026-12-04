@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
+CREATE INDEX IF NOT EXISTS jobs_created ON jobs (org, created_at);
 CREATE TABLE IF NOT EXISTS requests (
 	org TEXT NOT NULL, token TEXT NOT NULL, request_id TEXT NOT NULL, job_id TEXT NOT NULL,
 	joined INTEGER NOT NULL, PRIMARY KEY (org, token, request_id));
@@ -82,8 +83,13 @@ CREATE TABLE IF NOT EXISTS events (
 	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,
 	labels TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_org ON events (org, seq);
+CREATE INDEX IF NOT EXISTS events_job ON events (org, job_id, seq) WHERE job_id != '';
 CREATE TABLE IF NOT EXISTS fair_usage (
 	org TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (org, key));
+CREATE TABLE IF NOT EXISTS sessions (
+	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -154,6 +160,11 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Killed for memory below its declared limit and requeued: not counted against
 	// max_attempts, and from then on scheduled at its declared memory.
 	{"jobs", "oom_retries", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Job title and description (SubmitRequest).
+	{"jobs", "title", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "description", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "branch", "TEXT NOT NULL DEFAULT ''", ""}, // SubmitRequest.Branch
+	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

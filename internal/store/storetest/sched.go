@@ -303,8 +303,11 @@ func testWaitReasons(t *testing.T, e *env) {
 	if got[arm.ID] != "needs label arm64" || got[unit.ID] != "starts ~1h on m" { // the running job's timeout
 		t.Fatalf("reasons: %+v", got)
 	}
-	if j := e.shown(arm.ID); j.EstimatedStart != nil {
+	if j := e.shown(arm.ID); j.EstimatedStart != nil || j.EstimatedMachine != "" {
 		t.Fatal("no machine can run it: no estimated start")
+	}
+	if j := e.shown(unit.ID); j.EstimatedStart == nil || j.EstimatedMachine != "m" {
+		t.Fatalf("estimated start on m: %+v %q", j.EstimatedStart, j.EstimatedMachine)
 	}
 }
 

@@ -1,15 +1,20 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
@@ -417,4 +422,69 @@ func FairKey(labels map[string]string, actor string) string {
 		return "requester:" + r
 	}
 	return "token:" + actor
+}
+
+// ParseSpec reads a ProjectSpec from YAML (or JSON) and rejects unknown fields. A top-level
+// `limits:` (as in the documented example) is a server setting, not part of the project: it is
+// dropped and returned, so the caller can point to the settings instead of failing.
+func ParseSpec(b []byte) (api.ProjectSpec, map[string]string, error) {
+	var spec api.ProjectSpec
+	var limits map[string]string
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return spec, nil, api.E(api.CodeInvalidSpec, "", "%v", err)
+	}
+	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+		m := doc.Content[0]
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value != "limits" {
+				continue
+			}
+			_ = m.Content[i+1].Decode(&limits)
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			break
+		}
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return spec, limits, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(out))
+	dec.KnownFields(true)
+	if err := dec.Decode(&spec); err != nil && !errors.Is(err, io.EOF) {
+		return spec, limits, api.E(api.CodeInvalidSpec, "", "%v", err)
+	}
+	return spec, limits, nil
+}
+
+// JobText is a submission's text for people: title, description, branch and repo.
+type JobText struct{ Title, Description, Branch, Repo string }
+
+// JobContext validates and normalizes a submission's text: the title is trimmed and must be one
+// line of at most api.TitleMax characters; the description is markdown of at most
+// api.DescriptionMax bytes (line endings normalized to \n, trailing whitespace trimmed); branch
+// and repo are trimmed, at most api.BranchMax bytes, without control characters.
+func JobContext(req api.SubmitRequest) (JobText, error) {
+	jt := JobText{Title: strings.TrimSpace(req.Title), Branch: strings.TrimSpace(req.Branch), Repo: strings.TrimSpace(req.Repo)}
+	if strings.ContainsAny(jt.Title, "\r\n") {
+		return jt, api.E(api.CodeBadRequest, "put details in description", "title must be one line")
+	}
+	if n := utf8.RuneCountInString(jt.Title); n > api.TitleMax {
+		return jt, api.E(api.CodeBadRequest, "shorten the title; put details in description",
+			"title is %d characters, at most %d", n, api.TitleMax)
+	}
+	if !utf8.ValidString(jt.Title) || !utf8.ValidString(req.Description) {
+		return jt, api.E(api.CodeBadRequest, "", "title and description must be UTF-8")
+	}
+	jt.Description = strings.TrimRight(strings.ReplaceAll(req.Description, "\r\n", "\n"), " \t\r\n")
+	if len(jt.Description) > api.DescriptionMax {
+		return jt, api.E(api.CodeBadRequest, "shorten the description; link to the details instead",
+			"description is %d bytes, at most %d", len(jt.Description), api.DescriptionMax)
+	}
+	for name, v := range map[string]string{"branch": jt.Branch, "repo": jt.Repo} {
+		if len(v) > api.BranchMax || !utf8.ValidString(v) || strings.ContainsFunc(v, unicode.IsControl) {
+			return jt, api.E(api.CodeBadRequest, "", "%s must be UTF-8 without control characters, at most %d bytes", name, api.BranchMax)
+		}
+	}
+	return jt, nil
 }
