@@ -1,0 +1,62 @@
+package cli
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client/clienttest"
+)
+
+func TestSchedulingCommands(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Token = "test-token"
+	ta := newTestApp(t, f)
+	expect := func(code int, args ...string) string {
+		t.Helper()
+		ta.out.b.Reset()
+		ta.errb.b.Reset()
+		if got := ta.run(args...); got != code {
+			t.Fatalf("%v: exit %d want %d\nstdout %s\nstderr %s", args, got, code, ta.out.String(), ta.errb.String())
+		}
+		return ta.out.String()
+	}
+
+	id := f.AddJob(api.Job{Project: "p", Scope: "s", Commit: sha, State: api.StateQueued, WaitReason: "held for #3",
+		SchedCost: &api.Resources{CPUs: 0.5, Memory: 1 << 30}, Preemptible: true, Preemptions: 1,
+		Estimate: &api.Estimate{CPUs: 0.5, Memory: 1 << 30, DurationS: 90, DurationP90: 120, Samples: 5}})
+	if out := expect(0, "jobs"); !strings.Contains(out, "REASON") || !strings.Contains(out, "held for #3") {
+		t.Fatalf("jobs: %s", out)
+	}
+	out := expect(0, "job", id)
+	for _, want := range []string{"scheduled as:", "0.5 cpus, 1GiB", "estimate:", "from 5 runs", "waiting:", "held for #3", "preempted 1 times"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("job lacks %q:\n%s", want, out)
+		}
+	}
+
+	f.Canned["profiles.list"] = []api.Profile{{Project: "p", Scope: "unit", Declared: api.Resources{CPUs: 4, Memory: 8 << 30},
+		Estimate: api.Estimate{CPUs: 0.8, Memory: 2 << 30, DurationS: 60, DurationP90: 75, Samples: 7}, Active: true,
+		SchedCost: api.Resources{CPUs: 0.8, Memory: 2 << 30}}}
+	out = expect(0, "profiles", "--project", "p")
+	if !strings.Contains(out, "unit") || !strings.Contains(out, "4 cpu / 8GiB") || !strings.Contains(out, "0.8 cpu / 2GiB") {
+		t.Fatalf("profiles: %s", out)
+	}
+	if q := f.CallsOf("profiles.list")[0].Query["project"]; len(q) != 1 || q[0] != "p" {
+		t.Fatalf("project filter: %q", q)
+	}
+
+	f.Canned["settings.get"] = api.Settings{LeaseTTL: "30s", MaxAttempts: 2, CPUOvercommit: 1.25, PackWindow: 8}
+	f.Canned["settings.put"] = api.Settings{}
+	expect(0, "settings", "set", "--cpu-overcommit", "1", "--pack-window", "1", "--preempt-after", "0", "--backfill", "off",
+		"--profile-window", "-1", "--hold-max", "5s", "--fair-halflife", "30m", "--memory-headroom", "1.5")
+	var put api.Settings
+	json.Unmarshal(f.CallsOf("settings.put")[0].Body, &put)
+	if put.CPUOvercommit != 1 || put.PackWindow != 1 || put.PreemptAfter != "0" || put.Backfill != "off" || put.ProfileWindow != -1 ||
+		put.HoldMax != "5s" || put.FairHalflife != "30m" || put.MemoryHeadroom != 1.5 || put.LeaseTTL != "30s" {
+		t.Fatalf("settings.put %+v", put)
+	}
+	expect(ExitUsage, "settings", "--pack-window", "2")
+}
