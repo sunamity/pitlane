@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -487,5 +489,108 @@ func TestMachineClientErrors(t *testing.T) {
 func TestSanitize(t *testing.T) {
 	if s := sanitize("job/42:a b"); s != "job-42-a-b" {
 		t.Fatal(s)
+	}
+}
+
+func lines(from, to int) string {
+	var sb strings.Builder
+	for i := from; i < to; i++ {
+		fmt.Fprintf(&sb, "line %04d .................................................\n", i)
+	}
+	return sb.String()
+}
+
+var droppedRE = regexp.MustCompile(`\[pitlane\] dropped (\d+) bytes of log\n`)
+
+// The unsent part is capped: the oldest unsent bytes go, one marker says how many, and the newest
+// lines are kept whole.
+func TestLogBufferCapsUnsent(t *testing.T) {
+	b := &logBuffer{max: 1000}
+	all := lines(0, 200)
+	for i := 0; i < 200; i++ {
+		b.Write([]byte(lines(i, i+1)))
+	}
+	if n := b.unsent(); n > 1000 {
+		t.Fatalf("unsent %d > cap", n)
+	}
+	off, p := b.pending(1 << 20)
+	m := droppedRE.FindAllSubmatchIndex(p, -1)
+	if off != 0 || len(m) != 1 || m[0][0] != 0 {
+		t.Fatalf("want one marker at the start, got %q", p)
+	}
+	n, _ := strconv.Atoi(string(p[m[0][2]:m[0][3]]))
+	kept := p[m[0][1]:]
+	if n+len(kept) != len(all) || !strings.HasSuffix(all, string(kept)) || !strings.HasPrefix(string(kept), "line ") {
+		t.Fatalf("dropped %d + kept %d != %d, or kept is not the tail at a line start: %q", n, len(kept), len(all), kept)
+	}
+}
+
+// Bytes in flight (handed to a post, not yet answered) are never dropped, so the server's ack
+// covers exactly what was sent; drops happen after them, and once the marker is sent a new drop
+// gets a new marker.
+func TestLogBufferKeepsInFlight(t *testing.T) {
+	b := &logBuffer{max: 600}
+	b.Write([]byte(lines(0, 5)))
+	off, sent := b.pending(1 << 20)
+	b.Write([]byte(lines(5, 100))) // over the cap while the post is in flight
+	server := append([]byte(nil), sent...)
+	b.ack(off + int64(len(sent)))
+	off, p := b.pending(1 << 20)
+	if off != int64(len(sent)) || !bytes.HasPrefix(p, []byte("[pitlane] dropped ")) {
+		t.Fatalf("after the in-flight chunk: off %d %q", off, p)
+	}
+	server = append(server, p...)
+	b.ack(off + int64(len(p)))
+	b.Write([]byte(lines(100, 200)))
+	off, p = b.pending(1 << 20)
+	server = append(server, p...)
+	if !strings.HasPrefix(string(server), lines(0, 5)) || len(droppedRE.FindAll(server, -1)) != 2 ||
+		!strings.HasSuffix(string(server), lines(199, 200)) {
+		t.Fatalf("server log:\n%s", server)
+	}
+}
+
+// blockingLog holds every post until released, so the test can write while one is in flight.
+type blockingLog struct {
+	fakeLog
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte) (api.LogReply, error) {
+	if len(p) > 0 {
+		select { // only the first post is announced; later ones pass once released
+		case f.entered <- struct{}{}:
+		default:
+		}
+		<-f.release
+	}
+	return f.fakeLog.Log(ctx, j, l, off, p)
+}
+
+func TestLogBufferWriteDuringPost(t *testing.T) {
+	f := &blockingLog{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	b := &logBuffer{max: 800}
+	u := &uploader{c: f, jobID: "j", buf: b}
+	b.Write([]byte(lines(0, 3)))
+	done := make(chan error, 1)
+	go func() { done <- u.sync(context.Background()) }()
+	select {
+	case <-f.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the post never started")
+	}
+	b.Write([]byte(lines(3, 300))) // the job keeps logging while the post hangs
+	close(f.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := u.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := string(f.log)
+	if !strings.HasPrefix(got, lines(0, 3)+"[pitlane] dropped ") || !strings.HasSuffix(got, lines(299, 300)) ||
+		len(droppedRE.FindAllString(got, -1)) != 1 {
+		t.Fatalf("server log:\n%s", got)
 	}
 }

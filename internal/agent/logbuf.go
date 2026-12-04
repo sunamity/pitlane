@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,21 +13,75 @@ import (
 
 // logBuffer holds the attempt's log bytes the server has not accepted yet. Offsets are absolute
 // positions in the attempt's log; bytes before the server's accepted offset are dropped.
+//
+// Unsent bytes are capped (max, default defaultMaxUnsent): when the server is slow or out of
+// reach, the oldest unsent bytes are dropped and replaced by one "[pitlane] dropped N bytes of
+// log" line, so a chatty job cannot exhaust the agent's memory. Bytes handed out by pending and
+// not yet answered (in flight) are never dropped, so an ack always covers the bytes that were
+// sent. Consecutive drops grow the same marker line instead of adding new ones.
 type logBuffer struct {
-	mu   sync.Mutex
-	base int64  // absolute offset of data[0]
-	data []byte // bytes from base on
-	sent int64  // bytes the server holds (its last "accepted")
+	mu       sync.Mutex
+	base     int64  // absolute offset of data[0]
+	data     []byte // bytes from base on
+	sent     int64  // bytes the server holds (its last "accepted")
+	inflight int64  // absolute end of the bytes pending last handed out (0: none in flight)
+	max      int    // cap on unsent bytes (0: defaultMaxUnsent)
+
+	markAt  int64 // absolute offset of the current drop marker (valid while markLen > 0)
+	markLen int
+	dropped int64 // bytes the current marker stands for
 }
+
+const defaultMaxUnsent = 8 << 20
 
 func (b *logBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	b.data = append(b.data, p...)
+	b.trim()
 	b.mu.Unlock()
 	return len(p), nil
 }
 
-// Size is the total number of bytes written so far.
+// trim drops the oldest droppable bytes while more than max unsent bytes are held.
+func (b *logBuffer) trim() {
+	limit := b.max
+	if limit <= 0 {
+		limit = defaultMaxUnsent
+	}
+	protect := max(b.sent, b.inflight, b.base) - b.base // data[:protect] is sent or in flight
+	if protect > int64(len(b.data)) {
+		protect = int64(len(b.data))
+	}
+	if int64(len(b.data))-protect <= int64(limit) {
+		return
+	}
+	rest := b.data[protect:]
+	if b.markLen > 0 && b.markAt == b.base+protect {
+		rest = rest[b.markLen:] // the marker is still unsent: rewrite it with the new total
+	} else {
+		b.dropped = 0
+	}
+	// Keep the newest bytes that fit next to the marker; the marker is at most as long as one
+	// counting every byte of rest.
+	room := limit - len(markerLine(b.dropped+int64(len(rest))))
+	drop := max(len(rest)-max(room, 0), 0)
+	// Resume at a line start when one is near, so the kept part does not begin mid-line.
+	if i := bytes.IndexByte(rest[drop:min(len(rest), drop+1024)], '\n'); i >= 0 {
+		drop += i + 1
+	}
+	b.dropped += int64(drop)
+	marker := markerLine(b.dropped)
+	out := make([]byte, 0, int(protect)+len(marker)+len(rest)-drop)
+	out = append(out, b.data[:protect]...)
+	out = append(out, marker...)
+	out = append(out, rest[drop:]...)
+	b.data = out
+	b.markAt, b.markLen = b.base+protect, len(marker)
+}
+
+func markerLine(n int64) string { return fmt.Sprintf("[pitlane] dropped %d bytes of log\n", n) }
+
+// Size is the total number of bytes written so far (drop markers in place of dropped bytes).
 func (b *logBuffer) Size() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -34,6 +89,7 @@ func (b *logBuffer) Size() int64 {
 }
 
 // pending returns the offset the server expects next and up to max bytes from there (a copy).
+// The bytes stay in flight, and are never dropped, until ack or unpin.
 func (b *logBuffer) pending(max int) (int64, []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -48,13 +104,22 @@ func (b *logBuffer) pending(max int) (int64, []byte) {
 	if start >= end {
 		return b.base + start, nil
 	}
+	b.inflight = b.base + end
 	return b.base + start, append([]byte(nil), b.data[start:end]...)
+}
+
+// unpin ends the in-flight range after a failed post: those bytes may be dropped again.
+func (b *logBuffer) unpin() {
+	b.mu.Lock()
+	b.inflight = 0
+	b.mu.Unlock()
 }
 
 // ack records that the server holds accepted bytes and drops what it no longer needs.
 func (b *logBuffer) ack(accepted int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.inflight = 0
 	if total := b.base + int64(len(b.data)); accepted > total {
 		accepted = total
 	}
@@ -64,6 +129,7 @@ func (b *logBuffer) ack(accepted int64) {
 		b.data = append([]byte(nil), b.data[drop:]...)
 		b.base = accepted
 	}
+	b.trim() // bytes that were in flight but not accepted count as unsent again
 }
 
 // unsent is how many written bytes the server does not hold yet.
@@ -178,6 +244,7 @@ func (u *uploader) sync(ctx context.Context) error {
 			u.ok(sent)
 		}
 		if err != nil {
+			u.buf.unpin()
 			if revoked(err) {
 				if u.onStale != nil {
 					u.onStale()
