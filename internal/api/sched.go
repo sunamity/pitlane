@@ -26,13 +26,15 @@ type JobUsage struct {
 	Samples    int     `json:"samples"`
 }
 
-// Estimate is a cost learned from a scope's recent successful runs.
+// Estimate is a cost learned from a scope's recent measured runs: memory from the runs that
+// passed or failed, CPU and durations from the runs that passed.
 type Estimate struct {
-	CPUs        float64 `json:"cpus"`           // p75 of average CPU
-	Memory      int64   `json:"memory"`         // p90 of peak memory x memory_headroom
-	DurationS   float64 `json:"duration_s"`     // p75 of wall time
+	CPUs        float64 `json:"cpus"`           // p75 of average CPU (passed runs)
+	Memory      int64   `json:"memory"`         // p90 of peak memory (passed and failed runs) x memory_headroom
+	DurationS   float64 `json:"duration_s"`     // p75 of wall time (passed runs)
 	DurationP90 float64 `json:"duration_p90_s"` // p90 of wall time (backfill uses it)
-	Samples     int     `json:"samples"`
+	Samples     int     `json:"samples"`        // runs measured, passed or failed
+	Passed      int     `json:"passed"`         // of which passed; the estimate is used from 3 on
 }
 
 // Profile is the learned usage of one project scope (and, for allow_command scopes, one command).
@@ -42,7 +44,7 @@ type Profile struct {
 	CommandHash string    `json:"command_hash,omitempty"` // allow_command scopes: sha256 of the command, 12 hex digits
 	Declared    Resources `json:"declared"`               // the job's declared cost with its services
 	Estimate    Estimate  `json:"estimate"`
-	// Active reports whether the estimate is used for scheduling (at least 3 samples).
+	// Active reports whether the estimate is used for scheduling (at least 3 passed runs).
 	Active    bool      `json:"active"`
 	SchedCost Resources `json:"sched_cost"` // what the scheduler counts now: min(declared, estimate), floored
 }

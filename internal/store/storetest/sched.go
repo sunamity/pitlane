@@ -49,12 +49,14 @@ func testProfiles(t *testing.T, e *env) {
 		e.run(m, api.StatePassed, usage(gib, 0.5, time.Minute))
 	}
 	e.submit("unit")
-	e.run(m, api.StateFailed, usage(6*gib, 3, time.Hour)) // failures do not count
+	e.run(m, api.StateFailed, usage(gib, 3, time.Hour)) // a failure counts for memory only
 	e.submit("unit")
 	e.run(m, api.StatePassed, &api.JobUsage{}) // nothing measured: does not count
+	e.submit("unit")
+	e.run(m, api.StateCancelled, usage(6*gib, 3, time.Hour)) // nor does a cancelled run
 	p := e.profiles()["unit"]
-	if p.Active || p.Estimate.Samples != 2 || p.Declared != (api.Resources{CPUs: 2, Memory: 4 * gib}) || p.SchedCost != p.Declared {
-		t.Fatalf("two samples: %+v", p)
+	if p.Active || p.Estimate.Samples != 3 || p.Estimate.Passed != 2 || p.Declared != (api.Resources{CPUs: 2, Memory: 4 * gib}) || p.SchedCost != p.Declared {
+		t.Fatalf("two passed runs and a failure: %+v", p)
 	}
 	j := e.submit("unit")
 	if j.SchedCost != nil {
@@ -70,8 +72,9 @@ func testProfiles(t *testing.T, e *env) {
 
 	p = e.profiles()["unit"]
 	wantMem := int64(math.Ceil(1.2 * gib))
-	if !p.Active || p.Estimate.Samples != 3 || p.SchedCost.CPUs != 0.5 || p.SchedCost.Memory != wantMem || p.Estimate.DurationS != 60 {
-		t.Fatalf("three samples: %+v", p)
+	if !p.Active || p.Estimate.Samples != 4 || p.Estimate.Passed != 3 || p.SchedCost.CPUs != 0.5 || p.SchedCost.Memory != wantMem ||
+		p.Estimate.DurationS != 60 {
+		t.Fatalf("three passed runs: %+v", p)
 	}
 	j = e.submit("unit")
 	if got := e.shown(j.ID); got.Estimate == nil || got.SchedCost.CPUs != 0.5 || got.WaitReason == "" {
@@ -106,6 +109,16 @@ func testProfiles(t *testing.T, e *env) {
 	}
 	if only, err := e.s.Profiles(e.ctx, org, "other"); err != nil || len(only) != 0 {
 		t.Fatalf("project filter: %+v %v", only, err)
+	}
+
+	// A failed run that needed more memory raises the memory estimate; CPU and duration still
+	// come from the passed runs.
+	e.submit("unit")
+	e.run(m, api.StateFailed, usage(3*gib, 3, time.Hour))
+	p = e.profiles()["unit"]
+	if p.Estimate.Samples != 5 || p.Estimate.Passed != 3 || p.Estimate.Memory < 5*gib/2 || p.Estimate.Memory > 27*gib/10 ||
+		p.Estimate.CPUs != 0.5 || p.Estimate.DurationS != 60 {
+		t.Fatalf("after a failure at 3GiB (p90 2.2GiB x 1.2): %+v", p.Estimate)
 	}
 
 	// Learning off: declared costs only.

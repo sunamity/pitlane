@@ -350,7 +350,12 @@ func (s *Store) estimates(ctx context.Context, q querier, org string, set store.
 	return out, nil
 }
 
-// samplesByKey returns the last window measured successful runs of each key, in one query.
+// profileRuns is the predicate of the runs profiles learn from (it matches the partial index
+// jobs_profile_runs): measured runs that passed or failed. Failed ones count for memory only.
+const profileRuns = `u_samples > 0 AND state IN ('passed', 'failed')`
+
+// samplesByKey returns the last window measured runs (passed or failed) of each key, in one
+// query.
 func samplesByKey(ctx context.Context, q querier, org string, keys []string, window int) (map[string][]sched.Sample, error) {
 	out := map[string][]sched.Sample{}
 	for start := 0; start < len(keys); start += 500 {
@@ -360,9 +365,10 @@ func samplesByKey(ctx context.Context, q querier, org string, keys []string, win
 			args = append(args, k)
 		}
 		args = append(args, window)
-		rows, err := q.QueryContext(ctx, `SELECT profile_key, u_peak, u_cpu, u_ms FROM (
-			SELECT profile_key, u_peak, u_cpu, u_ms, ROW_NUMBER() OVER (PARTITION BY profile_key ORDER BY finished_at DESC) AS n
-			FROM jobs WHERE org = ? AND u_samples > 0 AND state = 'passed' AND profile_key IN (`+placeholders(len(batch))+`)
+		rows, err := q.QueryContext(ctx, `SELECT profile_key, u_peak, u_cpu, u_ms, failed FROM (
+			SELECT profile_key, u_peak, u_cpu, u_ms, state = 'failed' AS failed,
+				ROW_NUMBER() OVER (PARTITION BY profile_key ORDER BY finished_at DESC) AS n
+			FROM jobs WHERE org = ? AND `+profileRuns+` AND profile_key IN (`+placeholders(len(batch))+`)
 		) WHERE n <= ?`, args...)
 		if err != nil {
 			return nil, err
@@ -371,7 +377,7 @@ func samplesByKey(ctx context.Context, q querier, org string, keys []string, win
 			var key string
 			var s sched.Sample
 			var durMs int64
-			if err := rows.Scan(&key, &s.PeakMem, &s.AvgCPUs, &durMs); err != nil {
+			if err := rows.Scan(&key, &s.PeakMem, &s.AvgCPUs, &durMs, &s.Failed); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -390,7 +396,8 @@ func apiEstimate(e *sched.Estimate) *api.Estimate {
 	if e == nil {
 		return nil
 	}
-	return &api.Estimate{CPUs: e.CPUs, Memory: e.Mem, DurationS: e.Duration.Seconds(), DurationP90: e.DurationP90.Seconds(), Samples: e.Samples}
+	return &api.Estimate{CPUs: e.CPUs, Memory: e.Mem, DurationS: e.Duration.Seconds(), DurationP90: e.DurationP90.Seconds(),
+		Samples: e.Samples, Passed: e.Passed}
 }
 
 func apiResources(r sched.Resources) *api.Resources {
@@ -472,7 +479,7 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 	}
 	// The declared cost is the latest run's (MAX(seq) picks the row the bare columns come from).
 	q := `SELECT profile_key, project, scope, MAX(seq), cpus, mem FROM jobs WHERE org = ? AND profile_key != ''
-		AND u_samples > 0 AND state = 'passed'`
+		AND ` + profileRuns
 	args := []any{org}
 	if project != "" {
 		q += ` AND project = ?`

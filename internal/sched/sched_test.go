@@ -661,6 +661,15 @@ func TestLearn(t *testing.T) {
 	if math.Abs(e.CPUs-0.775) > 1e-9 || e.Duration != time.Duration(7.75*float64(time.Minute)) || e.DurationP90 != time.Duration(9.1*float64(time.Minute)) {
 		t.Errorf("estimate %+v", e)
 	}
+	// Failed runs count for memory only, and not towards the passed runs it needs.
+	fails := []Sample{{PeakMem: 20 * gib, AvgCPUs: 8, Duration: time.Hour, Failed: true}}
+	if e := Learn(append(fails, ss[:2]...), 1); e.Usable() || e.Samples != 3 || e.Passed != 2 {
+		t.Errorf("two passed runs and a failure: %+v", e)
+	}
+	e = Learn(append(fails, ss...), 1)
+	if e.Samples != 11 || e.Passed != 10 || e.Mem != 10*gib || math.Abs(e.CPUs-0.775) > 1e-9 || e.DurationP90 != time.Duration(9.1*float64(time.Minute)) {
+		t.Errorf("with a failure: %+v", e)
+	}
 	if Percentile(nil, 50) != 0 || Percentile([]float64{3}, 90) != 3 {
 		t.Error("percentile edge cases")
 	}
@@ -671,16 +680,16 @@ func TestSchedCost(t *testing.T) {
 	if got := SchedCost(decl, nil); got != decl {
 		t.Errorf("no estimate: %+v", got)
 	}
-	if got := SchedCost(decl, &Estimate{CPUs: 1, Mem: 2 * gib, Samples: 2}); got != decl {
+	if got := SchedCost(decl, &Estimate{CPUs: 1, Mem: 2 * gib, Samples: 5, Passed: 2}); got != decl {
 		t.Errorf("too few samples: %+v", got)
 	}
-	if got := SchedCost(decl, &Estimate{CPUs: 1, Mem: 2 * gib, Samples: 5}); got != res(1, 2) {
+	if got := SchedCost(decl, &Estimate{CPUs: 1, Mem: 2 * gib, Samples: 5, Passed: 5}); got != res(1, 2) {
 		t.Errorf("min of declared and estimate: %+v", got)
 	}
-	if got := SchedCost(decl, &Estimate{CPUs: 0.01, Mem: 1 << 20, Samples: 5}); got != (Resources{0.25, 128 << 20}) {
+	if got := SchedCost(decl, &Estimate{CPUs: 0.01, Mem: 1 << 20, Samples: 5, Passed: 5}); got != (Resources{0.25, 128 << 20}) {
 		t.Errorf("floor: %+v", got)
 	}
-	if got := SchedCost(decl, &Estimate{CPUs: 9, Mem: 20 * gib, Samples: 5}); got != decl {
+	if got := SchedCost(decl, &Estimate{CPUs: 9, Mem: 20 * gib, Samples: 5, Passed: 5}); got != decl {
 		t.Errorf("never above declared: %+v", got)
 	}
 }

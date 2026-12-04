@@ -6,41 +6,49 @@ import (
 	"time"
 )
 
-// Sample is one successful run of a scope as the machine measured it.
+// Sample is one finished run of a scope as the machine measured it.
 type Sample struct {
 	PeakMem  int64   // bytes
 	AvgCPUs  float64 // cores
 	Duration time.Duration
+	// Failed runs (including those killed for memory at their declared limit) count for memory
+	// only: what a run needed is as real when it failed, but a failure that stops early says
+	// nothing about how long or how hard a passing run works.
+	Failed bool
 }
 
-// Estimate is a learned cost: est_memory = p90(peak) x headroom, est_cpu = p75(avg CPU),
-// est_duration = p75 (DurationP90 for conservative use).
+// Estimate is a learned cost: est_memory = p90(peak of every run) x headroom, est_cpu =
+// p75(avg CPU of the passed runs), est_duration = p75 of the passed runs (DurationP90 for
+// conservative use).
 type Estimate struct {
 	CPUs        float64
 	Mem         int64
 	Duration    time.Duration
 	DurationP90 time.Duration
-	Samples     int
+	Samples     int // runs memory is learned from, passed or failed
+	Passed      int // runs CPU and duration are learned from
 }
 
-// MinSamples is how many runs a scope needs before its estimate is used.
+// MinSamples is how many passed runs a scope needs before its estimate is used.
 const MinSamples = 3
 
 // Floor is the least a job is ever counted as taking, however little it was measured to use.
 var Floor = Resources{CPUs: 0.25, Mem: 128 << 20}
 
 // Learn computes an estimate from samples (any order). It is used for scheduling only with at
-// least MinSamples samples (see SchedCost).
+// least MinSamples passed runs (see SchedCost).
 func Learn(samples []Sample, headroom float64) Estimate {
 	if len(samples) == 0 {
 		return Estimate{}
 	}
 	headroom = max(headroom, 1)
-	peaks := make([]float64, len(samples))
-	cpus := make([]float64, len(samples))
-	durs := make([]float64, len(samples))
-	for i, s := range samples {
-		peaks[i], cpus[i], durs[i] = float64(s.PeakMem), s.AvgCPUs, float64(s.Duration)
+	peaks := make([]float64, 0, len(samples))
+	var cpus, durs []float64
+	for _, s := range samples {
+		peaks = append(peaks, float64(s.PeakMem))
+		if !s.Failed {
+			cpus, durs = append(cpus, s.AvgCPUs), append(durs, float64(s.Duration))
+		}
 	}
 	return Estimate{
 		CPUs:        Percentile(cpus, 75),
@@ -48,11 +56,13 @@ func Learn(samples []Sample, headroom float64) Estimate {
 		Duration:    time.Duration(Percentile(durs, 75)),
 		DurationP90: time.Duration(Percentile(durs, 90)),
 		Samples:     len(samples),
+		Passed:      len(cpus),
 	}
 }
 
-// Usable reports whether the estimate has enough samples to schedule by.
-func (e Estimate) Usable() bool { return e.Samples >= MinSamples }
+// Usable reports whether the estimate has enough passed runs to schedule by (every dimension
+// needs some: CPU and duration learn from passed runs only).
+func (e Estimate) Usable() bool { return e.Passed >= MinSamples }
 
 // Percentile is the p-th percentile (0..100) of xs with linear interpolation between ranks.
 // xs is not modified; an empty slice gives 0.

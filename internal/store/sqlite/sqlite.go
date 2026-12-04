@@ -166,7 +166,8 @@ const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
 // indexes on added columns, created after migrate added them.
 const addedIndexes = `
 DROP INDEX IF EXISTS jobs_profile;
-CREATE INDEX IF NOT EXISTS jobs_profile_passed ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state = 'passed';
+DROP INDEX IF EXISTS jobs_profile_passed;
+CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 `
 
 func (s *Store) migrate(ctx context.Context) error {

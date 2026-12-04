@@ -68,12 +68,13 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	exec(`DROP INDEX jobs_profile_passed`)
+	exec(`DROP INDEX jobs_profile_runs`)
 	for _, c := range addedColumns {
 		exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
 	}
 	exec(`ALTER TABLE jobs ADD COLUMN preempt_for TEXT NOT NULL DEFAULT ''`) // as a pre-release build had it
-	exec(`CREATE INDEX jobs_profile ON jobs (org, created_at)`)              // an index this version replaced
+	exec(`CREATE INDEX jobs_profile ON jobs (org, created_at)`)              // indexes this version replaced
+	exec(`CREATE INDEX jobs_profile_passed ON jobs (org, finished_at) WHERE state = 'passed'`)
 	for i, st := range []string{"running", "queued"} {
 		exec(`INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 			state, submitted_by, created_at, class, cpus, mem, requires, cancel_req) VALUES (?, 'default', 'p', 's', 'c', 1, '{}', '{}',
@@ -114,9 +115,26 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 		t.Fatalf("queued_at from created_at: %d %v", queuedAt, err)
 	}
 	var idx int
-	s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'jobs_profile'`).Scan(&idx)
+	s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('jobs_profile', 'jobs_profile_passed')`).Scan(&idx)
 	if idx != 0 {
-		t.Fatal("the old profile index is dropped")
+		t.Fatal("the old profile indexes are dropped")
+	}
+	// The profile query uses the partial index of the runs it learns from.
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT profile_key FROM jobs WHERE org = ? AND `+profileRuns+`
+		AND profile_key IN (?)`, "default", "p/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		rows.Scan(&id, &parent, &unused, &detail)
+		plan = append(plan, detail)
+	}
+	rows.Close()
+	if !strings.Contains(strings.Join(plan, "\n"), "jobs_profile_runs") {
+		t.Fatalf("profile query plan: %v", plan)
 	}
 	if _, err := s.Machines(ctx, "default"); err != nil {
 		t.Fatal(err)
