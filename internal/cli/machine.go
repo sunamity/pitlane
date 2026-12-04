@@ -155,7 +155,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	cf.Var(&labels, "label", "machine label (repeatable)")
 	noService := cf.Bool("no-service", false, "do not install auto-start; run `pitlane agent` yourself")
 	dockerHost := cf.String("docker-host", "", "container runtime socket for the agent (default: discovered; e.g. a Podman socket)")
-	helperRef := cf.String("helper-image", "", "helper image for the agent (default "+agent.DefaultHelperImage+"; pin a version tag for reproducible fleets)")
+	helperRef := cf.String("helper-image", "", "helper and base image for the agent (default "+agent.DefaultHelperImage()+", loaded from the server)")
 	skipJoined := cf.Bool("skip-if-joined", false, "if the server still accepts this machine's agent token, keep that join (the code is not used) and apply the given options")
 	if _, c, ok := a.parseExact(cf, args, 0); !ok {
 		return c
@@ -318,7 +318,7 @@ func machineSelf(ctx context.Context, server, token string) (api.Machine, error)
 }
 
 // startAgent ends both join paths: it installs the agent service, which (re)starts the agent on
-// this binary and the config just written, then pulls the helper image, so a private image is
+// this binary and the config just written, then gets the helper image, so a problem with it is
 // noticed now rather than at the first job. It reports false (after printing why) if the
 // service could not be installed.
 func (a *App) startAgent(ctx context.Context, c common, cfg *agent.Config, noService bool, result map[string]any) bool {
@@ -349,21 +349,22 @@ func (a *App) ensureService(ctx context.Context) (service, error) {
 	return a.installService(ctx, bin)
 }
 
-// pullHelper pulls the agent's helper image after a join, so a private image is noticed now
-// rather than at the first job. A failure is a warning with the fix, never a failed join.
+// pullHelper gets the agent's helper image after a join (from the server's downloads, no
+// registry: agent.BaseLoader), so a problem is noticed now rather than at the first job. A
+// failure is a warning with the fix, never a failed join.
 func (a *App) pullHelper(ctx context.Context, c common, cfg *agent.Config) map[string]any {
 	ref := helperImage(cfg)
 	if !c.json {
-		fmt.Fprintf(a.Stdout, "Pulling the helper image %s ...\n", ref)
+		fmt.Fprintf(a.Stdout, "Getting the helper image %s ...\n", ref)
 	}
 	pctx, cancel := context.WithTimeout(ctx, helperPullTimeout)
 	defer cancel()
-	_, err := a.EnsureImage(pctx, cfg.DockerHost, ref)
+	how, err := a.EnsureImage(pctx, cfg.DockerHost, cfg.Server, ref)
 	if err == nil {
-		return map[string]any{"image": ref, "ok": true}
+		return map[string]any{"image": ref, "ok": true, "how": how}
 	}
 	hint := pullHint(ref, err)
-	fmt.Fprintf(a.Stderr, "warning: cannot pull %s: %v\n  fix: %s\n  Jobs on this machine fail until the agent can pull it; `pitlane doctor` checks again.\n", ref, err, hint)
+	fmt.Fprintf(a.Stderr, "warning: cannot get %s: %v\n  fix: %s\n  Jobs on this machine fail until the agent can get it; `pitlane doctor` checks again.\n", ref, err, hint)
 	return map[string]any{"image": ref, "ok": false, "error": err.Error(), "next": hint}
 }
 

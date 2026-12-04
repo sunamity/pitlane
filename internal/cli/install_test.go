@@ -21,7 +21,6 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
-	"github.com/sunamity/pitlane/internal/docker"
 	"github.com/sunamity/pitlane/internal/server"
 )
 
@@ -80,7 +79,7 @@ func TestMachineJoinPullsHelperImage(t *testing.T) {
 	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service"); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
 	}
-	if len(ta.pulls) != 1 || ta.pulls[0] != agent.DefaultHelperImage || ta.errb.String() != "" {
+	if len(ta.pulls) != 1 || ta.pulls[0] != agent.DefaultHelperImage() || ta.errb.String() != "" {
 		t.Fatalf("pulls %q stderr %q", ta.pulls, ta.errb.String())
 	}
 	pinned := newTestApp(t, nil)
@@ -91,16 +90,22 @@ func TestMachineJoinPullsHelperImage(t *testing.T) {
 		t.Fatalf("--helper-image: %+v %q", cfg, pinned.pulls)
 	}
 
-	// A private image: the join still succeeds, with the exact fix.
+	// The server lacks the base image: the join still succeeds, with the fix, and no registry
+	// login is ever suggested.
 	denied := newTestApp(t, nil)
-	denied.pullErr = &docker.Error{Status: 500, Message: "Head \"https://ghcr.io/v2/x/manifests/latest\": denied"}
+	denied.pullErr = errors.New("download pitlane-base-linux-amd64.tar from the server: 404 Not Found")
 	if code := denied.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB"); code != 0 {
 		t.Fatalf("exit %d: %s", code, denied.errb.String())
 	}
 	errs := denied.errb.String()
-	for _, want := range []string{"warning: cannot pull " + agent.DefaultHelperImage, "docker login ghcr.io -u <your GitHub user>", "read:packages", "https://github.com/settings/tokens/new"} {
+	for _, want := range []string{"warning: cannot get " + agent.DefaultHelperImage(), "pitlane release fetch"} {
 		if !strings.Contains(errs, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errs)
+		}
+	}
+	for _, never := range []string{"docker login", "ghcr", "read:packages"} {
+		if strings.Contains(errs+denied.out.String(), never) {
+			t.Errorf("join output mentions %q:\n%s", never, errs)
 		}
 	}
 	if !strings.Contains(denied.out.String(), "Installed systemd user unit") {
@@ -119,7 +124,7 @@ func TestMachineJoinPullsHelperImage(t *testing.T) {
 			Next string
 		} `json:"helper_image"`
 	}
-	if err := json.Unmarshal([]byte(js.out.String()), &res); err != nil || res.HelperImage.OK || !strings.Contains(res.HelperImage.Next, "start the container runtime") {
+	if err := json.Unmarshal([]byte(js.out.String()), &res); err != nil || res.HelperImage.OK || !strings.Contains(res.HelperImage.Next, "pitlane release fetch") {
 		t.Fatalf("json %v %s", err, js.out.String())
 	}
 }
@@ -269,7 +274,7 @@ func TestDoctorOnAMachineOnly(t *testing.T) {
 		t.Fatalf("doctor on a machine without a login: %d\n%s", code, ta.out.String())
 	}
 	out := ta.out.String()
-	if !strings.Contains(out, "ok   server: "+f.URL+" is reachable") || !strings.Contains(out, "ok   helper image: "+agent.DefaultHelperImage+" present") || strings.Contains(out, "FAIL config") {
+	if !strings.Contains(out, "ok   server: "+f.URL+" is reachable") || !strings.Contains(out, "ok   helper image: "+agent.DefaultHelperImage()+" present") || strings.Contains(out, "FAIL config") {
 		t.Fatalf("doctor:\n%s", out)
 	}
 	// On Linux, no cgroup_parent is a warning (not a failure); with one, it is named.
@@ -287,16 +292,17 @@ func TestDoctorOnAMachineOnly(t *testing.T) {
 		t.Fatalf("doctor on macOS: the VM's memory is the cap\n%s", ta.out.String())
 	}
 	ta.GOOS = "linux"
-	// Doctor never pulls: a missing image is checked against the registry.
+	// Doctor never gets the image: a missing one is checked against the server's downloads.
 	ta.out.b.Reset()
 	ta.imageMissing = true
-	if code := ta.run("doctor"); code != 0 || !strings.Contains(ta.out.String(), "ok   helper image: "+agent.DefaultHelperImage+" not pulled yet; the registry serves it") {
-		t.Fatalf("doctor, image not pulled: %d\n%s", code, ta.out.String())
+	if code := ta.run("doctor"); code != 0 || !strings.Contains(ta.out.String(), "ok   helper image: "+agent.DefaultHelperImage()+" not loaded yet; the server serves it") {
+		t.Fatalf("doctor, image not loaded: %d\n%s", code, ta.out.String())
 	}
 	ta.out.b.Reset()
-	ta.registryErr = &docker.Error{Status: 401, Message: "unauthorized: authentication required"}
-	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL helper image") || !strings.Contains(ta.out.String(), "docker login ghcr.io") {
-		t.Fatalf("doctor with a private image: %d\n%s", code, ta.out.String())
+	ta.registryErr = errors.New("the server does not serve pitlane-base-linux-amd64.tar (404 Not Found)")
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL helper image") || !strings.Contains(ta.out.String(), "pitlane release fetch") ||
+		strings.Contains(ta.out.String(), "docker login") || strings.Contains(ta.out.String(), "ghcr") {
+		t.Fatalf("doctor without the base image on the server: %d\n%s", code, ta.out.String())
 	}
 	if len(ta.pulls) != 0 {
 		t.Fatalf("doctor pulled %q", ta.pulls)

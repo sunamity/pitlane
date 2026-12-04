@@ -29,6 +29,10 @@ import (
 // Version is set at build time: -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=v0.1.0".
 var Version = "dev"
 
+// The agent reports this binary's version and runs the base image of the same release
+// (pitlane-base:<version>), which the linker sets only here.
+func init() { agent.Version = Version }
+
 // ReleaseRepo is the GitHub repository (owner/name) whose releases carry the binaries and
 // install.sh, set at build time like Version (the release workflow passes its own repository).
 // `pitlane release fetch` and the server's invites use it unless configured otherwise.
@@ -61,15 +65,17 @@ type App struct {
 	SystemUnitDir string
 	// DockerSockets overrides the default container runtime sockets doctor tries.
 	DockerSockets []string
-	// EnsureImage makes sure ref is present on the Docker daemon at host ("" = discover), pulling
-	// it if needed (with stored credentials as a fallback); pulled reports whether it pulled.
-	EnsureImage func(ctx context.Context, host, ref string) (pulled bool, err error)
+	// EnsureImage makes sure the helper image ref is present on the Docker daemon at host (""
+	// = discover) the way the agent does (agent.BaseLoader: loaded from server's downloads,
+	// built for a development build, else pulled), and says how.
+	EnsureImage func(ctx context.Context, host, server, ref string) (how string, err error)
 	// ReleaseKey is the public key release signatures must verify with (default
 	// build.ReleaseSigningKey).
 	ReleaseKey string
-	// ImageAccess reports whether ref is present on the Docker daemon at host, and if it is not,
-	// whether the registry serves it (err nil), without pulling anything.
-	ImageAccess func(ctx context.Context, host, ref string) (present bool, err error)
+	// ImageAccess reports whether the helper image ref is present on the Docker daemon at host
+	// ("present"), and if it is not, how the agent would get it, without getting it; an error
+	// when it could not.
+	ImageAccess func(ctx context.Context, host, server, ref string) (string, error)
 
 	RaceInterval time.Duration // --race-cmd period (2s)
 	QueuedPoll   time.Duration // log long-poll while queued (2s)
