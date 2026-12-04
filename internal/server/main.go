@@ -40,6 +40,11 @@ type Config struct {
 	// (e.g. Cloudflare Tunnel) to point at. Empty: none.
 	UIListen string     `yaml:"ui_listen"`
 	Auth     AuthConfig `yaml:"auth"`
+	// GitHubTokenFile is a file holding the token the Work view reads GitHub with (a
+	// fine-grained token with read access; operations.md). Never in the API or the database.
+	GitHubTokenFile string `yaml:"github_token_file"`
+	// GitHubAPIURL replaces https://api.github.com: GitHub Enterprise Server, or a test's fake.
+	GitHubAPIURL string `yaml:"github_api_url"`
 }
 
 // AuthConfig is serve.yaml auth: logging people in through an authenticating proxy.
@@ -228,7 +233,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 
 	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
 		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo),
-		Login: cfg.Auth.Login()}
+		Login: cfg.Auth.Login(), GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL}
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr
 	}
