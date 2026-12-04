@@ -94,6 +94,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	labels := kv{}
 	cf.Var(labels, "label", "label k=v (repeatable)")
 	prio := cf.Int("priority", 0, "priority (higher first)")
+	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
 	cmdArgs, _, err := cf.parse(args, true)
 	if err != nil {
@@ -125,7 +126,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
-		Labels: labels, Priority: *prio})
+		Labels: labels, Priority: *prio, Preemptible: *preemptible})
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -213,6 +214,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	labels := kv{}
 	cf.Var(labels, "label", "label k=v (repeatable)")
 	prio := cf.Int("priority", 0, "priority (higher first)")
+	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	detach := cf.Bool("detach", false, "print the job and return at once")
 	logFile := cf.String("log", "", "append log bytes to this file (default stdout)")
 	outDir := cf.String("out-dir", "", "write the job's output files here when it ends")
@@ -271,7 +273,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 		return done(errOutcome(err, nil))
 	}
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
-		Labels: labels, Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID}
+		Labels: labels, Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible}
 	if len(env) == 0 {
 		req.Env = nil
 	}
@@ -449,14 +451,14 @@ func (a *App) cmdJobs(ctx context.Context, args []string) int {
 		return 0
 	}
 	tw := a.table()
-	fmt.Fprintln(tw, "ID\tSTATE\tPROJECT\tSCOPE\tCOMMIT\tMACHINE\tEXIT\tAGE\tLABELS")
+	fmt.Fprintln(tw, "ID\tSTATE\tPROJECT\tSCOPE\tCOMMIT\tMACHINE\tEXIT\tAGE\tREASON\tLABELS")
 	for _, j := range jobs {
 		exit := "-"
 		if j.ExitCode != nil {
 			exit = fmt.Sprint(*j.ExitCode)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, j.Project, j.Scope, short(j.Commit),
-			dash(j.Machine), exit, ago(j.CreatedAt), labelString(j.Labels))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, j.Project, j.Scope, short(j.Commit),
+			dash(j.Machine), exit, ago(j.CreatedAt), dash(jobReason(j)), labelString(j.Labels))
 	}
 	tw.Flush()
 	return 0
@@ -473,6 +475,24 @@ func (a *App) printJob(j api.Job) {
 	row("command", j.Spec.Command)
 	row("image", dash(j.Spec.Image))
 	row("cost", fmt.Sprintf("%g cpus, %s%s", j.Spec.Cost.CPUs, dash(j.Spec.Cost.Memory), map[bool]string{true: ", class " + j.Spec.Cost.Class}[j.Spec.Cost.Class != ""]))
+	if j.SchedCost != nil {
+		row("scheduled as", fmt.Sprintf("%g cpus, %s (with services; min of declared and estimate)", j.SchedCost.CPUs, api.FormatMem(j.SchedCost.Memory)))
+	}
+	if e := j.Estimate; e != nil {
+		row("estimate", fmt.Sprintf("%.2f cpus, %s, %s (p90 %s) from %d runs", e.CPUs, api.FormatMem(e.Memory),
+			secs(e.DurationS), secs(e.DurationP90), e.Samples))
+	}
+	if u := j.Usage; u != nil {
+		row("measured", fmt.Sprintf("peak %s, %.2f cpus average (p95 %.2f), %s", api.FormatMem(u.PeakMemory), u.AvgCPUs, u.P95CPUs,
+			secs(float64(u.DurationMs)/1000)))
+	}
+	if j.WaitReason != "" {
+		row("waiting", jobReason(j))
+	}
+	if j.Preemptible || j.Preemptions > 0 {
+		row("preemptible", fmt.Sprintf("%v (preempted %d times%s)", j.Preemptible, j.Preemptions,
+			map[bool]string{true: "; stop requested"}[j.PreemptReq]))
+	}
 	row("labels", labelString(j.Labels))
 	row("priority", j.Priority)
 	row("attempt", j.Attempt)
@@ -620,4 +640,23 @@ func (a *App) cmdOutputs(ctx context.Context, args []string) int {
 		fmt.Fprintln(a.Stdout, p)
 	}
 	return 0
+}
+
+// jobReason is a queued job's wait reason, with its estimated start when the reason does not
+// already say it.
+func jobReason(j api.Job) string {
+	r := j.WaitReason
+	if j.EstimatedStart != nil && r != "" && !strings.HasPrefix(r, "starts ") {
+		r += "; starts ~" + api.FormatWait(time.Until(*j.EstimatedStart))
+	}
+	return r
+}
+
+// secs renders seconds as a rounded duration.
+func secs(s float64) string {
+	d := time.Duration(s * float64(time.Second))
+	if d >= time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return d.Round(100 * time.Millisecond).String()
 }

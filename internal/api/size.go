@@ -56,3 +56,30 @@ func ParseDuration(s string) (time.Duration, error) {
 	}
 	return time.ParseDuration(s)
 }
+
+// FormatMem renders a measured amount of memory for people: whole MiB (rounded up) below 1 GiB,
+// else GiB to one decimal ("512MiB", "1.5GiB", "12GiB").
+func FormatMem(b int64) string {
+	if b >= 1<<30 {
+		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(b)/(1<<30)), ".0") + "GiB"
+	}
+	return fmt.Sprintf("%dMiB", (b+(1<<20)-1)>>20)
+}
+
+// FormatWait renders an approximate duration: "45s" (to 5 s, at least 5s), "3m", "1h20m" (to
+// 10 min).
+func FormatWait(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", max(int(d.Round(5*time.Second).Seconds()), 5))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Round(time.Minute).Minutes()))
+	default:
+		d = d.Round(10 * time.Minute)
+		h, m := int(d.Hours()), int(d.Minutes())%60
+		if m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+}

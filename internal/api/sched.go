@@ -1,0 +1,64 @@
+package api
+
+// Smart scheduling: measured costs, learned estimates and preemption (architecture §3).
+
+// StatePreempted is a report state, never a job state: a machine reports it after stopping a job
+// the server asked it to preempt, and the server puts the job back in the queue.
+const StatePreempted = "preempted"
+
+// EvJobPreempted is emitted when a preempted job is put back in the queue.
+const EvJobPreempted = "job.preempted"
+
+// StateOOM is a report state, never a job state: a container of the job was killed for memory
+// at a hard limit below its declared one (memory_limit_factor). The server requeues the job at
+// its declared memory (job.requeued, reason "oom"); the attempt does not count against
+// max_attempts. A kill at the declared limit is reported as failed (exit 137, "out of memory").
+const StateOOM = "oom"
+
+// DefaultMemoryLimitFactor is the memory_limit_factor setting's default.
+const DefaultMemoryLimitFactor = 1.5
+
+// Resources is an amount of CPU (cores) and memory (bytes).
+type Resources struct {
+	CPUs   float64 `json:"cpus"`
+	Memory int64   `json:"memory"`
+}
+
+// JobUsage is what a job actually used, measured by the machine from container stats sampled
+// every 2 s, the job container and its services together (summed per sample). (Named JobUsage
+// because Usage is the usage.report result.)
+type JobUsage struct {
+	PeakMemory int64   `json:"peak_memory"` // bytes, highest sample
+	AvgCPUs    float64 `json:"avg_cpus"`    // cores, mean over the run
+	P95CPUs    float64 `json:"p95_cpus"`    // cores, 95th percentile of samples
+	DurationMs int64   `json:"duration_ms"` // wall time of the command
+	Samples    int     `json:"samples"`
+}
+
+// Estimate is a cost learned from a scope's recent measured runs: memory from the runs that
+// passed or failed, CPU and durations from the runs that passed.
+type Estimate struct {
+	CPUs        float64 `json:"cpus"`           // p75 of average CPU (passed runs)
+	Memory      int64   `json:"memory"`         // p90 of peak memory (passed and failed runs) x memory_headroom
+	DurationS   float64 `json:"duration_s"`     // p75 of wall time (passed runs)
+	DurationP90 float64 `json:"duration_p90_s"` // p90 of wall time (backfill uses it)
+	Samples     int     `json:"samples"`        // runs measured, passed or failed
+	Passed      int     `json:"passed"`         // of which passed; the estimate is used from 3 on
+}
+
+// Profile is the learned usage of one project scope (and, for allow_command scopes, one command).
+type Profile struct {
+	Project     string    `json:"project"`
+	Scope       string    `json:"scope"`
+	CommandHash string    `json:"command_hash,omitempty"` // allow_command scopes: sha256 of the command, 12 hex digits
+	Declared    Resources `json:"declared"`               // the job's declared cost with its services
+	Estimate    Estimate  `json:"estimate"`
+	// Active reports whether the estimate is used for scheduling (at least 3 passed runs).
+	Active    bool      `json:"active"`
+	SchedCost Resources `json:"sched_cost"` // what the scheduler counts now: min(declared, estimate), floored
+}
+
+// ProfileFilter selects profiles for profiles.list.
+type ProfileFilter struct {
+	Project string `json:"project,omitempty"`
+}

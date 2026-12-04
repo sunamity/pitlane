@@ -2,99 +2,86 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-func (s *Store) Claim(ctx context.Context, org, machine string) (*api.Lease, error) {
-	var lease *api.Lease
+func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, error) {
+	var out store.Claimed
 	err := s.tx(ctx, func(t *txn) error {
-		views, running, err := machineViews(ctx, t, org)
+		seen, err := machinesSeen(ctx, t, org)
 		if err != nil {
 			return err
 		}
-		v, ok := views[machine]
+		m, ok := seen[machine]
 		if !ok {
 			return notFound("machine", machine, "pitlane machine join")
 		}
-		if v.sched.State != sched.Active {
-			return nil
+		if m.state != sched.Active {
+			return nil // drained or paused: it waits for a change of state
 		}
-		st, err := settings(ctx, t, org)
+		st, b, err := t.schedState(ctx, org, seen)
 		if err != nil {
 			return err
 		}
-		queue, err := queuedJobs(ctx, t, org)
-		if err != nil {
-			return err
-		}
-		all := make([]sched.Machine, 0, len(views))
-		for _, mv := range views {
-			m := mv.sched
-			m.Online = t.now.Sub(mv.api.LastSeen) < store.OnlineWindow
-			all = append(all, m)
-		}
-		pick, ok := sched.PickReserving(v.sched, all, queue, running.classes, st.Limits, t.now, store.ReserveAfter(st))
-		if !ok {
+		d := st.Pick(machine)
+		out.Recheck = earliest(st.NextChange(), offlineAt(seen, t.now))
+		if !d.OK {
 			return nil
 		}
-
-		ttl := store.LeaseTTL(st)
+		pick := d.Job
+		ttl := store.LeaseTTL(b.settings)
 		leaseID := newID("l")
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'running', attempt = attempt + 1, machine = ?, lease_id = ?,
-			lease_expires = ?, started_at = ?, attempt_bytes = 0, cancel_req = 0 WHERE id = ? AND state = 'queued'`,
-			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.ID); err != nil {
+			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0,
+			sched_cpus = ?, sched_mem = ? WHERE id = ? AND state = 'queued'`,
+			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
 			return err
 		}
 		j, err := getJob(ctx, t, org, pick.ID)
 		if err != nil {
 			return err
 		}
-		if err := t.marker(ctx, org, j.ID, "attempt %d on %s", j.Attempt, machine); err != nil {
+		if err := t.marker(ctx, org, j.ID, "attempt %d on %s%s", j.Attempt, machine, costNote(b.declared[j.ID], pick.Need)); err != nil {
 			return err
 		}
 		if err := t.emit(ctx, jobEvent(api.EvJobStarted, "", j, map[string]any{"state": j.State, "attempt": j.Attempt})); err != nil {
 			return err
 		}
-		lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
+		out.Lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
 			Commit: j.Commit, Spec: j.Spec, Labels: j.Labels, HeartbeatMs: sched.HeartbeatInterval(ttl).Milliseconds(),
-			LeaseTTLMs: ttl.Milliseconds()}
+			LeaseTTLMs: ttl.Milliseconds(), SchedCost: apiResources(pick.Need), CPUOvercommit: b.set.CPUOvercommit,
+			MemoryLimitFactor: b.set.MemoryLimitFactor}
 		return nil
 	})
-	return lease, err
+	return out, err
 }
 
-func queuedJobs(ctx context.Context, q querier, org string) ([]sched.Job, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, created_at FROM jobs
-		WHERE org = ? AND state = 'queued' ORDER BY priority DESC, seq`, org)
-	if err != nil {
-		return nil, err
+// costNote says in the log when the scheduler counts a job as less than it declares.
+func costNote(declared, need sched.Resources) string {
+	if need == declared || declared == (sched.Resources{}) {
+		return ""
 	}
-	defer rows.Close()
-	var out []sched.Job
-	for rows.Next() {
-		var j sched.Job
-		var requires string
-		var created int64
-		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &created); err != nil {
-			return nil, err
-		}
-		j.Queued = fromMs(created)
-		j.Requires = fromJSON[[]string](requires)
-		out = append(out, j)
-	}
-	return out, rows.Err()
+	return fmt.Sprintf(" (scheduled as %g cpus / %s from measured runs; declared %g cpus / %s)",
+		need.CPUs, api.FormatMem(need.Mem), declared.CPUs, api.FormatMem(declared.Mem))
 }
 
 // leased is the fenced view of a job for the machine protocol.
 type leased struct {
 	job          api.Job
 	attemptBytes int64
+	stop         sched.Stop
+	stopSent     bool  // a preempt was delivered: it can no longer be withdrawn
+	held         int64 // the memory it holds: max(scheduled, measured)
+	belowMem     bool  // it was scheduled below its declared memory
 }
 
 // fence loads the job and checks that lease is its current lease on machine.
@@ -105,7 +92,10 @@ func (t *txn) fence(ctx context.Context, org, machine, id, lease string) (leased
 		return l, err
 	}
 	var leaseID string
-	if err := t.QueryRowContext(ctx, `SELECT lease_id, attempt_bytes FROM jobs WHERE id = ?`, id).Scan(&leaseID, &l.attemptBytes); err != nil {
+	if err := t.QueryRowContext(ctx, `SELECT lease_id, attempt_bytes, stop, stop_for, stop_sent,
+		MAX(CASE WHEN sched_cpus > 0 THEN sched_mem ELSE mem END, mem_now), sched_cpus > 0 AND sched_mem < mem
+		FROM jobs WHERE id = ?`, id).
+		Scan(&leaseID, &l.attemptBytes, &l.stop.Reason, &l.stop.For, &l.stopSent, &l.held, &l.belowMem); err != nil {
 		return l, err
 	}
 	if lease == "" || leaseID != lease || l.job.Machine != machine || l.job.State != api.StateRunning {
@@ -114,32 +104,34 @@ func (t *txn) fence(ctx context.Context, org, machine, id, lease string) (leased
 	return l, t.seen(ctx, org, machine)
 }
 
-func (t *txn) extend(ctx context.Context, org, id string) error {
-	st, err := settings(ctx, t, org)
-	if err != nil {
-		return err
-	}
-	_, err = t.ExecContext(ctx, `UPDATE jobs SET lease_expires = ? WHERE id = ?`, ms(t.now.Add(store.LeaseTTL(st))), id)
-	return err
-}
-
-func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte) (api.LogReply, error) {
+func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64) (api.LogReply, error) {
 	var reply api.LogReply
 	err := s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
 		if err != nil {
 			return err
 		}
-		reply = api.LogReply{Accepted: l.attemptBytes, Cancel: l.job.CancelReq}
+		reply = api.LogReply{Accepted: l.attemptBytes}
 		if offset < 0 || offset > l.attemptBytes {
 			return api.E(api.CodeConflict, "resend from offset "+strconv.FormatInt(l.attemptBytes, 10),
 				"offset %d is beyond the %d bytes accepted for this attempt", offset, l.attemptBytes)
+		}
+		if reply.Cancel, reply.Preempt, err = t.stopAnswer(ctx, org, l); err != nil {
+			return err
 		}
 		st, err := settings(ctx, t, org)
 		if err != nil {
 			return err
 		}
-		if err := t.extend(ctx, org, id); err != nil {
+		// The heartbeat: extend the lease, and record the memory the job uses now. Memory
+		// rising above what the job held is a scheduling change; falling is not (the cached
+		// view stays conservative until the next change).
+		q, args := `UPDATE jobs SET lease_expires = ?`, []any{ms(t.now.Add(store.LeaseTTL(st)))}
+		if mem > 0 {
+			q, args = q+`, mem_now = ?`, append(args, mem)
+			t.sched = t.sched || mem > l.held
+		}
+		if _, err := t.ExecContext(ctx, q+` WHERE id = ?`, append(args, id)...); err != nil {
 			return err
 		}
 		// A retry may resend bytes the server already holds; keep only the new suffix. Bytes
@@ -169,13 +161,36 @@ func (s *Store) LeasedJob(ctx context.Context, org, machine, id, lease string) (
 
 func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r api.Report) error {
 	switch r.State {
-	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError:
+	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError, api.StatePreempted, api.StateOOM:
 	default:
-		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled or error (got %q)", r.State)
+		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled, error, preempted or oom (got %q)", r.State)
 	}
 	return s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
 		if err != nil {
+			return err
+		}
+		if r.State == api.StatePreempted {
+			switch {
+			case l.stop.Reason == sched.StopCancel: // a cancel wins over a preemption
+				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
+			case l.stop.Reason != sched.StopPreempt || !l.stopSent:
+				return api.E(api.CodeBadRequest, "report the job's own result", "job %s was not asked to stop for preemption", id)
+			}
+			return t.preempted(ctx, l.job, "stopped by "+machine, store.MachineTokenPrefix+machine)
+		}
+		if r.State == api.StateOOM {
+			if l.belowMem && l.job.OOMRetries == 0 {
+				if err := t.recordUsage(ctx, l.job, r.Usage); err != nil {
+					return err
+				}
+				return t.oomRequeue(ctx, l.job, store.MachineTokenPrefix+machine)
+			}
+			// Killed at its declared memory (or already retried there): an ordinary failure.
+			code := 137
+			r = api.Report{State: api.StateFailed, ExitCode: &code, Reason: "out of memory", Usage: r.Usage}
+		}
+		if err := t.recordUsage(ctx, l.job, r.Usage); err != nil {
 			return err
 		}
 		outputs, dropped := capOutputs(r.Outputs, l.job.Spec.OutputsMax)
@@ -230,25 +245,30 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := t.QueryContext(ctx, `SELECT id FROM jobs WHERE org = ? AND state = 'running' AND lease_expires < ? ORDER BY seq`, org, ms(t.now))
+		rows, err := t.QueryContext(ctx, `SELECT id, stop_sent FROM jobs WHERE org = ? AND state = 'running' AND lease_expires < ?
+			ORDER BY seq`, org, ms(t.now))
 		if err != nil {
 			return err
 		}
-		var ids []string
+		type expired struct {
+			id   string
+			sent bool // a preemption was delivered
+		}
+		var ids []expired
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var e expired
+			if err := rows.Scan(&e.id, &e.sent); err != nil {
 				rows.Close()
 				return err
 			}
-			ids = append(ids, id)
+			ids = append(ids, e)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		for _, id := range ids {
-			j, err := getJob(ctx, t, org, id)
+		for _, e := range ids {
+			j, err := getJob(ctx, t, org, e.id)
 			if err != nil {
 				return err
 			}
@@ -256,10 +276,14 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 			switch {
 			case j.CancelReq:
 				err = t.finish(ctx, j, api.StateCancelled, nil, j.Reason+" ("+j.Machine+" stopped responding)", "")
-			case j.Attempt < st.MaxAttempts:
+			case j.PreemptReq && e.sent:
+				// The machine was told to stop it: the attempt ends for the preemption, not for
+				// the lost lease. A request never delivered did not stop it: it counts.
+				err = t.preempted(ctx, j, j.Machine+" lost the lease while stopping", "")
+			case counted(j) < st.MaxAttempts:
 				err = t.requeue(ctx, j, j.Machine+" lost the lease", "")
 			default:
-				err = t.finish(ctx, j, api.StateLost, nil, j.Machine+" lost the lease; attempt "+itoa(j.Attempt)+" of "+itoa(st.MaxAttempts), "")
+				err = t.finish(ctx, j, api.StateLost, nil, j.Machine+" lost the lease; attempt "+itoa(counted(j))+" of "+itoa(st.MaxAttempts), "")
 			}
 			if err != nil {
 				return err
@@ -275,8 +299,7 @@ func (t *txn) requeue(ctx context.Context, j api.Job, why, actor string) error {
 	if j.CancelReq {
 		return t.finish(ctx, j, api.StateCancelled, nil, j.Reason, actor)
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
-		started_at = NULL, attempt_bytes = 0 WHERE id = ?`, j.ID); err != nil {
+	if err := t.toQueue(ctx, j.ID); err != nil {
 		return err
 	}
 	if err := t.marker(ctx, j.Org, j.ID, "%s; requeued", why); err != nil {
@@ -286,3 +309,190 @@ func (t *txn) requeue(ctx context.Context, j api.Job, why, actor string) error {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// counted is how many of a job's attempts count against max_attempts: preemptions and
+// requeues for memory below the declared limit do not.
+func counted(j api.Job) int { return j.Attempt - j.Preemptions - j.OOMRetries }
+
+// oomRequeue requeues a job killed for memory at a hard limit below its declared one. The next
+// attempt is scheduled (and limited) at its declared memory, and this one does not count against
+// max_attempts. A cancel wins.
+func (t *txn) oomRequeue(ctx context.Context, j api.Job, actor string) error {
+	if j.CancelReq {
+		return t.finish(ctx, j, api.StateCancelled, nil, j.Reason, actor)
+	}
+	if err := t.toQueue(ctx, j.ID); err != nil {
+		return err
+	}
+	// u_samples = 0: the killed attempt is no profile sample (its peak is the limit it hit), and
+	// a retry that reports no usage must not leave it standing as the job's run.
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET oom_retries = oom_retries + 1, u_samples = 0 WHERE id = ?`, j.ID); err != nil {
+		return err
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "requeued at its declared memory; the attempt does not count"); err != nil {
+		return err
+	}
+	return t.emit(ctx, jobEvent(api.EvJobRequeued, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": "oom"}))
+}
+
+// toQueue puts a running job back in the queue.
+func (t *txn) toQueue(ctx context.Context, id string) error {
+	if err := t.chargeFair(ctx, id); err != nil {
+		return err
+	}
+	_, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
+		started_at = NULL, attempt_bytes = 0, queued_at = ?, stop = '', stop_for = '', stop_sent = 0, sched_cpus = 0, sched_mem = 0,
+		mem_now = 0 WHERE id = ?`, ms(t.now), id)
+	return err
+}
+
+// preempted requeues a job stopped for a higher-priority one. The attempt does not count
+// against max_attempts.
+func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error {
+	if err := t.toQueue(ctx, j.ID); err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET preemptions = preemptions + 1 WHERE id = ?`, j.ID); err != nil {
+		return err
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "preempted (%s); requeued, the attempt does not count", why); err != nil {
+		return err
+	}
+	return t.emit(ctx, jobEvent(api.EvJobPreempted, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
+}
+
+// minUsageSamples is how many stats samples a run needs to feed its profile.
+const minUsageSamples = 3
+
+// recordUsage stores what an attempt measured; runs with samples feed the scope's profile.
+// The profile's duration is from the lease to this report (image pull, checkout and services
+// included), the span the scheduler predicts for a running job from its lease time.
+func (t *txn) recordUsage(ctx context.Context, j api.Job, u *api.JobUsage) error {
+	if u == nil {
+		return nil
+	}
+	n := u.Samples
+	if n < minUsageSamples || u.DurationMs <= 0 || u.PeakMemory <= 0 {
+		n = 0 // too little was measured: a run of a second or two shows no real peak
+	}
+	dur := u.DurationMs
+	if j.StartedAt != nil {
+		dur = max(t.now.Sub(*j.StartedAt).Milliseconds(), dur)
+	}
+	t.learned = n > 0 // a new sample for its profile: estimates change
+	_, err := t.ExecContext(ctx, `UPDATE jobs SET usage = ?, u_samples = ?, u_peak = ?, u_cpu = ?, u_ms = ? WHERE id = ?`,
+		toJSON(u), n, u.PeakMemory, u.AvgCPUs, dur, j.ID)
+	return err
+}
+
+// stopAnswer is what a heartbeat tells the machine about the job's stop request. A cancel is
+// always delivered. A preemption is delivered only while it still serves its job: that job is
+// still queued and still fits no machine (another may have freed up since it was requested);
+// otherwise the request is withdrawn. Once delivered it is final, since the machine stops the
+// job at once.
+func (t *txn) stopAnswer(ctx context.Context, org string, l leased) (cancel, preempt bool, err error) {
+	switch {
+	case l.stop.Reason == sched.StopCancel:
+		return true, false, nil
+	case l.stop.Reason != sched.StopPreempt:
+		return false, false, nil
+	case l.stopSent:
+		return false, true, nil
+	}
+	st, _, err := t.schedState(ctx, org, nil)
+	if err != nil {
+		return false, false, err
+	}
+	t.sched = true // either way the stop request changes
+	if st.NeedsRoom(l.stop.For) {
+		_, err := t.ExecContext(ctx, `UPDATE jobs SET stop_sent = 1 WHERE id = ?`, l.job.ID)
+		return false, true, err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET stop = '', stop_for = '' WHERE id = ?`, l.job.ID); err != nil {
+		return false, false, err
+	}
+	return false, false, t.marker(ctx, org, l.job.ID, "preemption withdrawn: job %s no longer needs the room", l.stop.For)
+}
+
+// Preempt marks the scheduler's victims; their machines stop them on the next heartbeat. It runs
+// every second, so it returns at once when nothing it decides on changed since it last found
+// nothing to do and no threshold was crossed since.
+func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
+	n := 0
+	err := s.tx(ctx, func(t *txn) error {
+		s.mu.Lock()
+		c, gen := s.orgCache(org), s.gen
+		idle := c.preemptIdle && c.preemptGen == gen && (c.preemptNext.IsZero() || t.now.Before(c.preemptNext))
+		s.mu.Unlock()
+		if idle {
+			return nil
+		}
+		// next records that nothing is to be done until then (zero: until a change).
+		next := func(at time.Time) {
+			s.mu.Lock()
+			c := s.orgCache(org)
+			c.preemptIdle, c.preemptGen, c.preemptNext = s.gen == gen, gen, at
+			s.mu.Unlock()
+		}
+		raw, err := settings(ctx, t, org)
+		if err != nil {
+			return err
+		}
+		after := store.SchedSettings(raw).PreemptAfter
+		if after <= 0 {
+			next(time.Time{})
+			return nil
+		}
+		// Cheap check first: queued jobs above the priority of some preemptible running job,
+		// that have waited preempt_after (due), and when the next one will have (soonest).
+		var due int
+		var soonest sql.NullInt64
+		cutoff := ms(t.now.Add(-after))
+		if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE queued_at <= ?), MIN(queued_at) FILTER (WHERE queued_at > ?)
+			FROM jobs WHERE org = ? AND state = 'queued'
+			AND priority > (SELECT MIN(priority) FROM jobs WHERE org = ? AND state = 'running' AND preemptible = 1)`,
+			cutoff, cutoff, org, org).Scan(&due, &soonest); err != nil {
+			return err
+		}
+		if due == 0 {
+			var at time.Time
+			if soonest.Valid {
+				at = fromMs(soonest.Int64).Add(after)
+			}
+			next(at)
+			return nil
+		}
+		seen, err := machinesSeen(ctx, t, org)
+		if err != nil {
+			return err
+		}
+		st, _, err := t.schedState(ctx, org, seen)
+		if err != nil {
+			return err
+		}
+		for _, v := range st.Preempt() {
+			res, err := t.ExecContext(ctx, `UPDATE jobs SET stop = ?, stop_for = ?, stop_sent = 0 WHERE org = ? AND id = ?
+				AND state = 'running' AND stop = ''`, sched.StopPreempt, v.For, org, v.JobID)
+			if err != nil {
+				return err
+			}
+			if k, _ := res.RowsAffected(); k == 0 {
+				continue
+			}
+			n++
+			for_, err := getJob(ctx, t, org, v.For)
+			if err != nil {
+				return err
+			}
+			if err := t.marker(ctx, org, v.JobID, "preemption requested: making room for job %s (#%d, priority %d)", for_.ID, for_.Seq, for_.Priority); err != nil {
+				return err
+			}
+			t.changed, t.sched = true, true
+		}
+		if n == 0 {
+			next(earliest(st.NextChange(), offlineAt(seen, t.now)))
+		}
+		return nil
+	})
+	return n, err
+}

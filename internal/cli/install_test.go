@@ -272,6 +272,21 @@ func TestDoctorOnAMachineOnly(t *testing.T) {
 	if !strings.Contains(out, "ok   server: "+f.URL+" is reachable") || !strings.Contains(out, "ok   helper image: "+agent.DefaultHelperImage+" present") || strings.Contains(out, "FAIL config") {
 		t.Fatalf("doctor:\n%s", out)
 	}
+	// On Linux, no cgroup_parent is a warning (not a failure); with one, it is named.
+	if !strings.Contains(out, "warn memory cap: no cgroup_parent") || !strings.Contains(out, "next: create a slice with MemoryMax") {
+		t.Fatalf("doctor, no cgroup_parent:\n%s", out)
+	}
+	(&agent.Config{Name: "box", Server: f.URL, DockerHost: "tcp://127.0.0.1:1", CgroupParent: "pitlane.slice"}).Save(ta.Env.AgentConfigPath())
+	ta.out.b.Reset()
+	if code := ta.run("doctor"); code != 0 || !strings.Contains(ta.out.String(), "ok   memory cap: containers run under cgroup pitlane.slice") {
+		t.Fatalf("doctor, cgroup_parent: %d\n%s", code, ta.out.String())
+	}
+	ta.GOOS = "darwin"
+	ta.out.b.Reset()
+	if ta.run("doctor"); strings.Contains(ta.out.String(), "memory cap") {
+		t.Fatalf("doctor on macOS: the VM's memory is the cap\n%s", ta.out.String())
+	}
+	ta.GOOS = "linux"
 	// Doctor never pulls: a missing image is checked against the registry.
 	ta.out.b.Reset()
 	ta.imageMissing = true

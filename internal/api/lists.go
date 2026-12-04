@@ -7,7 +7,7 @@ package api
 var EventTypes = []string{
 	EvJobQueued, EvJobStarted, EvJobRequeued, EvJobFinished, EvJobCancelRequested, EvJobPrioritized,
 	EvMachineJoined, EvMachineInvited, EvMachineState, EvMachineRemoved, EvProjectApplied, EvSettingsChanged,
-	EvTokenCreated, EvTokenRevoked,
+	EvTokenCreated, EvTokenRevoked, EvJobPreempted,
 }
 
 // ErrorCodes lists every stable error code.

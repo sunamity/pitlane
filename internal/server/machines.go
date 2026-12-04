@@ -11,6 +11,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // maxHaves caps the commits a machine may list for bundle exclusion.
@@ -187,16 +188,17 @@ func (s *Server) lease(c *call) (any, error) {
 		return nil, err
 	}
 	ctx, org, machine := c.r.Context(), c.org(), c.p.Machine
-	if err := s.store.TouchMachine(ctx, org, machine, req.Budget, req.Labels, req.Version); err != nil {
+	if err := s.store.TouchMachine(ctx, org, machine, store.Touch{Budget: req.Budget, Labels: req.Labels, Version: req.Version}); err != nil {
 		return nil, err
 	}
 	defer s.startWaiting(org, machine)()
 	wait := time.Duration(min(max(req.WaitMs, 0), 60000)) * time.Millisecond
 	var lease *api.Lease
-	err := s.poll(ctx, wait, func() (bool, error) {
-		var err error
-		lease, err = s.store.Claim(ctx, org, machine)
-		return lease != nil, err
+	// Only a scheduling change or a threshold of the scheduler's rules can change the answer.
+	err := s.pollUntil(ctx, wait, s.store.SchedChanges, func() (bool, time.Time, error) {
+		c, err := s.store.Claim(ctx, org, machine)
+		lease = c.Lease
+		return lease != nil, c.Recheck, err
 	})
 	if err != nil || lease == nil {
 		return nil, err
@@ -213,7 +215,11 @@ func (s *Server) machineLog(c *call) (any, error) {
 	if err != nil {
 		return nil, api.E(api.CodeBadRequest, "send at most 32MiB per call", "reading the log body: %v", err)
 	}
-	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data)
+	mem, err := queryInt(c, "mem", 0)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data, max(mem, 0))
 	if api.IsCode(err, api.CodeConflict) {
 		c.w.Header().Set(api.HeaderAccepted, strconv.FormatInt(reply.Accepted, 10))
 	}

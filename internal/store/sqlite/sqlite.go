@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -21,16 +22,23 @@ import (
 
 // Options configure Open.
 type Options struct {
-	Path   string           // database file
-	LogDir string           // job logs: <LogDir>/<org>/<job>.log
-	Now    func() time.Time // clock; tests inject a fake one
+	Path    string            // database file
+	LogDir  string            // job logs: <LogDir>/<org>/<job>.log
+	Now     func() time.Time  // clock; tests inject a fake one
+	Waiting store.WaitingFunc // machines with an open lease poll (nil: none)
 }
 
 type Store struct {
-	db     *sql.DB
-	logDir string
-	now    func() time.Time
-	notify *store.Notifier
+	db          *sql.DB
+	logDir      string
+	now         func() time.Time
+	waiting     store.WaitingFunc
+	notify      *store.Notifier // every change
+	schedNotify *store.Notifier // scheduling changes
+
+	mu    sync.Mutex
+	gen   uint64                 // scheduling changes so far; cached snapshots are valid for one
+	cache map[string]*schedCache // per org
 }
 
 var _ store.Store = (*Store)(nil)
@@ -52,7 +60,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	attempt INTEGER NOT NULL DEFAULT 0, machine TEXT NOT NULL DEFAULT '', lease_id TEXT NOT NULL DEFAULT '',
 	lease_expires INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, reason TEXT NOT NULL DEFAULT '',
 	submitted_by TEXT NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
-	cancel_req INTEGER NOT NULL DEFAULT 0, class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
+	cancel_req INTEGER NOT NULL DEFAULT 0, -- v0.1; unused since stop, kept so v0.1 can still open the database
+	class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
 	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
@@ -73,6 +82,8 @@ CREATE TABLE IF NOT EXISTS events (
 	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,
 	labels TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_org ON events (org, seq);
+CREATE TABLE IF NOT EXISTS fair_usage (
+	org TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (org, key));
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -90,7 +101,11 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	}
 	// One connection: transactions never interleave. Never query s.db while a tx is open.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, logDir: o.LogDir, now: o.Now, notify: store.NewNotifier()}
+	if o.Waiting == nil {
+		o.Waiting = func(string) []string { return nil }
+	}
+	s := &Store{db: db, logDir: o.LogDir, now: o.Now, waiting: o.Waiting, notify: store.NewNotifier(),
+		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -113,41 +128,112 @@ func (s *Store) init(ctx context.Context) error {
 }
 
 // columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an existing table as
-// it was, so each is added here when missing.
-var addedColumns = []struct{ table, column, def string }{
-	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0"}, // machine log bytes dropped past log_max
+// it was, so each is added here when missing, and fill fills it from the old columns in the
+// same transaction.
+var addedColumns = []struct{ table, column, def, fill string }{
+	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0", ""}, // machine log bytes dropped past log_max
+	// Smart scheduling.
+	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0", ""},   // when it last entered the queue (see repairs)
+	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''", ""},   // project/scope[/command hash]
+	{"jobs", "fair_key", "TEXT NOT NULL DEFAULT ''", ""},      // requester label or token
+	{"jobs", "preemptible", "INTEGER NOT NULL DEFAULT 0", ""}, //
+	{"jobs", "preemptions", "INTEGER NOT NULL DEFAULT 0", ""}, // not counted against max_attempts
+	{"jobs", "sched_cpus", "REAL NOT NULL DEFAULT 0", ""},     // scheduling cost frozen at lease (0: declared)
+	{"jobs", "sched_mem", "INTEGER NOT NULL DEFAULT 0", ""},   //
+	{"jobs", "usage", "TEXT NOT NULL DEFAULT ''", ""},         // api.JobUsage of the last report
+	{"jobs", "u_samples", "INTEGER NOT NULL DEFAULT 0", ""},   // measured usage, for profiles
+	{"jobs", "u_peak", "INTEGER NOT NULL DEFAULT 0", ""},      //
+	{"jobs", "u_cpu", "REAL NOT NULL DEFAULT 0", ""},          //
+	{"jobs", "u_ms", "INTEGER NOT NULL DEFAULT 0", ""},        //
+	{"jobs", "mem_now", "INTEGER NOT NULL DEFAULT 0", ""},     // memory its containers use (last heartbeat)
+	// A stop request on a running job: cancel, or preempt for the queued job stop_for.
+	// stop_sent: a preempt was delivered to the machine (it can no longer be withdrawn).
+	{"jobs", "stop", "TEXT NOT NULL DEFAULT ''", "UPDATE jobs SET stop = 'cancel' WHERE cancel_req = 1"},
+	{"jobs", "stop_for", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "stop_sent", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Killed for memory below its declared limit and requeued: not counted against
+	// max_attempts, and from then on scheduled at its declared memory.
+	{"jobs", "oom_retries", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
+// droppedColumns are columns of unreleased versions that are no longer used, dropped once
+// addedColumns has carried their data over. (Released columns stay, unused, so the release can
+// still open the database.)
+var droppedColumns = []struct{ table, column string }{
+	{"jobs", "preempt_for"}, // pre-release: now stop = 'preempt' and stop_for
+}
+
+// repairs run at every open: rows written before a column existed, or by a pre-release build.
+const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
+
+// indexes on added columns, created after migrate added them.
+const addedIndexes = `
+DROP INDEX IF EXISTS jobs_profile;
+DROP INDEX IF EXISTS jobs_profile_passed;
+CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
+`
+
 func (s *Store) migrate(ctx context.Context) error {
-	for _, c := range addedColumns {
+	has := func(table, column string) (bool, error) {
 		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n); err != nil {
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n)
+		return n > 0, err
+	}
+	for _, c := range addedColumns {
+		ok, err := has(c.table, c.column)
+		if err != nil || ok {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		err = s.tx(ctx, func(t *txn) error {
+			if _, err := t.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.def); err != nil {
+				return err
+			}
+			if c.fill != "" {
+				_, err := t.ExecContext(ctx, c.fill)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("sqlite: adding %s.%s: %w", c.table, c.column, err)
+		}
+	}
+	for _, c := range droppedColumns {
+		ok, err := has(c.table, c.column)
+		if err != nil {
 			return err
 		}
-		if n == 0 {
-			if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.def); err != nil {
-				return fmt.Errorf("sqlite: adding %s.%s: %w", c.table, c.column, err)
+		if ok {
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+c.table+` DROP COLUMN `+c.column); err != nil {
+				return fmt.Errorf("sqlite: dropping %s.%s: %w", c.table, c.column, err)
 			}
 		}
 	}
-	return nil
+	_, err := s.db.ExecContext(ctx, repairs+addedIndexes)
+	return err
 }
 
-func (s *Store) Close() error             { return s.db.Close() }
-func (s *Store) Changes() <-chan struct{} { return s.notify.C() }
+func (s *Store) Close() error                  { return s.db.Close() }
+func (s *Store) Changes() <-chan struct{}      { return s.notify.C() }
+func (s *Store) SchedChanges() <-chan struct{} { return s.schedNotify.C() }
 func (s *Store) Ping(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO meta (k, v) VALUES ('ping', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
 		s.now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 
-// txn is a write transaction. Methods that change observable state call changed() (emit does it),
+// txn is a write transaction. Methods that change observable state set changed (emit does it),
 // and waiters are woken only after a successful commit of such a transaction.
 type txn struct {
 	*sql.Tx
 	s       *Store
 	now     time.Time
 	changed bool
+	sched   bool // a change the scheduler decides on: drops cached snapshots, wakes lease polls
+	learned bool // measured usage or settings changed: drops cached estimates too
 }
 
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
@@ -160,10 +246,18 @@ func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
 		tx.Rollback()
 		return err
 	}
+	// Caches are dropped while this transaction still holds the only connection, so no reader
+	// can load state from before the commit after it.
+	if t.sched || t.learned {
+		s.invalidate(t.learned)
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if t.changed {
+	if t.sched {
+		s.schedNotify.Broadcast()
+	}
+	if t.changed || t.sched {
 		s.notify.Broadcast()
 	}
 	return nil

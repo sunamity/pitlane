@@ -15,15 +15,25 @@ import (
 )
 
 type machineView struct {
-	api   api.Machine
-	sched sched.Machine
+	api     api.Machine
+	sched   sched.Machine
+	running []runningRow
+}
+
+// runningRow is a running job as the scheduler sees it.
+type runningRow struct {
+	run  sched.Running
+	key  string // profile key
+	fair string // fairness key
 }
 
 type runningInfo struct {
 	classes map[string]int // running jobs per class, all machines
 }
 
-// machineViews loads every machine of the org with the capacity its running jobs use.
+// machineViews loads every machine of the org with its running jobs and the capacity they take:
+// their scheduling cost, frozen when they were leased (the declared cost for jobs leased before
+// costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, runningInfo, error) {
 	info := runningInfo{classes: map[string]int{}}
 	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, labels, platform, version, state, last_seen
@@ -53,25 +63,40 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		return nil, info, err
 	}
 
-	rows, err = q.QueryContext(ctx, `SELECT id, machine, cpus, mem, class FROM jobs WHERE org = ? AND state = 'running' ORDER BY seq`, org)
+	rows, err = q.QueryContext(ctx, `SELECT id, machine, project, priority, cpus, mem, sched_cpus, sched_mem, class, started_at,
+		COALESCE(json_extract(spec, '$.timeout_s'), 0), preemptible, stop, stop_for, profile_key, fair_key, mem_now
+		FROM jobs WHERE org = ? AND state = 'running' ORDER BY seq`, org)
 	if err != nil {
 		return nil, info, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, machine, class string
-		var cpus float64
-		var mem int64
-		if err := rows.Scan(&id, &machine, &cpus, &mem, &class); err != nil {
+		var r runningRow
+		var machine string
+		var started sql.NullInt64
+		var declared, frozen sched.Resources
+		var memNow, timeout int64
+		if err := rows.Scan(&r.run.ID, &machine, &r.run.Project, &r.run.Priority, &declared.CPUs, &declared.Mem, &frozen.CPUs,
+			&frozen.Mem, &r.run.Class, &started, &timeout, &r.run.Preemptible, &r.run.Stop.Reason, &r.run.Stop.For, &r.key, &r.fair, &memNow); err != nil {
 			return nil, info, err
 		}
-		if class != "" {
-			info.classes[class]++
+		r.run.Need = declared
+		if frozen.CPUs > 0 {
+			r.run.Need = frozen
 		}
+		if started.Valid {
+			r.run.Started = fromMs(started.Int64)
+		}
+		r.run.Timeout = time.Duration(timeout) * time.Second
+		if r.run.Class != "" {
+			info.classes[r.run.Class]++
+		}
+		r.run.Mem = max(r.run.Need.Mem, memNow) // it holds the larger of its scheduled and measured memory
 		if v, ok := views[machine]; ok {
-			v.sched.Used.CPUs += cpus
-			v.sched.Used.Mem += mem
-			v.api.Jobs = append(v.api.Jobs, id)
+			v.sched.Used.CPUs += r.run.Need.CPUs
+			v.sched.Used.Mem += r.run.Mem
+			v.api.Jobs = append(v.api.Jobs, r.run.ID)
+			v.running = append(v.running, r)
 		}
 	}
 	return views, info, rows.Err()
@@ -203,36 +228,43 @@ func (t *txn) freeMachineName(ctx context.Context, org, name string) (string, er
 	}
 }
 
-func (s *Store) TouchMachine(ctx context.Context, org, name string, budget api.Budget, labels []string, version string) error {
-	if budget != (api.Budget{}) {
-		if err := validBudget(budget); err != nil {
+func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Touch) error {
+	if tm.Budget != (api.Budget{}) {
+		if err := validBudget(tm.Budget); err != nil {
 			return err
 		}
 	}
 	return s.tx(ctx, func(t *txn) error {
-		q := `UPDATE machines SET last_seen = ?`
-		args := []any{ms(t.now)}
-		if budget != (api.Budget{}) {
-			q += `, cpus = ?, memory = ?`
-			args = append(args, budget.CPUs, budget.Memory)
+		var old struct {
+			budget       api.Budget
+			labels, vers string
+			last         int64
 		}
-		if labels != nil {
-			labels = slices.Compact(slices.Sorted(slices.Values(labels)))
-			q += `, labels = ?`
-			args = append(args, toJSON(labels))
+		err := t.QueryRowContext(ctx, `SELECT cpus, memory, labels, version, last_seen FROM machines WHERE org = ? AND name = ?`, org, name).
+			Scan(&old.budget.CPUs, &old.budget.Memory, &old.labels, &old.vers, &old.last)
+		if errors.Is(err, sql.ErrNoRows) {
+			return notFound("machine", name, "machines.list")
 		}
-		if version != "" {
-			q += `, version = ?`
-			args = append(args, version)
-		}
-		res, err := t.ExecContext(ctx, q+` WHERE org = ? AND name = ?`, append(args, org, name)...)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return notFound("machine", name, "machines.list")
+		budget, labels, version := old.budget, old.labels, old.vers
+		if tm.Budget != (api.Budget{}) {
+			budget = tm.Budget
 		}
-		return nil
+		if tm.Labels != nil {
+			labels = toJSON(slices.Compact(slices.Sorted(slices.Values(tm.Labels))))
+		}
+		if tm.Version != "" {
+			version = tm.Version
+		}
+		// A scheduling change only if something the scheduler uses moved, or the machine is
+		// back online.
+		t.sched = budget != old.budget || labels != old.labels || version != old.vers ||
+			t.now.Sub(fromMs(old.last)) >= store.OnlineWindow
+		_, err = t.ExecContext(ctx, `UPDATE machines SET last_seen = ?, cpus = ?, memory = ?, labels = ?, version = ? WHERE org = ? AND name = ?`,
+			ms(t.now), budget.CPUs, budget.Memory, labels, version, org, name)
+		return err
 	})
 }
 

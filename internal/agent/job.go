@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -19,6 +21,7 @@ import (
 
 var (
 	errCancelled = errors.New("cancelled")
+	errPreempted = errors.New("preempted for a higher-priority job")
 	errStale     = errors.New("lease taken away (stale_lease)")
 )
 
@@ -30,6 +33,7 @@ const (
 	pathOut       = "/pitlane/out"
 	stopGrace     = 10 * time.Second
 	timeoutExit   = 124
+	oomExit       = 137 // 128 + SIGKILL, as a shell reports a process the kernel killed for memory
 )
 
 // jobScript runs the setup lines (one shell, so exports carry over) and then the command.
@@ -44,7 +48,17 @@ type job struct {
 	start  time.Time
 	cancel context.CancelCauseFunc
 
-	persistent []string // mirror and cache volumes this job uses
+	persistent []string          // mirror and cache volumes this job uses
+	services   map[string]string // service name -> container id
+	limits     []memLimit        // each container's memory limits, the job container first
+}
+
+// memLimit is a container's hard memory limit and the declared one it may be below.
+type memLimit struct {
+	who      string // "" for the job container, else "service <name>"
+	id       string
+	hard     int64
+	declared int64
 }
 
 // logf writes an agent line into the job's log.
@@ -78,9 +92,11 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	}
 	up := &uploader{
 		c: a.mc, jobID: l.JobID, lease: l.LeaseID, buf: j.log, interval: interval,
-		ttl:      time.Duration(l.LeaseTTLMs) * time.Millisecond,
-		onCancel: func() { cancel(errCancelled) },
-		onStale:  func() { cancel(errStale) },
+		ttl:       time.Duration(l.LeaseTTLMs) * time.Millisecond,
+		onCancel:  func() { cancel(errCancelled) },
+		onPreempt: func() { cancel(errPreempted) },
+		onStale:   func() { cancel(errStale) },
+		mem:       func() int64 { return a.memInUse(l.JobID) },
 	}
 	up.start() // the lease was granted just now: its TTL runs from here
 	upCtx, stopUp := context.WithCancel(context.Background())
@@ -156,6 +172,10 @@ func (j *job) fail(ctx context.Context, err error) *api.Report {
 		j.logf("cancelled")
 		return &api.Report{State: api.StateCancelled, Reason: "cancelled"}
 	}
+	if errors.Is(context.Cause(ctx), errPreempted) {
+		j.logf("preempted before the command ran")
+		return &api.Report{State: api.StatePreempted, Reason: "preempted"}
+	}
 	if ctx.Err() != nil { // stale lease or shutdown: no report is sent
 		return &api.Report{State: api.StateError, Reason: context.Cause(ctx).Error()}
 	}
@@ -229,6 +249,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		return j.fail(ctx, fmt.Errorf("cost.memory: %w", err))
 	}
 	init := true
+	hard := j.hardMem(memory)
 	cfg := docker.ContainerConfig{
 		Image:      spec.Image,
 		Entrypoint: []string{}, // the image needs only a POSIX shell; its entrypoint is not used
@@ -237,17 +258,19 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		WorkingDir: pathWorkspace,
 		Labels:     j.labels,
 		HostConfig: docker.HostConfig{
-			Mounts:      mounts,
-			NanoCPUs:    int64(spec.Cost.CPUs * 1e9),
-			Memory:      memory,
-			NetworkMode: network,
-			Init:        &init,
+			Mounts:            mounts,
+			NanoCPUs:          int64(spec.Cost.CPUs * 1e9),
+			Memory:            hard,
+			MemoryReservation: j.softMem(memory),
+			NetworkMode:       network,
+			Init:              &init,
 		},
 	}
 	id, err := a.createContainer(ctx, "pitlane-"+sanitize(l.JobID), cfg)
 	if err != nil {
 		return j.fail(ctx, fmt.Errorf("create job container: %w", err))
 	}
+	j.limits = append([]memLimit{{id: id, hard: hard, declared: memory}}, j.limits...)
 	return j.runCommand(ctx, id, outDir)
 }
 
@@ -261,6 +284,24 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	}
 	started := time.Now()
 	j.logf("running: %s", oneLine(spec.Command))
+
+	// Measure what the job uses while it runs (job container and services).
+	containers := map[string]string{"": id}
+	for name, sid := range j.services {
+		containers[name] = sid
+	}
+	smp := newSampler(a.dk, containers)
+	a.setSampler(j.l.JobID, smp)
+	defer a.setSampler(j.l.JobID, nil)
+	every := a.statsEvery
+	if every <= 0 {
+		every = statsEvery
+	}
+	statsCtx, stopStats := context.WithCancel(bg)
+	statsDone := make(chan struct{})
+	go func() { defer close(statsDone); smp.run(statsCtx, every) }()
+	endStats := sync.OnceFunc(func() { stopStats(); <-statsDone })
+	defer endStats()
 
 	logsCtx, stopLogs := context.WithCancel(bg)
 	defer stopLogs()
@@ -320,16 +361,21 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	if res.err != nil && !timedOut && ctx.Err() == nil {
 		return j.fail(ctx, fmt.Errorf("wait for job container: %w", res.err))
 	}
+	endStats() // the last sample is in: read the results
 	code := res.code
-	dur := time.Since(started).Round(100 * time.Millisecond)
+	elapsed := time.Since(started)
+	dur := elapsed.Round(100 * time.Millisecond)
 
 	rep := &api.Report{}
 	switch {
-	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled):
+	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled) && !errors.Is(context.Cause(ctx), errPreempted):
 		return j.fail(ctx, context.Cause(ctx)) // stale or shutdown: not reported
 	case errors.Is(context.Cause(ctx), errCancelled):
 		j.logf("cancelled after %s (exit code %d)", dur, code)
 		rep.State, rep.Reason = api.StateCancelled, "cancelled"
+	case errors.Is(context.Cause(ctx), errPreempted):
+		j.logf("preempted after %s for a higher-priority job; the server requeues it", dur)
+		rep.State, rep.Reason = api.StatePreempted, "preempted"
 	case timedOut:
 		code = timeoutExit
 		j.logf("timeout after %s; stopped", time.Duration(spec.TimeoutSec)*time.Second)
@@ -340,8 +386,30 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	default:
 		j.logf("exit code %d (%s)", code, dur)
 		rep.State = api.StateFailed
+		if k, ok := j.oomKilled(bg); ok {
+			who := ""
+			if k.who != "" {
+				who = k.who + ": "
+			}
+			if k.hard < k.declared {
+				// Limited below what it declared: the server runs it again at its declared memory.
+				j.logf("%sout of memory at %s; retrying with %s", who, api.FormatMem(k.hard), api.FormatMem(k.declared))
+				rep.State, rep.Reason = api.StateOOM, "out of memory"
+			} else {
+				j.logf("%sout of memory at %s, its declared limit", who, api.FormatMem(k.hard))
+				code, rep.Reason = oomExit, "out of memory"
+			}
+		}
 	}
 	rep.ExitCode = &code
+	rep.Usage = smp.result(elapsed)
+	if u := rep.Usage; u != nil {
+		j.logf("measured: peak memory %s, %.2f cpus on average (p95 %.2f), %d samples", api.FormatMem(u.PeakMemory), u.AvgCPUs, u.P95CPUs, u.Samples)
+	}
+	if rep.State == api.StatePreempted || rep.State == api.StateOOM {
+		rep.ExitCode = nil
+		return rep // no outputs: the job runs again
+	}
 
 	outs, notes, err := collectOutputs(outDir, spec.OutputsMax)
 	if err != nil {
@@ -585,13 +653,14 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		if err != nil {
 			return fmt.Errorf("service %s: cost.memory: %w", name, err)
 		}
+		hard := j.hardMem(mem)
 		id, err := a.createContainer(ctx, "pitlane-"+sanitize(j.l.JobID)+"-"+sanitize(name), docker.ContainerConfig{
 			Image:  svc.Image,
 			Cmd:    svc.Command,
 			Env:    env,
 			Labels: j.labels,
 			HostConfig: docker.HostConfig{NetworkMode: network,
-				NanoCPUs: int64(cost.CPUs * 1e9), Memory: mem},
+				NanoCPUs: int64(cost.CPUs * 1e9), Memory: hard, MemoryReservation: j.softMem(mem)},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
 			}},
@@ -602,9 +671,58 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		if err := a.dk.ContainerStart(ctx, id); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
+		if j.services == nil {
+			j.services = map[string]string{}
+		}
+		j.services[name] = id
+		j.limits = append(j.limits, memLimit{who: "service " + name, id: id, hard: hard, declared: mem})
 		j.logf("service %s up (%s)", name, svc.Image)
 	}
 	return nil
+}
+
+// softMem is the soft memory reservation of a container whose declared limit is limit: its
+// share of the job's scheduling cost (what the server counts the job as holding when it learned
+// the job needs less than declared), never above the limit. 0 (none) when the job is scheduled
+// at its declared cost.
+func (j *job) softMem(limit int64) int64 {
+	sc := j.l.SchedCost
+	_, declared := j.l.Spec.Total()
+	if sc == nil || declared <= 0 || sc.Memory <= 0 || sc.Memory >= declared {
+		return 0
+	}
+	return min(limit, int64(float64(limit)*float64(sc.Memory)/float64(declared)))
+}
+
+// hardMem is the hard memory limit of a container whose declared limit is declared: the job's
+// scheduling memory times the lease's memory_limit_factor, never above declared. So several jobs
+// scheduled by their estimates cannot all burst to their declared memory at once; one that
+// needs more is killed and runs again at its declared memory (see oomKilled). It is the job's
+// whole scheduling memory, not the container's share of it, so a small service is not killed
+// while the job as a whole stays within its estimate. The declared limit when the job is
+// scheduled at its declared cost or the factor is 0.
+func (j *job) hardMem(declared int64) int64 {
+	sc, f := j.l.SchedCost, j.l.MemoryLimitFactor
+	if sc == nil || sc.Memory <= 0 || f <= 0 {
+		return declared
+	}
+	return min(declared, int64(float64(sc.Memory)*max(f, 1)))
+}
+
+// oomKilled reports the first of the job's containers (the job container first) the kernel
+// killed a process of for memory, if any.
+func (j *job) oomKilled(ctx context.Context) (memLimit, bool) {
+	for _, k := range j.limits {
+		st, err := j.a.dk.ContainerInspectState(ctx, k.id)
+		if err != nil {
+			j.logf("inspect %s: %v", cmp.Or(k.who, "job container"), err)
+			continue
+		}
+		if st.OOMKilled {
+			return k, true
+		}
+	}
+	return memLimit{}, false
 }
 
 // cleanup removes everything labelled with this job (containers, network, workspace volume) and

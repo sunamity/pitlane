@@ -12,18 +12,29 @@ import (
 )
 
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
-	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, cancel_req`
+	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
+	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
-	var spec, labels string
+	var spec, labels, stop, usage string
 	var exit, started, finished sql.NullInt64
-	var created int64
+	var created, schedMem int64
+	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &j.CancelReq)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey,
+		&j.OOMRetries)
 	if err != nil {
 		return j, err
+	}
+	j.CancelReq, j.PreemptReq = stop == sched.StopCancel, stop == sched.StopPreempt
+	if schedCPUs > 0 {
+		j.SchedCost = &api.Resources{CPUs: schedCPUs, Memory: schedMem}
+	}
+	if usage != "" {
+		u := fromJSON[api.JobUsage](usage)
+		j.Usage = &u
 	}
 	j.Spec, j.Labels = fromJSON[api.JobSpec](spec), fromJSON[map[string]string](labels)
 	if j.Labels == nil {
@@ -47,6 +58,15 @@ func getJob(ctx context.Context, q querier, org, id string) (api.Job, error) {
 
 func (s *Store) Job(ctx context.Context, org, id string) (api.Job, error) {
 	return getJob(ctx, s.db, org, id)
+}
+
+func (s *Store) JobState(ctx context.Context, org, id string) (string, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `SELECT state FROM jobs WHERE org = ? AND id = ?`, org, id).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", notFound("job", id, "jobs.list")
+	}
+	return state, err
 }
 
 func (s *Store) ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error) {
@@ -177,7 +197,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return res, err
 	}
 	if req.IfIdle {
-		idle, err := t.idleMachineFits(ctx, org, sub.Waiting, spec)
+		idle, err := t.idleMachineFits(ctx, org, spec, req)
 		if err != nil {
 			return res, err
 		}
@@ -193,10 +213,11 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	id := newID("j")
 	_, err = t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
-		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires))
+		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
+		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible)
 	if err != nil {
 		return res, err
 	}
@@ -221,7 +242,7 @@ func (t *txn) findActive(ctx context.Context, org, key string) (api.SubmitResult
 		return api.SubmitResult{}, false, nil
 	}
 	j, err := scanJob(t.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND dedupe_key = ?
-		AND state IN ('queued', 'running') AND cancel_req = 0 ORDER BY seq LIMIT 1`, org, key))
+		AND state IN ('queued', 'running') AND stop != 'cancel' ORDER BY seq LIMIT 1`, org, key))
 	if errors.Is(err, sql.ErrNoRows) {
 		return api.SubmitResult{}, false, nil
 	}
@@ -237,23 +258,37 @@ func (t *txn) remember(ctx context.Context, org string, sub store.Submission, re
 	return err
 }
 
-// idleMachineFits applies the scheduler's own eligibility test to the waiting machines.
-func (t *txn) idleMachineFits(ctx context.Context, org string, waiting []string, spec api.JobSpec) (bool, error) {
+// idleMachineFits applies the scheduler's fit test, with the job's learned cost, to the waiting
+// machines: their running jobs, the class counts and one estimate, nothing more.
+func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec, req api.SubmitRequest) (bool, error) {
+	waiting := t.s.waiting(org)
 	if len(waiting) == 0 {
 		return false, nil
 	}
-	views, running, err := machineViews(ctx, t, org)
+	raw, err := settings(ctx, t, org)
 	if err != nil {
 		return false, err
 	}
-	st, err := settings(ctx, t, org)
+	set := store.SchedSettings(raw)
+	views, info, err := machineViews(ctx, t, org)
+	if err != nil {
+		return false, err
+	}
+	key := store.ProfileKey(req.Project, req.Scope, req.Command)
+	est, err := t.s.estimates(ctx, t, org, set, []string{key})
 	if err != nil {
 		return false, err
 	}
 	cpus, mem := spec.Total()
-	j := sched.Job{Need: sched.Resources{CPUs: cpus, Mem: mem}, Class: spec.Cost.Class, Requires: spec.Requires}
+	j := sched.Job{Need: sched.SchedCost(sched.Resources{CPUs: cpus, Mem: mem}, est[key]), Class: spec.Cost.Class, Requires: spec.Requires}
+	st := &sched.State{Classes: info.classes, Policy: set.Policy}
 	for _, name := range waiting {
-		if v, ok := views[name]; ok && sched.Eligible(v.sched, j, running.classes, st.Limits) {
+		if v, ok := views[name]; ok {
+			st.Machines = append(st.Machines, v.sched)
+		}
+	}
+	for _, name := range waiting {
+		if st.Eligible(name, j) {
 			return true, nil
 		}
 	}
@@ -310,7 +345,8 @@ func (t *txn) cancel(ctx context.Context, j api.Job, reason, actor string, res *
 		return t.finish(ctx, j, api.StateCancelled, nil, reason, actor)
 	case j.State == api.StateRunning && !j.CancelReq:
 		res.Stopping = append(res.Stopping, j.ID)
-		if _, err := t.ExecContext(ctx, `UPDATE jobs SET cancel_req = 1, reason = ? WHERE id = ?`, reason, j.ID); err != nil {
+		// A cancel replaces a pending preemption: one stop request per job.
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET stop = ?, stop_for = '', reason = ? WHERE id = ?`, sched.StopCancel, reason, j.ID); err != nil {
 			return err
 		}
 		if err := t.marker(ctx, j.Org, j.ID, "cancel requested: %s", reason); err != nil {
@@ -328,6 +364,9 @@ func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, re
 	var exitArg any
 	if exit != nil {
 		exitArg = *exit
+	}
+	if err := t.chargeFair(ctx, j.ID); err != nil {
+		return err
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = ?, exit_code = ?, reason = ?, finished_at = ?,
 		lease_id = '', lease_expires = 0 WHERE id = ?`, state, exitArg, reason, ms(t.now), j.ID); err != nil {

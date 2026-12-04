@@ -342,15 +342,24 @@ type Mount struct {
 }
 
 type HostConfig struct {
-	Mounts      []Mount  `json:"Mounts,omitempty"`
-	NanoCPUs    int64    `json:"NanoCpus,omitempty"`
-	Memory      int64    `json:"Memory,omitempty"`
+	Mounts   []Mount `json:"Mounts,omitempty"`
+	NanoCPUs int64   `json:"NanoCpus,omitempty"`
+	Memory   int64   `json:"Memory,omitempty"`
+	// MemoryReservation is a soft limit: under memory pressure the kernel reclaims from
+	// containers above it first. At most Memory.
+	MemoryReservation int64 `json:"MemoryReservation,omitempty"`
+	// MemorySwap is memory plus swap; equal to Memory means no swap. Unset, Docker allows swap
+	// up to Memory again, so a container over its limit pages out instead of being killed.
+	MemorySwap  int64    `json:"MemorySwap,omitempty"`
 	NetworkMode string   `json:"NetworkMode,omitempty"`
 	Init        *bool    `json:"Init,omitempty"`
 	PidsLimit   *int64   `json:"PidsLimit,omitempty"`
 	CapDrop     []string `json:"CapDrop,omitempty"`
 	CapAdd      []string `json:"CapAdd,omitempty"`
 	SecurityOpt []string `json:"SecurityOpt,omitempty"`
+	// CgroupParent places the container's cgroup under this one: a slice such as pitlane.slice
+	// with the systemd cgroup driver, a path under the cgroup root with cgroupfs.
+	CgroupParent string `json:"CgroupParent,omitempty"`
 }
 
 type EndpointSettings struct {
@@ -373,6 +382,41 @@ type ContainerConfig struct {
 	Tty        bool              `json:"Tty"`
 	HostConfig HostConfig        `json:"HostConfig"`
 	Networking *NetworkingConfig `json:"NetworkingConfig,omitempty"`
+}
+
+// Stats is the subset of GET /containers/{id}/stats the agent uses.
+type Stats struct {
+	Read     time.Time `json:"read"`
+	CPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"` // ns of CPU time since the container started
+		} `json:"cpu_usage"`
+	} `json:"cpu_stats"`
+	MemoryStats struct {
+		Usage uint64            `json:"usage"`
+		Stats map[string]uint64 `json:"stats"`
+	} `json:"memory_stats"`
+}
+
+// Memory is the container's working set: usage minus inactive file cache, as `docker stats`
+// shows it (cgroup v2 inactive_file, v1 total_inactive_file).
+func (s Stats) Memory() int64 {
+	cache, ok := s.MemoryStats.Stats["inactive_file"]
+	if !ok {
+		cache = s.MemoryStats.Stats["total_inactive_file"]
+	}
+	if cache > s.MemoryStats.Usage {
+		return 0
+	}
+	return int64(s.MemoryStats.Usage - cache)
+}
+
+// ContainerStats reads one stats sample without waiting for a second one (one-shot); CPU use
+// is the difference between two samples' TotalUsage.
+func (c *Client) ContainerStats(ctx context.Context, id string) (Stats, error) {
+	var st Stats
+	err := c.call(ctx, "GET", "/containers/"+id+"/stats", url.Values{"stream": {"false"}, "one-shot": {"true"}}, nil, &st)
+	return st, err
 }
 
 // ContainerCreate creates a container (name may be empty) and returns its id.
@@ -410,6 +454,21 @@ func (c *Client) ContainerWait(ctx context.Context, id string) (int, error) {
 		return out.StatusCode, fmt.Errorf("docker wait: %s", out.Error.Message)
 	}
 	return out.StatusCode, nil
+}
+
+// ContainerState is the part of a container's inspect the agent reads after it exits.
+type ContainerState struct {
+	OOMKilled bool `json:"OOMKilled"` // the kernel killed a process of it for memory (its cgroup's limit)
+	ExitCode  int  `json:"ExitCode"`
+}
+
+// ContainerInspectState reads a container's state (GET /containers/{id}/json).
+func (c *Client) ContainerInspectState(ctx context.Context, id string) (ContainerState, error) {
+	var out struct {
+		State ContainerState `json:"State"`
+	}
+	err := c.call(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil, nil, &out)
+	return out.State, err
 }
 
 // ContainerKill sends a signal (e.g. "KILL", "TERM"). A container that is not running is not an error.

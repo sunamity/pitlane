@@ -29,9 +29,12 @@ const MachineTokenPrefix = "machine:"
 type Submission struct {
 	Request api.SubmitRequest
 	Actor   string // token name; owner of the job and the scope of request_id idempotency
-	// Waiting names the machines with an open lease poll right now; only used for if_idle.
-	Waiting []string
 }
+
+// WaitingFunc names the machines of an org with an open lease poll right now. A store is given
+// one when it is opened: the scheduler may hold a job back for a waiting machine, and if_idle
+// submissions need one.
+type WaitingFunc func(org string) []string
 
 // Store is the persistent state of one server.
 type Store interface {
@@ -51,10 +54,17 @@ type Store interface {
 	Settings(ctx context.Context, org string) (api.Settings, error)
 	PutSettings(ctx context.Context, org string, s api.Settings, actor string) (api.Settings, error)
 
-	// Jobs. The caller checks that the commit is in the mirror before Submit.
+	// Jobs. The caller checks that the commit is in the mirror before Submit. Job and Jobs are
+	// plain reads; Annotate adds the scheduler's view for display.
 	Submit(ctx context.Context, org string, sub Submission) (api.SubmitResult, error)
 	Job(ctx context.Context, org, id string) (api.Job, error)
+	// JobState is a job's state alone, for long polls.
+	JobState(ctx context.Context, org, id string) (string, error)
 	Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Job, error)
+	// Annotate adds the scheduler's view to jobs read with Job or Jobs: each one's learned
+	// estimate, and for queued jobs their scheduling cost, why they wait and when they are
+	// predicted to start.
+	Annotate(ctx context.Context, org string, jobs []api.Job) error
 	// Cancel ends a queued job or asks a running one to stop. ownerOnly restricts it to the
 	// actor's own jobs (submit scope).
 	Cancel(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error)
@@ -65,23 +75,30 @@ type Store interface {
 	// ReadLog returns up to max bytes of the job log from offset, the job, and the log size.
 	ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error)
 
-	// Machine protocol. Claim returns nil when nothing fits.
-	Claim(ctx context.Context, org, machine string) (*api.Lease, error)
-	// AppendLog stores attempt log bytes at offset and extends the lease. On a conflict the reply
-	// still carries the accepted count.
-	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte) (api.LogReply, error)
+	// Machine protocol. Claim asks the scheduler for a job for machine.
+	Claim(ctx context.Context, org, machine string) (Claimed, error)
+	// AppendLog stores attempt log bytes at offset and extends the lease: the job's heartbeat.
+	// mem is the memory the job's containers use now (0: not measured). The reply says whether
+	// to stop the job. On a conflict the reply still carries the accepted count.
+	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte, mem int64) (api.LogReply, error)
 	Report(ctx context.Context, org, machine, id, lease string, r api.Report) error
 	// LeasedJob returns the job if lease is its current lease on machine (stale_lease otherwise).
 	LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error)
 	// Reap requeues, loses or cancels running jobs whose lease expired. Returns how many changed.
 	Reap(ctx context.Context, org string) (int, error)
+	// Preempt asks machines to stop the preemptible jobs the scheduler picks as victims for
+	// higher-priority jobs that have waited preempt_after. Returns how many it asked to stop. It
+	// runs every second and returns at once when nothing it decides on changed.
+	Preempt(ctx context.Context, org string) (int, error)
+	// Profiles lists the learned usage per project scope (all projects for "").
+	Profiles(ctx context.Context, org, project string) ([]api.Profile, error)
 
 	// Machines.
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
 	Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error)
 	Machines(ctx context.Context, org string) ([]api.Machine, error)
 	// TouchMachine records a lease poll: last seen, and budget/labels/version when given.
-	TouchMachine(ctx context.Context, org, name string, budget api.Budget, labels []string, version string) error
+	TouchMachine(ctx context.Context, org, name string, t Touch) error
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 
@@ -98,9 +115,28 @@ type Store interface {
 	// Changes returns a channel closed at the next state change (job, machine, event, log bytes).
 	// Take it before reading state so a change in between is not missed.
 	Changes() <-chan struct{}
+	// SchedChanges returns a channel closed at the next change a scheduling decision depends on
+	// (jobs, machines, settings, learned costs, a job's memory outgrowing its schedule; not log
+	// bytes or heartbeats). Lease polls wait on it.
+	SchedChanges() <-chan struct{}
 	// Ping checks the store accepts writes.
 	Ping(ctx context.Context) error
 	Close() error
+}
+
+// Claimed is the answer to a claim. Lease is nil when the machine gets nothing; Recheck is when
+// to ask again even if nothing changes (a threshold of the scheduler's rules is crossed, see
+// sched.State.NextChange), zero when only a change can help.
+type Claimed struct {
+	Lease   *api.Lease
+	Recheck time.Time
+}
+
+// Touch is what a lease poll tells about the machine. Zero fields are left unchanged.
+type Touch struct {
+	Budget  api.Budget
+	Labels  []string
+	Version string
 }
 
 // OnlineWindow is how recently a machine must have called in to count as online.

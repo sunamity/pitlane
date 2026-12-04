@@ -317,6 +317,17 @@ func (c *Client) Join(ctx context.Context, r api.JoinRequest) (api.JoinResult, e
 	return out, c.Do(ctx, "machines.join", nil, nil, r, &out)
 }
 
+// Profiles lists the learned usage per scope (all projects for "").
+func (c *Client) Profiles(ctx context.Context, project string) ([]api.Profile, error) {
+	var q url.Values
+	if project != "" {
+		q = url.Values{"project": {project}}
+	}
+	var out []api.Profile
+	err := c.Do(ctx, "profiles.list", nil, q, nil, &out)
+	return out, err
+}
+
 func (c *Client) Settings(ctx context.Context) (api.Settings, error) {
 	var out api.Settings
 	return out, c.Do(ctx, "settings.get", nil, nil, nil, &out)

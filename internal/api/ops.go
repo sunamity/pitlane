@@ -25,6 +25,7 @@ var (
 	qWait    = Param{"wait_ms", "integer", "long-poll up to this many ms (max 60000)"}
 	qOffset  = Param{"offset", "integer", "byte offset into the job log"}
 	qLease   = Param{"lease", "string", "lease id from the lease"}
+	qMem     = Param{"mem", "integer", "bytes the job's containers (job and services) use now, from container stats; optional"}
 	qState   = Param{"state", "string", "comma-separated states"}
 	qProject = Param{"project", "string", "project name"}
 	qLabel   = Param{"label", "string", "label filter k=v; repeat or comma-separate for several"}
@@ -71,7 +72,7 @@ var Ops = []Op{
 	// machine protocol
 	{Name: "machine.self", Method: "GET", Path: "/v1/machine", Scope: ScopeMachine, Summary: "The calling machine; side-effect free, so it checks a machine token without counting as a heartbeat.", Out: Machine{}},
 	{Name: "machine.lease", Method: "POST", Path: "/v1/machine/lease", Scope: ScopeMachine, Summary: "Long-poll for a job that fits this machine's free capacity.", In: LeaseRequest{}, Out: Lease{}},
-	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat.", Query: []Param{pathID, qLease, qOffset}, Body: "raw", Out: LogReply{}},
+	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat, with the memory the job uses now.", Query: []Param{pathID, qLease, qOffset, qMem}, Body: "raw", Out: LogReply{}},
 	{Name: "machine.bundle", Method: "GET", Path: "/v1/jobs/{id}/attempt/bundle", Scope: ScopeMachine, Summary: "Git bundle of the job's commit without the given haves; 204 if nothing is missing. Single ref refs/pitlane/job/<lease>.", Query: []Param{pathID, qLease, qHave}, Body: "raw"},
 	{Name: "machine.report", Method: "POST", Path: "/v1/jobs/{id}/attempt/report", Scope: ScopeMachine, Summary: "Finish the attempt.", Query: []Param{pathID, qLease}, In: Report{}},
 
@@ -81,7 +82,8 @@ var Ops = []Op{
 	{Name: "projects.apply", Method: "POST", Path: "/v1/projects/{project}/apply", Scope: ScopeAdmin, Summary: "Validate and store a new project version (dry_run shows the diff only). Queued jobs keep their frozen spec.", Query: []Param{{"project", "string", "project name"}}, In: ApplyRequest{}, Out: ApplyResult{}, MCP: true},
 	{Name: "projects.history", Method: "GET", Path: "/v1/projects/{project}/history", Scope: ScopeSubmit, Summary: "All versions of a project, newest first.", Query: []Param{{"project", "string", "project name"}}, Out: []Project{}, MCP: true},
 	{Name: "projects.rollback", Method: "POST", Path: "/v1/projects/{project}/rollback", Scope: ScopeAdmin, Summary: "Re-apply an earlier version as a new version.", Query: []Param{{"project", "string", "project name"}}, In: RollbackRequest{}, Out: ApplyResult{}, MCP: true},
-	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeSubmit, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, reservation delay.", Out: Settings{}, MCP: true},
+	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeSubmit, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, scheduling knobs.", Out: Settings{}, MCP: true},
+	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeSubmit, Summary: "Learned usage per project scope: measured estimate against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
 	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},
 
 	// access

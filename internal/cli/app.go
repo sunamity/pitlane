@@ -134,6 +134,7 @@ func commands() []command {
 		{"token", "create | revoke", (*App).cmdToken},
 		{"events", "List or follow (-f) the event stream", (*App).cmdEvents},
 		{"usage", "Metered usage", (*App).cmdUsage},
+		{"profiles", "Learned usage per scope against the declared cost", (*App).cmdProfiles},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},

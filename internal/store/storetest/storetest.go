@@ -12,8 +12,9 @@ import (
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-// Factory opens an empty store using now as its clock.
-type Factory func(t *testing.T, now func() time.Time) store.Store
+// Factory opens an empty store using now as its clock and waiting for the machines with an
+// open lease poll.
+type Factory func(t *testing.T, now func() time.Time, waiting store.WaitingFunc) store.Store
 
 // Clock is a manual clock.
 type Clock struct {
@@ -65,11 +66,27 @@ func Run(t *testing.T, open Factory) {
 		{"LogCap", testLogCap},
 		{"Purge", testPurge},
 		{"Reservation", testReservation},
+		{"Profiles", testProfiles},
+		{"MemoryPressure", testMemoryPressure},
+		{"Preemption", testPreemption},
+		{"PreemptCancel", testPreemptCancel},
+		{"WaitReasons", testWaitReasons},
+		{"FairShare", testFairShareStore},
+		{"SchedChanges", testSchedChanges},
+		{"StopRequest", testStopRequest},
+		{"ReapUndeliveredPreempt", testReapUndeliveredPreempt},
+		{"OOMRetry", testOOMRetry},
+		{"SnapshotCache", testSnapshotCache},
+		{"PreemptAfterOffline", testPreemptAfterOffline},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := NewClock()
-			e := &env{t: t, s: open(t, clock.Now), clock: clock, ctx: context.Background()}
+			e := &env{t: t, clock: clock, ctx: context.Background()}
+			e.s = open(t, clock.Now, e.waitingNow)
+			if tc.name != "Settings" { // that test checks the production defaults
+				e.baseline()
+			}
 			tc.fn(t, e)
 		})
 	}
@@ -81,6 +98,33 @@ type env struct {
 	clock   *Clock
 	ctx     context.Context
 	commits int
+
+	mu      sync.Mutex
+	waiting []string // machines with an open lease poll
+}
+
+// baseline is the policy every test starts from: first fit, no CPU overcommit, no packing, no
+// learned costs, no holds, fair share, starvation tier, preemption or backfill (the v0.1
+// scheduler: the reserve_after reservation stays). Tests opt into what they test; the policy's
+// behaviour itself is tested in package sched.
+func (e *env) baseline() {
+	e.settings(func(s *api.Settings) {
+		s.CPUOvercommit, s.PackWindow, s.ProfileWindow = 1, 1, -1
+		s.HoldMax, s.FairHalflife, s.StarveAfter, s.PreemptAfter, s.Backfill = "0", "0", "0", "0", "off"
+	})
+}
+
+func (e *env) waitingNow(string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.waiting
+}
+
+// setWaiting sets the machines with an open lease poll.
+func (e *env) setWaiting(machines ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.waiting = machines
 }
 
 func demoSpec() api.ProjectSpec {
@@ -141,13 +185,11 @@ func prio(p int) sub              { return func(s *store.Submission) { s.Request
 func label(k, v string) sub {
 	return func(s *store.Submission) { s.Request.Labels = map[string]string{k: v} }
 }
-func by(actor string) sub     { return func(s *store.Submission) { s.Actor = actor } }
-func onCommit(c string) sub   { return func(s *store.Submission) { s.Request.Commit = c } }
-func command(c string) sub    { return func(s *store.Submission) { s.Request.Command = c } }
-func requestID(id string) sub { return func(s *store.Submission) { s.Request.RequestID = id } }
-func ifIdle(waiting ...string) sub {
-	return func(s *store.Submission) { s.Request.IfIdle = true; s.Waiting = waiting }
-}
+func by(actor string) sub        { return func(s *store.Submission) { s.Actor = actor } }
+func onCommit(c string) sub      { return func(s *store.Submission) { s.Request.Commit = c } }
+func command(c string) sub       { return func(s *store.Submission) { s.Request.Command = c } }
+func requestID(id string) sub    { return func(s *store.Submission) { s.Request.RequestID = id } }
+func ifIdle(s *store.Submission) { s.Request.IfIdle = true }
 func withEnv(k, v string) sub {
 	return func(s *store.Submission) {
 		if s.Request.Env == nil {
@@ -175,9 +217,9 @@ func (e *env) submit(scope string, opts ...sub) api.Job {
 
 func (e *env) claim(machine string) *api.Lease {
 	e.t.Helper()
-	l, err := e.s.Claim(e.ctx, org, machine)
+	c, err := e.s.Claim(e.ctx, org, machine)
 	e.must(err)
-	return l
+	return c.Lease
 }
 
 func (e *env) job(id string) api.Job {
@@ -185,6 +227,14 @@ func (e *env) job(id string) api.Job {
 	j, err := e.s.Job(e.ctx, org, id)
 	e.must(err)
 	return j
+}
+
+// shown is the job as jobs.get shows it: read, then annotated.
+func (e *env) shown(id string) api.Job {
+	e.t.Helper()
+	js := []api.Job{e.job(id)}
+	e.must(e.s.Annotate(e.ctx, org, js))
+	return js[0]
 }
 
 func (e *env) log(id string) string {

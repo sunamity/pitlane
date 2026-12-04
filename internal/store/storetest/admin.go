@@ -131,6 +131,19 @@ func testSettings(t *testing.T, e *env) {
 	if len(e.events(api.EvSettingsChanged)) != 1 {
 		t.Fatal("settings.changed event")
 	}
+	// memory_limit_factor: absent is the default, 0 is a value (declared limits), else 1..10.
+	if f := got.MemoryLimitFactor; f == nil || *f != api.DefaultMemoryLimitFactor {
+		t.Fatalf("memory_limit_factor default: %v", f)
+	}
+	zero, half := 0.0, 0.5
+	if s, err = e.s.PutSettings(e.ctx, org, api.Settings{MemoryLimitFactor: &zero}, "admin"); err != nil || *s.MemoryLimitFactor != 0 {
+		t.Fatalf("memory_limit_factor 0: %v %v", s.MemoryLimitFactor, err)
+	}
+	if got, _ := e.s.Settings(e.ctx, org); *got.MemoryLimitFactor != 0 {
+		t.Fatalf("memory_limit_factor 0 stored: %v", *got.MemoryLimitFactor)
+	}
+	_, err = e.s.PutSettings(e.ctx, org, api.Settings{MemoryLimitFactor: &half}, "admin")
+	e.wantCode(err, api.CodeBadRequest)
 }
 
 func testMachines(t *testing.T, e *env) {
@@ -164,7 +177,7 @@ func testMachines(t *testing.T, e *env) {
 		t.Fatalf("duplicate name: %s", m2.Name)
 	}
 
-	e.must(e.s.TouchMachine(e.ctx, org, "builder", api.Budget{CPUs: 6, Memory: "12GiB"}, nil, "v1"))
+	e.must(e.s.TouchMachine(e.ctx, org, "builder", store.Touch{Budget: api.Budget{CPUs: 6, Memory: "12GiB"}, Version: "v1"}))
 	j := e.submit("unit")
 	l := e.claim("builder")
 	if l == nil || l.JobID != j.ID {
@@ -218,7 +231,7 @@ func testEventsAndChanges(t *testing.T, e *env) {
 		t.Fatal("an empty claim must not wake waiters")
 	default:
 	}
-	e.must(e.s.TouchMachine(e.ctx, org, m, api.Budget{}, nil, ""))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{}))
 	select {
 	case <-ch:
 		t.Fatal("a touch must not wake waiters")
@@ -248,7 +261,7 @@ func testUsage(t *testing.T, e *env) {
 	start := e.clock.Now()
 	j := e.submit("unit")
 	l := e.claim(m)
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("0123456789"))
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("0123456789"), 0)
 	e.must(err)
 	e.clock.Advance(10 * time.Second)
 	exit := 0

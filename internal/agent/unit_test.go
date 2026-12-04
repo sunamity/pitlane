@@ -59,10 +59,11 @@ type fakeLog struct {
 	lose      int     // pretend the first N bytes ever accepted were lost (server restart)
 	stale     bool
 	cancel    bool
+	preempt   bool
 	capBody   int // accept at most this many bytes per post (0 = all)
 }
 
-func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.LogReply, error) {
+func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte, _ int64) (api.LogReply, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, off)
@@ -81,7 +82,7 @@ func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.
 		p = p[:f.capBody]
 	}
 	f.log = append(f.log, p...)
-	return api.LogReply{Accepted: int64(len(f.log)), Cancel: f.cancel}, nil
+	return api.LogReply{Accepted: int64(len(f.log)), Cancel: f.cancel, Preempt: f.preempt}, nil
 }
 
 func TestUploaderSendsAtOffsetsInChunks(t *testing.T) {
@@ -199,7 +200,7 @@ type failingLog struct {
 	calls int
 }
 
-func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte) (api.LogReply, error) {
+func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte, _ int64) (api.LogReply, error) {
 	f.mu.Lock()
 	f.calls++
 	f.mu.Unlock()
@@ -469,16 +470,16 @@ func TestMachineClientErrors(t *testing.T) {
 	if l, err := c.Lease(ctx, api.LeaseRequest{WaitMs: 10}); l != nil || err != nil {
 		t.Fatalf("204 lease: %v %v", l, err)
 	}
-	_, err := c.Log(ctx, "j", "l", 5, nil)
+	_, err := c.Log(ctx, "j", "l", 5, nil, 0)
 	var lc *logConflict
 	if !errors.As(err, &lc) || lc.accepted != 0 || !isCode(err, api.CodeConflict) {
 		t.Fatalf("conflict: %#v", err)
 	}
-	_, err = c.Log(ctx, "j", "l", 7, nil)
+	_, err = c.Log(ctx, "j", "l", 7, nil, 0)
 	if !errors.As(err, &lc) || lc.accepted != 3 {
 		t.Fatalf("conflict with header: %#v", err)
 	}
-	if _, err := c.Log(ctx, "j", "l", 0, nil); !isCode(err, api.CodeStaleLease) || retryable(err) {
+	if _, err := c.Log(ctx, "j", "l", 0, nil, 0); !isCode(err, api.CodeStaleLease) || retryable(err) {
 		t.Fatalf("stale: %v", err)
 	}
 	if err := c.Report(ctx, "j", "l", api.Report{}); !retryable(err) || !isCode(err, api.CodeInternal) {
@@ -561,7 +562,7 @@ type blockingLog struct {
 	release chan struct{}
 }
 
-func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte) (api.LogReply, error) {
+func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte, mem int64) (api.LogReply, error) {
 	if len(p) > 0 {
 		select { // only the first post is announced; later ones pass once released
 		case f.entered <- struct{}{}:
@@ -569,7 +570,7 @@ func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte)
 		}
 		<-f.release
 	}
-	return f.fakeLog.Log(ctx, j, l, off, p)
+	return f.fakeLog.Log(ctx, j, l, off, p, mem)
 }
 
 func TestLogBufferWriteDuringPost(t *testing.T) {
@@ -649,18 +650,23 @@ func TestCreateContainerStampsHardening(t *testing.T) {
 	}))
 	defer srv.Close()
 	a, err := New(&Config{Server: "http://x", Token: "t", Name: "m1", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
-		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1"})
+		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1", CgroupParent: "pitlane.slice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.createContainer(context.Background(), "", dockerConfigWithLabel(LabelAgent, "spoofed")); err != nil {
+	cfg := dockerConfigWithLabel(LabelAgent, "spoofed")
+	cfg.HostConfig.Memory = 96 << 20
+	if _, err := a.createContainer(context.Background(), "", cfg); err != nil {
 		t.Fatal(err)
 	}
 	hc := got["HostConfig"].(map[string]any)
+	if hc["MemorySwap"] != float64(96<<20) {
+		t.Fatalf("MemorySwap %v: a memory-limited container must not swap", hc["MemorySwap"])
+	}
 	labels := got["Labels"].(map[string]any)
 	if hc["PidsLimit"] != float64(DefaultPidsLimit) || fmt.Sprint(hc["CapDrop"]) != "[ALL]" ||
 		fmt.Sprint(hc["CapAdd"]) != "[CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE]" ||
-		fmt.Sprint(hc["SecurityOpt"]) != "[no-new-privileges]" {
+		fmt.Sprint(hc["SecurityOpt"]) != "[no-new-privileges]" || hc["CgroupParent"] != "pitlane.slice" {
 		t.Fatalf("host config %v", hc)
 	}
 	if labels[LabelAgent] != "m1" || labels[LabelInstall] != "i1" || labels["x"] != "y" {

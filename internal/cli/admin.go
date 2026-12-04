@@ -22,6 +22,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/jsonschema"
+	"github.com/sunamity/pitlane/internal/sched"
 	"gopkg.in/yaml.v3"
 )
 
@@ -257,18 +258,30 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		set = args[0] == "set"
 		args = args[1:]
 	}
-	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N] [--log-max SIZE] [--retention D] [--reserve-after D]   (--limit class= removes a limit)")
+	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N] [--log-max SIZE] [--retention D] [--reserve-after D] [scheduling flags]   (--limit class= removes a limit)")
 	limits := kv{}
 	cf.Var(limits, "limit", "class limit class=N (repeatable)")
 	leaseTTL := cf.String("lease-ttl", "", "lease TTL, e.g. 30s")
 	maxAttempts := cf.Int("max-attempts", 0, "attempts before a job is lost")
 	logMax := cf.String("log-max", "", "per-job log cap, e.g. 32MiB")
 	retention := cf.String("retention", "", "keep finished jobs and unused mirror commits this long, e.g. 30d (0 = forever)")
-	reserveAfter := cf.String("reserve-after", "", "reserve a machine for a job queued this long, e.g. 10m (0 = never)")
+	reserveAfter := cf.String("reserve-after", "", "without durations, reserve a machine for a job queued this long, e.g. 10m (0 = never)")
+	starveAfter := cf.String("starve-after", "", "serve a job queued this long in order, ahead of fair share and packing (0 = never)")
+	profileWindow := cf.Int("profile-window", 0, "learn costs from this many recent successful runs (-1 = declared costs only)")
+	headroom := cf.Float64("memory-headroom", 0, "multiply the p90 of measured peak memory by this (>= 1)")
+	limitFactor := cf.String("memory-limit-factor", "", "hard memory limit of a job scheduled below its declared memory: its scheduling cost times this (0 = the declared limit)")
+	overcommit := cf.Float64("cpu-overcommit", 0, "schedule CPU up to this multiple of a budget (1 = none)")
+	packWindow := cf.Int("pack-window", 0, "choose by fit among this many fitting jobs (1 = first fit)")
+	holdMax := cf.String("hold-max", "", "hold a job back for a better machine at most this long (0 = never)")
+	fairHalflife := cf.String("fair-halflife", "", "half-life of requester usage for fair share (0 = off)")
+	preemptAfter := cf.String("preempt-after", "", "preempt for a higher-priority job waiting this long (0 = never)")
+	backfill := cf.String("backfill", "", "duration-aware backfill: on or off")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
-	if !set && (len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "") {
+	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
+		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != ""
+	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
 	c, err := a.client(cf.c)
@@ -303,10 +316,30 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		if *maxAttempts > 0 {
 			s.MaxAttempts = *maxAttempts
 		}
-		for _, f := range []struct{ val, dst *string }{{logMax, &s.LogMax}, {retention, &s.Retention}, {reserveAfter, &s.ReserveAfter}} {
+		for _, f := range []struct{ val, dst *string }{{logMax, &s.LogMax}, {retention, &s.Retention}, {reserveAfter, &s.ReserveAfter},
+			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
 			}
+		}
+		if *profileWindow != 0 {
+			s.ProfileWindow = *profileWindow
+		}
+		if *packWindow != 0 {
+			s.PackWindow = *packWindow
+		}
+		if *headroom != 0 {
+			s.MemoryHeadroom = *headroom
+		}
+		if *limitFactor != "" {
+			f, err := strconv.ParseFloat(*limitFactor, 64)
+			if err != nil {
+				return a.usageErr(cf, "--memory-limit-factor %s: want a number (0 = the declared limit)", *limitFactor)
+			}
+			s.MemoryLimitFactor = &f // the server validates
+		}
+		if *overcommit != 0 {
+			s.CPUOvercommit = *overcommit
 		}
 		if err := c.Do(ctx, "settings.put", nil, nil, s, &s); err != nil {
 			return a.fail(cf.c, err)
@@ -327,6 +360,12 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, "limits:        %s\nlease_ttl:     %s\nmax_attempts:  %d\nlog_max:       %s\nretention:     %s\nreserve_after: %s\n",
 		dash(strings.Join(ls, " ")), dash(s.LeaseTTL), s.MaxAttempts, dash(s.LogMax), dash(s.Retention), dash(s.ReserveAfter))
+	limit := "-"
+	if f := s.MemoryLimitFactor; f != nil {
+		limit = strconv.FormatFloat(*f, 'g', -1, 64)
+	}
+	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\nmemory_limit_factor: %s\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\n",
+		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill))
 	return 0
 }
 
@@ -655,11 +694,14 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	} else {
 		for _, ch := range checks {
 			mark := "ok  "
-			if !ch.OK {
+			switch {
+			case !ch.OK:
 				mark = "FAIL"
+			case ch.Warn:
+				mark = "warn"
 			}
 			fmt.Fprintf(a.Stdout, "%s %s: %s\n", mark, ch.Name, ch.Detail)
-			if !ch.OK && ch.Next != "" {
+			if (!ch.OK || ch.Warn) && ch.Next != "" {
 				fmt.Fprintf(a.Stdout, "     next: %s\n", ch.Next)
 			}
 		}
@@ -751,6 +793,15 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 	if docker.OK {
 		out = append(out, a.helperCheck(ctx, host, cfg))
 	}
+	if a.GOOS == "linux" {
+		cg := api.Check{Name: "memory cap", OK: true, Detail: "containers run under cgroup " + cfg.CgroupParent}
+		if cfg.CgroupParent == "" {
+			cg.Warn = true
+			cg.Detail = "no cgroup_parent: jobs that each stay within their limits can still exhaust this machine's memory together"
+			cg.Next = "create a slice with MemoryMax = the budget and set cgroup_parent in the agent config (docs/operations.md)"
+		}
+		out = append(out, cg)
+	}
 
 	if _, err := a.LookPath("tailscale"); err == nil {
 		ts := api.Check{Name: "tailscale"}
@@ -769,4 +820,43 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 		out = append(out, svc)
 	}
 	return out
+}
+
+// ---- profiles ----
+
+func (a *App) cmdProfiles(ctx context.Context, args []string) int {
+	cf := a.newFlags("profiles", "[--project P]")
+	project := cf.String("project", "", "only this project")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	ps, err := c.Profiles(ctx, *project)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(ps)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "PROJECT\tSCOPE\tRUNS\tDECLARED\tMEASURED (cpu p75, mem p90 x headroom)\tDURATION (p75/p90)\tSCHEDULED AS")
+	for _, p := range ps {
+		scope := p.Scope
+		if p.CommandHash != "" {
+			scope += " (" + p.CommandHash + ")"
+		}
+		cost := fmt.Sprintf("%g cpu / %s", p.SchedCost.CPUs, api.FormatMem(p.SchedCost.Memory))
+		if !p.Active {
+			cost += fmt.Sprintf(" (declared; learning needs %d passed runs)", sched.MinSamples)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%g cpu / %s\t%.2f cpu / %s\t%s / %s\t%s\n", p.Project, scope, p.Estimate.Samples,
+			p.Declared.CPUs, api.FormatMem(p.Declared.Memory), p.Estimate.CPUs, api.FormatMem(p.Estimate.Memory),
+			secs(p.Estimate.DurationS), secs(p.Estimate.DurationP90), cost)
+	}
+	tw.Flush()
+	return 0
 }

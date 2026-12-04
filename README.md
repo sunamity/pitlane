@@ -65,7 +65,11 @@ Exit codes: the job's own code when it ran; 130 cancelled; 3 not taken; 4 lost; 
 ## Development
 
 ```sh
-go vet ./... && go test -race ./...
-test/e2e/e2e.sh          # server + agent + Docker end to end; needs Docker with BuildKit
+go vet ./... && go test -race ./...    # Docker tests skip unless PITLANE_TEST_DOCKER_HOST is set
+DOCKER_HOST=unix:///path/to/dedicated.sock test/e2e/e2e.sh   # server + agent + Docker end to end
 docker build -t pitlane-base:dev .
 ```
+
+Run Docker tests against a dedicated daemon (for example a docker-in-docker container), never a shared
+engine: they create and remove containers, networks and volumes.
+

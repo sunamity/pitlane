@@ -14,9 +14,10 @@ import (
 )
 
 func TestConformance(t *testing.T) {
-	storetest.Run(t, func(t *testing.T, now func() time.Time) store.Store {
+	storetest.Run(t, func(t *testing.T, now func() time.Time, waiting store.WaitingFunc) store.Store {
 		dir := t.TempDir()
-		s, err := Open(context.Background(), Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs"), Now: now})
+		s, err := Open(context.Background(), Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs"), Now: now,
+			Waiting: waiting})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +51,9 @@ func TestReopen(t *testing.T) {
 	}
 }
 
-// A database from before a column was added gets it when opened.
+// A database from before a column was added gets it when opened, filled from the columns it
+// replaces (an in-flight cancel of v0.1 becomes a stop request). Pre-release columns are
+// dropped; released ones stay, so the release can still open the database.
 func TestOpenMigratesOldDatabase(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -59,18 +62,93 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE jobs DROP COLUMN log_dropped`); err != nil {
-		t.Fatal(err)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`DROP INDEX jobs_profile_runs`)
+	for _, c := range addedColumns {
+		exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
+	}
+	exec(`ALTER TABLE jobs ADD COLUMN preempt_for TEXT NOT NULL DEFAULT ''`) // as a pre-release build had it
+	exec(`CREATE INDEX jobs_profile ON jobs (org, created_at)`)              // indexes this version replaced
+	exec(`CREATE INDEX jobs_profile_passed ON jobs (org, finished_at) WHERE state = 'passed'`)
+	for i, st := range []string{"running", "queued"} {
+		exec(`INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
+			state, submitted_by, created_at, class, cpus, mem, requires, cancel_req) VALUES (?, 'default', 'p', 's', 'c', 1, '{}', '{}',
+			0, '', 0, ?, 'alice', ?, '', 1, 1, '[]', ?)`, "j"+st, st, 1000+i, 1-i)
 	}
 	s.Close()
 	s, err = Open(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'log_dropped'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("log_dropped not added: %d %v", n, err)
+	defer func() { s.Close() }()
+	has := func(table, column string) bool {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}
+	for _, c := range addedColumns {
+		if !has(c.table, c.column) {
+			t.Fatalf("%s.%s not added", c.table, c.column)
+		}
+	}
+	for _, c := range droppedColumns {
+		if has(c.table, c.column) {
+			t.Fatalf("%s.%s not dropped", c.table, c.column)
+		}
+	}
+	if !has("jobs", "cancel_req") {
+		t.Fatal("v0.1's cancel_req stays")
+	}
+	j, err := s.Job(ctx, "default", "jrunning")
+	if err != nil || !j.CancelReq || j.PreemptReq {
+		t.Fatalf("the cancel carried over: %+v %v", j, err)
+	}
+	var queuedAt int64
+	if err := s.db.QueryRowContext(ctx, `SELECT queued_at FROM jobs WHERE id = 'jqueued'`).Scan(&queuedAt); err != nil || queuedAt != 1001 {
+		t.Fatalf("queued_at from created_at: %d %v", queuedAt, err)
+	}
+	var idx int
+	s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('jobs_profile', 'jobs_profile_passed')`).Scan(&idx)
+	if idx != 0 {
+		t.Fatal("the old profile indexes are dropped")
+	}
+	// The profile query uses the partial index of the runs it learns from.
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT profile_key FROM jobs WHERE org = ? AND `+profileRuns+`
+		AND profile_key IN (?)`, "default", "p/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		rows.Scan(&id, &parent, &unused, &detail)
+		plan = append(plan, detail)
+	}
+	rows.Close()
+	if !strings.Contains(strings.Join(plan, "\n"), "jobs_profile_runs") {
+		t.Fatalf("profile query plan: %v", plan)
+	}
+	if _, err := s.Machines(ctx, "default"); err != nil {
+		t.Fatal(err)
+	}
+	// A row a pre-release build queued without queued_at is repaired at the next open.
+	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET queued_at = 0 WHERE id = 'jqueued'`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT queued_at FROM jobs WHERE id = 'jqueued'`).Scan(&queuedAt); err != nil || queuedAt != 1001 {
+		t.Fatalf("queued_at repaired: %d %v", queuedAt, err)
 	}
 }
 

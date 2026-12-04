@@ -1,0 +1,136 @@
+package server
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/gitrelay/gittest"
+)
+
+func TestProfilesEndpoint(t *testing.T) {
+	h := newHarness(t)
+	dev := h.token("dev", api.ScopeSubmit)
+	var ps []api.Profile
+	h.call("GET", "/v1/profiles?project=demo", dev, nil, &ps)
+	if ps == nil || len(ps) != 0 {
+		t.Fatalf("profiles: %#v", ps)
+	}
+	var doc api.Doctor
+	h.call("GET", "/v1/doctor", dev, nil, &doc)
+	found := false
+	for _, c := range doc.Checks {
+		if c.Name == "costs" {
+			found = c.OK && !c.Warn
+		}
+	}
+	if !found {
+		t.Fatalf("doctor costs check: %+v", doc.Checks)
+	}
+}
+
+func TestCostCheck(t *testing.T) {
+	ok := api.Profile{Project: "demo", Scope: "unit", Declared: api.Resources{CPUs: 2, Memory: 4 << 30},
+		Estimate: api.Estimate{CPUs: 1.5, Memory: 3 << 30, Samples: 5}, Active: true}
+	padded := api.Profile{Project: "demo", Scope: "full", Declared: api.Resources{CPUs: 8, Memory: 32 << 30},
+		Estimate: api.Estimate{CPUs: 1, Memory: 4 << 30, Samples: 5}, Active: true}
+	young := padded
+	young.Scope, young.Estimate.Samples, young.Active = "new", 2, false
+	if c := costCheck([]api.Profile{ok, young}); !c.OK || c.Warn {
+		t.Fatalf("no warning: %+v", c)
+	}
+	c := costCheck([]api.Profile{ok, padded, padded})
+	if !c.OK || !c.Warn || c.Next != "lower cost in project config" || !strings.Contains(c.Detail, "demo/full declares 8 cpus") ||
+		!strings.Contains(c.Detail, "1 more") {
+		t.Fatalf("warning: %+v", c)
+	}
+}
+
+// A claim that holds a job back names a recheck time; the long poll checks again then even if
+// nothing changes.
+func TestPollRecheck(t *testing.T) {
+	h := newHarness(t)
+	calls := 0
+	start := time.Now()
+	err := h.srv.pollUntil(context.Background(), 5*time.Second, h.srv.store.SchedChanges, func() (bool, time.Time, error) {
+		calls++
+		return calls == 2, time.Now().Add(50 * time.Millisecond), nil
+	})
+	if err != nil || calls != 2 || time.Since(start) > 2*time.Second {
+		t.Fatalf("calls %d after %s: %v", calls, time.Since(start), err)
+	}
+}
+
+// jobs.get, jobs.list and jobs.wait show the scheduler's view; the plain store read does not.
+// A lease poll is woken by a scheduling change (a submit), not by log bytes, and its machine's
+// heartbeat carries the memory its job uses.
+func TestExplainedJobsAndLeaseWake(t *testing.T) {
+	h := newHarness(t)
+	h.applyDemo()
+	_, mtok := h.joinMachine("worker")
+	src := gittest.New(t)
+	c1 := src.Commit()
+	h.call("POST", "/v1/projects/demo/git/upload", h.admin, src.Bundle("HEAD"), &api.UploadResult{})
+
+	big := api.SubmitRequest{Project: "demo", Scope: "run", Commit: c1, Command: "make big"}
+	var sub api.SubmitResult
+	h.call("POST", "/v1/jobs", h.admin, big, &sub)
+	plain, err := h.srv.store.Job(context.Background(), api.DefaultOrg, sub.Job.ID)
+	if err != nil || plain.WaitReason != "" {
+		t.Fatalf("a plain read is not annotated: %+v %v", plain, err)
+	}
+	var got api.Job
+	h.call("GET", "/v1/jobs/"+sub.Job.ID, h.admin, nil, &got)
+	if got.WaitReason == "" || got.SchedCost == nil {
+		t.Fatalf("jobs.get explains: %+v", got)
+	}
+	var list []api.Job
+	h.call("GET", "/v1/jobs?state=queued", h.admin, nil, &list)
+	if len(list) != 1 || list[0].WaitReason == "" {
+		t.Fatalf("jobs.list explains: %+v", list)
+	}
+	h.call("GET", "/v1/jobs/"+sub.Job.ID+"/wait?wait_ms=10", h.admin, nil, &got)
+	if got.State != api.StateQueued || got.WaitReason == "" {
+		t.Fatalf("jobs.wait returns the explained job: %+v", got)
+	}
+
+	var l api.Lease
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+	if l.JobID != sub.Job.ID {
+		t.Fatalf("lease: %+v", l)
+	}
+	// A second poll waits; log bytes do not answer it, a new job does.
+	type result struct {
+		l    api.Lease
+		took time.Duration
+	}
+	done := make(chan result, 1)
+	go func() {
+		var l2 api.Lease
+		start := time.Now()
+		h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 5000,
+			Running: []string{l.JobID}}, &l2)
+		done <- result{l2, time.Since(start)}
+	}()
+	for !h.srv.isWaiting(api.DefaultOrg, "worker") {
+		time.Sleep(5 * time.Millisecond)
+	}
+	var reply api.LogReply
+	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/log?lease="+l.LeaseID+"&offset=0&mem=1048576", mtok, []byte("hello\n"), &reply)
+	select {
+	case r := <-done:
+		t.Fatalf("log bytes answered the lease poll: %+v", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+	h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1}, &sub)
+	select {
+	case r := <-done:
+		if r.l.JobID != sub.Job.ID {
+			t.Fatalf("lease after the submit: %+v", r.l)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the submit did not wake the lease poll")
+	}
+}

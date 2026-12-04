@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,15 +31,17 @@ const testLabel = "dev.pitlane.test"
 // ---- fake server: machine.lease / log / bundle / report against a local git repo ----
 
 type fakeJob struct {
-	lease      api.Lease
-	log        []byte
-	cancel     bool
-	stale      bool
-	cancelWhen string // set cancel once the log contains this
-	staleWhen  string // make the lease stale once the log contains this
-	report     *api.Report
-	reported   chan struct{}
-	logPosts   int
+	lease       api.Lease
+	log         []byte
+	cancel      bool
+	stale       bool
+	cancelWhen  string // set cancel once the log contains this
+	preemptWhen string // ask for a preemption once the log contains this
+	preempt     bool
+	staleWhen   string // make the lease stale once the log contains this
+	report      *api.Report
+	reported    chan struct{}
+	logPosts    int
 }
 
 type fakeServer struct {
@@ -52,6 +55,7 @@ type fakeServer struct {
 	bundles  []int // status of each bundle answer (200 or 204)
 	lastReq  api.LeaseRequest
 	leaseReq int
+	maxMem   int64 // the most memory in use a heartbeat reported
 }
 
 func (f *fakeServer) job(id string) *fakeJob {
@@ -136,9 +140,11 @@ func (f *fakeServer) handler() http.Handler {
 			return
 		}
 		off, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		mem, _ := strconv.ParseInt(r.URL.Query().Get("mem"), 10, 64) // the heartbeat's measured memory
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		j.logPosts++
+		f.maxMem = max(f.maxMem, mem)
 		if off > int64(len(j.log)) {
 			n := len(j.log)
 			f.mu.Unlock()
@@ -156,7 +162,10 @@ func (f *fakeServer) handler() http.Handler {
 		if j.staleWhen != "" && bytes.Contains(j.log, []byte(j.staleWhen)) {
 			j.stale = true // from the next call on
 		}
-		json.NewEncoder(w).Encode(api.LogReply{Accepted: int64(len(j.log)), Cancel: j.cancel})
+		if j.preemptWhen != "" && bytes.Contains(j.log, []byte(j.preemptWhen)) {
+			j.preempt = true
+		}
+		json.NewEncoder(w).Encode(api.LogReply{Accepted: int64(len(j.log)), Cancel: j.cancel, Preempt: j.preempt})
 	}))
 	mux.HandleFunc("GET /v1/jobs/{id}/attempt/bundle", auth(func(w http.ResponseWriter, r *http.Request) {
 		j := leased(w, r)
@@ -309,7 +318,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 			t.Skipf("%s CLI not installed", tool)
 		}
 	}
-	dk, err := docker.New("")
+	dk, err := docker.New(dockertest.Host(t))
 	if err != nil {
 		t.Skipf("no Docker: %v", err)
 	}
@@ -379,6 +388,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	}
 	a.extra = map[string]string{testLabel: "1"}
 	a.heartbeat = 200 * time.Millisecond
+	a.statsEvery = 500 * time.Millisecond
 	a.Grace = 2 * time.Second
 	runCtx, stopAgent := context.WithCancel(ctx)
 	defer stopAgent()
@@ -496,6 +506,95 @@ if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refuse
 		if !strings.Contains(logH, want) {
 			t.Errorf("H: log lacks %q:\n%s", want, logH)
 		}
+	}
+
+	// U: the agent measures what the job uses (stats sampled every 500ms here): 50 MB in
+	// /dev/shm (charged to the container's memory) and one core burned for 6 s. While it runs,
+	// its heartbeats report the memory in use. Scheduled at half its declared memory, its
+	// container gets that as a soft reservation (cgroup v2 memory.low) under the 256 MiB limit.
+	jobU := fs.add("job-u", api.JobSpec{Image: "alpine:3.20", Command: `head -c 50000000 /dev/zero > /dev/shm/fill
+echo "reservation=$(cat /sys/fs/cgroup/memory.low 2>/dev/null || cat /sys/fs/cgroup/memory/memory.soft_limit_in_bytes)"
+echo burning
+timeout 6 sh -c 'while :; do :; done'
+rm /dev/shm/fill
+echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commit,
+		func(j *fakeJob) { j.lease.SchedCost = &api.Resources{CPUs: 0.5, Memory: 128 << 20} })
+	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(logOf(jobU), "burning"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("U never started:\n%s", logOf(jobU))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(1500 * time.Millisecond) // a few samples with the file in place
+	jobV := fs.add("job-v", api.JobSpec{Image: "alpine:3.20", Command: "echo v", Cost: small, TimeoutSec: 60}, commit, nil)
+	waitReport(jobV)
+	repU := waitReport(jobU)
+	if u := repU.Usage; repU.State != api.StatePassed || u == nil || u.Samples < 6 || u.PeakMemory < 40e6 || u.AvgCPUs < 0.4 ||
+		u.P95CPUs < 0.8 || u.DurationMs < 6000 {
+		t.Errorf("U: report %+v usage %+v\n%s", repU, repU.Usage, logOf(jobU))
+	}
+	if !strings.Contains(logOf(jobU), "reservation=134217728") {
+		t.Errorf("U: soft memory reservation:\n%s", logOf(jobU))
+	}
+	if !strings.Contains(logOf(jobU), "[pitlane] measured: peak memory") {
+		t.Errorf("U: no measurement line:\n%s", logOf(jobU))
+	}
+	fs.mu.Lock()
+	maxMem := fs.maxMem
+	fs.mu.Unlock()
+	if maxMem < 40e6 {
+		t.Errorf("heartbeats reported at most %d bytes in use while U held 50 MB", maxMem)
+	}
+
+	// O: scheduled at 64 MiB of its declared 256 MiB with memory_limit_factor 1.5, its container
+	// is limited to 96 MiB (and reserves 64 MiB). It allocates 160 MiB, past that limit but
+	// within the declared one: the kernel kills it, and the agent reports oom for a retry at the
+	// declared memory. The server then leases attempt 2 at 256 MiB, where it passes.
+	oomCmd := `echo "limit=$(cat /sys/fs/cgroup/memory.max) low=$(cat /sys/fs/cgroup/memory.low)"
+dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || exit $?
+echo survived`
+	oomSpec := api.JobSpec{Image: "alpine:3.20", Command: oomCmd, Cost: api.Cost{CPUs: 0.5, Memory: "256MiB"}, TimeoutSec: 120}
+	jobO1 := fs.add("job-o", oomSpec, commit, func(j *fakeJob) {
+		j.lease.SchedCost, j.lease.MemoryLimitFactor = &api.Resources{CPUs: 0.5, Memory: 64 << 20}, 1.5
+	})
+	repO1 := waitReport(jobO1)
+	logO1 := logOf(jobO1)
+	if repO1.State != api.StateOOM || repO1.ExitCode != nil || len(repO1.Outputs) != 0 {
+		t.Errorf("O1: report %+v\n%s", repO1, logO1)
+	}
+	for _, want := range []string{"limit=100663296 low=67108864", "[pitlane] out of memory at 96MiB; retrying with 256MiB"} {
+		if !strings.Contains(logO1, want) {
+			t.Errorf("O1: log lacks %q:\n%s", want, logO1)
+		}
+	}
+	if strings.Contains(logO1, "\nsurvived\n") {
+		t.Errorf("O1: not killed:\n%s", logO1)
+	}
+	jobO2 := fs.add("job-o", oomSpec, commit, func(j *fakeJob) {
+		j.lease.LeaseID, j.lease.Attempt = "lease-job-o-2", 2
+		j.lease.SchedCost, j.lease.MemoryLimitFactor = &api.Resources{CPUs: 0.5, Memory: 256 << 20}, 1.5
+	})
+	repO2 := waitReport(jobO2)
+	if logO2 := logOf(jobO2); repO2.State != api.StatePassed || !strings.Contains(logO2, "limit=268435456 low=0") ||
+		!strings.Contains(logO2, "\nsurvived\n") {
+		t.Errorf("O2: report %+v\n%s", repO2, logO2)
+	}
+	// Q: killed at its declared limit: an ordinary failure, exit 137, "out of memory".
+	jobQ := fs.add("job-q", api.JobSpec{Image: "alpine:3.20", Command: oomCmd, Cost: api.Cost{CPUs: 0.5, Memory: "64MiB"},
+		TimeoutSec: 120}, commit, func(j *fakeJob) { j.lease.MemoryLimitFactor = 1.5 })
+	repQ := waitReport(jobQ)
+	if logQ := logOf(jobQ); repQ.State != api.StateFailed || repQ.ExitCode == nil || *repQ.ExitCode != oomExit ||
+		repQ.Reason != "out of memory" || !strings.Contains(logQ, "[pitlane] out of memory at 64MiB, its declared limit") {
+		t.Errorf("Q: report %+v\n%s", repQ, logQ)
+	}
+
+	// P: preempted by the server while running: stopped, reported as preempted, no outputs.
+	jobP := fs.add("job-p", api.JobSpec{Image: "alpine:3.20", Command: `echo out > "$PITLANE_OUT/p.txt"; echo started-p; sleep 300`,
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.preemptWhen = "started-p" })
+	repP := waitReport(jobP)
+	if repP.State != api.StatePreempted || repP.ExitCode != nil || len(repP.Outputs) != 0 ||
+		!strings.Contains(logOf(jobP), "preempted after") {
+		t.Errorf("P: report %+v\n%s", repP, logOf(jobP))
 	}
 
 	// C: its containers disappear without a report.
@@ -635,7 +734,7 @@ func TestMainStartsAndStops(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short: skipping a Docker test")
 	}
-	dk, err := docker.New("")
+	dk, err := docker.New(dockertest.Host(t))
 	if err != nil {
 		t.Skipf("no Docker: %v", err)
 	}

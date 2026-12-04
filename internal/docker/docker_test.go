@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -117,10 +118,7 @@ func TestDistributionInspectRequest(t *testing.T) {
 // testClient returns a client for the local daemon or skips.
 func testClient(t *testing.T) *Client {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("-short: skipping Docker test")
-	}
-	c, err := New("")
+	c, err := New(dockertest.Host(t))
 	if err != nil {
 		t.Skipf("no Docker: %v", err)
 	}
