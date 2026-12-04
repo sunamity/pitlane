@@ -27,11 +27,11 @@ func (s *Store) CreateToken(ctx context.Context, org, name string, scopes []stri
 		return api.Token{}, api.E(api.CodeBadRequest, "", "token name %q must match ^[a-z0-9][a-z0-9-_.]{0,62}$", name)
 	}
 	if len(scopes) == 0 {
-		return api.Token{}, api.E(api.CodeBadRequest, "", "a token needs at least one scope (submit, operate, admin)")
+		return api.Token{}, api.E(api.CodeBadRequest, "", "a token needs at least one scope (read, submit, operate, admin)")
 	}
 	for _, sc := range scopes {
-		if sc != api.ScopeSubmit && sc != api.ScopeOperate && sc != api.ScopeAdmin {
-			return api.Token{}, api.E(api.CodeBadRequest, "", "scope %q cannot be granted here (submit, operate, admin)", sc)
+		if api.ScopeRank(sc) < 0 {
+			return api.Token{}, api.E(api.CodeBadRequest, "", "scope %q cannot be granted here (read, submit, operate, admin)", sc)
 		}
 	}
 	tok := api.Token{Org: org, Name: name, Scopes: slices.Compact(slices.Sorted(slices.Values(scopes)))}

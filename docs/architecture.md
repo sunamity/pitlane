@@ -201,7 +201,7 @@ Agent-friendly by rule:
 - **Actionable errors.** Every error has a stable `code`, a human `message` and a `next` hint, e.g. `{"code":"no_capacity","message":"no online machine has label arm64","next":"machines.list"}`.
 - **Idempotent writes.** Writes take an optional `request_id`; a retry returns the first result.
 - **Self-describing.** `pitlane schema` prints the operations and the event schema; the MCP tool list is generated from the same source.
-- **Least privilege.** Token scopes: `submit` (coding agents: run, wait, read their jobs), `operate` (cancel or prioritize any job, drain machines), `admin` (projects, tokens), `join` (one-time, a new machine). Every write is in the audit log with the token and the job labels.
+- **Least privilege.** Token scopes, each implying the ones before it: `read` (view everything a `submit` token can view, change nothing: dashboards, people who only watch), `submit` (coding agents: run, wait, read their jobs), `operate` (cancel or prioritize any job, drain machines), `admin` (projects, tokens), `join` (one-time, a new machine). Every write is in the audit log with the token and the job labels.
 
 ## 7. Adapters
 

@@ -286,3 +286,13 @@ func TestProjectApplyYAMLAndHistory(t *testing.T) {
 		t.Fatalf("history: %+v", hist)
 	}
 }
+
+// A read token logs in to the UI and sees everything, but a write through its session is refused.
+func TestReadScopeSession(t *testing.T) {
+	h := newHarness(t)
+	b := h.login(h.token("viewer", "read"))
+	resp, data := b.do("GET", "/v1/jobs", nil, nil)
+	wantStatus(t, resp, data, 200)
+	resp, data = b.write("POST", "/v1/jobs", api.SubmitRequest{Project: "demo", Scope: "unit"})
+	wantStatus(t, resp, data, 403, "needs scope submit")
+}

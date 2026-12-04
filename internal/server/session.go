@@ -45,8 +45,8 @@ func (s *Server) Login(ctx context.Context, secret string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	if p.Machine != "" || !api.ScopeAllows(p.Scopes, api.ScopeSubmit) {
-		return Session{}, api.E(api.CodeForbidden, "log in with a submit, operate or admin token", "token %s cannot open the web UI", p.Name)
+	if p.Machine != "" || !api.ScopeAllows(p.Scopes, api.ScopeRead) {
+		return Session{}, api.E(api.CodeForbidden, "log in with a read, submit, operate or admin token", "token %s cannot open the web UI", p.Name)
 	}
 	now := s.now()
 	if err := s.store.DeleteExpiredSessions(ctx, api.DefaultOrg, now); err != nil {

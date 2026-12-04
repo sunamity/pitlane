@@ -207,7 +207,7 @@ docker login ghcr.io -u <your GitHub user>
 
 ## 6. Web UI
 
-`pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, or a `submit` or `operate` token for people who should only see and run jobs. Machine tokens cannot log in.
+`pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, a `submit` or `operate` token for people who run jobs, or a `read` token (`pitlane token create NAME --scope read`) for people who only watch: it sees everything a `submit` token sees and the UI offers it no actions. Machine tokens cannot log in.
 
 - **What it shows.** The queue (running jobs, queued jobs in serving order with why each waits, recent jobs; filters by state, project, label and text; counts and a 24 h chart), each job with its title and description, live log (ANSI colours, search, follow, download), attempts and outputs, machines with their capacity, projects with their version history, diffs and a YAML editor, the event log, settings, tokens and usage. <kbd>⌘K</kbd> jumps to a job by id or title; `g q`, `g m`, `g p` go to the queue, machines and projects; `j`/`k`, Enter and `c` work in the queue.
 - **Same operations as the API.** The UI is a client of the public `/v1` API. Every button calls an operation with the logged-in token's scopes, so the UI can do nothing a token could not do with the CLI. A `submit` token sees no admin pages, and the server refuses them (403) if requested directly.

@@ -378,7 +378,7 @@ func (a *App) cmdTokens(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdToken(ctx context.Context, args []string) int {
-	usage := "Usage: pitlane token create NAME --scope submit|operate|admin | token revoke NAME"
+	usage := "Usage: pitlane token create NAME --scope read|submit|operate|admin | token revoke NAME"
 	if len(args) == 0 {
 		fmt.Fprintln(a.Stderr, usage)
 		return ExitUsage
@@ -388,7 +388,7 @@ func (a *App) cmdToken(ctx context.Context, args []string) int {
 		cf := a.newFlags("token create", "NAME --scope s[,s]")
 		var scopes multi
 		scopes.split = true
-		cf.Var(&scopes, "scope", "submit, operate or admin (repeatable)")
+		cf.Var(&scopes, "scope", "read, submit, operate or admin (repeatable)")
 		pos, code, ok := a.parseExact(cf, args[1:], 1)
 		if !ok {
 			return code

@@ -28,8 +28,10 @@ func Final(state string) bool {
 	return false
 }
 
-// Token scopes. admin implies operate, operate implies submit. machine and join stand alone.
+// Token scopes, lowest first: read (view everything a submit token can view, change nothing),
+// submit, operate, admin; each implies the ones below it. machine stands alone.
 const (
+	ScopeRead    = "read"
 	ScopeSubmit  = "submit"
 	ScopeOperate = "operate"
 	ScopeAdmin   = "admin"
