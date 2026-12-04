@@ -351,6 +351,14 @@ USER builder
 	if !strings.Contains(log3, "loading image "+tag+" from the server") || !strings.Contains(log3, "greeting=hi") {
 		t.Errorf("machine B's log:\n%s", log3)
 	}
+	// The image is on the machine now: its non-root user owns the workspace from the checkout
+	// on, with no chown afterwards.
+	job5, log5 := ps.wait(ps.submit("unit", commit))
+	if job5.State != api.StatePassed || job5.Image == nil || job5.Image.Source != api.ImageSourceLocal ||
+		!strings.Contains(log5, "1234\n") || !strings.Contains(log5, "ws-writable") {
+		t.Fatalf("job with the image already here: %s %+v\n%s", job5.State, job5.Image, log5)
+	}
+
 	var evs []api.Event
 	ps.call("GET", "/v1/events/list?types=image.built,image.loaded", nil, &evs)
 	if len(evs) != 2 || evs[0].Type != api.EvImageBuilt || evs[1].Type != api.EvImageLoaded || evs[1].JobID != job3.ID {

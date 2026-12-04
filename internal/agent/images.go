@@ -83,7 +83,11 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 				waiting = e.Message
 				j.logf("%s; waiting for it", waiting)
 			}
-		case isCode(err, api.CodeConflict): // built meanwhile: load it
+		case isCode(err, api.CodeConflict): // built meanwhile: load it, after a breath
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
 		default:
 			return nil, fmt.Errorf("image %s: %w", tag, err)
 		}

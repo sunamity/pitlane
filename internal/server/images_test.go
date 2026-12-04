@@ -187,6 +187,15 @@ func TestImageBuildSingleFlight(t *testing.T) {
 		t.Fatalf("events: %+v", evs)
 	}
 
+	// A recorded image whose file is gone (a data dir restored without images/) is forgotten,
+	// so a machine builds it again instead of being told it is already built.
+	stored := filepath.Join(h.srv.opts.DataDir, "images", "default", "app", key, "linux-amd64.tar")
+	saved, _ := os.ReadFile(stored)
+	os.Remove(stored)
+	h.fail("GET", imagePath(lb, ""), tokB, nil, api.CodeNotFound)
+	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	h.call("PUT", imagePath(lb, ""), tokB, saved, &built)
+
 	// Admin deletes it: missing again, file gone.
 	var removed []api.Image
 	h.call("DELETE", "/v1/images/"+key+"?platform=linux-amd64", h.admin, nil, &removed)

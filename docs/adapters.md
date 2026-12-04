@@ -37,7 +37,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
 | `agents.list` | `GET /v1/agents?hours=24` | read |
-| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
+| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
 
@@ -84,6 +84,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `project.applied` | a new project version | `version` |
 | `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` and the scheduling knobs (architecture §3) |
 | `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
+| `image.built`, `image.loaded`, `image.deleted` | a machine uploaded a project image it built, a machine downloaded one to load it, an admin or the retention deleted one (architecture §4, Images) | `key`, `platform`, `tag`, `size`, `built_by` |
 
 Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.
 
@@ -108,6 +109,8 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `conflict` | 409 | A concurrent change; re-read and retry. |
 | `commit_missing` | 412 | Upload first → `git.negotiate` + `git.upload` (the CLI's `--snapshot` / `--commit` do it). |
 | `no_capacity` | 422 | No online machine could ever fit this cost or these labels → `machines.list`. |
+| `image_building` | 409 | Machine protocol only: another machine builds this image; wait with `GET /v1/images/{key}/{platform}?wait_ms=`. |
+| `too_large` | 413 | An image upload over `image_max`. |
 | `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. |
 | `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
 

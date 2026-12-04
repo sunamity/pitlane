@@ -133,6 +133,11 @@ func (s *Server) machineImageGet(c *call) (any, error) {
 	}
 	f, err := os.Open(s.imageFile(org, im))
 	if errors.Is(err, fs.ErrNotExist) {
+		// Recorded but not on disk (e.g. a data dir restored without images/): forget it, so
+		// the next machine.image_lease builds it again.
+		if _, err := s.store.DeleteImages(ctx, org, ir.key, ir.platform, ""); err != nil {
+			return nil, err
+		}
 		return nil, api.E(api.CodeNotFound, "machine.image_lease", "image %s is gone from the server's disk; build it again", ir.tag)
 	}
 	if err != nil {
@@ -236,10 +241,15 @@ func (s *Server) machineImagePut(c *call) (any, error) {
 	if err := os.Rename(f.Name(), dst); err != nil {
 		return nil, err
 	}
+	mine, _ := os.Stat(dst)
 	hexSum := hex.EncodeToString(sum.Sum(nil))
 	built, err := s.store.ImageBuilt(ctx, org, ir.key, ir.platform, c.p.Machine, ir.job.ID, body.n, hexSum)
 	if err != nil {
-		os.Remove(dst)
+		// The lease was lost during the upload: remove the file only while it is still this
+		// upload's, not one a newer holder stored meanwhile.
+		if now, serr := os.Stat(dst); serr == nil && mine != nil && os.SameFile(mine, now) {
+			os.Remove(dst)
+		}
 		return nil, err
 	}
 	meta, _ := json.MarshalIndent(built, "", "  ")
