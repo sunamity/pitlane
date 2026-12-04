@@ -136,7 +136,12 @@ So a bigger machine runs more jobs at once, a busy machine stops asking, and add
 For each job the agent:
 
 1. fetches the commit from `pitlane serve` as a **git bundle**, excluding the commits the machine already has. Machines need no repository credentials and no git on the host. The machine's mirror (`pitlane-git-<project>` volume) and the job's workspace (`pitlane-ws-<job>` volume) are **container volumes**, filled by a short-lived helper container from `pitlane-base`. The code never sits on the host filesystem, so macOS and Linux share one code path, with no case-insensitive or slow bind-mounted checkouts.
-2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services. Each is limited to its own `cost` (default 0.5 cpus / 512 MiB);
+2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services, each reachable by its name. Each is limited to its own `cost` (default 0.5 cpus / 512 MiB). Then it waits until every service that declares a **readiness check** (`ready`) passes it, so the job never races a database that is still starting:
+   - `ready: {tcp: 6379}`: a TCP connect to the service's name on that port succeeds (probed from a short-lived helper container on the job network);
+   - `ready: {http: "http://localhost:80/health"}`: a GET answers any 2xx, from a helper container in the service's network namespace, so `localhost` is the service;
+   - `ready: {command: ["redis-cli", "ping"]}`: the command, run in the service container (`docker exec`), exits 0.
+
+   It checks every `interval` (default 1s) until `timeout` (default 60s, counted from the service's start) and logs `[pitlane] service redis ready in 1.2s`. A service that runs out of time ends the job in state `error` with reason `service redis not ready after 60s`, and its last 50 log lines go into the job log; the job container never starts. Services without `ready` are not waited for;
 3. starts a **fresh job container** from the project image with `--cpus` from the job's cost and the memory limits of §3 (`--memory`: the declared memory, or its share of the scheduling cost × `memory_limit_factor`). It mounts the workspace volume at `/workspace` and the project's cache volumes. The container runs the setup steps and then the command with `sh`, under the container runtime's own init (`--init`), which reaps processes and forwards signals. The image needs nothing except a POSIX shell.
 4. streams the log to the server, which doubles as the heartbeat, and stops everything on cancellation, preemption or timeout. Meanwhile it samples the containers' CPU and memory every 2 s (§3). The agent holds at most 8 MiB of log the server has not accepted yet; beyond that it drops the oldest unsent bytes and puts one `[pitlane] dropped N bytes of log` line in their place;
 5. collects the files the job wrote to `$PITLANE_OUT` (size-capped), reports the exit code and the measured usage, and removes the containers, the network and the workspace volume.
@@ -147,7 +152,9 @@ Every container, network and volume the agent creates carries the labels `dev.pi
 
 **Images.** `ghcr.io/sunamity/pitlane-base` is a minimal Debian with git, a shell, CA certificates and the linux `pitlane` binary (the helper). A project image is any image with a POSIX shell (`FROM pitlane-base`, or `FROM node`, `FROM python`…). Images are pulled once and cached per machine.
 
-**Caches.** Named volumes per project (`<project>-<name>`), declared in the config (package manager cache, build cache, …). They persist across jobs and are shared between a project's jobs on that machine. The agent removes mirror and cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
+**Caches.** Named volumes per project (`<project>-<name>`), declared in the config (package manager cache, build cache, …) and mounted at any absolute path, `/root/...` included. They persist across jobs and are shared between a project's jobs on that machine. The project declares caches for every scope; a scope adds its own (same name: the scope's path wins), and a service may mount caches into its own container (`services.<name>.caches`), e.g. to keep a sidecar's data directory. A cache name is one volume per project, whoever mounts it. A cache is shared by concurrent jobs of the project on the machine, so a service's data directory as a cache suits only data that tolerates that. The agent removes mirror and cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
+
+*Runtime cache.* Tools that download their own binaries or images on first use (a database runtime, a browser, a toolchain manager) keep them in a directory under the home directory. Declaring that directory as a cache, e.g. `runtime-cache: /root/.cache/<tool>`, makes the download happen once per machine instead of once per job.
 
 ## 5. Configuration as data
 
@@ -157,7 +164,7 @@ Projects are server-side **resources**, versioned and managed through the API:
 # what `pitlane projects apply` takes (also valid as an optional .pitlane.yml overlay in a repo)
 project: example
 image: ghcr.io/example/test-image:2026-12
-caches: { deps: /root/.cache/deps, build: /workspace/.build-cache }
+caches: { deps: /root/.cache/deps, build: /workspace/.build-cache, runtime-cache: /root/.cache/runtime }
 env: { CI: "true", TZ: UTC }
 setup:
   - ./scripts/install-deps.sh
@@ -168,8 +175,17 @@ scopes:
   integration:
     command: ./scripts/check.sh --integration
     cost: { cpus: 4, memory: 12GiB }
+    caches: { fixtures: /root/.cache/fixtures }   # on top of the project's caches
     services:                # each service's cost counts toward the job's (default 0.5 cpus / 512MiB)
-      redis: { image: redis:7, env: { }, cost: { cpus: 1, memory: 1GiB } }
+      redis:
+        image: redis:7
+        cost: { cpus: 1, memory: 1GiB }
+        ready: { command: [redis-cli, ping], timeout: 30s }   # or { tcp: 6379 } or { http: URL }; interval default 1s
+      db:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: test }
+        ready: { tcp: 5432 }                                   # timeout default 60s
+        caches: { db-data: /var/lib/postgresql/data }          # optional: keep the data directory
   full:
     command: ./scripts/check.sh --full
     cost: { cpus: 6, memory: 24GiB, class: full }

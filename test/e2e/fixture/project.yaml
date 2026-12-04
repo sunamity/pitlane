@@ -22,8 +22,8 @@ scopes:
   svc:
     command: ./svc-check.sh
     cost: { cpus: 1, memory: 256MiB }
-    services:
-      redis: { image: "redis:7-alpine" }
+    services:                   # the job starts once redis accepts a connection, so it connects once
+      redis: { image: "redis:7-alpine", ready: { tcp: 6379, timeout: 60s, interval: 200ms } }
   slow:
     command: sleep 300
     cost: { cpus: 0.5, memory: 64MiB }
