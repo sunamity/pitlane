@@ -86,7 +86,7 @@ func TestValidateReadyAndCaches(t *testing.T) {
 		"cache slash":   {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/root/.cache/"}} }, "cache c: path"},
 		"cache proc":    {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/proc/x"}} }, "is under /proc"},
 		"cache dev":     {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/dev"}} }, "is under /dev"},
-		"cache ws":      {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/workspace/.cache"}} }, "is under /workspace"},
+		"cache ws":      {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/workspace"}} }, "/workspace"},
 		"cache out":     {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/pitlane/out"}} }, "is under /pitlane"},
 		"cache dup": {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"a": {Path: "/c"}, "b": {Path: "/c"}} },
 			`scope unit: job container: caches a and b have the same path "/c"`},
@@ -128,6 +128,15 @@ func TestValidateReadyAndCaches(t *testing.T) {
 		if !api.IsCode(err, api.CodeInvalidSpec) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: want %q, got %v", name, tc.want, err)
 		}
+	}
+}
+
+// A cache inside the checkout (node_modules, .turbo) is allowed; only /workspace itself is not.
+func TestCacheInsideWorkspace(t *testing.T) {
+	s := validSpec()
+	s.Caches = map[string]api.Cache{"deps": {Path: "/workspace/node_modules"}}
+	if err := ValidateSpec(s); err != nil {
+		t.Fatalf("a cache under /workspace: %v", err)
 	}
 }
 

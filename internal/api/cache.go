@@ -22,8 +22,12 @@ type Cache struct {
 }
 
 // ReservedPaths are the directories a cache may not be at or under: the kernel's filesystems and
-// the agent's own mounts in the job container (workspace, git mirror, inputs, outputs).
-var ReservedPaths = []string{"/proc", "/sys", "/dev", "/workspace", "/git", "/in", "/pitlane"}
+// the agent's own mounts in the job container (git mirror, inputs, outputs).
+var ReservedPaths = []string{"/proc", "/sys", "/dev", "/git", "/in", "/pitlane"}
+
+// ReservedMounts are paths a cache may not be at, though it may be under them: the checkout is
+// mounted at /workspace, and a cache inside it (node_modules, .turbo) is a common, safe choice.
+var ReservedMounts = []string{"/workspace"}
 
 // cacheObject is Cache's object form, without its methods.
 type cacheObject Cache

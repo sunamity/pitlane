@@ -148,8 +148,14 @@ func samePath(bad func(string, ...any), where string, caches map[string]api.Cach
 }
 
 // reservedPath is the reserved directory p is or is under: a kernel filesystem or one of the
-// agent's mounts (api.ReservedPaths). "" when there is none.
+// agent's mounts (api.ReservedPaths), or exactly the workspace (api.ReservedMounts). "" when
+// there is none.
 func reservedPath(p string) string {
+	for _, r := range api.ReservedMounts {
+		if p == r {
+			return r
+		}
+	}
 	for _, r := range api.ReservedPaths {
 		if p == r || strings.HasPrefix(p, r+"/") {
 			return r
