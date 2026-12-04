@@ -694,17 +694,19 @@ func (j *job) softMem(limit int64) int64 {
 	return min(limit, int64(float64(limit)*float64(sc.Memory)/float64(declared)))
 }
 
-// hardMem is the hard memory limit of a container whose declared limit is declared: its share
-// of the scheduling cost (softMem) times the lease's memory_limit_factor, never above declared.
-// So several jobs scheduled by their estimates cannot all burst to their declared memory at
-// once; one that needs more is killed and runs again at its declared memory (see oomKilled).
-// The declared limit when the job is scheduled at its declared cost or the factor is 0.
+// hardMem is the hard memory limit of a container whose declared limit is declared: the job's
+// scheduling memory times the lease's memory_limit_factor, never above declared. So several jobs
+// scheduled by their estimates cannot all burst to their declared memory at once; one that
+// needs more is killed and runs again at its declared memory (see oomKilled). It is the job's
+// whole scheduling memory, not the container's share of it, so a small service is not killed
+// while the job as a whole stays within its estimate. The declared limit when the job is
+// scheduled at its declared cost or the factor is 0.
 func (j *job) hardMem(declared int64) int64 {
-	soft, f := j.softMem(declared), j.l.MemoryLimitFactor
-	if soft <= 0 || f <= 0 {
+	sc, f := j.l.SchedCost, j.l.MemoryLimitFactor
+	if sc == nil || sc.Memory <= 0 || f <= 0 {
 		return declared
 	}
-	return min(declared, int64(float64(soft)*max(f, 1)))
+	return min(declared, int64(float64(sc.Memory)*max(f, 1)))
 }
 
 // oomKilled reports the first of the job's containers (the job container first) the kernel

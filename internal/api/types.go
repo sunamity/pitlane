@@ -145,8 +145,8 @@ type Settings struct {
 	// MemoryHeadroom multiplies the p90 of measured peak memory. Default 1.2; at least 1.
 	MemoryHeadroom float64 `json:"memory_headroom"`
 	// MemoryLimitFactor sets each container's hard memory limit of a job scheduled below its
-	// declared memory: its share of the scheduling cost times this, never above its declared
-	// limit. A job killed for memory below its declared limit runs again at its declared cost,
+	// declared memory: the job's scheduling memory times this, never above the container's
+	// declared limit. A job killed for memory below its declared limit runs again at its declared cost,
 	// and that attempt does not count. Default (absent) 1.5; 0 keeps the declared limit; else
 	// between 1 and 10.
 	MemoryLimitFactor *float64 `json:"memory_limit_factor"`
@@ -401,7 +401,7 @@ type Lease struct {
 	SchedCost     *Resources `json:"sched_cost,omitempty"`
 	CPUOvercommit float64    `json:"cpu_overcommit,omitempty"`
 	// MemoryLimitFactor is the memory_limit_factor setting: each container's hard memory limit
-	// is its share of SchedCost times this, never above its declared limit. 0 (older servers,
+	// is SchedCost's memory times this, never above the container's declared limit. 0 (older servers,
 	// or the setting off): the declared limit.
 	MemoryLimitFactor float64 `json:"memory_limit_factor,omitempty"`
 }

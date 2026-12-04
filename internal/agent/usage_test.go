@@ -143,20 +143,26 @@ func TestSoftMem(t *testing.T) {
 	}
 }
 
-// A container's hard memory limit is its share of the scheduling cost times
-// memory_limit_factor, never above its declared limit; the declared limit when the factor is 0
-// (or an older server sends none) or the job is scheduled at its declared cost.
+// A container's hard memory limit is the job's scheduling memory times memory_limit_factor,
+// never above the container's declared limit; the declared limit when the factor is 0 (or an
+// older server sends none) or the job is scheduled at its declared cost. The soft reservation
+// stays the container's share.
 func TestHardMem(t *testing.T) {
 	const mib = 1 << 20
 	spec := api.JobSpec{Cost: api.Cost{CPUs: 1, Memory: "768MiB"},
 		Services: map[string]api.Service{"db": {Cost: &api.Cost{CPUs: 0.5, Memory: "256MiB"}}}}
 	j := &job{l: &api.Lease{Spec: spec, SchedCost: &api.Resources{CPUs: 0.5, Memory: 256 * mib}, MemoryLimitFactor: 1.5}}
-	if got := j.hardMem(768 * mib); got != 288*mib { // a quarter of 768, x 1.5
-		t.Errorf("job container: %d MiB, want 288", got/mib)
+	if got := j.hardMem(768 * mib); got != 384*mib { // 256 x 1.5
+		t.Errorf("job container: %d MiB, want 384", got/mib)
 	}
-	if got := j.hardMem(256 * mib); got != 96*mib {
-		t.Errorf("service: %d MiB, want 96", got/mib)
+	if got := j.hardMem(256 * mib); got != 256*mib { // never above its declared 256
+		t.Errorf("service: %d MiB, want 256", got/mib)
 	}
+	j.l.SchedCost = nil
+	if got := j.hardMem(768 * mib); got != 768*mib {
+		t.Errorf("an older server: %d MiB", got/mib)
+	}
+	j.l.SchedCost = &api.Resources{CPUs: 0.5, Memory: 256 * mib}
 	j.l.MemoryLimitFactor = 10
 	if got := j.hardMem(768 * mib); got != 768*mib {
 		t.Errorf("never above declared: %d MiB", got/mib)
