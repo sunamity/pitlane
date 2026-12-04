@@ -237,3 +237,21 @@ func TestReservationLiveness(t *testing.T) {
 		}
 	}
 }
+
+// A closed laptop with room must not make the big job look placeable: the reservation still
+// goes to an online machine.
+func TestReservationIgnoresOfflineRoom(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	big := Job{ID: "big", Seq: 1, Need: Resources{4, gib}, Queued: t0}
+	small := Job{ID: "small", Seq: 2, Need: Resources{1, gib}, Queued: t0}
+	m1 := named("m1", 4, 2)
+	laptop := named("laptop", 8, 0)
+	laptop.Online = false
+	all := []Machine{m1, laptop}
+	if res, holder, ok := Reservation(all, []Job{big, small}, nil, nil, t0.Add(time.Hour), 10*time.Minute); !ok || res.ID != "big" || holder != "m1" {
+		t.Fatalf("reservation: %v %q %v", res, holder, ok)
+	}
+	if j, ok := PickReserving(m1, all, []Job{big, small}, nil, nil, t0.Add(time.Hour), 10*time.Minute); ok {
+		t.Fatalf("m1 backfilled %v", j)
+	}
+}

@@ -119,6 +119,8 @@ func (s *Server) Run(ctx context.Context) {
 	defer t.Stop()
 	retain := time.NewTimer(retentionFirst)
 	defer retain.Stop()
+	var pass sync.WaitGroup
+	defer pass.Wait() // the store is closed after Run returns
 	for {
 		select {
 		case <-ctx.Done():
@@ -130,8 +132,14 @@ func (s *Server) Run(ctx context.Context) {
 				s.log.Info("reaper: expired leases handled", "jobs", n)
 			}
 		case <-retain.C:
-			s.retain(ctx, time.Now())
-			retain.Reset(retentionEvery)
+			// In the background: a long git gc must not hold up lease reaping. The timer is
+			// re-armed only when the pass ends, so passes never overlap.
+			pass.Add(1)
+			go func() {
+				defer pass.Done()
+				s.retain(ctx, time.Now())
+				retain.Reset(retentionEvery)
+			}()
 		}
 	}
 }

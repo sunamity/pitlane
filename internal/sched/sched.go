@@ -96,7 +96,7 @@ func Pick(m Machine, queue []Job, running, limits map[string]int) (Job, bool) {
 // wait forever while smaller jobs behind it keep every machine partly busy. The rule:
 //
 //   - The starving job is the first job in serving order that has been queued for at least
-//     after, whose class limit is open, that fits no machine right now, and that the whole budget
+//     after, whose class limit is open, that fits no online machine right now, and that the whole budget
 //     of at least one active, online machine (with its labels) could fit.
 //   - Exactly one machine holds the reservation: among those that could fit it, the one closest
 //     to fitting it now (smallest relative shortfall; ties by name).
@@ -140,7 +140,7 @@ func reservation(all []Machine, ordered []Job, running, limits map[string]int, n
 		fitsNow := false
 		holder, best := "", 0.0
 		for _, m := range all {
-			if Fits(m, j) {
+			if m.Online && Fits(m, j) { // an offline machine with room takes nothing
 				fitsNow = true
 				break
 			}

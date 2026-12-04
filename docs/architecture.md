@@ -181,7 +181,7 @@ It ships in its own PR, right after v0.1.
 - Projects as versioned resources, scoped tokens, join codes, `doctor`, the event stream.
 - `go test` for the scheduler and leases, an end-to-end test (server + agent + Docker + fixture repo) in CI, the multi-arch base image, and a macOS installer through `pitlane machine join`.
 
-**v0.2:** an isolated runtime per machine (`--isolated`, the default on shared machines) and the label-only delete guard test (§8); supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
+**v0.2:** an isolated runtime per machine (`--isolated`, the default on shared machines); supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
 
 **Right after v0.1:** the web UI (§9), in its own PR.
 
