@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/agent"
 	"github.com/sunamity/pitlane/internal/api"
@@ -155,9 +156,106 @@ func TestMachineJoinCodeSources(t *testing.T) {
 	if code := empty.run("machine", "join", "--server", f.URL, "--code", "-", "--memory", "4GiB", "--no-service"); code != ExitUsage || !strings.Contains(empty.errb.String(), "no join code on stdin") {
 		t.Fatalf("empty stdin: exit %d: %s", code, empty.errb.String())
 	}
-	none := newTestApp(t, nil)
-	if code := none.run("machine", "join", "--server", f.URL, "--memory", "4GiB"); code != ExitUsage || !strings.Contains(none.errb.String(), "PITLANE_JOIN_CODE") {
-		t.Fatalf("no code: exit %d: %s", code, none.errb.String())
+	noServer := newTestApp(t, nil)
+	if code := noServer.run("machine", "join", "--memory", "4GiB"); code != ExitUsage || !strings.Contains(noServer.errb.String(), "--server is required") {
+		t.Fatalf("no server: exit %d: %s", code, noServer.errb.String())
+	}
+}
+
+// Without a code, join asks to join, shows the verification code, waits for the approval and
+// then writes the machine the server approved.
+func TestMachineJoinRequestMode(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.request"] = api.JoinAskResult{ID: "jr_1", Secret: "plr_s", Verify: "KITE-4821"}
+	f.JoinStatuses = []api.JoinRequestStatus{{State: api.RequestPending}, {State: api.RequestPending},
+		{State: api.RequestJoined, Token: "plm_t", Machine: &api.Machine{Name: "studio", Budget: api.Budget{CPUs: 2, Memory: "6GiB"}, Labels: []string{"gpu"}}}}
+
+	ta := newTestApp(t, nil)
+	if code := ta.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--label", "mac", "--no-service"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	out := ta.out.String()
+	for _, want := range []string{"Waiting for approval… verification code KITE-4821", "`pitlane machine approve KITE-4821`", "Machines → Pending", `Joined as "studio" (2 cpus, 6GiB)`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
+	}
+	var ask api.JoinAsk
+	json.Unmarshal(f.CallsOf("machines.request")[0].Body, &ask)
+	if ask.Name != "box" || ask.Budget.Memory != "4GiB" || strings.Join(ask.Labels, ",") != "mac" || ask.Platform == "" || ask.InstallID == "" {
+		t.Fatalf("request: %+v", ask)
+	}
+	polls := f.CallsOf("machines.request_status")
+	if len(polls) != 3 || polls[0].Path["id"] != "jr_1" || polls[0].Header.Get(api.HeaderRequestSecret) != "plr_s" || polls[0].Auth != "" ||
+		polls[0].Query["wait_ms"][0] != "60000" {
+		t.Fatalf("polls: %+v", polls)
+	}
+	cfg, err := agent.LoadConfig(ta.Env.AgentConfigPath())
+	if err != nil || cfg.Token != "plm_t" || cfg.Name != "studio" || cfg.Budget != (api.Budget{CPUs: 2, Memory: "6GiB"}) ||
+		strings.Join(cfg.Labels, ",") != "gpu" || cfg.InstallID != ask.InstallID {
+		t.Fatalf("agent config: %+v %v", cfg, err)
+	}
+
+	// Rejected (or expired): a clear error, and nothing is written.
+	f.Errors["machines.request_status"] = api.E(api.CodeJoinRejected, "ask the server's admin", "join request KITE-4821 was rejected by admin")
+	rej := newTestApp(t, nil)
+	if code := rej.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--no-service"); code == 0 ||
+		!strings.Contains(rej.errb.String(), "join_rejected: join request KITE-4821 was rejected") {
+		t.Fatalf("rejected: exit %d: %s", code, rej.errb.String())
+	}
+	if _, err := os.Stat(rej.Env.AgentConfigPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a rejected join wrote %s: %v", rej.Env.AgentConfigPath(), err)
+	}
+	if len(rej.pulls) != 0 || len(rej.commands()) != 0 {
+		t.Fatalf("a rejected join did something: %q %q", rej.pulls, rej.commands())
+	}
+
+	// Not approved within --wait.
+	delete(f.Errors, "machines.request_status")
+	f.JoinStatuses = nil
+	slow := newTestApp(t, nil)
+	if code := slow.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--wait", "50ms", "--no-service"); code == 0 ||
+		!strings.Contains(slow.errb.String(), "join_pending") {
+		t.Fatalf("timeout: exit %d: %s", code, slow.errb.String())
+	}
+}
+
+func TestMachineRequestsApproveReject(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.requests"] = []api.MachineRequest{{ID: "jr_1", Verify: "KITE-4821", Name: "box", Platform: "darwin/arm64",
+		Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Labels: []string{"mac"}, Source: "100.64.0.7", CreatedAt: time.Now().Add(-3 * time.Minute)}}
+	f.Canned["machines.approve"] = api.MachineRequest{ID: "jr_1", Verify: "KITE-4821", State: api.RequestApproved, Name: "studio", Budget: api.Budget{CPUs: 3, Memory: "8GiB"}}
+	f.Canned["machines.reject"] = api.MachineRequest{ID: "jr_1", Verify: "KITE-4821", State: api.RequestRejected, Name: "box", Source: "100.64.0.7"}
+
+	ta := newTestApp(t, f)
+	if code := ta.run("machine", "requests"); code != 0 {
+		t.Fatalf("requests: %d %s", code, ta.errb.String())
+	}
+	for _, want := range []string{"VERIFY", "KITE-4821", "box", "darwin/arm64", "4 cpu / 8GiB", "mac", "100.64.0.7", "3m"} {
+		if !strings.Contains(ta.out.String(), want) {
+			t.Errorf("requests lacks %q:\n%s", want, ta.out.String())
+		}
+	}
+	if code := ta.run("machine", "approve", "KITE-4821", "--name", "studio", "--cpus", "3", "--label", "gpu,arm"); code != 0 {
+		t.Fatalf("approve: %d %s", code, ta.errb.String())
+	}
+	call := f.CallsOf("machines.approve")[0]
+	var req api.ApproveRequest
+	json.Unmarshal(call.Body, &req)
+	if call.Path["ref"] != "KITE-4821" || req.Name != "studio" || req.Budget.CPUs != 3 || req.Budget.Memory != "" || strings.Join(req.Labels, ",") != "gpu,arm" {
+		t.Fatalf("approve call: %+v %+v", call, req)
+	}
+	if !strings.Contains(ta.out.String(), `Approved KITE-4821: "studio" (3 cpu / 8GiB) joins at its next poll.`) {
+		t.Fatalf("approve output: %s", ta.out.String())
+	}
+	if code := ta.run("machine", "reject", "jr_1"); code != 0 || f.CallsOf("machines.reject")[0].Path["ref"] != "jr_1" ||
+		!strings.Contains(ta.out.String(), "Rejected KITE-4821 (box from 100.64.0.7).") {
+		t.Fatalf("reject: %d %s", code, ta.out.String())
+	}
+	if code := ta.run("machine", "approve"); code != ExitUsage {
+		t.Fatalf("approve without a code: %d", code)
 	}
 }
 

@@ -23,6 +23,7 @@ type Client struct {
 	Token     string
 	HTTP      *http.Client
 	UserAgent string
+	Header    http.Header // extra headers on every request (e.g. api.HeaderRequestSecret)
 }
 
 // New returns a client for a resolved config.
@@ -82,6 +83,9 @@ func (c *Client) Send(ctx context.Context, opName string, path map[string]string
 	}
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	for k, v := range c.Header {
+		req.Header[k] = v
 	}
 	if op.Body == "sse" {
 		req.Header.Set("Accept", "text/event-stream")
@@ -326,6 +330,21 @@ func (c *Client) Agents(ctx context.Context, hours int) ([]api.AgentSession, err
 	var out []api.AgentSession
 	err := c.Do(ctx, "agents.list", nil, q, nil, &out)
 	return out, err
+}
+
+// RequestJoin asks to join without a code (machines.request).
+func (c *Client) RequestJoin(ctx context.Context, r api.JoinAsk) (api.JoinAskResult, error) {
+	var out api.JoinAskResult
+	return out, c.Do(ctx, "machines.request", nil, nil, r, &out)
+}
+
+// JoinRequestStatus long-polls a join request (up to waitMs) with its secret.
+func (c *Client) JoinRequestStatus(ctx context.Context, id, secret string, waitMs int64) (api.JoinRequestStatus, error) {
+	sc := *c
+	sc.Header = http.Header{http.CanonicalHeaderKey(api.HeaderRequestSecret): {secret}}
+	var out api.JoinRequestStatus
+	q := url.Values{"wait_ms": {strconv.FormatInt(waitMs, 10)}}
+	return out, sc.Do(ctx, "machines.request_status", map[string]string{"id": id}, q, nil, &out)
 }
 
 // Profiles lists the learned usage per scope (all projects for "").

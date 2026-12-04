@@ -53,9 +53,11 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 	return 0
 }
 
+const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE | leave | drain NAME | pause NAME | resume NAME | remove NAME"
+
 func (a *App) cmdMachine(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(a.Stderr, "Usage: pitlane machine invite | join | leave | drain NAME | pause NAME | resume NAME | remove NAME")
+		fmt.Fprintln(a.Stderr, machineUsage)
 		return ExitUsage
 	}
 	switch args[0] {
@@ -65,10 +67,16 @@ func (a *App) cmdMachine(ctx context.Context, args []string) int {
 		return a.machineJoin(ctx, args[1:])
 	case "leave":
 		return a.machineLeave(ctx, args[1:])
+	case "requests":
+		return a.machineRequests(ctx, args[1:])
+	case "approve":
+		return a.machineApprove(ctx, args[1:])
+	case "reject":
+		return a.machineReject(ctx, args[1:])
 	case "drain", "pause", "resume", "remove":
 		return a.machineState(ctx, args[0], args[1:])
 	case "-h", "--help", "help":
-		fmt.Fprintln(a.Stdout, "Usage: pitlane machine invite | join | leave | drain NAME | pause NAME | resume NAME | remove NAME")
+		fmt.Fprintln(a.Stdout, machineUsage)
 		return 0
 	}
 	fmt.Fprintf(a.Stderr, "pitlane: unknown machine command %q\n", args[0])
@@ -115,6 +123,7 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 		fmt.Fprintln(w)
 	}
 	fmt.Fprintf(w, "With pitlane already installed:\n\n  %s\n", inv.JoinCommand)
+	fmt.Fprintln(w, "\nWithout a code, the same commands ask to join instead and wait: approve the machine with `pitlane machine requests`\nand `pitlane machine approve CODE` (the code it shows), unless settings join_requests is off.")
 	if inv.Warning != "" {
 		fmt.Fprintf(a.Stderr, "warning: %s\n", inv.Warning)
 	}
@@ -145,8 +154,9 @@ func (a *App) physicalMemory(ctx context.Context) int64 {
 }
 
 func (a *App) machineJoin(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine join", "--server URL [--code CODE | --code -] [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]")
+	cf := a.newFlags("machine join", "--server URL [--code CODE | --code - | --wait 30m] [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]\n\nWithout a join code it asks the server to join and waits for an admin to approve (`pitlane machine approve CODE`).")
 	code := cf.String("code", "", "join code from `pitlane machine invite`; - reads it from stdin. Better kept off the command line: the PITLANE_JOIN_CODE environment variable")
+	wait := cf.Duration("wait", 30*time.Minute, "without a join code: how long to wait for an admin to approve the join request")
 	name := cf.String("name", "", "machine name (default: host name)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: all)")
 	memory := cf.String("memory", "", "memory jobs may use (default: half the RAM)")
@@ -170,8 +180,11 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	case "":
 		*code = strings.TrimSpace(a.Env.Getenv("PITLANE_JOIN_CODE"))
 	}
-	if cf.c.server == "" || *code == "" {
-		return a.usageErr(cf, "--server and a join code are required: PITLANE_JOIN_CODE=<code>, --code - (stdin) or --code <code>")
+	if cf.c.server == "" {
+		return a.usageErr(cf, "--server is required")
+	}
+	if *code == "" && *wait <= 0 {
+		return a.usageErr(cf, "--wait must be positive")
 	}
 	if *dockerHost != "" && !strings.HasPrefix(*dockerHost, "unix://") && !strings.HasPrefix(*dockerHost, "tcp://") {
 		return a.usageErr(cf, "--docker-host must be unix:///path or tcp://host:port")
@@ -230,14 +243,19 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 					a.printJSON(result)
 					return 0
 				}
-				fmt.Fprintf(a.Stdout, "Already joined %s as %q (agent config %s); the join code was not used.\n", server, m.Name, path)
+				unused := "the join code was not used"
+				if *code == "" {
+					unused = "no join request was made"
+				}
+				fmt.Fprintf(a.Stdout, "Already joined %s as %q (agent config %s); %s.\n", server, m.Name, path, unused)
 				if len(updated) > 0 {
 					fmt.Fprintf(a.Stdout, "Updated in the agent config: %s.\n", strings.Join(updated, ", "))
 				}
 				return 0
 			case api.IsCode(err, api.CodeUnauthorized) || api.IsCode(err, api.CodeForbidden) || api.IsCode(err, api.CodeNotFound):
 				// The server no longer knows this token (machine removed, another server), or the
-				// token is valid but its machine record is gone (not_found): join with the code.
+				// token is valid but its machine record is gone (not_found): join with the code
+				// (or ask to join).
 				// The install id is kept below.
 			default:
 				// Unknown whether the token still works: change nothing.
@@ -265,26 +283,39 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 		}
 		*memory = fmt.Sprintf("%dGiB", half)
 	}
+	// Keep the install id of an earlier join on this machine: the agent only cleans up what
+	// carries its install id, so a new one would orphan the earlier install's leftovers.
+	installID := agent.NewInstallID()
+	if old, err := agent.LoadConfig(path); err == nil && old.InstallID != "" {
+		installID = old.InstallID
+	}
 	cl := client.New(client.Config{Server: server})
 	cl.UserAgent = "pitlane-cli/" + Version
 	budget := api.Budget{CPUs: *cpus, Memory: *memory}
-	res, err := cl.Join(ctx, api.JoinRequest{Code: *code, Name: *name, Budget: budget, Labels: labels.vals,
-		Platform: a.GOOS + "/" + runtime.GOARCH, Version: Version})
+	platform := a.GOOS + "/" + runtime.GOARCH
+	var res api.JoinResult
+	var err error
+	if *code != "" {
+		res, err = cl.Join(ctx, api.JoinRequest{Code: *code, Name: *name, Budget: budget, Labels: labels.vals, Platform: platform, Version: Version})
+	} else {
+		res, err = a.requestJoin(ctx, cf.c, cl, api.JoinAsk{Name: *name, Budget: budget, Labels: labels.vals, Platform: platform,
+			Version: Version, InstallID: installID}, *wait)
+	}
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels, DockerHost: *dockerHost, HelperImage: *helperRef}
+	// The machine's record is what counts: an admin's approval may have changed its budget or
+	// labels, and the agent sends both with every lease poll.
+	if res.Machine.Budget.CPUs > 0 {
+		budget = res.Machine.Budget
+	}
+	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels,
+		DockerHost: *dockerHost, HelperImage: *helperRef, InstallID: installID}
 	if cfg.Name == "" {
 		cfg.Name = *name
 	}
 	if len(cfg.Labels) == 0 {
 		cfg.Labels = labels.vals
-	}
-	// Keep the install id of an earlier join on this machine: the agent only cleans up what
-	// carries its install id, so a new one would orphan the earlier install's leftovers.
-	cfg.InstallID = agent.NewInstallID()
-	if old, err := agent.LoadConfig(path); err == nil && old.InstallID != "" {
-		cfg.InstallID = old.InstallID
 	}
 	if err := cfg.Save(path); err != nil {
 		return a.fail(cf.c, err)
@@ -300,6 +331,136 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	fmt.Fprintf(a.Stdout, "Joined as %q (%g cpus, %s). Agent config: %s\n", cfg.Name, budget.CPUs, budget.Memory, path)
 	if *noService {
 		fmt.Fprintln(a.Stdout, "Start the agent with: pitlane agent")
+	}
+	return 0
+}
+
+// joinPollMax is the longest single poll of a join request (the server's long-poll cap).
+const joinPollMax = 60 * time.Second
+
+// requestJoin asks the server to join without a code, shows the verification code and waits up
+// to wait for an admin's decision. Approved, it returns the machine and its token as a join does.
+func (a *App) requestJoin(ctx context.Context, c common, cl *client.Client, ask api.JoinAsk, wait time.Duration) (api.JoinResult, error) {
+	r, err := cl.RequestJoin(ctx, ask)
+	if err != nil {
+		return api.JoinResult{}, err
+	}
+	w := a.Stdout
+	if c.json {
+		w = a.Stderr
+	}
+	fmt.Fprintf(w, "\nWaiting for approval… verification code %s\n\n", r.Verify)
+	fmt.Fprintf(w, "  Approve it in Pitlane (Machines → Pending) or with `pitlane machine approve %s`.\n", r.Verify)
+	fmt.Fprintf(w, "  Check that the admin sees the same code. Waiting up to %s.\n\n", wait)
+	deadline := time.Now().Add(wait)
+	failures := 0
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return api.JoinResult{}, &api.Error{Code: "join_pending", Message: fmt.Sprintf("join request %s was not approved within %s", r.Verify, wait),
+				Next: "run this again with a longer --wait (the new request replaces this one), or ask an admin for an invite"}
+		}
+		st, err := cl.JoinRequestStatus(ctx, r.ID, r.Secret, min(left, joinPollMax).Milliseconds())
+		if err != nil {
+			// The server may restart or the network drop while we wait: retry for a while.
+			if ctx.Err() == nil && api.IsCode(err, api.CodeInternal) && failures < a.RetryMax {
+				failures++
+				select {
+				case <-time.After(a.RetryDelay):
+				case <-ctx.Done():
+				}
+				continue
+			}
+			return api.JoinResult{}, err
+		}
+		failures = 0
+		if st.State == api.RequestJoined {
+			if st.Machine == nil || st.Token == "" {
+				return api.JoinResult{}, api.E(api.CodeInternal, "", "join request %s: approved, but the server sent no token", r.Verify)
+			}
+			fmt.Fprintf(w, "Approved.\n")
+			return api.JoinResult{Machine: *st.Machine, Token: st.Token}, nil
+		}
+	}
+}
+
+func (a *App) machineRequests(ctx context.Context, args []string) int {
+	cf := a.newFlags("machine requests", "(pending join requests; approve with `pitlane machine approve CODE`)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var rs []api.MachineRequest
+	if err := c.Do(ctx, "machines.requests", nil, nil, nil, &rs); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(rs)
+		return 0
+	}
+	if len(rs) == 0 {
+		fmt.Fprintln(a.Stdout, "No pending join requests.")
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "VERIFY\tNAME\tPLATFORM\tBUDGET\tLABELS\tSOURCE\tAGE")
+	for _, r := range rs {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%g cpu / %s\t%s\t%s\t%s\n", r.Verify, r.Name, dash(r.Platform), r.Budget.CPUs, r.Budget.Memory,
+			dash(strings.Join(r.Labels, ",")), r.Source, ago(r.CreatedAt))
+	}
+	tw.Flush()
+	return 0
+}
+
+func (a *App) machineApprove(ctx context.Context, args []string) int {
+	cf := a.newFlags("machine approve", "CODE|ID [--name N] [--cpus C] [--memory 8GiB] [--label l]...  (labels replace the requested ones)")
+	name := cf.String("name", "", "machine name (default: the requested one)")
+	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: the requested budget)")
+	memory := cf.String("memory", "", "memory jobs may use (default: the requested budget)")
+	var labels multi
+	labels.split = true
+	cf.Var(&labels, "label", "machine label, replacing the requested labels (repeatable)")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	if *memory != "" {
+		if _, err := api.ParseSize(*memory); err != nil {
+			return a.usageErr(cf, "%v", err)
+		}
+	}
+	return a.decideJoin(ctx, cf.c, "machines.approve", pos[0], api.ApproveRequest{Name: *name, Budget: api.Budget{CPUs: *cpus, Memory: *memory}, Labels: labels.vals})
+}
+
+func (a *App) machineReject(ctx context.Context, args []string) int {
+	cf := a.newFlags("machine reject", "CODE|ID")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	return a.decideJoin(ctx, cf.c, "machines.reject", pos[0], nil)
+}
+
+func (a *App) decideJoin(ctx context.Context, cc common, op, ref string, in any) int {
+	c, err := a.client(cc)
+	if err != nil {
+		return a.fail(cc, err)
+	}
+	var r api.MachineRequest
+	if err := c.Do(ctx, op, map[string]string{"ref": ref}, nil, in, &r); err != nil {
+		return a.fail(cc, err)
+	}
+	if cc.json {
+		a.printJSON(r)
+		return 0
+	}
+	if r.State == api.RequestApproved {
+		fmt.Fprintf(a.Stdout, "Approved %s: %q (%g cpu / %s) joins at its next poll.\n", r.Verify, r.Name, r.Budget.CPUs, r.Budget.Memory)
+	} else {
+		fmt.Fprintf(a.Stdout, "Rejected %s (%s from %s).\n", r.Verify, r.Name, r.Source)
 	}
 	return 0
 }

@@ -19,11 +19,12 @@ import (
 
 // Call is one recorded request.
 type Call struct {
-	Op    string
-	Path  map[string]string
-	Query map[string][]string
-	Body  []byte
-	Auth  string
+	Op     string
+	Path   map[string]string
+	Query  map[string][]string
+	Body   []byte
+	Auth   string
+	Header http.Header
 }
 
 // Fake is the fake server. Zero hooks mean sensible defaults.
@@ -52,6 +53,8 @@ type Fake struct {
 	OnWithdraw  func(j *api.Job) *api.Error // called before the default withdraw
 	OnNegotiate func(project string, r api.NegotiateRequest) api.NegotiateResult
 	OnUpload    func(project string, bundle []byte) (api.UploadResult, *api.Error)
+	// JoinStatuses are the answers of machines.request_status, in order; the last one repeats.
+	JoinStatuses []api.JoinRequestStatus
 }
 
 // New starts a fake server; it is closed with t.Cleanup by the caller (Close).
@@ -208,7 +211,7 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Calls = append(f.Calls, Call{Op: op.Name, Path: path, Query: r.URL.Query(), Body: body, Auth: r.Header.Get("Authorization")})
+	f.Calls = append(f.Calls, Call{Op: op.Name, Path: path, Query: r.URL.Query(), Body: body, Auth: r.Header.Get("Authorization"), Header: r.Header.Clone()})
 	if f.Token != "" && op.Scope != api.ScopeNone && r.Header.Get("Authorization") != "Bearer "+f.Token {
 		writeErr(w, api.E(api.CodeUnauthorized, "pitlane login", "bad token"))
 		return
@@ -392,6 +395,15 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, 200, out)
+	case "machines.request_status":
+		if len(f.JoinStatuses) == 0 {
+			writeJSON(w, 200, api.JoinRequestStatus{State: api.RequestPending})
+			return
+		}
+		writeJSON(w, 200, f.JoinStatuses[0])
+		if len(f.JoinStatuses) > 1 {
+			f.JoinStatuses = f.JoinStatuses[1:]
+		}
 	default:
 		if v, ok := f.Canned[op.Name]; ok {
 			writeJSON(w, 200, v)
