@@ -49,6 +49,9 @@ func Main(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("%s: %w", *cfgPath, err)
+	}
 	a, err := New(cfg)
 	if err != nil {
 		return err
@@ -94,12 +97,19 @@ type Agent struct {
 	heartbeat time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
 
 	mu       sync.Mutex
-	running  map[string]*api.Lease
+	running  map[string]*runningJob
 	wake     chan struct{}
 	projLock map[string]*sync.Mutex
 	imgLock  map[string]*sync.Mutex
 	killJobs context.CancelCauseFunc
 	done     chan struct{}
+}
+
+// runningJob is one attempt this agent holds.
+type runningJob struct {
+	lease  *api.Lease
+	cancel context.CancelCauseFunc
+	done   chan struct{} // closed once the attempt is cleaned up
 }
 
 // New prepares an agent from a validated config (no network or Docker calls yet).
@@ -122,7 +132,7 @@ func New(cfg *Config) (*Agent, error) {
 		mc:        newMachineClient(cfg.Server, cfg.Token),
 		budgetMem: mem,
 		logger:    log.New(os.Stderr, "pitlane agent: ", log.LstdFlags),
-		running:   map[string]*api.Lease{},
+		running:   map[string]*runningJob{},
 		wake:      make(chan struct{}, 1),
 		projLock:  map[string]*sync.Mutex{},
 		imgLock:   map[string]*sync.Mutex{},
@@ -170,12 +180,31 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	var wg sync.WaitGroup
 	fatal := a.poll(ctx, func(l *api.Lease) {
+		jctx, jcancel := context.WithCancelCause(jobsCtx)
+		rj := &runningJob{lease: l, cancel: jcancel, done: make(chan struct{})}
+		a.mu.Lock()
+		prev := a.running[l.JobID]
+		a.running[l.JobID] = rj
+		a.mu.Unlock()
+		if prev != nil {
+			// The server requeued the job (e.g. heartbeats were lost) and handed it back: the attempt
+			// still running here is stale. Stop it, then run the new attempt.
+			a.logf("job %s: new lease replaces the attempt still running here; stopping that one", l.JobID)
+			prev.cancel(errStale)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			a.runJob(jobsCtx, l)
+			defer close(rj.done)
+			defer jcancel(nil)
+			if prev != nil {
+				<-prev.done // same container and volume names: wait for its cleanup
+			}
+			a.runJob(jctx, l)
 			a.mu.Lock()
-			delete(a.running, l.JobID)
+			if a.running[l.JobID] == rj {
+				delete(a.running, l.JobID)
+			}
 			a.mu.Unlock()
 			a.signal()
 		}()
@@ -237,14 +266,6 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 		if l == nil {
 			continue
 		}
-		a.mu.Lock()
-		if _, dup := a.running[l.JobID]; dup {
-			a.mu.Unlock()
-			a.logf("lease for job %s which is already running here; ignored", l.JobID)
-			continue
-		}
-		a.running[l.JobID] = l
-		a.mu.Unlock()
 		a.logf("job %s (%s/%s @ %.12s, attempt %d) leased", l.JobID, l.Project, l.Scope, l.Commit, l.Attempt)
 		start(l)
 	}
@@ -264,9 +285,9 @@ func (a *Agent) hasCapacity() bool {
 	defer a.mu.Unlock()
 	var cpus float64
 	var mem int64
-	for _, l := range a.running {
-		cpus += l.Spec.Cost.CPUs
-		m, _ := api.ParseSize(l.Spec.Cost.Memory)
+	for _, rj := range a.running {
+		cpus += rj.lease.Spec.Cost.CPUs
+		m, _ := api.ParseSize(rj.lease.Spec.Cost.Memory)
 		mem += m
 	}
 	return cpus < a.cfg.Budget.CPUs && mem < a.budgetMem

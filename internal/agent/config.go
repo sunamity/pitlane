@@ -45,7 +45,8 @@ func expandHome(p string) string {
 	return p
 }
 
-// LoadConfig reads, defaults and validates a config file.
+// LoadConfig reads a config file and applies defaults. It does not validate (so `pitlane doctor`
+// can inspect a partial config); New and Main call Validate.
 func LoadConfig(path string) (*Config, error) {
 	b, err := os.ReadFile(expandHome(path))
 	if err != nil {
@@ -56,9 +57,6 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	c.applyDefaults()
-	if err := c.Validate(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
 	return &c, nil
 }
 

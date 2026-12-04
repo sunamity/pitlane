@@ -63,8 +63,21 @@ func (c *machineClient) do(ctx context.Context, method, path string, q url.Value
 	return resp, nil
 }
 
-// decodeError turns a non-2xx answer into an *api.Error, or an *api.LogConflict when a 409 carries
-// the server's accepted offset.
+// headerAccepted carries the server's accepted log offset on a 409 conflict from machine.log.
+const headerAccepted = "X-Pitlane-Accepted"
+
+// logConflict is a 409 conflict from machine.log that tells where to resend from.
+type logConflict struct {
+	err      *api.Error
+	accepted int64
+}
+
+func (c *logConflict) Error() string {
+	return fmt.Sprintf("%v (server holds %d bytes)", c.err, c.accepted)
+}
+
+// decodeError turns a non-2xx answer into an *api.Error, or a *logConflict when a 409 carries the
+// server's accepted offset (header X-Pitlane-Accepted, or an "accepted" field in the body).
 func decodeError(resp *http.Response) error {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var body struct {
@@ -78,10 +91,17 @@ func decodeError(resp *http.Response) error {
 		}
 	}
 	body.Status = resp.StatusCode
-	if body.Accepted != nil && resp.StatusCode == http.StatusConflict {
-		return &api.LogConflict{Code: body.Code, Message: body.Message, Next: body.Next, Accepted: *body.Accepted}
-	}
 	e := body.Error
+	if resp.StatusCode == http.StatusConflict && e.Code != api.CodeStaleLease {
+		if h := resp.Header.Get(headerAccepted); h != "" {
+			if n, err := strconv.ParseInt(h, 10, 64); err == nil {
+				return &logConflict{err: &e, accepted: n}
+			}
+		}
+		if body.Accepted != nil {
+			return &logConflict{err: &e, accepted: *body.Accepted}
+		}
+	}
 	return &e
 }
 
@@ -116,8 +136,8 @@ func asAPIError(err error) (*api.Error, bool) {
 	switch e := err.(type) {
 	case *api.Error:
 		return e, true
-	case *api.LogConflict:
-		return e.APIError(), true
+	case *logConflict:
+		return e.err, true
 	}
 	return nil, false
 }

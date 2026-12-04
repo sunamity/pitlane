@@ -142,7 +142,8 @@ func (f *fakeServer) handler() http.Handler {
 		if off > int64(len(j.log)) {
 			n := len(j.log)
 			f.mu.Unlock()
-			writeErr(w, api.E(api.CodeConflict, "", "gap"), map[string]any{"accepted": n})
+			w.Header().Set("X-Pitlane-Accepted", strconv.Itoa(n))
+			writeErr(w, api.E(api.CodeConflict, "", "gap"), nil)
 			return
 		}
 		defer f.mu.Unlock()
@@ -484,6 +485,29 @@ echo e > "$PITLANE_OUT/e.txt"`,
 		time.Sleep(200 * time.Millisecond)
 	}
 
+	// G: the server hands the job out again (new lease) while attempt 1 still runs here: attempt 1
+	// is stopped without a report and attempt 2 runs and reports.
+	jobG1 := fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo started-g1; sleep 300",
+		Cost: small, TimeoutSec: 600}, commit, nil)
+	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(logOf(jobG1), "started-g1"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("G1 never started:\n%s", logOf(jobG1))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	jobG2 := fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo g2-ran",
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.lease.LeaseID, j.lease.Attempt = "lease-job-g-2", 2 })
+	repG := waitReport(jobG2)
+	if repG.State != api.StatePassed || !strings.Contains(logOf(jobG2), "g2-ran") {
+		t.Errorf("G2: report %+v\n%s", repG, logOf(jobG2))
+	}
+	fs.mu.Lock()
+	repG1 := jobG1.report
+	fs.mu.Unlock()
+	if repG1 != nil {
+		t.Errorf("G1: the replaced attempt was reported: %+v", repG1)
+	}
+
 	// F still runs when the agent shuts down: after the grace period it is stopped and cleaned up,
 	// and not reported (the server requeues it when the lease expires).
 	jobF := fs.add("job-f", api.JobSpec{Image: "alpine:3.20", Command: "echo started-f; sleep 300",
@@ -551,5 +575,67 @@ echo e > "$PITLANE_OUT/e.txt"`,
 		if v.Labels[testLabel] != "1" {
 			t.Errorf("volume %s lacks the test label", v.Name)
 		}
+	}
+}
+
+// TestMainStartsAndStops runs the real entry point against a server that never has work.
+func TestMainStartsAndStops(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping a Docker test")
+	}
+	dk, err := docker.New("")
+	if err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	if err := dk.Ping(context.Background()); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	var mu sync.Mutex
+	var polls []api.LeaseRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req api.LeaseRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		polls = append(polls, req)
+		mu.Unlock()
+		if r.URL.Path != "/v1/machine/lease" || r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(400)
+			return
+		}
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	cfg := &Config{Server: srv.URL, Token: "tok", Name: "pt-main-" + randHex(4),
+		Budget: api.Budget{CPUs: 1, Memory: "1GiB"}, WorkDir: t.TempDir()}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Main(ctx, []string{"--config", path, "--grace", "1s"}) }()
+	time.Sleep(time.Second)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Main: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Main did not return after cancel")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(polls) < 2 || polls[0].Version != Version || polls[0].Budget.Memory != "1GiB" {
+		t.Fatalf("polls: %+v", polls)
+	}
+	// An invalid config is refused before anything runs.
+	os.WriteFile(path, []byte("server: x\n"), 0o600)
+	if err := Main(context.Background(), []string{"--config", path}); err == nil || !strings.Contains(err.Error(), "token is required") {
+		t.Fatalf("invalid config: %v", err)
 	}
 }

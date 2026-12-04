@@ -118,11 +118,11 @@ func (u *uploader) sync(ctx context.Context) error {
 				}
 				return errStaleLease
 			}
-			var lc *api.LogConflict
+			var lc *logConflict
 			if errors.As(err, &lc) && conflicts < 3 {
 				// The server holds a different amount than we thought: resend from its offset.
 				conflicts++
-				u.buf.ack(lc.Accepted)
+				u.buf.ack(lc.accepted)
 				continue
 			}
 			return err
@@ -174,7 +174,7 @@ func (u *uploader) flush(ctx context.Context) error {
 			return err
 		}
 		if err != nil && !retryable(err) {
-			if _, ok := err.(*api.LogConflict); !ok {
+			if _, ok := err.(*logConflict); !ok {
 				return err
 			}
 		}

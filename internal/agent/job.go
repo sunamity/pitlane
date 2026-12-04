@@ -84,15 +84,19 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	go func() { defer close(upDone); up.loop(upCtx, a.logf) }()
 
 	rep := j.execute(ctx)
+	// Why the job ended is decided now: a shutdown that starts during cleanup must not drop a
+	// result that is already complete.
+	cause := context.Cause(ctx)
 
-	// Cleanup never uses the job's context: it must run after cancellation too.
+	// Cleanup comes before the report so the server never hands out capacity whose containers are
+	// still here. It never uses the job's context: it must run after cancellation too. The
+	// uploader keeps heartbeating meanwhile.
 	cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer ccancel()
 	j.cleanup(cctx)
+	ccancel()
 	stopUp()
 	<-upDone
 
-	cause := context.Cause(ctx)
 	switch {
 	case errors.Is(cause, errStale):
 		a.logf("job %s: lease is stale; stopped without report", l.JobID)
@@ -101,14 +105,18 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 		a.logf("job %s: stopped by shutdown; the server will requeue it", l.JobID)
 		return
 	}
-	if err := up.flush(cctx); err != nil {
+	fctx, fcancel := context.WithTimeout(context.Background(), time.Minute)
+	defer fcancel()
+	if err := up.flush(fctx); err != nil {
 		if errors.Is(err, errStaleLease) {
 			a.logf("job %s: lease is stale; not reporting", l.JobID)
 			return
 		}
 		a.logf("job %s: %v", l.JobID, err)
 	}
-	if err := a.report(cctx, l, *rep); err != nil {
+	rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer rcancel()
+	if err := a.report(rctx, l, *rep); err != nil {
 		a.logf("job %s: report: %v", l.JobID, err)
 		return
 	}

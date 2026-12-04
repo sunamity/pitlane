@@ -113,6 +113,29 @@ func testClient(t *testing.T) *Client {
 	return c
 }
 
+// TestPullFallback checks that a refused anonymous pull goes on to the docker CLI (whose stored
+// credentials would apply). With a repository that exists nowhere, the CLI fails as well.
+func TestPullFallback(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	ref := "pitlane-test-no-such-repo-" + time.Now().Format("150405000000") + "/none:never"
+	var progress bytes.Buffer
+	_, err := c.EnsureImage(ctx, ref, &progress)
+	if err == nil {
+		t.Fatal("pull of a missing image succeeded")
+	}
+	if dockerCLI() == "" {
+		if !strings.Contains(err.Error(), "no docker CLI") {
+			t.Fatalf("without a CLI: %v", err)
+		}
+		return
+	}
+	if !strings.Contains(progress.String(), "retrying with") || !strings.Contains(err.Error(), "docker pull "+ref) {
+		t.Fatalf("fallback not taken: err %v; progress %q", err, progress.String())
+	}
+}
+
 func TestDockerLifecycle(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)

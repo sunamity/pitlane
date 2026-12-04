@@ -65,10 +65,10 @@ func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.
 	}
 	if f.conflicts > 0 {
 		f.conflicts--
-		return api.LogReply{}, &api.LogConflict{Code: api.CodeConflict, Accepted: int64(len(f.log))}
+		return api.LogReply{}, &logConflict{err: &api.Error{Code: api.CodeConflict, Status: 409}, accepted: int64(len(f.log))}
 	}
 	if off > int64(len(f.log)) {
-		return api.LogReply{}, &api.LogConflict{Code: api.CodeConflict, Accepted: int64(len(f.log))}
+		return api.LogReply{}, &logConflict{err: &api.Error{Code: api.CodeConflict, Status: 409}, accepted: int64(len(f.log))}
 	}
 	p = p[int64(len(f.log))-off:] // overlap: keep only the new part
 	if f.capBody > 0 && len(p) > f.capBody {
@@ -262,8 +262,16 @@ func TestConfigRoundTrip(t *testing.T) {
 		!strings.HasSuffix(got.WorkDir, filepath.Join(".pitlane", "agent")) || got.Labels[0] != "gpu" {
 		t.Fatalf("loaded %+v", got)
 	}
+	// A partial config loads (doctor inspects it); Validate and New refuse it.
 	os.WriteFile(path, []byte("server: x\nbudget: {cpus: 0, memory: lots}\n"), 0o600)
-	_, err = LoadConfig(path)
+	partial, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("partial config: %v", err)
+	}
+	if _, err := New(partial); err == nil {
+		t.Fatal("New accepted an invalid config")
+	}
+	err = partial.Validate()
 	if err == nil || !strings.Contains(err.Error(), "token is required") || !strings.Contains(err.Error(), "budget.memory") {
 		t.Fatalf("validation: %v", err)
 	}
@@ -288,6 +296,12 @@ func TestMachineClientErrors(t *testing.T) {
 			w.WriteHeader(204)
 		case strings.HasSuffix(r.URL.Path, "/attempt/log"):
 			off, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			if off == 7 { // the server's shape: plain error body, accepted in a header
+				w.Header().Set("X-Pitlane-Accepted", "3")
+				w.WriteHeader(409)
+				w.Write([]byte(`{"code":"conflict","message":"gap"}`))
+				return
+			}
 			if off != 0 {
 				w.WriteHeader(409)
 				w.Write([]byte(`{"code":"conflict","message":"gap","accepted":0}`))
@@ -307,9 +321,13 @@ func TestMachineClientErrors(t *testing.T) {
 		t.Fatalf("204 lease: %v %v", l, err)
 	}
 	_, err := c.Log(ctx, "j", "l", 5, nil)
-	var lc *api.LogConflict
-	if !errors.As(err, &lc) || lc.Accepted != 0 || !isCode(err, api.CodeConflict) {
+	var lc *logConflict
+	if !errors.As(err, &lc) || lc.accepted != 0 || !isCode(err, api.CodeConflict) {
 		t.Fatalf("conflict: %#v", err)
+	}
+	_, err = c.Log(ctx, "j", "l", 7, nil)
+	if !errors.As(err, &lc) || lc.accepted != 3 {
+		t.Fatalf("conflict with header: %#v", err)
 	}
 	if _, err := c.Log(ctx, "j", "l", 0, nil); !isCode(err, api.CodeStaleLease) || retryable(err) {
 		t.Fatalf("stale: %v", err)
