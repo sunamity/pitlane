@@ -5,7 +5,12 @@
 #
 #   sh uninstall.sh [--yes] [--dry-run]
 #
-# For tests only: PITLANE_BIN_DIR (where pitlane is installed; then only there).
+# The server keeps listing the machine until an admin runs `pitlane machine remove <name>`. If an
+# admin token for the machine's server is at hand (PITLANE_TOKEN, the `pitlane login` config, or
+# this host's admin.token when the server runs here), it offers to do that too (--yes: does it).
+#
+# For tests only: PITLANE_BIN_DIR (where pitlane is installed; then only there), PITLANE_SERVE_YAML
+# (the server's serve.yaml instead of /etc/pitlane/serve.yaml).
 
 set -u
 
@@ -13,7 +18,8 @@ usage() {
 	cat <<'EOF'
 Usage: uninstall.sh [--yes] [--dry-run]
 
-  --yes       do not ask before removing
+  --yes       do not ask before removing (also removes the machine on the server, given an
+              admin token)
   --dry-run   show what would be removed; change nothing
   -h, --help  this help
 EOF
@@ -49,6 +55,62 @@ confirm() {
 	y | Y | yes | Yes | YES) return 0 ;;
 	esac
 	return 1
+}
+
+# ask QUESTION: like confirm, but without a terminal (and without --yes) the answer is no. A dry
+# run shows what a yes would do.
+ask() {
+	[ "$YES" = 1 ] || [ "$DRY_RUN" = 1 ] && return 0
+	(: </dev/tty) 2>/dev/null || return 1
+	confirm "$1"
+}
+
+# yaml_value FILE KEY: a top-level scalar of a flat YAML file (agent.yaml, serve.yaml).
+yaml_value() {
+	sed -n "s/^$2:[[:space:]]*//p" "$1" 2>/dev/null | head -n 1 |
+		sed "s/[[:space:]][[:space:]]*#.*\$//; s/[[:space:]]*\$//; s/^[\"']//; s/[\"']\$//"
+}
+
+# find_admin: is there an admin token for the machine's server? It asks the server for its token
+# list (admin only, changes nothing), first with PITLANE_TOKEN or the login config, then with
+# this host's admin.token. Sets ADMIN_TOKEN ('' = PITLANE_TOKEN or the login config).
+find_admin() {
+	ADMIN_TOKEN=''
+	[ -n "$BIN" ] && [ -n "$MNAME" ] && [ -n "$MSERVER" ] || return 1
+	PITLANE_SERVER=$MSERVER "$BIN" tokens --json >/dev/null 2>&1 </dev/null && return 0
+	conf=${PITLANE_SERVE_YAML:-/etc/pitlane/serve.yaml}
+	data=$(yaml_value "$conf" data_dir)
+	[ -n "$data" ] || [ -n "${PITLANE_SERVE_YAML:-}" ] || data=/var/lib/pitlane
+	[ -n "$data" ] && [ -r "$data/admin.token" ] || return 1
+	ADMIN_TOKEN=$(cat "$data/admin.token" 2>/dev/null) || return 1
+	[ -n "$ADMIN_TOKEN" ] && PITLANE_SERVER=$MSERVER PITLANE_TOKEN=$ADMIN_TOKEN "$BIN" tokens --json >/dev/null 2>&1 </dev/null
+}
+
+# remove_on_server removes the machine from its server with an admin token, if there is one and
+# the user agrees; otherwise it says how. It sets REMOVED=1 when the server forgot the machine.
+remove_on_server() {
+	REMOVED=0
+	[ -n "$MNAME" ] || return 0
+	step "The server ${MSERVER:-(unknown)} still lists this machine as $MNAME"
+	say "    Its token stays valid and it shows as offline until an admin runs:"
+	say "      pitlane machine remove $MNAME"
+	if ! find_admin; then
+		say "    (No admin token for that server here: run it where you are logged in as an admin.)"
+		return 0
+	fi
+	ask "An admin token for $MSERVER is available. Remove $MNAME from the server now?" || {
+		say "    Not removed on the server."
+		return 0
+	}
+	if [ "$DRY_RUN" = 1 ]; then
+		say "    [dry-run] pitlane machine remove $MNAME (server $MSERVER)"
+		return 0
+	fi
+	if PITLANE_SERVER=$MSERVER PITLANE_TOKEN=${ADMIN_TOKEN:-${PITLANE_TOKEN:-}} "$BIN" machine remove "$MNAME" </dev/null; then
+		REMOVED=1
+	else
+		warn "pitlane machine remove $MNAME failed; an admin can run it later"
+	fi
 }
 
 main() {
@@ -91,10 +153,17 @@ main() {
 	fi
 	confirm "Remove Pitlane from this machine?" || die "nothing removed"
 
+	# The machine's name and server, read before `machine leave` deletes its config.
+	agent_cfg=${HOME:-/nonexistent}/.config/pitlane/agent.yaml
+	MNAME=$(yaml_value "$agent_cfg" name)
+	MSERVER=$(yaml_value "$agent_cfg" server)
+
 	if [ -n "$BIN" ]; then
 		step "pitlane machine leave"
 		run "$BIN" machine leave || warn "pitlane machine leave failed; remove the agent service yourself (see docs/operations.md)"
 	fi
+	# Before the binary goes: it is what talks to the server.
+	remove_on_server
 	printf '%s\n' "$bins" | while IFS= read -r b; do
 		[ -n "$b" ] || continue
 		step "Removing $b"
@@ -109,7 +178,11 @@ main() {
 
 	say ""
 	say "Pitlane is removed from this machine. Left in place:"
-	say "  - On the server, the machine stays listed until an admin runs: pitlane machine remove <name>"
+	if [ "$REMOVED" = 1 ]; then
+		say "  - Nothing on the server: $MNAME was removed from $MSERVER."
+	else
+		say "  - On the server ${MSERVER:-of this machine}, the machine stays listed until an admin runs: pitlane machine remove ${MNAME:-<name>}"
+	fi
 	say "  - Docker volumes (git mirrors, caches): docker volume ls --filter label=dev.pitlane.agent=<name>"
 	say "    then: docker volume ls -q --filter label=dev.pitlane.agent=<name> | xargs docker volume rm"
 	if [ "$OS" = Darwin ]; then

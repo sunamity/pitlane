@@ -46,7 +46,12 @@ machine)
 			echo "Joined as \"box\" (6 cpus, 16GiB)."
 		fi ;;
 	leave) echo "Removed the agent service and config." ;;
+	remove) echo "remove server=${PITLANE_SERVER:-} token=${PITLANE_TOKEN:-}" >>"$STUB_LOG"; echo "removed $3" ;;
 	esac ;;
+tokens)
+	# Admin only: STUB_ADMIN is the admin token the server accepts.
+	echo "tokens server=${PITLANE_SERVER:-} token=${PITLANE_TOKEN:-}" >>"$STUB_LOG"
+	[ -n "${STUB_ADMIN:-}" ] && [ "${PITLANE_TOKEN:-}" = "$STUB_ADMIN" ] ;;
 esac
 `
 
@@ -217,6 +222,7 @@ func newEnv(t *testing.T, osName, arch string) *env {
 		"STUB_LOG": e.log, "STUB_STATE": e.state, "STUB_DIR": e.stubs,
 		"PITLANE_BIN_DIR": e.bin, "PITLANE_APPS_DIR": e.apps, "PITLANE_INSTALL_SOCKETS": "",
 		"PITLANE_INSTALL_POLL": "1", "PITLANE_INSTALL_TIMEOUT": "3",
+		"PITLANE_SERVE_YAML": filepath.Join(e.dir, "serve.yaml"), // none: never the host's server
 	}
 	return e
 }
@@ -679,4 +685,80 @@ func TestUninstall(t *testing.T) {
 		t.Fatalf("not removed: %s", e.calls())
 	}
 	mustContain(t, "output", out, "pitlane machine remove <name>", "sudo tailscale logout")
+}
+
+// uninstall runs uninstall.sh (a file, as the release ships it) on a joined machine "box".
+func (e *env) uninstall(args ...string) (int, string) {
+	e.t.Helper()
+	os.MkdirAll(e.bin, 0o755)
+	os.WriteFile(filepath.Join(e.bin, "pitlane"), []byte(fakePitlane), 0o755)
+	cfg := filepath.Join(e.vars["HOME"], ".config", "pitlane")
+	os.MkdirAll(cfg, 0o755)
+	os.WriteFile(filepath.Join(cfg, "agent.yaml"), []byte("server: http://srv.example.invalid:7420\ntoken: plm_x\nname: box\n"), 0o600)
+	script, _ := filepath.Abs("uninstall.sh")
+	return e.runCmd(exec.Command(shells(e.t)[0], append([]string{script}, args...)...))
+}
+
+// The server keeps the machine after an uninstall: the uninstaller says so, and removes it there
+// when an admin token for the machine's server is at hand.
+func TestUninstallRemoveOnServer(t *testing.T) {
+	const srv = "http://srv.example.invalid:7420"
+	t.Run("no admin token", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "output", out, "The server "+srv+" still lists this machine as box", "pitlane machine remove box",
+			"No admin token for that server here", "the machine stays listed until an admin runs: pitlane machine remove box")
+		if strings.Contains(e.calls(), "pitlane machine remove") {
+			t.Fatalf("removed without an admin token:\n%s", e.calls())
+		}
+	})
+	t.Run("PITLANE_TOKEN", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = "adm-env", "adm-env"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		calls := e.calls()
+		// leave, then remove on the machine's own server, then the binary goes.
+		mustContain(t, "calls", calls, "pitlane machine leave\n", "pitlane machine remove box\nremove server="+srv+" token=adm-env\n")
+		if strings.Index(calls, "machine leave") > strings.Index(calls, "machine remove") {
+			t.Fatalf("order:\n%s", calls)
+		}
+		mustContain(t, "output", out, "box was removed from "+srv)
+		if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil {
+			t.Fatal("binary not removed")
+		}
+	})
+	t.Run("local admin.token", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		data := filepath.Join(e.dir, "srvdata")
+		os.MkdirAll(data, 0o700)
+		os.WriteFile(filepath.Join(data, "admin.token"), []byte("adm-local\n"), 0o600)
+		os.WriteFile(e.vars["PITLANE_SERVE_YAML"], []byte("data_dir: "+data+"  # comment\n"), 0o644)
+		e.vars["STUB_ADMIN"] = "adm-local"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "calls", e.calls(), "remove server="+srv+" token=adm-local\n")
+		if strings.Contains(out, "adm-local") {
+			t.Fatal("the admin token was shown")
+		}
+	})
+	t.Run("dry run", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = "adm-env", "adm-env"
+		code, out := e.uninstall("--dry-run")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "output", out, "[dry-run] pitlane machine remove box (server "+srv+")")
+		if strings.Contains(e.calls(), "pitlane machine") {
+			t.Fatalf("a dry run changed something:\n%s", e.calls())
+		}
+	})
 }
