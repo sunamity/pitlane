@@ -10,15 +10,20 @@ import (
 )
 
 // agentsQuery reads the jobs agents.list groups: created or finished since the cutoff, or still
-// active. Each OR term carries org so that it has its own index (jobs_created, jobs_finished,
-// jobs_state) and SQLite answers it from those, never scanning the org's jobs.
+// active, at most agentsMaxJobs of them, newest first. Each OR term carries org so that it has
+// its own index (jobs_created, jobs_finished, jobs_state) and SQLite answers it from those, never
+// scanning the org's jobs.
 const agentsQuery = `SELECT id, seq, project, scope, title, state, branch, labels, submitted_by, created_at, started_at, finished_at
 	FROM jobs WHERE (org = ?1 AND created_at >= ?2) OR (org = ?1 AND finished_at >= ?2) OR (org = ?1 AND state IN ('queued', 'running'))
-	ORDER BY seq DESC`
+	ORDER BY seq DESC LIMIT ?3`
+
+// agentsMaxJobs caps the jobs agents.list reads: on a busy server the newest ones are enough to
+// show the recent sessions.
+const agentsMaxJobs = 2000
 
 func (s *Store) Agents(ctx context.Context, org string, since time.Time) ([]api.AgentSession, error) {
 	cut := ms(since)
-	rows, err := s.db.QueryContext(ctx, agentsQuery, org, cut)
+	rows, err := s.db.QueryContext(ctx, agentsQuery, org, cut, agentsMaxJobs)
 	if err != nil {
 		return nil, err
 	}

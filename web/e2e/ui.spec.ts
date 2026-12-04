@@ -123,7 +123,7 @@ test("the Agents page shows a session submitted with PITLANE_SESSION and PITLANE
   })
   await login(page, env("PITLANE_E2E_ADMIN"))
   await page.goto("/agents")
-  const card = page.locator(`[data-agent-session="session:${session}"]`)
+  const card = page.locator(`[data-agent-session="session:${session}/token:admin"]`)
   await expect(card).toContainText("Teach the queue to group by branch")
   await expect(card).toContainText("e2e-agent")
   await expect(card).toContainText("model-e2e")

@@ -21,7 +21,7 @@ func onBranch(b, repo string) sub {
 	return func(s *store.Submission) { s.Request.Branch, s.Request.Repo = b, repo }
 }
 
-// testAgents: jobs grouped by session, else agent, else token; old finished jobs drop out,
+// testAgents: jobs grouped by token and session, else token and agent, else token; old finished jobs drop out,
 // active ones stay; branch and repo are stored and not part of the dedupe key.
 func testAgents(t *testing.T, e *env) {
 	e.project()
@@ -50,6 +50,9 @@ func testAgents(t *testing.T, e *env) {
 	}
 	e.clock.Advance(time.Minute)
 	tok := e.submit("unit", by("carol"))
+	// Another submitter picking the same session id gets a session of its own.
+	e.clock.Advance(time.Second)
+	other := e.submit("unit", labels("session", "s1", "session_title", "Someone else's"), by("dave"))
 	// Same commit and scope from another branch joins: the job keeps its first branch.
 	again, err := e.submitErr("unit", onCommit(tok.Commit), by("carol"), onBranch("other", "x/y"))
 	e.must(err)
@@ -63,19 +66,22 @@ func testAgents(t *testing.T, e *env) {
 	for _, g := range got {
 		keys[g.Key] = g
 	}
-	if len(got) != 3 || got[0].Key != "token:carol" {
+	if len(got) != 4 || got[0].Key != "session:s1/token:dave" || got[1].Key != "token:carol" {
 		t.Fatalf("sessions %+v", got)
 	}
-	s1 := keys["session:s1"]
+	if d := keys["session:s1/token:dave"]; d.Token != "dave" || d.Session != "s1" || d.SessionTitle != "Someone else's" || len(d.Jobs) != 1 || d.Jobs[0].ID != other.ID {
+		t.Fatalf("dave's s1 %+v", d)
+	}
+	s1 := keys["session:s1/token:alice"]
 	if s1.Agent != "coder" || s1.SessionTitle != "VAT export" || s1.Model != "model-a" || s1.Link != "https://agents.example.com/s1" ||
 		s1.Token != "alice" || s1.Branch != "feature/vat" || s1.Failed != 1 || len(s1.Jobs) != 2 || s1.Jobs[0].ID != a2.ID ||
 		s1.Current == nil || s1.Current.ID != a2.ID || s1.Running != 1 {
 		t.Fatalf("s1 %+v", s1)
 	}
-	if r := keys["agent:reviewer"]; r.Token != "bot" || r.Current == nil || r.Current.ID != stale.ID || r.Queued != 1 || len(r.Jobs) != 1 {
+	if r := keys["agent:reviewer/token:bot"]; r.Token != "bot" || r.Current == nil || r.Current.ID != stale.ID || r.Queued != 1 || len(r.Jobs) != 1 {
 		t.Fatalf("reviewer %+v", r)
 	}
-	if _, ok := keys["session:s-old"]; ok {
+	if _, ok := keys["session:s-old/token:alice"]; ok {
 		t.Fatal("a session idle for 48h is listed")
 	}
 }

@@ -199,7 +199,7 @@ func TestAgentsQueryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+agentsQuery, "default", 0)
+	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+agentsQuery, "default", 0, agentsMaxJobs)
 	if err != nil {
 		t.Fatal(err)
 	}

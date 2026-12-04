@@ -42,16 +42,17 @@ func WithAgentLabels(labels map[string]string, getenv func(string) string) map[s
 	return out
 }
 
-// AgentSession is one agent session's recent jobs (agents.list): jobs grouped by their session
-// label, else their agent label, else the submitting token.
+// AgentSession is one agent session's recent jobs (agents.list): jobs grouped by the submitting
+// token and their session label, else the token and their agent label, else the token alone.
 type AgentSession struct {
-	Key          string    `json:"key"` // "session:<id>", "agent:<name>" or "token:<name>"
+	// Key is "session:<id>/token:<name>", "agent:<name>/token:<name>" or "token:<name>".
+	Key          string    `json:"key"`
 	Agent        string    `json:"agent,omitempty"`
 	Session      string    `json:"session,omitempty"`
 	SessionTitle string    `json:"session_title,omitempty"`
 	Model        string    `json:"model,omitempty"`
 	Link         string    `json:"link,omitempty"`
-	Token        string    `json:"token"`            // the token of its newest job
+	Token        string    `json:"token"`            // the token that submitted its jobs
 	Branch       string    `json:"branch,omitempty"` // of its newest job
 	LastActivity time.Time `json:"last_activity"`
 	// Current is its running job, else its oldest queued one.
