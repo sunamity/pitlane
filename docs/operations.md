@@ -143,7 +143,7 @@ A brand-new machine cannot fetch `install.sh` before it reaches the server, so t
 Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not downloaded again. `machine join --skip-if-joined` asks the server whether it still accepts the machine's agent token (`GET /v1/machine`, which changes nothing):
 
 - **Accepted:** the join is kept and the code is not used. The agent config takes the server URL as given and the options passed (`--cpus`, `--memory`, `--label`, `--docker-host`, `--helper-image`). The machine keeps its joined name: a different `--name` is ignored with a warning (to rename, `pitlane machine leave` and join again).
-- **Rejected** (the machine was removed, or this is another server): the machine joins again with the code and keeps its `install_id`.
+- **Rejected** (the machine was removed, or this is another server), or **unknown** (the token is valid but the server has no record of its machine any more): the machine joins again with the code and keeps its `install_id`.
 - **The server does not answer:** join fails and changes nothing.
 
 Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and pulls the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them.

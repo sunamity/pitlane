@@ -222,9 +222,10 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 					fmt.Fprintf(a.Stdout, "Updated in the agent config: %s.\n", strings.Join(updated, ", "))
 				}
 				return 0
-			case api.IsCode(err, api.CodeUnauthorized) || api.IsCode(err, api.CodeForbidden):
-				// The server no longer knows this token (machine removed, another server): join
-				// with the code. The install id is kept below.
+			case api.IsCode(err, api.CodeUnauthorized) || api.IsCode(err, api.CodeForbidden) || api.IsCode(err, api.CodeNotFound):
+				// The server no longer knows this token (machine removed, another server), or the
+				// token is valid but its machine record is gone (not_found): join with the code.
+				// The install id is kept below.
 			default:
 				// Unknown whether the token still works: change nothing.
 				return a.fail(cf.c, err)
@@ -291,7 +292,8 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 }
 
 // machineSelf asks the server at server which machine the agent token belongs to (machine.self,
-// which changes nothing). A rejected token fails with unauthorized or forbidden.
+// which changes nothing). A rejected token fails with unauthorized or forbidden; a token whose
+// machine record is gone fails with not_found.
 func machineSelf(ctx context.Context, server, token string) (api.Machine, error) {
 	c := client.New(client.Config{Server: server, Token: token})
 	c.UserAgent = "pitlane-cli/" + Version

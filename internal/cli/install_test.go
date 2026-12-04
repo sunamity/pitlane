@@ -201,6 +201,20 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 		t.Fatalf("rejoin: %d joins, config %+v", len(f.CallsOf("machines.join")), cfg)
 	}
 
+	// The token is still accepted, but the server no longer has its machine (machine.self:
+	// not_found): join again with the code instead of failing on every re-run.
+	f.Token = "t2"
+	f.Errors["machine.self"] = &api.Error{Code: api.CodeNotFound, Message: "machine box is not on the server"}
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t3"}
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c5", "--memory", "4GiB", "--skip-if-joined"); code != 0 {
+		t.Fatalf("rejoin after not_found: exit %d: %s", code, ta.errb.String())
+	}
+	cfg, _ = agent.ReadConfig(cfgPath)
+	if len(f.CallsOf("machines.join")) != 3 || cfg.Token != "t3" || cfg.InstallID != first.InstallID {
+		t.Fatalf("rejoin after not_found: %d joins, config %+v", len(f.CallsOf("machines.join")), cfg)
+	}
+	delete(f.Errors, "machine.self")
+
 	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--docker-host", "/var/run/docker.sock"); code != ExitUsage {
 		t.Fatalf("a docker host without scheme: %d", code)
 	}
