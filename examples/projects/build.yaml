@@ -1,0 +1,42 @@
+# A project whose image the machines build from its own repository: no registry, no registry
+# tokens. The first job on each platform builds it, uploads it to the server, and every other
+# machine loads it from there. Apply with:
+#   pitlane project apply examples/projects/build.yaml
+#
+# The Dockerfile lives in the repository (examples/images/build/Dockerfile shows one). It starts
+# from the machine's own base image, which every build gets as the build arg PITLANE_BASE:
+#
+#   ARG PITLANE_BASE=pitlane-base
+#   FROM ${PITLANE_BASE}
+#   RUN apt-get update && apt-get install -y --no-install-recommends make python3 && rm -rf /var/lib/apt/lists/*
+#
+# The image is rebuilt only when ci/ (the context), the Dockerfile, the args or the Pitlane
+# release change. `pitlane images` lists the built images; the project page shows them.
+project: build-example
+build:
+  context: ci                  # a directory of the repository; its git tree keys the image
+  dockerfile: ci/Dockerfile    # the default; may also lie outside the context
+  args: { PYTHON_PIP: "24" }   # build args (visible to anyone who can read the project: no secrets)
+caches:
+  pip: /root/.cache/pip
+setup:
+  - make deps
+timeout: 30m
+scopes:
+  test:
+    command: make test
+    cost: { cpus: 2, memory: 2GiB }
+  integration:
+    command: make integration
+    cost: { cpus: 2, memory: 4GiB }
+    services:
+      # A service can be built too: here from the repository's api/ directory.
+      api: { build: { context: api }, cost: { cpus: 1, memory: 1GiB } }
+  lint:
+    # A scope may pull a ready-made image instead.
+    image: python:3.13-slim
+    command: python -m compileall -q .
+    cost: { cpus: 1, memory: 512MiB }
+  run:
+    allow_command: true
+    cost: { cpus: 2, memory: 2GiB }

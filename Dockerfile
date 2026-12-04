@@ -1,11 +1,14 @@
 # syntax=docker/dockerfile:1
 #
-# ghcr.io/sunamity/pitlane-base: a minimal Debian with git, a POSIX shell, CA certificates and the
-# linux `pitlane` binary at /usr/local/bin/pitlane.
+# pitlane-base: a minimal Debian with git, a POSIX shell, CA certificates and the linux `pitlane`
+# binary at /usr/local/bin/pitlane. Each release ships it as a docker-save tar per platform
+# (pitlane-base-linux-{amd64,arm64}.tar), which machines load from their server; no registry is
+# needed (it is also pushed to GHCR for anyone who wants it).
 #
-# It is two things at once:
-#   - the helper image: the machine agent runs short-lived `pitlane helper haves|checkout`
+# It is three things at once:
+#   - the helper image: the machine agent runs short-lived `pitlane helper haves|checkout|chown`
 #     containers from it to fill the per-project git mirror and the job workspace volumes;
+#   - the base of project images built from the repository (ARG PITLANE_BASE / FROM ${PITLANE_BASE});
 #   - a ready-made project image for scripts that need nothing beyond bash, git and curl.
 #
 # Any image with a POSIX shell can be a project image (`FROM node`, `FROM python`, your own…);

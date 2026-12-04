@@ -61,14 +61,14 @@ journalctl -u pitlane -f            # first start logs where the admin token was
 
 Invites and install commands carry `public_url`. Without it, they carry `http://<tailnet address>:<port>` when the server listens on a tailnet address (`listen: tailscale` or a tailnet IP). Only a loopback-only server (`listen: 127.0.0.1`) falls back to the address the invite request came in on, and the invite warns that other machines cannot reach it. Set `public_url` for a MagicDNS name.
 
-**Binaries for the machine installer.** The server hands out the installer (`GET /install.sh`) and the pitlane binaries (`GET /dl/pitlane-<os>-<arch>`, `GET /dl/SHA256SUMS`, `GET /dl/SHA256SUMS.sig`) to anything that reaches it, so a machine needs no GitHub access. Fetch the release files once per server version, with your own `gh` login:
+**Binaries and the base image for machines.** The server hands out the installer (`GET /install.sh`), the pitlane binaries (`GET /dl/pitlane-<os>-<arch>`), the base image (`GET /dl/pitlane-base-linux-<arch>.tar`, a `docker save` tar the agent loads), `GET /dl/SHA256SUMS` and `GET /dl/SHA256SUMS.sig` to anything that reaches it, so a machine needs no GitHub access and no container registry. Fetch the release files once per server version, with your own `gh` login:
 
 ```sh
 sudo GH_TOKEN="$(gh auth token)" pitlane release fetch      # this binary's version; --version vX.Y.Z for another
 sudo pitlane doctor                                         # "downloads: installer binaries in …"
 ```
 
-`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `install.sh`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature of `SHA256SUMS` with the release key built into the binary and each file against `SHA256SUMS`, and only then moves them into `downloads_dir` (readable by the `pitlane` user). An unsigned or badly signed release is refused. `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those seven release files into `downloads_dir` yourself. Only these seven names are served: no listing, no other file of the data directory.
+`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `pitlane-base-linux-{amd64,arm64}.tar`, `install.sh`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature of `SHA256SUMS` with the release key built into the binary and each file against `SHA256SUMS`, and only then moves them into `downloads_dir` (readable by the `pitlane` user). An unsigned or badly signed release is refused. `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those nine release files into `downloads_dir` yourself. Only these nine names are served: no listing, no other file of the data directory. The two base image tars take about 400 MiB.
 
 ### Trust
 
@@ -81,7 +81,7 @@ Release files are signed. The release workflow signs `SHA256SUMS` with the relea
   ```
 
   Saved as `allowed_signers`, this line checks any release by hand: `ssh-keygen -Y verify -f allowed_signers -I pitlane-release -n pitlane-release -s SHA256SUMS.sig <SHA256SUMS`, then `sha256sum --ignore-missing -c SHA256SUMS`.
-- **What checks it:** `pitlane release fetch` (in Go, no `ssh-keygen` needed) before it moves any file, and the installer (with `ssh-keygen -Y verify`, part of OpenSSH on macOS and Linux) before it compares the binary's checksum. Both refuse a missing or invalid signature. `install.sh --insecure-skip-signature` exists for development builds only and warns loudly; the binary is then only as trustworthy as the server.
+- **What checks it:** `pitlane release fetch` (in Go, no `ssh-keygen` needed) before it moves any file, the agent before it loads the base image it downloads from the server, and the installer (with `ssh-keygen -Y verify`, part of OpenSSH on macOS and Linux) before it compares the binary's checksum. Both refuse a missing or invalid signature. `install.sh --insecure-skip-signature` exists for development builds only and warns loudly; the binary is then only as trustworthy as the server.
 - **The installer script itself** comes from where you fetch it. `curl … <server>/install.sh | sh` trusts the server for the script (it then checks the binaries against the release key it carries). `gh release download … -p install.sh` gets the script from the GitHub release. To check a downloaded copy against the signed release before running it: `curl -fsSL -o install.sh <server>/install.sh && sh install.sh --verify-only --server <server>`. That check runs inside the script it checks, so for an independent check verify `SHA256SUMS` by hand as above and compare `sha256sum install.sh`.
 - **Key rotation:** make a new key (`ssh-keygen -t ed25519 -C pitlane-release`), put its private half into the `PITLANE_RELEASE_SIGNING_KEY` secret, and replace the public key in `internal/build`, `install.sh` and this page in one commit. The next release is signed with the new key and carries it. Installers and binaries from before keep trusting the old key, so they refuse the new release's files: upgrade the server binary first (`release fetch` of the new version with the new binary), then machines get the new installer from the server.
 
@@ -105,7 +105,7 @@ pitlane doctor
 
 ## 3. Add a project
 
-A project is a container image plus named scopes (command and cost). See [`examples/projects/`](../examples/projects) and the `ProjectSpec` type in `internal/api/types.go`.
+A project is a container image plus named scopes (command and cost). The image is either pulled (`image:`) or built by the machines from the repository (`build:`, below). See [`examples/projects/`](../examples/projects) and the `ProjectSpec` type in `internal/api/types.go`.
 
 ```sh
 pitlane project apply examples/projects/node.yaml --dry-run   # validates and shows the diff
@@ -116,6 +116,24 @@ pitlane settings set --limit full=1                           # at most one `cla
 ```
 
 Queued jobs keep the spec they were submitted with; a new version affects only new jobs. A repository can carry `.pitlane.yml` with `project: <name>` so that `pitlane run` there needs no `--project`.
+
+### From `image` to `build`
+
+With `build`, the machines build the project's image from its own repository and share it through the server: no registry, no registry tokens anywhere ([architecture §4, Images](architecture.md#images-built-from-the-repository)).
+
+1. Commit a Dockerfile, e.g. `ci/Dockerfile`. Start it from the machine's base image:
+
+   ```dockerfile
+   ARG PITLANE_BASE=pitlane-base
+   FROM ${PITLANE_BASE}
+   RUN apt-get update && apt-get install -y --no-install-recommends make && rm -rf /var/lib/apt/lists/*
+   ```
+
+   Every build gets `PITLANE_BASE` (and `BASE`, unless the project sets it) set to the machine's base image, which is never pulled, so `FROM ${BASE}` with a registry default works too. `FROM node:22` and other public images are pulled as usual. Builds use Docker's classic builder: no `RUN --mount`, heredocs or `# syntax=` lines.
+2. In the project, replace `image: …` with `build: { context: ci }` (`dockerfile:` defaults to `<context>/Dockerfile`; `args:` are build args, visible to anyone who can read the project). A scope may override it with its own `image` or `build`, and services may `build` too.
+3. `pitlane project apply`, then submit as before. The first job builds the image (`[pitlane] build:` lines in its log, its own `build_timeout`); `pitlane images` and the project page show it per platform.
+
+The image is keyed by the context's content, the Dockerfile, the args and the base image: a commit that leaves `ci/` alone reuses it; an upgraded Pitlane release builds it again on the new base.
 
 ## 4. Network: one tailnet or a shared node
 
@@ -166,24 +184,16 @@ Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not d
 - **Rejected** (the machine was removed, or this is another server), or **unknown** (the token is valid but the server has no record of its machine any more): the machine joins again with the code and keeps its `install_id`.
 - **The server does not answer:** join fails and changes nothing.
 
-Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and pulls the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them. The server keeps listing the machine (offline, its token still valid) until an admin runs `pitlane machine remove <name>`; `uninstall.sh` says so, and when an admin token for the machine's own server is at hand it offers to run it (`--yes` runs it without asking). It only uses a token with the server it belongs to: `PITLANE_TOKEN` when `PITLANE_SERVER` is the machine's server, the `pitlane login` config when its server is, or, on the server host, `admin.token` over loopback when `public_url` is the machine's server.
+Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and gets the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them. The server keeps listing the machine (offline, its token still valid) until an admin runs `pitlane machine remove <name>`; `uninstall.sh` says so, and when an admin token for the machine's own server is at hand it offers to run it (`--yes` runs it without asking). It only uses a token with the server it belongs to: `PITLANE_TOKEN` when `PITLANE_SERVER` is the machine's server, the `pitlane login` config when its server is, or, on the server host, `admin.token` over loopback when `public_url` is the machine's server.
 
 `machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
 
-**Private images.** The helper image `ghcr.io/sunamity/pitlane-base` and project images may be private. Right after joining, `machine join` pulls the helper image the way the agent does. If the registry refuses, it prints the fix and still completes the join:
-
-```sh
-docker login ghcr.io -u <your GitHub user>
-# password: a classic personal access token with the read:packages scope
-#   https://github.com/settings/tokens/new?scopes=read:packages
-```
-
-`pitlane doctor` checks the same thing (`helper image`) without pulling: the image is present, or the registry serves it. The registry check is anonymous, so after `docker login`, run `docker pull <image>` once for doctor to see it. The agent pulls through the Docker engine and falls back to the `docker` CLI, so stored credentials and credential helpers work. Give OrbStack's or Docker Desktop's VM at least the memory you budget for Pitlane.
+**The helper image comes from the server.** The agent's helper and base image is `pitlane-base:<its version>`. Right after joining, `machine join` gets it the way the agent does: it downloads `pitlane-base-linux-<arch>.tar` from the server's `/dl/`, checks it against the release's signed `SHA256SUMS` and loads it. No registry and no login are involved. If the server has no base image tars (`pitlane release fetch` on the server puts them there), join prints that fix and still completes. `pitlane doctor` checks the same thing (`helper image`) without downloading: the image is present, or the server serves it. A development build (version `dev`) builds `pitlane-base:dev` from its own binary instead. Project images built with `build:` come from the server the same way; images a project pulls (`image:`, services) are pulled anonymously, falling back to the `docker` CLI and its stored credentials. Give OrbStack's or Docker Desktop's VM at least the memory you budget for Pitlane.
 
 - **Budget** (`--cpus`, `--memory`) is what Pitlane may use at once, not what the laptop has. Leave room for yourself. Jobs only start when their cost fits the free budget.
 - **Labels.** The agent adds `linux` and the container architecture (`arm64` or `amd64`), because jobs run in Linux containers. Add your own (`--label mac`, `--label gpu`) for scopes with `requires`.
 - **Sleep and network loss** stop the heartbeat. After the lease TTL (default 30 s), the job is requeued on another machine; after `max_attempts` (default 2) it is `lost`. The cut-off machine kills the job itself once it has gone a full TTL without a successful heartbeat, and a removed machine kills its jobs at its next heartbeat, so the same job does not keep running in two places.
-- **`agent.yaml`** also holds `helper_image` (default `ghcr.io/sunamity/pitlane-base:latest`; `machine join --helper-image`; pin a version tag for reproducible fleets), `docker_host` (`machine join --docker-host`, e.g. Podman's socket; the installer sets it to the runtime it checked), `work_dir`, `pids_limit` (processes per container, default 4096), `volume_retention` (default `14d`), `cgroup_parent` (below) and `install_id`. Restart the agent after editing it.
+- **`agent.yaml`** also holds `helper_image` (default `pitlane-base:<the agent's version>`, loaded from the server; `machine join --helper-image` sets another, which is pulled), `docker_host` (`machine join --docker-host`, e.g. Podman's socket; the installer sets it to the runtime it checked), `work_dir`, `pids_limit` (processes per container, default 4096), `volume_retention` (default `14d`), `cgroup_parent` (below) and `install_id`. Restart the agent after editing it.
 - **`install_id`** is generated by `machine join` (kept when you join again on the same machine) and labels everything the agent creates (`dev.pitlane.install`). The agent only lists and removes containers, networks and volumes carrying both its name and this id. Containers or volumes from an agent version before install ids have no such label: Pitlane leaves them alone; remove them yourself once (`docker volume ls --filter label=dev.pitlane.agent=<name>`).
 - **Memory cap.** The scheduler admits jobs by their measured memory and limits each container to a margin above it (`memory_limit_factor`, architecture §3), but between heartbeats the jobs of a machine can together still use more than its budget. For a hard cap, put every container the agent creates under one cgroup with the budget as its memory limit:
   - **Linux:** create a systemd slice and name it as `cgroup_parent` in `agent.yaml`. `pitlane doctor` warns on Linux while no `cgroup_parent` is set.
@@ -281,7 +291,7 @@ To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it
   - macOS: `launchctl kickstart -k gui/$(id -u)/dev.pitlane.agent`
   - Linux: `sudo systemctl restart pitlane-agent` (or `systemctl --user restart pitlane-agent`)
 
-  On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. If you pin `helper_image`, move it to the matching `ghcr.io/sunamity/pitlane-base:<version>`.
+  On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. It loads the new release's `pitlane-base` from the server for its first job, so fetch the release files on the server first. Project images built with `build:` are keyed by the base image too: the first job of each project after an upgrade builds its image again.
 - Check with `pitlane version` and `pitlane machines` (each machine's `version`).
 
 ## 9. Backup and restore
@@ -292,6 +302,7 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 | --- | --- |
 | `pitlane.db` (+ `-wal`, `-shm`) | jobs, projects and versions, settings, machines, tokens (hashed), events |
 | `git/` | one bare mirror per project; snapshot commits of dirty work trees exist only here |
+| `images/` | project images the machines built (`<org>/<project>/<key>/<platform>.tar` and `.json`); machines can build them again, so a backup may skip them |
 | `logs/` | job logs |
 | `admin.token` | the bootstrap admin secret |
 | `csrf.key` | keys the CSRF tokens of people logged in through `auth` (without it, they reload the UI once) |
@@ -315,7 +326,8 @@ What grows, and what bounds it (settings via `pitlane settings`, agent fields in
 - **Job logs** (`logs/`): at most `log_max` per job (setting, default `32MiB`, all attempts together). The server keeps the first `log_max` bytes, then writes one `[pitlane] log truncated at N bytes` line and drops the rest of the job's output; its own lines (requeued, passed, …) still follow. Write long reports to `$PITLANE_OUT` instead, which has its own cap (`outputs_max`).
 - **Finished jobs** (database rows with their outputs, and their log files): kept for `retention` (setting, default `30d`; `0` keeps everything). Once an hour the server deletes jobs that ended longer ago and logs one summary line. Queued and running jobs are never deleted. Events (the audit log) are kept.
 - **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
-- **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<project>`) and the project's cache volumes. It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; images and anything else are left to you.
+- **Images** (`images/`): each image a project builds is stored once per key and platform, as the `docker save` tar of the whole image (base layers included, so typically a few hundred MiB). An upload is refused above `image_max` (default `8GiB`). Once an hour the server deletes images not used (submitted, built or loaded) within `image_retention` (default `14d`; `0` keeps every image), but always keeps each project's newest `image_keep` keys per platform (default 3) and images being built. Plan for about `image_keep` × platforms × image size per project, plus what changed within `image_retention`; `pitlane doctor` shows the disk images take and each project's last build, `pitlane images` lists them, and `pitlane images delete <key>` removes one (the next job that needs it builds it again).
+- **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<project>`) and the project's cache volumes. It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; images and anything else are left to you. Images it built or loaded (`pitlane.local/<project>:<key>`, labelled `dev.pitlane.project`) stay on the machine for the next job; remove old ones with `docker image ls --filter label=dev.pitlane.project=<project>`.
 
 ## 11. Troubleshooting
 
@@ -329,8 +341,10 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 | Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |
 | Installer: no `pitlane-<os>-<arch>` to download | `pitlane doctor` on the server (`downloads`) | `pitlane release fetch` on the server |
 | `machine token` fails in `pitlane doctor` | `pitlane machines` on your computer: was the machine removed? | Re-run the installer with a new invite code; it joins again |
-| `helper image` fails in `pitlane doctor` | `docker pull ghcr.io/sunamity/pitlane-base:latest` | `docker login ghcr.io` with a read:packages token |
-| Job `error` with a pull reason | `docker pull <image>` on that machine | `docker login`; publish the image for the machine's architecture (`linux/arm64` on Apple silicon) |
+| `helper image` fails in `pitlane doctor` | `pitlane doctor` on the server (`downloads`): are the `pitlane-base-linux-*.tar` files there? | `pitlane release fetch` on the server; the server and the machine must run the same release |
+| Job `error`, reason `image build failed: …` | The job log's `[pitlane] build:` lines | Fix the Dockerfile; a build that needs more time gets `build_timeout` (setting) |
+| A job waits with `[pitlane] image … is building on <machine>` | That machine's job log | Nothing: it loads the image once that build is uploaded; if that machine goes away, its build lease expires with its heartbeats and another machine builds |
+| Job `error` with a pull reason | `docker pull <image>` on that machine | Build the image from the repository instead (`build:`, §3); or make the image pullable from that machine, for its architecture (`linux/arm64` on Apple silicon) |
 | Job requeued or `lost` | The job log has `[pitlane] … lost the lease; requeued` | The machine slept or lost the network; raise `max_attempts` or keep it awake |
 | Job requeued with `[pitlane] out of memory at …; retrying with …` | The job used more than its learned memory × `memory_limit_factor`; it runs again at its declared memory (the attempt does not count) | Nothing, if it is rare. If it repeats for a scope, raise `memory_limit_factor` or `memory_headroom`; `pitlane settings set --memory-limit-factor 0` restores the declared limits |
 | Job `failed` with `out of memory` (exit 137) | It needs more than its declared memory | Raise the scope's `cost.memory` |

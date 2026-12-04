@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -186,5 +188,26 @@ func TestBuildPaths(t *testing.T) {
 	got := strings.Join(BuildPaths(s), ",")
 	if got != "ci,ci/Dockerfile,docker/web.df,web" {
 		t.Errorf("BuildPaths = %s", got)
+	}
+}
+
+// Every example project parses and validates, the one that builds its image included.
+func TestExampleProjects(t *testing.T) {
+	files, _ := filepath.Glob("../../examples/projects/*.yaml")
+	if len(files) < 4 {
+		t.Fatalf("examples: %v", files)
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec, _, err := ParseSpec(b)
+		if err == nil {
+			err = ValidateSpec(spec)
+		}
+		if err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
 	}
 }
