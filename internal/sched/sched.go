@@ -1,7 +1,7 @@
 // Package sched is the pure decision logic of the scheduler. The store gathers a snapshot
 // (machines with their running jobs, the queue, settings, the machines waiting right now, each
 // requester's recent usage) and sched decides from it alone: which job a polling machine takes,
-// which jobs are held back and why, when queued jobs will start, which preemptible jobs to stop,
+// which jobs are held back and why, when queued jobs are predicted to start, which preemptible jobs to stop,
 // and when the answer may change with nothing else changing. It reads no clock and keeps no
 // state, so the same snapshot always gives the same answer, and tests (and the simulator in
 // sim_test.go) drive it directly.

@@ -70,7 +70,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | --- | --- | --- |
 | `job.queued` | a job is accepted (not when joined) | `state`, `scope`, `commit` |
 | `job.started` | a machine leased it (the event's `machine` names it) | `state`, `attempt` |
-| `job.requeued` | a lease expired or its machine was removed | `state`, `attempt`, `reason` |
+| `job.requeued` | a lease expired, its machine was removed, or it was killed for memory below its declared limit (`reason` `oom`: it runs again at its declared memory and the attempt does not count) | `state`, `attempt`, `reason` |
 | `job.preempted` | a preemptible job was stopped for a higher-priority one and queued again (the attempt does not count) | `state`, `attempt`, `reason` |
 | `job.finished` | any final state | `state`, `attempt`, `reason`, `exit_code` (when there is one) |
 | `job.cancel_requested` | cancel on a running job (the machine stops it at its next heartbeat) | `reason` |

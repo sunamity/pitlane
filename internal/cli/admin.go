@@ -851,7 +851,7 @@ func (a *App) cmdProfiles(ctx context.Context, args []string) int {
 		}
 		cost := fmt.Sprintf("%g cpu / %s", p.SchedCost.CPUs, api.FormatMem(p.SchedCost.Memory))
 		if !p.Active {
-			cost += fmt.Sprintf(" (declared; learning needs %d runs)", sched.MinSamples)
+			cost += fmt.Sprintf(" (declared; learning needs %d passed runs)", sched.MinSamples)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%d\t%g cpu / %s\t%.2f cpu / %s\t%s / %s\t%s\n", p.Project, scope, p.Estimate.Samples,
 			p.Declared.CPUs, api.FormatMem(p.Declared.Memory), p.Estimate.CPUs, api.FormatMem(p.Estimate.Memory),

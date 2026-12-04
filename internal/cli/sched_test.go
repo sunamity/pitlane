@@ -44,7 +44,7 @@ func TestSchedulingCommands(t *testing.T) {
 		Estimate: api.Estimate{CPUs: 0.2, Memory: 300 << 20, Samples: 2}, SchedCost: api.Resources{CPUs: 1, Memory: 1536 << 20}}}
 	out = expect(0, "profiles", "--project", "p")
 	if !strings.Contains(out, "unit") || !strings.Contains(out, "4 cpu / 8GiB") || !strings.Contains(out, "0.8 cpu / 2GiB") ||
-		!strings.Contains(out, "1.5GiB (declared; learning needs 3 runs)") || !strings.Contains(out, "300MiB") {
+		!strings.Contains(out, "1.5GiB (declared; learning needs 3 passed runs)") || !strings.Contains(out, "300MiB") {
 		t.Fatalf("profiles: %s", out)
 	}
 	if q := f.CallsOf("profiles.list")[0].Query["project"]; len(q) != 1 || q[0] != "p" {
