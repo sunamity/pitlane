@@ -1,0 +1,414 @@
+package cli
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/agent"
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client"
+	"github.com/sunamity/pitlane/internal/client/clienttest"
+)
+
+func gitRun(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestRunSnapshotsUploadsAndExits(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	ta := newTestApp(t, f)
+	repo := ta.home
+	gitRun(t, repo, "init", "-q")
+	os.WriteFile(filepath.Join(repo, ".pitlane.yml"), []byte("project: demo\n"), 0o644)
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-q", "-m", "init")
+	os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("x"), 0o644)
+
+	var negotiated string
+	f.OnNegotiate = func(project string, r api.NegotiateRequest) api.NegotiateResult {
+		negotiated = r.Commit
+		return api.NegotiateResult{Present: false, Tips: []string{}}
+	}
+	var bundle []byte
+	f.OnUpload = func(project string, b []byte) (api.UploadResult, *api.Error) {
+		bundle = b
+		return api.UploadResult{Commits: []string{negotiated}}, nil
+	}
+	go func() {
+		waitFor(t, "submit", hasJob(f, "j1"))
+		f.Start("j1", "m1")
+		f.AppendLog("j1", "hello from remote\n")
+		f.Finish("j1", api.StateFailed, clienttest.Exit(7), "")
+	}()
+	code := ta.run("run", "--label", "requester=me", "--", "go", "test", "-run", "it's")
+	if code != 7 {
+		t.Fatalf("exit %d, stderr %s", code, ta.errb.String())
+	}
+	if ta.out.String() != "hello from remote\n" {
+		t.Fatalf("stdout %q", ta.out.String())
+	}
+	var req api.SubmitRequest
+	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
+	if req.Project != "demo" || req.Scope != "run" || req.Command != `go test -run 'it'"'"'s'` || req.Labels["requester"] != "me" {
+		t.Fatalf("request %+v", req)
+	}
+	head := gitRun(t, repo, "rev-parse", "HEAD")
+	if req.Commit != negotiated || req.Commit == head || !strings.HasPrefix(string(bundle), "# v2 git bundle") {
+		t.Fatalf("commit %s negotiated %s head %s", req.Commit, negotiated, head)
+	}
+	if gitRun(t, repo, "rev-parse", req.Commit+"^") != head {
+		t.Fatal("snapshot parent is not HEAD")
+	}
+	// run needs a project and a command or scope
+	ta2 := newTestApp(t, f)
+	if code := ta2.run("run", "--project", "p"); code != ExitUsage {
+		t.Fatal(code)
+	}
+}
+
+func TestShellJoin(t *testing.T) {
+	for in, want := range map[string]string{
+		"make test":          "make test",
+		"echo a b|it's":      `echo 'a b' 'it'"'"'s'`,
+		"x --flag=1 path/to": "x --flag=1 path/to",
+	} {
+		var args []string
+		if in == "echo a b|it's" {
+			args = []string{"echo", "a b", "it's"}
+		} else {
+			args = strings.Fields(in)
+		}
+		if in == "make test" {
+			args = []string{"make test"} // a single argument passes through
+		}
+		if got := shellJoin(args); got != want {
+			t.Errorf("%q: got %q want %q", in, got, want)
+		}
+	}
+}
+
+func TestLaunchdPlist(t *testing.T) {
+	p := LaunchdPlist("/Applications/A & B/pitlane", "/Users/dev")
+	var v struct {
+		Dict struct {
+			Keys    []string `xml:"key"`
+			Strings []string `xml:"string"`
+			Array   []string `xml:"array>string"`
+		} `xml:"dict"`
+	}
+	if err := xml.Unmarshal([]byte(p), &v); err != nil {
+		t.Fatalf("invalid XML: %v\n%s", err, p)
+	}
+	if v.Dict.Array[0] != "/Applications/A & B/pitlane" || v.Dict.Array[1] != "agent" {
+		t.Fatalf("args %v", v.Dict.Array)
+	}
+	for _, want := range []string{"<key>Label</key>\n\t<string>dev.pitlane.agent</string>", "<key>RunAtLoad</key>\n\t<true/>",
+		"<key>KeepAlive</key>\n\t<true/>", "<string>/Users/dev/Library/Logs/pitlane-agent.log</string>", "A &amp; B"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("plist lacks %q:\n%s", want, p)
+		}
+	}
+}
+
+func TestSystemdUnits(t *testing.T) {
+	sys := SystemdUnit("/opt/pit lane/pitlane", "/root", true)
+	for _, want := range []string{`ExecStart="/opt/pit lane/pitlane" agent`, `Environment="HOME=/root"`, "Restart=always",
+		"WantedBy=multi-user.target", "After=network-online.target docker.service"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system unit lacks %q:\n%s", want, sys)
+		}
+	}
+	user := SystemdUnit(`/home/u/100%/pit"lane`, "/home/u", false)
+	if !strings.Contains(user, `ExecStart="/home/u/100%%/pit\"lane" agent`) || !strings.Contains(user, "WantedBy=default.target") {
+		t.Errorf("user unit:\n%s", user)
+	}
+}
+
+func TestMachineJoinLinuxUserAndLeave(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box", Labels: []string{"linux", "big"}}, Token: "machine-secret"}
+	ta := newTestApp(t, nil)
+	code := ta.run("machine", "join", "--server", f.URL, "--code", "C0DE", "--cpus", "6", "--memory", "16GiB", "--label", "linux,big")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	var jr api.JoinRequest
+	json.Unmarshal(f.CallsOf("machines.join")[0].Body, &jr)
+	if jr.Code != "C0DE" || jr.Name != "box" || jr.Budget.CPUs != 6 || jr.Budget.Memory != "16GiB" || len(jr.Labels) != 2 || f.CallsOf("machines.join")[0].Auth != "" {
+		t.Fatalf("join request %+v", jr)
+	}
+	cfgPath := filepath.Join(ta.home, ".config", "pitlane", "agent.yaml")
+	st, err := os.Stat(cfgPath)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("agent config: %v %v", err, st)
+	}
+	cfg, _ := agent.LoadConfig(cfgPath)
+	if cfg.Token != "machine-secret" || cfg.Server != f.URL || cfg.Name != "box" || cfg.Budget.Memory != "16GiB" {
+		t.Fatalf("config %+v", cfg)
+	}
+	unit := filepath.Join(ta.home, ".config", "systemd", "user", "pitlane-agent.service")
+	b, err := os.ReadFile(unit)
+	if err != nil || !strings.Contains(string(b), `ExecStart="/opt/pit lane/pitlane" agent`) || !strings.Contains(string(b), "WantedBy=default.target") {
+		t.Fatalf("unit %v:\n%s", err, b)
+	}
+	cmds := strings.Join(ta.commands(), "\n")
+	if !strings.Contains(cmds, "systemctl --user daemon-reload") || !strings.Contains(cmds, "systemctl --user enable --now pitlane-agent.service") {
+		t.Fatalf("commands:\n%s", cmds)
+	}
+
+	if code := ta.run("machine", "leave"); code != 0 {
+		t.Fatal(code)
+	}
+	if _, err := os.Stat(unit); !os.IsNotExist(err) {
+		t.Fatal("unit not removed")
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatal("config not removed")
+	}
+	if !strings.Contains(strings.Join(ta.commands(), "\n"), "systemctl --user disable --now pitlane-agent.service") {
+		t.Fatal("service not stopped")
+	}
+	if !strings.Contains(ta.out.String(), "pitlane machine remove box") {
+		t.Fatalf("stdout %s", ta.out.String())
+	}
+}
+
+func TestMachineJoinDarwinAndRoot(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "mac"}, Token: "t"}
+	ta := newTestApp(t, nil)
+	ta.GOOS, ta.UID = "darwin", 501
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	var jr api.JoinRequest
+	json.Unmarshal(f.CallsOf("machines.join")[0].Body, &jr)
+	if jr.Budget.Memory != "8GiB" || !strings.HasPrefix(jr.Platform, "darwin/") || jr.Name != "box" {
+		t.Fatalf("defaults %+v", jr)
+	}
+	plist := filepath.Join(ta.home, "Library", "LaunchAgents", "dev.pitlane.agent.plist")
+	if b, err := os.ReadFile(plist); err != nil || !strings.Contains(string(b), "<string>/opt/pit lane/pitlane</string>") {
+		t.Fatalf("plist %v %s", err, b)
+	}
+	cmds := ta.commands()
+	want := []string{"sysctl -n hw.memsize", "launchctl bootout gui/501/dev.pitlane.agent", "launchctl bootstrap gui/501 " + plist}
+	if strings.Join(cmds, "|") != strings.Join(want, "|") {
+		t.Fatalf("commands %q", cmds)
+	}
+
+	root := newTestApp(t, nil)
+	root.UID = 0
+	if code := root.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB"); code != 0 {
+		t.Fatal(code)
+	}
+	if b, err := os.ReadFile(filepath.Join(root.SystemUnitDir, "pitlane-agent.service")); err != nil || !strings.Contains(string(b), "WantedBy=multi-user.target") || !strings.Contains(string(b), "HOME="+root.home) {
+		t.Fatalf("system unit %v %s", err, b)
+	}
+	if !strings.Contains(strings.Join(root.commands(), "|"), "systemctl enable --now pitlane-agent.service") {
+		t.Fatal(root.commands())
+	}
+
+	noSvc := newTestApp(t, nil)
+	if code := noSvc.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service"); code != 0 || len(noSvc.commands()) != 0 {
+		t.Fatalf("--no-service ran %v", noSvc.commands())
+	}
+}
+
+func TestCommandsAgainstFake(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Token = "test-token"
+	ta := newTestApp(t, f)
+	id := f.AddJob(api.Job{Project: "p", Scope: "s", Commit: sha, Labels: map[string]string{"branch": "x"}, State: api.StateRunning, Machine: "m1"})
+
+	reset := func() { ta.out.b.Reset(); ta.errb.b.Reset() }
+	expect := func(code int, args ...string) string {
+		t.Helper()
+		reset()
+		if got := ta.run(args...); got != code {
+			t.Fatalf("%v: exit %d want %d\nstdout %s\nstderr %s", args, got, code, ta.out.String(), ta.errb.String())
+		}
+		return ta.out.String()
+	}
+
+	if out := expect(0, "jobs"); !strings.Contains(out, id) || !strings.Contains(out, "branch=x") {
+		t.Fatalf("jobs: %s", out)
+	}
+	var jobs []api.Job
+	if err := json.Unmarshal([]byte(expect(0, "jobs", "--json", "--state", "running")), &jobs); err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs --json: %v", err)
+	}
+	if out := expect(0, "job", id); !strings.Contains(out, "m1") {
+		t.Fatal(out)
+	}
+	// interspersed flags after positionals
+	f.AppendLog(id, "abc\n")
+	f.Finish(id, api.StatePassed, clienttest.Exit(0), "")
+	logPath := filepath.Join(t.TempDir(), "wait.log")
+	expect(0, "wait", id, "--log", logPath)
+	if b, _ := os.ReadFile(logPath); string(b) != "abc\n" {
+		t.Fatalf("wait --log %q", b)
+	}
+	if out := expect(0, "logs", id); out != "abc\n" {
+		t.Fatalf("logs %q", out)
+	}
+	expect(0, "cancel", "--label", "branch=x", "--reason", "superseded")
+	var cr api.CancelRequest
+	json.Unmarshal(f.CallsOf("jobs.cancel_matching")[0].Body, &cr)
+	if cr.Filter == nil || cr.Filter.Labels["branch"] != "x" || cr.Reason != "superseded" {
+		t.Fatalf("cancel %+v", cr)
+	}
+	expect(ExitUsage, "cancel")
+	expect(ExitUsage, "cancel", id, "--label", "a=b")
+
+	// settings set is get-modify-put
+	f.Canned["settings.get"] = api.Settings{Limits: map[string]int{"full": 1, "gpu": 2}, LeaseTTL: "30s", MaxAttempts: 2}
+	f.Canned["settings.put"] = api.Settings{}
+	expect(0, "settings", "set", "--limit", "full=3", "--limit", "gpu=", "--max-attempts", "4")
+	var put api.Settings
+	json.Unmarshal(f.CallsOf("settings.put")[0].Body, &put)
+	if put.Limits["full"] != 3 || len(put.Limits) != 1 || put.LeaseTTL != "30s" || put.MaxAttempts != 4 {
+		t.Fatalf("settings.put %+v", put)
+	}
+	expect(ExitUsage, "settings", "--limit", "a=1")
+	if out := expect(0, "settings"); !strings.Contains(out, "full=1 gpu=2") {
+		t.Fatal(out)
+	}
+
+	// project apply from YAML, dry run
+	spec := filepath.Join(t.TempDir(), "p.yml")
+	os.WriteFile(spec, []byte("project: example\nimage: registry.example.invalid/test:1\nscopes:\n  light:\n    command: ./check.sh\n    cost: {cpus: 2, memory: 6GiB}\n"), 0o644)
+	f.Canned["projects.apply"] = api.ApplyResult{Changed: true, DryRun: true, Diff: "+image: x\n", Project: api.Project{Version: 2}}
+	if out := expect(0, "project", "apply", spec, "--dry-run"); !strings.Contains(out, "+image: x") || !strings.Contains(out, "would be version 2") {
+		t.Fatal(out)
+	}
+	c := f.CallsOf("projects.apply")[0]
+	var ar api.ApplyRequest
+	json.Unmarshal(c.Body, &ar)
+	if c.Path["project"] != "example" || !ar.DryRun || ar.Spec.Scopes["light"].Cost.Memory != "6GiB" {
+		t.Fatalf("apply %+v %+v", c.Path, ar)
+	}
+	os.WriteFile(spec, []byte("project: example\nimgae: typo\n"), 0o644)
+	expect(ExitUsage, "project", "apply", spec)
+	// the documented example carries server limits: tolerated with a hint; JSON works too
+	os.WriteFile(spec, []byte("project: example\nimage: i\nscopes: {full: {cost: {cpus: 6, memory: 24GiB, class: full}}}\nlimits: { full: 1 }\n"), 0o644)
+	expect(0, "project", "apply", spec, "--dry-run")
+	if !strings.Contains(ta.errb.String(), "pitlane settings set --limit full=1") {
+		t.Fatalf("no limits hint: %s", ta.errb.String())
+	}
+	os.WriteFile(spec, []byte(`{"project":"example","image":"i","scopes":{"s":{"cost":{"cpus":1,"memory":"1GiB"}}}}`), 0o644)
+	expect(0, "project", "apply", spec)
+	var ar2 api.ApplyRequest
+	json.Unmarshal(f.CallsOf("projects.apply")[2].Body, &ar2)
+	if len(ar2.Spec.Scopes) != 1 || ar2.Spec.Scopes["s"].Cost.CPUs != 1 || ar2.DryRun {
+		t.Fatalf("json apply %+v", ar2)
+	}
+
+	f.Canned["tokens.create"] = api.Token{Name: "ci", Scopes: []string{"submit"}, Secret: "s3cret"}
+	if out := expect(0, "token", "create", "ci", "--scope", "submit"); strings.TrimSpace(out) != "s3cret" {
+		t.Fatal(out)
+	}
+	expect(0, "token", "revoke", "ci")
+	if f.CallsOf("tokens.revoke")[0].Path["name"] != "ci" {
+		t.Fatal("revoke path")
+	}
+
+	f.Events = []api.Event{{Seq: 1, Type: api.EvJobQueued, JobID: id, At: time.Unix(0, 0)}, {Seq: 2, Type: api.EvJobFinished, JobID: id}}
+	if out := expect(0, "events", "--since", "1", "--json"); strings.Count(out, "\n") != 1 || !strings.Contains(out, `"job.finished"`) {
+		t.Fatalf("events %q", out)
+	}
+	expect(0, "machine", "drain", "m1")
+	if f.CallsOf("machines.drain")[0].Path["name"] != "m1" {
+		t.Fatal("drain path")
+	}
+	expect(0, "machine", "remove", "m1")
+
+	// errors: JSON shape and exit 2
+	out := expect(ExitUsage, "job", "nope", "--json")
+	var e struct{ Error api.Error }
+	if json.Unmarshal([]byte(out), &e); e.Error.Code != api.CodeNotFound {
+		t.Fatalf("error json %q", out)
+	}
+	expect(ExitUsage, "jobs", "--bogus")
+	expect(ExitUsage, "nonsense")
+	expect(0, "jobs", "--help")
+}
+
+func TestLoginDoctorSchema(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Token = "tok"
+	f.Canned["doctor"] = api.Doctor{Checks: []api.Check{{Name: "store", OK: true}}}
+	ta := newTestApp(t, nil)
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "next: pitlane login") {
+		t.Fatalf("doctor without config: %d %s", code, ta.out.String())
+	}
+	if code := ta.run("login", "--server", f.URL, "--token", "bad"); code != ExitUsage {
+		t.Fatalf("login with a bad token: %d", code)
+	}
+	if code := ta.run("login", "--server", f.URL, "--token", "tok"); code != 0 {
+		t.Fatalf("login: %s", ta.errb.String())
+	}
+	st, err := os.Stat(ta.Env.ConfigPath())
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatal("config not 0600")
+	}
+	fc, _ := client.LoadFile(ta.Env.ConfigPath())
+	if fc.Token != "tok" || fc.Server != f.URL {
+		t.Fatalf("%+v", fc)
+	}
+	ta.out.b.Reset()
+	if code := ta.run("doctor", "--json"); code != 0 {
+		t.Fatalf("doctor: %s", ta.out.String())
+	}
+	var d struct {
+		OK     bool
+		Checks []api.Check
+	}
+	json.Unmarshal([]byte(ta.out.String()), &d)
+	if !d.OK || len(d.Checks) != 3 || d.Checks[2].Name != "server: store" {
+		t.Fatalf("%+v", d)
+	}
+	// with an agent config, local runtime checks run too
+	(&agent.Config{Name: "box", Server: f.URL, DockerHost: "unix://" + filepath.Join(t.TempDir(), "none.sock")}).Save(ta.Env.AgentConfigPath())
+	ta.out.b.Reset()
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL container runtime") || !strings.Contains(ta.out.String(), "next: start Docker") {
+		t.Fatalf("doctor agent: %d %s", code, ta.out.String())
+	}
+
+	ta.out.b.Reset()
+	if code := ta.run("schema"); code != 0 {
+		t.Fatal(code)
+	}
+	var doc struct {
+		Operations []struct{ Name string }
+		EventTypes []string `json:"event_types"`
+		ErrorCodes []struct {
+			Code   string
+			Status int
+		} `json:"error_codes"`
+	}
+	if err := json.Unmarshal([]byte(ta.out.String()), &doc); err != nil || len(doc.Operations) != len(api.Ops) || len(doc.EventTypes) != len(api.EventTypes) || doc.ErrorCodes[0].Status != 400 {
+		t.Fatalf("schema: %v", err)
+	}
+	ta.out.b.Reset()
+	if ta.run("help", "exit-codes"); !strings.Contains(ta.out.String(), "declined <reason>") {
+		t.Fatal("help exit-codes")
+	}
+}

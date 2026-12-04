@@ -1,0 +1,328 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client"
+	"github.com/sunamity/pitlane/internal/gitsnap"
+	"github.com/sunamity/pitlane/internal/jsonschema"
+)
+
+type tool struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	InputSchema jsonschema.Schema `json:"inputSchema"`
+	call        func(ctx context.Context, c *client.Client, args map[string]any) (any, error)
+}
+
+// ToolName is the MCP tool name of an op.
+func ToolName(op api.Op) string { return strings.ReplaceAll(op.Name, ".", "_") }
+
+var tools = buildTools()
+
+// Tools returns the tool list (generated ops first, then composites).
+func Tools() []tool { return tools }
+
+func toolByName(name string) (tool, bool) {
+	for _, t := range tools {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return tool{}, false
+}
+
+func buildTools() []tool {
+	var ts []tool
+	for _, op := range api.Ops {
+		if !op.MCP {
+			continue
+		}
+		op := op
+		desc := op.Summary
+		if op.Scope != api.ScopeNone {
+			desc += " (token scope: " + op.Scope + ")"
+		}
+		ts = append(ts, tool{Name: ToolName(op), Description: desc, InputSchema: jsonschema.Input(op),
+			call: func(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
+				return callOp(ctx, c, op, args)
+			}})
+	}
+	ts = append(ts, tool{
+		Name: "jobs_run",
+		Description: "Snapshot a local git work tree (uncommitted changes included), upload it, submit a job and wait up to wait_seconds. " +
+			"Returns {job, log_tail (last 200 lines), done}. If not done, call jobs_wait or logs_tail with job.id; the job keeps running.",
+		InputSchema: jsonschema.Object(map[string]jsonschema.Schema{
+			"project":      {"type": "string", "description": "project name"},
+			"scope":        {"type": "string", "description": "scope (default \"run\" when command is given)"},
+			"command":      {"type": "string", "description": "shell command for an allow_command scope"},
+			"repo_path":    {"type": "string", "description": "path to the git work tree (default: the MCP server's working directory)"},
+			"labels":       {"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "labels, e.g. {\"requester\":\"agent\"}"},
+			"priority":     {"type": "integer"},
+			"wait_seconds": {"type": "integer", "description": "how long to wait for the result (default 300, max 3600; 0 returns at once)"},
+		}, []string{"project"}),
+		call: jobsRun,
+	}, tool{
+		Name:        "logs_tail",
+		Description: "The last lines of a job's log, with the job's state.",
+		InputSchema: jsonschema.Object(map[string]jsonschema.Schema{
+			"id":    {"type": "string", "description": "job id"},
+			"lines": {"type": "integer", "description": "number of lines (default 100)"},
+		}, []string{"id"}),
+		call: logsTail,
+	})
+	return ts
+}
+
+// str renders an argument value for a path or query string.
+func str(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case bool:
+		return fmt.Sprint(x)
+	case []any:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = str(e)
+		}
+		return strings.Join(parts, ",")
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = k + "=" + str(x[k])
+		}
+		return strings.Join(parts, ",")
+	case nil:
+		return ""
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// callOp splits flat tool arguments into path params, query params and the JSON body.
+func callOp(ctx context.Context, c *client.Client, op api.Op, args map[string]any) (any, error) {
+	path := map[string]string{}
+	q := url.Values{}
+	body := map[string]any{}
+	params := map[string]bool{}
+	for _, p := range op.Query {
+		params[p.Name] = true
+		v, ok := args[p.Name]
+		if !ok || v == nil {
+			continue
+		}
+		if jsonschema.IsPathParam(op, p.Name) {
+			path[p.Name] = str(v)
+		} else {
+			q.Set(p.Name, str(v))
+		}
+	}
+	var fields map[string]jsonschema.Schema
+	if op.In != nil {
+		fields = jsonschema.For(op.In)["properties"].(map[string]jsonschema.Schema)
+	}
+	var unknown []string
+	for k, v := range args {
+		if params[k] {
+			continue
+		}
+		if _, ok := fields[k]; ok {
+			body[k] = v
+			continue
+		}
+		unknown = append(unknown, k)
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return nil, api.E(api.CodeBadRequest, "tools/list", "%s: unknown argument(s) %s", ToolName(op), strings.Join(unknown, ", "))
+	}
+	if op.Name == "logs.get" {
+		return logsGet(ctx, c, path["id"], q)
+	}
+	var in any
+	if op.In != nil {
+		in = body
+	}
+	if op.Out == nil {
+		if err := c.Do(ctx, op.Name, path, q, in, nil); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	out := reflect.New(reflect.TypeOf(op.Out)).Interface()
+	if err := c.Do(ctx, op.Name, path, q, in, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type logResult struct {
+	State   string `json:"state"`
+	Attempt int    `json:"attempt"`
+	Machine string `json:"machine,omitempty"`
+	Offset  int64  `json:"offset"`      // where this chunk starts
+	Next    int64  `json:"next_offset"` // pass as offset to continue
+	Size    int64  `json:"log_size"`
+	Log     string `json:"log"`
+}
+
+func logsGet(ctx context.Context, c *client.Client, id string, q url.Values) (any, error) {
+	var off, wait int64
+	fmt.Sscan(q.Get("offset"), &off)
+	fmt.Sscan(q.Get("wait_ms"), &wait)
+	if wait > 60000 {
+		wait = 60000
+	}
+	ch, err := c.Log(ctx, id, off, wait)
+	if err != nil {
+		return nil, err
+	}
+	return logResult{State: ch.State, Attempt: ch.Attempt, Machine: ch.Machine, Offset: off, Next: off + int64(len(ch.Data)), Size: ch.Size, Log: string(ch.Data)}, nil
+}
+
+// fullLog reads a job's whole current log.
+func fullLog(ctx context.Context, c *client.Client, id string) (client.LogChunk, []byte, error) {
+	var all []byte
+	var last client.LogChunk
+	for {
+		ch, err := c.Log(ctx, id, int64(len(all)), 0)
+		if err != nil {
+			return last, all, err
+		}
+		last = ch
+		all = append(all, ch.Data...)
+		if len(ch.Data) == 0 || ch.Size < 0 || int64(len(all)) >= ch.Size {
+			return last, all, nil
+		}
+	}
+}
+
+func tail(b []byte, n int) string {
+	s := strings.TrimRight(string(b), "\n")
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func intArg(args map[string]any, k string, def int64) int64 {
+	v, ok := args[k]
+	if !ok || v == nil {
+		return def
+	}
+	var n int64
+	if _, err := fmt.Sscan(str(v), &n); err != nil {
+		return def
+	}
+	return n
+}
+
+func logsTail(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
+	id := str(args["id"])
+	if id == "" {
+		return nil, api.E(api.CodeBadRequest, "jobs_list", "id is required")
+	}
+	n := intArg(args, "lines", 100)
+	if n <= 0 {
+		n = 100
+	}
+	ch, b, err := fullLog(ctx, c, id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"state": ch.State, "attempt": ch.Attempt, "machine": ch.Machine, "log_size": len(b), "log_tail": tail(b, int(n))}, nil
+}
+
+func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
+	project := str(args["project"])
+	scope, command := str(args["scope"]), str(args["command"])
+	if project == "" {
+		return nil, api.E(api.CodeBadRequest, "projects_list", "project is required")
+	}
+	if scope == "" {
+		if command == "" {
+			return nil, api.E(api.CodeBadRequest, "projects_get", "give a scope or a command")
+		}
+		scope = "run"
+	}
+	repo := str(args["repo_path"])
+	if repo == "" {
+		repo, _ = os.Getwd()
+	}
+	labels := map[string]string{}
+	if m, ok := args["labels"].(map[string]any); ok {
+		for k, v := range m {
+			labels[k] = str(v)
+		}
+	} else if args["labels"] != nil {
+		return nil, api.E(api.CodeBadRequest, "", "labels must be an object of strings")
+	}
+	wait := intArg(args, "wait_seconds", 300)
+	if wait > 3600 {
+		wait = 3600
+	}
+	commit, err := gitsnap.Snapshot(ctx, repo)
+	if err != nil {
+		return nil, api.E(api.CodeBadRequest, "", "%v", err)
+	}
+	top, err := gitsnap.Toplevel(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gitsnap.Upload(ctx, c, project, top, commit); err != nil {
+		return nil, err
+	}
+	req := api.SubmitRequest{Project: project, Scope: scope, Commit: commit, Command: command, Priority: int(intArg(args, "priority", 0))}
+	if len(labels) > 0 {
+		req.Labels = labels
+	}
+	res, err := c.Submit(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	job := res.Job
+	deadline := time.Now().Add(time.Duration(wait) * time.Second)
+	for !api.Final(job.State) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		ms := left.Milliseconds()
+		if ms > 60000 {
+			ms = 60000
+		}
+		if job, err = c.Wait(ctx, job.ID, ms); err != nil {
+			return nil, err
+		}
+	}
+	_, b, err := fullLog(ctx, c, job.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"job": job, "joined": res.Joined, "done": api.Final(job.State), "log_tail": tail(b, 200)}
+	if !api.Final(job.State) {
+		out["next"] = "jobs_wait {\"id\":\"" + job.ID + "\"} or logs_tail"
+	}
+	return out, nil
+}

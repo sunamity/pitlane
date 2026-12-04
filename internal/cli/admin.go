@@ -1,0 +1,730 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/agent"
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client"
+	"github.com/sunamity/pitlane/internal/jsonschema"
+	"gopkg.in/yaml.v3"
+)
+
+// ---- projects ----
+
+func (a *App) cmdProjects(ctx context.Context, args []string) int {
+	cf := a.newFlags("projects", "")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var ps []api.Project
+	if err := c.Do(ctx, "projects.list", nil, nil, nil, &ps); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(ps)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "NAME\tVERSION\tIMAGE\tSCOPES\tAPPLIED")
+	for _, p := range ps {
+		scopes := make([]string, 0, len(p.Spec.Scopes))
+		for s := range p.Spec.Scopes {
+			scopes = append(scopes, s)
+		}
+		sort.Strings(scopes)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s ago by %s\n", p.Name, p.Version, p.Spec.Image, strings.Join(scopes, ","), ago(p.AppliedAt), dash(p.AppliedBy))
+	}
+	tw.Flush()
+	return 0
+}
+
+func (a *App) cmdProject(ctx context.Context, args []string) int {
+	usage := "Usage: pitlane project get P | apply FILE [--dry-run] | history P | rollback P --version N"
+	if len(args) == 0 {
+		fmt.Fprintln(a.Stderr, usage)
+		return ExitUsage
+	}
+	switch args[0] {
+	case "get":
+		return a.projectGet(ctx, args[1:])
+	case "apply":
+		return a.projectApply(ctx, args[1:])
+	case "history":
+		return a.projectHistory(ctx, args[1:])
+	case "rollback":
+		return a.projectRollback(ctx, args[1:])
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.Stdout, usage)
+		return 0
+	}
+	fmt.Fprintf(a.Stderr, "pitlane: unknown project command %q\n%s\n", args[0], usage)
+	return ExitUsage
+}
+
+func (a *App) projectGet(ctx context.Context, args []string) int {
+	cf := a.newFlags("project get", "P   (prints the spec as YAML; --json prints the versioned project)")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var p api.Project
+	if err := c.Do(ctx, "projects.get", map[string]string{"project": pos[0]}, nil, nil, &p); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(p)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "# %s version %d, applied %s by %s\n", p.Name, p.Version, p.AppliedAt.Format(time.RFC3339), dash(p.AppliedBy))
+	b, _ := yaml.Marshal(p.Spec)
+	a.Stdout.Write(b)
+	return 0
+}
+
+// readSpec reads a ProjectSpec from a YAML or JSON file ("-" = stdin).
+func (a *App) readSpec(path string) (api.ProjectSpec, error) {
+	var spec api.ProjectSpec
+	var b []byte
+	var err error
+	if path == "-" {
+		b, err = io.ReadAll(a.Stdin)
+	} else {
+		b, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return spec, err
+	}
+	// YAML parses JSON too. A top-level `limits:` (as in the documented example) is a server
+	// setting, not part of the project: drop it with a hint instead of failing.
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return spec, fmt.Errorf("%s: %w", path, err)
+	}
+	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+		m := doc.Content[0]
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value != "limits" {
+				continue
+			}
+			var limits map[string]string
+			_ = m.Content[i+1].Decode(&limits)
+			keys := make([]string, 0, len(limits))
+			for k, v := range limits {
+				keys = append(keys, "--limit "+k+"="+v)
+			}
+			sort.Strings(keys)
+			fmt.Fprintf(a.Stderr, "pitlane: note: `limits` is a server setting and is not applied with the project; use: pitlane settings set %s\n", strings.Join(keys, " "))
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			break
+		}
+	}
+	if b, err = yaml.Marshal(&doc); err != nil {
+		return spec, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&spec); err != nil {
+		return spec, fmt.Errorf("%s: %w", path, err)
+	}
+	if spec.Project == "" {
+		return spec, fmt.Errorf("%s: `project:` is required", path)
+	}
+	return spec, nil
+}
+
+func (a *App) projectApply(ctx context.Context, args []string) int {
+	cf := a.newFlags("project apply", "FILE [--dry-run]   (YAML or JSON ProjectSpec; - reads stdin)")
+	dry := cf.Bool("dry-run", false, "show the diff only")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	spec, err := a.readSpec(pos[0])
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var res api.ApplyResult
+	if err := c.Do(ctx, "projects.apply", map[string]string{"project": spec.Project}, nil, api.ApplyRequest{Spec: spec, DryRun: *dry}, &res); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(res)
+		return 0
+	}
+	if res.Diff != "" {
+		fmt.Fprint(a.Stdout, res.Diff)
+		if !strings.HasSuffix(res.Diff, "\n") {
+			fmt.Fprintln(a.Stdout)
+		}
+	}
+	switch {
+	case !res.Changed:
+		fmt.Fprintf(a.Stdout, "%s: no changes (version %d)\n", spec.Project, res.Project.Version)
+	case res.DryRun:
+		fmt.Fprintf(a.Stdout, "%s: dry run, would be version %d; queued jobs keep their frozen spec\n", spec.Project, res.Project.Version)
+	default:
+		fmt.Fprintf(a.Stdout, "%s: applied version %d\n", spec.Project, res.Project.Version)
+	}
+	return 0
+}
+
+func (a *App) projectHistory(ctx context.Context, args []string) int {
+	cf := a.newFlags("project history", "P")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var ps []api.Project
+	if err := c.Do(ctx, "projects.history", map[string]string{"project": pos[0]}, nil, nil, &ps); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(ps)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "VERSION\tAPPLIED\tBY\tIMAGE")
+	for _, p := range ps {
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", p.Version, p.AppliedAt.Format(time.RFC3339), dash(p.AppliedBy), p.Spec.Image)
+	}
+	tw.Flush()
+	return 0
+}
+
+func (a *App) projectRollback(ctx context.Context, args []string) int {
+	cf := a.newFlags("project rollback", "P --version N")
+	ver := cf.Int("version", 0, "version to restore (required)")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	if *ver <= 0 {
+		return a.usageErr(cf, "--version is required")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var res api.ApplyResult
+	if err := c.Do(ctx, "projects.rollback", map[string]string{"project": pos[0]}, nil, api.RollbackRequest{Version: *ver}, &res); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(res)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "%s: restored version %d as version %d\n", pos[0], *ver, res.Project.Version)
+	return 0
+}
+
+// ---- settings ----
+
+func (a *App) cmdSettings(ctx context.Context, args []string) int {
+	set := false
+	if len(args) > 0 && (args[0] == "get" || args[0] == "set") {
+		set = args[0] == "set"
+		args = args[1:]
+	}
+	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N]   (--limit class= removes a limit)")
+	limits := kv{}
+	cf.Var(limits, "limit", "class limit class=N (repeatable)")
+	leaseTTL := cf.String("lease-ttl", "", "lease TTL, e.g. 30s")
+	maxAttempts := cf.Int("max-attempts", 0, "attempts before a job is lost")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	if !set && (len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0) {
+		return a.usageErr(cf, "use `pitlane settings set` to change settings")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	s, err := c.Settings(ctx)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if set {
+		if s.Limits == nil {
+			s.Limits = map[string]int{}
+		}
+		for k, v := range limits {
+			if v == "" {
+				delete(s.Limits, k)
+				continue
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return a.usageErr(cf, "--limit %s=%s: want a number >= 0", k, v)
+			}
+			s.Limits[k] = n
+		}
+		if *leaseTTL != "" {
+			if _, err := time.ParseDuration(*leaseTTL); err != nil {
+				return a.usageErr(cf, "--lease-ttl: %v", err)
+			}
+			s.LeaseTTL = *leaseTTL
+		}
+		if *maxAttempts > 0 {
+			s.MaxAttempts = *maxAttempts
+		}
+		if err := c.Do(ctx, "settings.put", nil, nil, s, &s); err != nil {
+			return a.fail(cf.c, err)
+		}
+	}
+	if cf.c.json {
+		a.printJSON(s)
+		return 0
+	}
+	keys := make([]string, 0, len(s.Limits))
+	for k := range s.Limits {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var ls []string
+	for _, k := range keys {
+		ls = append(ls, fmt.Sprintf("%s=%d", k, s.Limits[k]))
+	}
+	fmt.Fprintf(a.Stdout, "limits:       %s\nlease_ttl:    %s\nmax_attempts: %d\n", dash(strings.Join(ls, " ")), dash(s.LeaseTTL), s.MaxAttempts)
+	return 0
+}
+
+// ---- tokens ----
+
+func (a *App) cmdTokens(ctx context.Context, args []string) int {
+	cf := a.newFlags("tokens", "")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var ts []api.Token
+	if err := c.Do(ctx, "tokens.list", nil, nil, nil, &ts); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(ts)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "NAME\tSCOPES\tCREATED")
+	for _, t := range ts {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", t.Name, strings.Join(t.Scopes, ","), t.CreatedAt.Format(time.RFC3339))
+	}
+	tw.Flush()
+	return 0
+}
+
+func (a *App) cmdToken(ctx context.Context, args []string) int {
+	usage := "Usage: pitlane token create NAME --scope submit|operate|admin | token revoke NAME"
+	if len(args) == 0 {
+		fmt.Fprintln(a.Stderr, usage)
+		return ExitUsage
+	}
+	switch args[0] {
+	case "create":
+		cf := a.newFlags("token create", "NAME --scope s[,s]")
+		var scopes multi
+		scopes.split = true
+		cf.Var(&scopes, "scope", "submit, operate or admin (repeatable)")
+		pos, code, ok := a.parseExact(cf, args[1:], 1)
+		if !ok {
+			return code
+		}
+		if len(scopes.vals) == 0 {
+			return a.usageErr(cf, "--scope is required")
+		}
+		c, err := a.client(cf.c)
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		var t api.Token
+		if err := c.Do(ctx, "tokens.create", nil, nil, api.TokenRequest{Name: pos[0], Scopes: scopes.vals}, &t); err != nil {
+			return a.fail(cf.c, err)
+		}
+		if cf.c.json {
+			a.printJSON(t)
+			return 0
+		}
+		fmt.Fprintf(a.Stdout, "%s\n", t.Secret)
+		fmt.Fprintf(a.Stderr, "pitlane: token %q (%s) created; the secret above is shown only once\n", t.Name, strings.Join(t.Scopes, ","))
+		return 0
+	case "revoke":
+		cf := a.newFlags("token revoke", "NAME")
+		pos, code, ok := a.parseExact(cf, args[1:], 1)
+		if !ok {
+			return code
+		}
+		c, err := a.client(cf.c)
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		if err := c.Do(ctx, "tokens.revoke", map[string]string{"name": pos[0]}, nil, nil, nil); err != nil {
+			return a.fail(cf.c, err)
+		}
+		if cf.c.json {
+			a.printJSON(map[string]any{"revoked": pos[0]})
+		} else {
+			fmt.Fprintf(a.Stdout, "revoked %s\n", pos[0])
+		}
+		return 0
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.Stdout, usage)
+		return 0
+	}
+	fmt.Fprintf(a.Stderr, "pitlane: unknown token command %q\n%s\n", args[0], usage)
+	return ExitUsage
+}
+
+// ---- events and usage ----
+
+func (a *App) printEvent(asJSON bool, ev api.Event) {
+	if asJSON {
+		b, _ := json.Marshal(ev)
+		fmt.Fprintf(a.Stdout, "%s\n", b)
+		return
+	}
+	var subj []string
+	for _, s := range []string{ev.JobID, ev.Machine, ev.Project} {
+		if s != "" {
+			subj = append(subj, s)
+		}
+	}
+	data := ""
+	if len(ev.Data) > 0 {
+		b, _ := json.Marshal(ev.Data)
+		data = " " + string(b)
+	}
+	actor := ""
+	if ev.Actor != "" {
+		actor = " by " + ev.Actor
+	}
+	fmt.Fprintf(a.Stdout, "%d %s %s %s%s%s\n", ev.Seq, ev.At.Format(time.RFC3339), ev.Type, dash(strings.Join(subj, " ")), actor, data)
+}
+
+func (a *App) cmdEvents(ctx context.Context, args []string) int {
+	cf := a.newFlags("events", "[--since N] [-f] [--type t]...   (--json prints one event per line)")
+	since := cf.Int64("since", 0, "start after this sequence number")
+	follow := cf.Bool("f", false, "follow the live stream")
+	var types multi
+	types.split = true
+	cf.Var(&types, "type", "event type (repeatable)")
+	limit := cf.Int("limit", 0, "max events (without -f)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if *follow {
+		for {
+			err := c.Events(ctx, *since, types.vals, func(ev api.Event) error {
+				a.printEvent(cf.c.json, ev)
+				*since = ev.Seq
+				return nil
+			})
+			if ctx.Err() != nil {
+				return 0
+			}
+			if err != nil && api.AsError(err).Code != api.CodeInternal {
+				return a.fail(cf.c, err)
+			}
+			select { // the stream ended or the server went away: reconnect from the last event
+			case <-time.After(a.RetryDelay):
+			case <-ctx.Done():
+				return 0
+			}
+		}
+	}
+	q := url.Values{}
+	if *since > 0 {
+		q.Set("since", strconv.FormatInt(*since, 10))
+	}
+	if len(types.vals) > 0 {
+		q.Set("types", strings.Join(types.vals, ","))
+	}
+	if *limit > 0 {
+		q.Set("limit", strconv.Itoa(*limit))
+	}
+	var evs []api.Event
+	if err := c.Do(ctx, "events.list", nil, q, nil, &evs); err != nil {
+		return a.fail(cf.c, err)
+	}
+	for _, ev := range evs {
+		a.printEvent(cf.c.json, ev)
+	}
+	return 0
+}
+
+func (a *App) cmdUsage(ctx context.Context, args []string) int {
+	cf := a.newFlags("usage", "[--from RFC3339]")
+	from := cf.String("from", "", "start time (default 30 days ago)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	q := url.Values{}
+	if *from != "" {
+		q.Set("from", *from)
+	}
+	var u api.Usage
+	if err := c.Do(ctx, "usage.report", nil, q, nil, &u); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(u)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "%s .. %s\njobs:          %d\njob hours:     %.1f\ncpu hours:     %.1f\nGiB hours:     %.1f\nlog bytes:     %d\nmachines:      %d\n",
+		u.Since.Format(time.RFC3339), u.Until.Format(time.RFC3339), u.Jobs, u.JobSeconds/3600, u.CPUSeconds/3600, u.GiBSeconds/3600, u.LogBytes, u.Machines)
+	return 0
+}
+
+// ---- login, schema ----
+
+func (a *App) cmdLogin(ctx context.Context, args []string) int {
+	cf := a.newFlags("login", "--server URL --token T   (writes ~/.config/pitlane/config.yaml, then checks the server)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	if cf.c.server == "" || cf.c.token == "" {
+		return a.usageErr(cf, "--server and --token are required")
+	}
+	path := a.Env.ConfigPath()
+	fc := client.FileConfig{Server: client.NormalizeServer(cf.c.server), Token: cf.c.token}
+	if err := client.SaveFile(path, fc); err != nil {
+		return a.fail(cf.c, err)
+	}
+	c := client.New(client.Config{Server: fc.Server, Token: fc.Token})
+	d, err := c.Doctor(ctx)
+	if err != nil {
+		e := api.AsError(err)
+		if e.Next == "" {
+			e.Next = "pitlane doctor"
+		}
+		fmt.Fprintf(a.Stderr, "pitlane: saved %s, but the server check failed\n", path)
+		return a.fail(cf.c, e)
+	}
+	if cf.c.json {
+		a.printJSON(map[string]any{"config": path, "server": fc.Server, "doctor": d})
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "Saved %s; %s answers.\n", path, fc.Server)
+	for _, ch := range d.Checks {
+		if !ch.OK {
+			fmt.Fprintf(a.Stdout, "warning: server check %s failed: %s (next: %s)\n", ch.Name, ch.Detail, dash(ch.Next))
+		}
+	}
+	return 0
+}
+
+func (a *App) cmdSchema(ctx context.Context, args []string) int {
+	cf := a.newFlags("schema", "   (always JSON; no server needed)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	doc := jsonschema.Document(Version)
+	doc["exit_codes"] = map[string]string{
+		"0-255": "the job ran: its exit code", "2": "usage, server or client error; job state error",
+		"3": "not taken (declined or withdrawn)", "4": "lost", "130": "cancelled or interrupted",
+	}
+	doc["result_file"] = []string{"exit <n>", "declined <reason>", "lost", "cancelled", "error <reason>"}
+	a.printJSON(doc)
+	return 0
+}
+
+// ---- doctor ----
+
+func (a *App) cmdDoctor(ctx context.Context, args []string) int {
+	cf := a.newFlags("doctor", "   (local checks, then the server's own checks)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	var checks []api.Check
+	add := func(ch api.Check) { checks = append(checks, ch) }
+
+	cfg, err := a.Env.Resolve(cf.c.server, cf.c.token)
+	if err != nil {
+		add(api.Check{Name: "config", Detail: err.Error(), Next: "pitlane login --server URL --token T"})
+	} else {
+		add(api.Check{Name: "config", OK: true, Detail: fmt.Sprintf("server %s (from %s), token from %s", cfg.Server, cfg.ServerSource, dash(cfg.TokenSource))})
+		c := client.New(cfg)
+		hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		var body []byte
+		err := c.Do(hctx, "health", nil, nil, nil, &body)
+		cancel()
+		if err != nil {
+			add(api.Check{Name: "server", Detail: api.AsError(err).Message, Next: "check the address and that `pitlane serve` runs there; on a tailnet: tailscale status"})
+		} else {
+			add(api.Check{Name: "server", OK: true, Detail: cfg.Server + " is reachable"})
+			dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			d, err := c.Doctor(dctx)
+			cancel()
+			if err != nil {
+				e := api.AsError(err)
+				next := e.Next
+				if e.Code == api.CodeUnauthorized {
+					next = "pitlane login --server " + cfg.Server + " --token T (ask an admin for a token)"
+				}
+				add(api.Check{Name: "server doctor", Detail: e.Code + ": " + e.Message, Next: next})
+			} else {
+				for _, ch := range d.Checks {
+					ch.Name = "server: " + ch.Name
+					add(ch)
+				}
+			}
+		}
+	}
+	if acfg, err := agent.LoadConfig(a.Env.AgentConfigPath()); err == nil {
+		checks = append(checks, a.agentChecks(ctx, acfg)...)
+	}
+
+	failed := 0
+	for _, ch := range checks {
+		if !ch.OK {
+			failed++
+		}
+	}
+	if cf.c.json {
+		a.printJSON(map[string]any{"ok": failed == 0, "checks": checks})
+	} else {
+		for _, ch := range checks {
+			mark := "ok  "
+			if !ch.OK {
+				mark = "FAIL"
+			}
+			fmt.Fprintf(a.Stdout, "%s %s: %s\n", mark, ch.Name, ch.Detail)
+			if !ch.OK && ch.Next != "" {
+				fmt.Fprintf(a.Stdout, "     next: %s\n", ch.Next)
+			}
+		}
+	}
+	if failed > 0 {
+		return ExitFailed
+	}
+	return 0
+}
+
+// dockerSockets are the sockets an agent would try, in order.
+func (a *App) dockerSockets(cfg *agent.Config) []string {
+	var socks []string
+	for _, h := range []string{cfg.DockerHost, a.Env.Getenv("DOCKER_HOST")} {
+		if strings.HasPrefix(h, "unix://") {
+			socks = append(socks, strings.TrimPrefix(h, "unix://"))
+		}
+	}
+	if a.DockerSockets != nil {
+		return append(socks, a.DockerSockets...)
+	}
+	home := a.Env.Home
+	return append(socks, "/var/run/docker.sock", filepath.Join(home, ".orbstack", "run", "docker.sock"),
+		filepath.Join(home, ".docker", "run", "docker.sock"))
+}
+
+func pingSocket(ctx context.Context, path string) error {
+	hc := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", path)
+		}}}
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://docker/_ping", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("ping: %s", resp.Status)
+	}
+	return nil
+}
+
+func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
+	var out []api.Check
+	out = append(out, api.Check{Name: "agent config", OK: true, Detail: fmt.Sprintf("%s: machine %q, server %s", a.Env.AgentConfigPath(), cfg.Name, cfg.Server)})
+
+	docker := api.Check{Name: "container runtime", Next: "start Docker, OrbStack or Docker Desktop (or set docker_host in the agent config)"}
+	if h := cfg.DockerHost; h != "" && !strings.HasPrefix(h, "unix://") {
+		docker.Detail = "docker_host " + h + " is not a unix socket; not checked"
+		docker.OK = true
+	} else {
+		var errs []string
+		for _, s := range a.dockerSockets(cfg) {
+			if err := pingSocket(ctx, s); err == nil {
+				docker.OK, docker.Detail = true, "socket "+s+" answers"
+				break
+			} else if !os.IsNotExist(err) {
+				errs = append(errs, s+": "+err.Error())
+			}
+		}
+		if !docker.OK {
+			if _, err := a.LookPath("docker"); err == nil {
+				if out, err := a.System(ctx, "docker", "info", "--format", "{{.ServerVersion}}"); err == nil {
+					docker.OK, docker.Detail = true, "docker info: server "+strings.TrimSpace(string(out))
+				} else {
+					errs = append(errs, "docker info: "+strings.TrimSpace(string(out)))
+				}
+			}
+		}
+		if !docker.OK {
+			docker.Detail = "no container runtime socket answers"
+			if len(errs) > 0 {
+				docker.Detail += ": " + strings.Join(errs, "; ")
+			}
+		}
+	}
+	out = append(out, docker)
+
+	if _, err := a.LookPath("tailscale"); err == nil {
+		ts := api.Check{Name: "tailscale"}
+		if o, err := a.System(ctx, "tailscale", "status", "--peers=false"); err == nil {
+			ts.OK, ts.Detail = true, "connected"
+		} else {
+			ts.Detail, ts.Next = strings.TrimSpace(string(o)), "tailscale up"
+		}
+		out = append(out, ts)
+	}
+	if s, err := a.agentService(""); err == nil {
+		svc := api.Check{Name: "agent service", OK: true, Detail: s.path}
+		if _, err := os.Stat(s.path); err != nil {
+			svc.Detail = "no auto-start installed (" + s.path + "); run `pitlane agent` yourself"
+		}
+		out = append(out, svc)
+	}
+	return out
+}
