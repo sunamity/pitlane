@@ -213,6 +213,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 		s.log.Error("retention", "err", err)
 		return
 	}
+	s.retainImages(ctx, org, st, now)
 	keepFor := store.Retention(st)
 	if keepFor == 0 {
 		return

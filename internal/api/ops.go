@@ -39,6 +39,10 @@ var (
 	qHours   = Param{"hours", "integer", "window in hours (default 24, max 168)"}
 	qNewest  = Param{"newest", "boolean", "newest first: the latest `limit` events after `since`"}
 	qJob     = Param{"job", "string", "only events about this job id"}
+
+	pathKey      = Param{"key", "string", "image key (32 hex digits)"}
+	pathPlatform = Param{"platform", "string", "platform slug: linux-amd64 or linux-arm64"}
+	qImageJob    = Param{"job", "string", "the leased job that needs the image"}
 )
 
 // Ops is the complete API. Paths are relative to the server root.
@@ -89,6 +93,10 @@ var Ops = []Op{
 	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat, with the memory the job uses now.", Query: []Param{pathID, qLease, qOffset, qMem}, Body: "raw", Out: LogReply{}},
 	{Name: "machine.bundle", Method: "GET", Path: "/v1/jobs/{id}/attempt/bundle", Scope: ScopeMachine, Summary: "Git bundle of the job's commit without the given haves; 204 if nothing is missing. Single ref refs/pitlane/job/<lease>.", Query: []Param{pathID, qLease, qHave}, Body: "raw"},
 	{Name: "machine.report", Method: "POST", Path: "/v1/jobs/{id}/attempt/report", Scope: ScopeMachine, Summary: "Finish the attempt.", Query: []Param{pathID, qLease}, In: Report{}},
+	{Name: "machine.image_get", Method: "GET", Path: "/v1/images/{key}/{platform}", Scope: ScopeMachine, Summary: "Download a built image (docker-save tar) a leased job needs; 404 when not built yet. With wait_ms, waits while another machine builds it.", Query: []Param{pathKey, pathPlatform, qImageJob, qLease, qWait}, Body: "raw"},
+	{Name: "machine.image_lease", Method: "POST", Path: "/v1/images/{key}/{platform}/lease", Scope: ScopeMachine, Summary: "Become the one machine that builds an image; code image_building names the machine that does. The job's heartbeats renew it.", Query: []Param{pathKey, pathPlatform, qImageJob, qLease}, Out: ImageLease{}},
+	{Name: "machine.image_release", Method: "DELETE", Path: "/v1/images/{key}/{platform}/lease", Scope: ScopeMachine, Summary: "Give up a build lease (the build failed), so a waiting machine can try.", Query: []Param{pathKey, pathPlatform, qImageJob, qLease}},
+	{Name: "machine.image_put", Method: "PUT", Path: "/v1/images/{key}/{platform}", Scope: ScopeMachine, Summary: "Upload the built image (raw docker-save tar, at most image_max) under the build lease; it must hold exactly the image's tag.", Query: []Param{pathKey, pathPlatform, qImageJob, qLease}, Body: "raw", Out: Image{}},
 
 	// projects and settings
 	{Name: "projects.list", Method: "GET", Path: "/v1/projects", Scope: ScopeRead, Summary: "Projects at their current version.", Out: []Project{}, MCP: true},
@@ -96,6 +104,8 @@ var Ops = []Op{
 	{Name: "projects.apply", Method: "POST", Path: "/v1/projects/{project}/apply", Scope: ScopeAdmin, Summary: "Validate and store a new project version (dry_run shows the diff only). Queued jobs keep their frozen spec.", Query: []Param{{"project", "string", "project name"}}, In: ApplyRequest{}, Out: ApplyResult{}, MCP: true},
 	{Name: "projects.history", Method: "GET", Path: "/v1/projects/{project}/history", Scope: ScopeRead, Summary: "All versions of a project, newest first, each with its YAML and the diff against the version before.", Query: []Param{{"project", "string", "project name"}}, Out: []ProjectVersion{}, MCP: true},
 	{Name: "projects.rollback", Method: "POST", Path: "/v1/projects/{project}/rollback", Scope: ScopeAdmin, Summary: "Re-apply an earlier version as a new version.", Query: []Param{{"project", "string", "project name"}}, In: RollbackRequest{}, Out: ApplyResult{}, MCP: true},
+	{Name: "images.list", Method: "GET", Path: "/v1/images", Scope: ScopeRead, Summary: "Images built from project repositories: per key and platform, built (size, machine, age), building (on which machine) or missing.", Query: []Param{qProject}, Out: []Image{}, MCP: true},
+	{Name: "images.delete", Method: "DELETE", Path: "/v1/images/{key}", Scope: ScopeAdmin, Summary: "Delete a stored image (every platform, or one); the next job that needs it builds it again.", Query: []Param{pathKey, {"platform", "string", "only this platform slug (linux-amd64, linux-arm64)"}}, Out: []Image{}, MCP: true},
 	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeRead, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, scheduling knobs.", Out: Settings{}, MCP: true},
 	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeRead, Summary: "Learned usage per project scope: measured estimate against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
 	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},

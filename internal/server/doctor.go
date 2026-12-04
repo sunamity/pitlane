@@ -1,7 +1,10 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,12 +66,45 @@ func (s *Server) doctor(c *call) (any, error) {
 			s.opts.DownloadsDir, strings.Join(missing, ", ")), "")
 	}
 
+	checks = append(checks, s.imagesCheck(ctx, org))
+
 	add("clock", clockSane(), time.Now().UTC().Format(time.RFC3339), "sync the server clock (NTP)")
 
 	if profiles, err := s.store.Profiles(ctx, org, ""); err == nil {
 		checks = append(checks, costCheck(profiles))
 	}
 	return api.Doctor{Checks: checks}, nil
+}
+
+// imagesCheck reports the disk the stored images take and each project's latest build.
+func (s *Server) imagesCheck(ctx context.Context, org string) api.Check {
+	used, err := s.imagesUsage()
+	if err != nil {
+		return api.Check{Name: "images", OK: false, Detail: err.Error(), Next: "check " + s.imagesDir()}
+	}
+	ims, err := s.store.Images(ctx, org, "")
+	if err != nil {
+		return api.Check{Name: "images", OK: false, Detail: err.Error()}
+	}
+	latest := map[string]api.Image{}
+	building := 0
+	for _, im := range ims {
+		if im.State == api.ImageBuilding {
+			building++
+		}
+		if im.BuiltAt != nil && (latest[im.Project].BuiltAt == nil || im.BuiltAt.After(*latest[im.Project].BuiltAt)) {
+			latest[im.Project] = im
+		}
+	}
+	detail := fmt.Sprintf("%s in %s", api.FormatSize(used), s.imagesDir())
+	if building > 0 {
+		detail += fmt.Sprintf("; %d building", building)
+	}
+	for _, p := range slices.Sorted(maps.Keys(latest)) {
+		im := latest[p]
+		detail += fmt.Sprintf("; %s: last built %s ago on %s (%s)", p, time.Since(*im.BuiltAt).Round(time.Minute), im.BuiltBy, im.Platform)
+	}
+	return api.Check{Name: "images", OK: true, Detail: detail}
 }
 
 func errDetail(err error, ok string) string {
