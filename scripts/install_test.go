@@ -687,76 +687,158 @@ func TestUninstall(t *testing.T) {
 	mustContain(t, "output", out, "pitlane machine remove <name>", "sudo tailscale logout")
 }
 
-// uninstall runs uninstall.sh (a file, as the release ships it) on a joined machine "box".
+// uninstall runs uninstall.sh (a file, as the release ships it) on a machine "box" joined to
+// the test server.
 func (e *env) uninstall(args ...string) (int, string) {
 	e.t.Helper()
 	os.MkdirAll(e.bin, 0o755)
 	os.WriteFile(filepath.Join(e.bin, "pitlane"), []byte(fakePitlane), 0o755)
 	cfg := filepath.Join(e.vars["HOME"], ".config", "pitlane")
 	os.MkdirAll(cfg, 0o755)
-	os.WriteFile(filepath.Join(cfg, "agent.yaml"), []byte("server: http://srv.example.invalid:7420\ntoken: plm_x\nname: box\n"), 0o600)
+	os.WriteFile(filepath.Join(cfg, "agent.yaml"), []byte("server: "+e.url+"\ntoken: plm_x\nname: box\n"), 0o600)
 	script, _ := filepath.Abs("uninstall.sh")
 	return e.runCmd(exec.Command(shells(e.t)[0], append([]string{script}, args...)...))
 }
 
 // The server keeps the machine after an uninstall: the uninstaller says so, and removes it there
-// when an admin token for the machine's server is at hand.
+// when an admin token for the machine's own server is at hand. A token is never sent to another
+// server than its own.
 func TestUninstallRemoveOnServer(t *testing.T) {
-	const srv = "http://srv.example.invalid:7420"
+	const other = "http://other.example.invalid:7420"
+	login := func(e *env, server, token string) {
+		os.MkdirAll(filepath.Join(e.vars["HOME"], ".config", "pitlane"), 0o755)
+		os.WriteFile(filepath.Join(e.vars["HOME"], ".config", "pitlane", "config.yaml"), []byte("server: "+server+"\ntoken: "+token+"\n"), 0o600)
+	}
+	localServer := func(e *env, publicURL, token string) {
+		data := filepath.Join(e.dir, "srvdata")
+		os.MkdirAll(data, 0o700)
+		os.WriteFile(filepath.Join(data, "admin.token"), []byte(token+"\n"), 0o600)
+		port := e.url[strings.LastIndex(e.url, ":")+1:]
+		os.WriteFile(e.vars["PITLANE_SERVE_YAML"], []byte("data_dir: "+data+"  # comment\npublic_url: "+publicURL+"\nport: "+port+"\n"), 0o644)
+	}
+	removed := func(t *testing.T, e *env, out, server, token string) {
+		t.Helper()
+		calls := e.calls()
+		// leave, then remove on the machine's own server, then the binary goes.
+		mustContain(t, "calls", calls, "pitlane machine leave\n", "pitlane machine remove box\nremove server="+server+" token="+token+"\n")
+		if strings.Index(calls, "machine leave") > strings.Index(calls, "machine remove") {
+			t.Fatalf("order:\n%s", calls)
+		}
+		mustContain(t, "output", out, "box was removed from "+e.url)
+		if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil {
+			t.Fatal("binary not removed")
+		}
+	}
+	notRemoved := func(t *testing.T, e *env, out string, secret string) {
+		t.Helper()
+		mustContain(t, "output", out, "The server "+e.url+" still lists this machine as box", "pitlane machine remove box",
+			"No admin token for that server here", "the machine stays listed until an admin runs: pitlane machine remove box")
+		calls := e.calls()
+		if strings.Contains(calls, "pitlane machine remove") || (secret != "" && strings.Contains(calls, secret)) {
+			t.Fatalf("removed, or sent a token to a server it is not for:\n%s", calls)
+		}
+	}
+
 	t.Run("no admin token", func(t *testing.T) {
 		e := newEnv(t, "linux", "amd64")
 		code, out := e.uninstall("--yes")
 		if code != 0 {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
-		mustContain(t, "output", out, "The server "+srv+" still lists this machine as box", "pitlane machine remove box",
-			"No admin token for that server here", "the machine stays listed until an admin runs: pitlane machine remove box")
-		if strings.Contains(e.calls(), "pitlane machine remove") {
-			t.Fatalf("removed without an admin token:\n%s", e.calls())
-		}
+		notRemoved(t, e, out, "")
 	})
 	t.Run("PITLANE_TOKEN", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		e.vars["PITLANE_SERVER"], e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = e.url+"/", "adm-env", "adm-env"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		removed(t, e, out, e.url, "adm-env")
+	})
+	t.Run("PITLANE_TOKEN for another server", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		e.vars["PITLANE_SERVER"], e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = other, "adm-other", "adm-other"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		notRemoved(t, e, out, "adm-other")
+	})
+	t.Run("PITLANE_TOKEN without PITLANE_SERVER", func(t *testing.T) {
 		e := newEnv(t, "linux", "amd64")
 		e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = "adm-env", "adm-env"
 		code, out := e.uninstall("--yes")
 		if code != 0 {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
-		calls := e.calls()
-		// leave, then remove on the machine's own server, then the binary goes.
-		mustContain(t, "calls", calls, "pitlane machine leave\n", "pitlane machine remove box\nremove server="+srv+" token=adm-env\n")
-		if strings.Index(calls, "machine leave") > strings.Index(calls, "machine remove") {
-			t.Fatalf("order:\n%s", calls)
+		notRemoved(t, e, out, "adm-env")
+	})
+	t.Run("login config", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		login(e, e.url, "adm-login")
+		e.vars["STUB_ADMIN"] = "adm-login"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
 		}
-		mustContain(t, "output", out, "box was removed from "+srv)
-		if _, err := os.Stat(filepath.Join(e.bin, "pitlane")); err == nil {
-			t.Fatal("binary not removed")
+		removed(t, e, out, e.url, "adm-login")
+	})
+	t.Run("login config for another server", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		login(e, other, "adm-login")
+		e.vars["STUB_ADMIN"] = "adm-login"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
 		}
+		notRemoved(t, e, out, "adm-login")
 	})
 	t.Run("local admin.token", func(t *testing.T) {
 		e := newEnv(t, "linux", "amd64")
-		data := filepath.Join(e.dir, "srvdata")
-		os.MkdirAll(data, 0o700)
-		os.WriteFile(filepath.Join(data, "admin.token"), []byte("adm-local\n"), 0o600)
-		os.WriteFile(e.vars["PITLANE_SERVE_YAML"], []byte("data_dir: "+data+"  # comment\n"), 0o644)
+		localServer(e, e.url, "adm-local")
 		e.vars["STUB_ADMIN"] = "adm-local"
 		code, out := e.uninstall("--yes")
 		if code != 0 {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
-		mustContain(t, "calls", e.calls(), "remove server="+srv+" token=adm-local\n")
+		// Over the local server's loopback address, which is the test server here.
+		removed(t, e, out, "http://127.0.0.1:"+e.url[strings.LastIndex(e.url, ":")+1:], "adm-local")
 		if strings.Contains(out, "adm-local") {
 			t.Fatal("the admin token was shown")
 		}
 	})
+	t.Run("local admin.token of another server", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		localServer(e, other, "adm-local")
+		e.vars["STUB_ADMIN"] = "adm-local"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		notRemoved(t, e, out, "adm-local")
+	})
+	t.Run("server does not answer", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		e.gate.Store(true) // healthz fails
+		e.vars["PITLANE_SERVER"], e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = e.url, "adm-env", "adm-env"
+		code, out := e.uninstall("--yes")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		notRemoved(t, e, out, "")
+		if strings.Contains(e.calls(), "tokens") {
+			t.Fatalf("asked a server that does not answer:\n%s", e.calls())
+		}
+	})
 	t.Run("dry run", func(t *testing.T) {
 		e := newEnv(t, "linux", "amd64")
-		e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = "adm-env", "adm-env"
+		e.vars["PITLANE_SERVER"], e.vars["PITLANE_TOKEN"], e.vars["STUB_ADMIN"] = e.url, "adm-env", "adm-env"
 		code, out := e.uninstall("--dry-run")
 		if code != 0 {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
-		mustContain(t, "output", out, "[dry-run] pitlane machine remove box (server "+srv+")")
+		mustContain(t, "output", out, "[dry-run] pitlane machine remove box (server "+e.url+")")
 		if strings.Contains(e.calls(), "pitlane machine") {
 			t.Fatalf("a dry run changed something:\n%s", e.calls())
 		}

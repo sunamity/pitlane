@@ -6,8 +6,9 @@
 #   sh uninstall.sh [--yes] [--dry-run]
 #
 # The server keeps listing the machine until an admin runs `pitlane machine remove <name>`. If an
-# admin token for the machine's server is at hand (PITLANE_TOKEN, the `pitlane login` config, or
-# this host's admin.token when the server runs here), it offers to do that too (--yes: does it).
+# admin token for the machine's own server is at hand (PITLANE_TOKEN with PITLANE_SERVER, or the
+# `pitlane login` config, naming that server; or this host's admin.token when that server runs
+# here), it offers to do that too (--yes: does it).
 #
 # For tests only: PITLANE_BIN_DIR (where pitlane is installed; then only there), PITLANE_SERVE_YAML
 # (the server's serve.yaml instead of /etc/pitlane/serve.yaml).
@@ -71,19 +72,55 @@ yaml_value() {
 		sed "s/[[:space:]][[:space:]]*#.*\$//; s/[[:space:]]*\$//; s/^[\"']//; s/[\"']\$//"
 }
 
-# find_admin: is there an admin token for the machine's server? It asks the server for its token
-# list (admin only, changes nothing), first with PITLANE_TOKEN or the login config, then with
-# this host's admin.token. Sets ADMIN_TOKEN ('' = PITLANE_TOKEN or the login config).
+# norm_url URL: a server URL as the CLI normalizes it (http:// if no scheme, no trailing /).
+norm_url() {
+	nu=$1
+	case $nu in
+	'' | *://*) ;;
+	*) nu=http://$nu ;;
+	esac
+	while :; do
+		case $nu in
+		*/) nu=${nu%/} ;;
+		*) break ;;
+		esac
+	done
+	printf '%s\n' "$nu"
+}
+
+# find_admin: is there an admin token for the machine's own server? A token is only ever sent
+# to the server it belongs to:
+#   1. PITLANE_TOKEN, when PITLANE_SERVER is the machine's server;
+#   2. the `pitlane login` config, when its server is the machine's server (and no PITLANE_*);
+#   3. the admin.token of a server on this host whose public_url is the machine's server, over
+#      that server's loopback address.
+# It checks the token with the server's token list (admin only, changes nothing) and sets
+# ADMIN_SERVER and ADMIN_TOKEN.
 find_admin() {
-	ADMIN_TOKEN=''
+	ADMIN_SERVER='' ADMIN_TOKEN=''
 	[ -n "$BIN" ] && [ -n "$MNAME" ] && [ -n "$MSERVER" ] || return 1
-	PITLANE_SERVER=$MSERVER "$BIN" tokens --json >/dev/null 2>&1 </dev/null && return 0
+	want=$(norm_url "$MSERVER")
+	login=${HOME:-/nonexistent}/.config/pitlane/config.yaml
 	conf=${PITLANE_SERVE_YAML:-/etc/pitlane/serve.yaml}
-	data=$(yaml_value "$conf" data_dir)
-	[ -n "$data" ] || [ -n "${PITLANE_SERVE_YAML:-}" ] || data=/var/lib/pitlane
-	[ -n "$data" ] && [ -r "$data/admin.token" ] || return 1
-	ADMIN_TOKEN=$(cat "$data/admin.token" 2>/dev/null) || return 1
-	[ -n "$ADMIN_TOKEN" ] && PITLANE_SERVER=$MSERVER PITLANE_TOKEN=$ADMIN_TOKEN "$BIN" tokens --json >/dev/null 2>&1 </dev/null
+	if [ -n "${PITLANE_TOKEN:-}" ] && [ "$(norm_url "${PITLANE_SERVER:-}")" = "$want" ]; then
+		ADMIN_SERVER=$want ADMIN_TOKEN=$PITLANE_TOKEN
+	elif [ -z "${PITLANE_SERVER:-}${PITLANE_TOKEN:-}" ] && [ "$(norm_url "$(yaml_value "$login" server)")" = "$want" ]; then
+		ADMIN_SERVER=$want ADMIN_TOKEN=$(yaml_value "$login" token)
+	elif [ "$(norm_url "$(yaml_value "$conf" public_url)")" = "$want" ]; then
+		data=$(yaml_value "$conf" data_dir)
+		[ -n "$data" ] || data=/var/lib/pitlane
+		port=$(yaml_value "$conf" port)
+		[ -r "$data/admin.token" ] || return 1
+		ADMIN_SERVER=http://127.0.0.1:${port:-7420} ADMIN_TOKEN=$(cat "$data/admin.token" 2>/dev/null)
+	else
+		return 1
+	fi
+	[ -n "$ADMIN_TOKEN" ] || return 1
+	# A machine retired after it left the network: do not wait on a server that does not answer.
+	if have curl && ! curl -fsS --max-time 5 -o /dev/null "$ADMIN_SERVER/healthz" </dev/null 2>/dev/null; then
+		return 1
+	fi
+	PITLANE_SERVER=$ADMIN_SERVER PITLANE_TOKEN=$ADMIN_TOKEN "$BIN" tokens --json >/dev/null 2>&1 </dev/null
 }
 
 # remove_on_server removes the machine from its server with an admin token, if there is one and
@@ -95,7 +132,7 @@ remove_on_server() {
 	say "    Its token stays valid and it shows as offline until an admin runs:"
 	say "      pitlane machine remove $MNAME"
 	if ! find_admin; then
-		say "    (No admin token for that server here: run it where you are logged in as an admin.)"
+		say "    (No admin token for that server here, or it does not answer: run it where you are logged in as an admin.)"
 		return 0
 	fi
 	ask "An admin token for $MSERVER is available. Remove $MNAME from the server now?" || {
@@ -106,7 +143,7 @@ remove_on_server() {
 		say "    [dry-run] pitlane machine remove $MNAME (server $MSERVER)"
 		return 0
 	fi
-	if PITLANE_SERVER=$MSERVER PITLANE_TOKEN=${ADMIN_TOKEN:-${PITLANE_TOKEN:-}} "$BIN" machine remove "$MNAME" </dev/null; then
+	if PITLANE_SERVER=$ADMIN_SERVER PITLANE_TOKEN=$ADMIN_TOKEN "$BIN" machine remove "$MNAME" </dev/null; then
 		REMOVED=1
 	else
 		warn "pitlane machine remove $MNAME failed; an admin can run it later"
