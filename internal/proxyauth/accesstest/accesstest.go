@@ -30,6 +30,7 @@ type Issuer struct {
 	kids    []string
 	fetches int
 	fail    bool
+	hold    chan struct{} // when set, the endpoint answers only once it is closed
 }
 
 // New starts an issuer with one key.
@@ -67,6 +68,26 @@ func (i *Issuer) Fail(fail bool) {
 	i.fail = fail
 }
 
+// Hold makes the endpoint wait before it answers, until the returned function is called: a
+// slow key server.
+func (i *Issuer) Hold() (release func()) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	ch := make(chan struct{})
+	i.hold = ch
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			i.mu.Lock()
+			if i.hold == ch {
+				i.hold = nil
+			}
+			i.mu.Unlock()
+			close(ch)
+		})
+	}
+}
+
 // CertsURL is the JWKS endpoint (certs_url).
 func (i *Issuer) CertsURL() string { return i.srv.URL + "/cdn-cgi/access/certs" }
 
@@ -79,8 +100,14 @@ func (i *Issuer) Fetches() int {
 
 func (i *Issuer) serve(w http.ResponseWriter, r *http.Request) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	i.fetches++
+	hold := i.hold
+	i.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	if i.fail {
 		http.Error(w, "down", http.StatusInternalServerError)
 		return

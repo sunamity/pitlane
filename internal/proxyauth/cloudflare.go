@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -49,8 +51,8 @@ func (c CloudflareAccessConfig) Validate() error {
 		return errors.New("auth.cloudflare_access.audience is required: the Access application's AUD tag")
 	}
 	if c.CertsURL != "" {
-		if u, err := url.Parse(c.CertsURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return fmt.Errorf("auth.cloudflare_access.certs_url %q: want an http(s) URL", c.CertsURL)
+		if u, err := url.Parse(c.CertsURL); err != nil || u.Host == "" || !(u.Scheme == "https" || u.Scheme == "http" && loopbackHost(u.Hostname())) {
+			return fmt.Errorf("auth.cloudflare_access.certs_url %q: want an https URL (http only on a loopback address, for tests)", c.CertsURL)
 		}
 	}
 	if err := c.ScopeMap.Validate(); err != nil {
@@ -59,12 +61,27 @@ func (c CloudflareAccessConfig) Validate() error {
 	return nil
 }
 
-// How the signing keys are cached: refreshed when older than keysMaxAge, and when an assertion
-// names an unknown key id, at most once per keysMinRefresh (so made-up key ids cannot make the
-// server hammer the certs endpoint). A failed refresh keeps the keys it has.
+// loopbackHost reports whether host is localhost or a loopback IP.
+func loopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// How the signing keys are cached. They are refreshed in the background when older than
+// keysMaxAge, and fetched when an assertion names an unknown key id. Fetches run outside the lock,
+// one at a time (every request that needs one waits on the same fetch), and start at most once per
+// keysMinRefresh, the first one included, so made-up key ids cannot make the server hammer the
+// certs endpoint. A request whose key is cached never waits for a fetch; one with an unknown kid
+// while no fetch may start is refused at once. A failed refresh keeps the keys there are, but keys
+// without a successful refresh for keysMaxTrust are no longer trusted: every assertion is refused
+// until a fetch succeeds.
 const (
 	keysMaxAge     = time.Hour
 	keysMinRefresh = 10 * time.Second
+	keysMaxTrust   = 24 * time.Hour
 	// clockLeeway allows for clock skew between Cloudflare and this server in exp and nbf.
 	clockLeeway = 30 * time.Second
 )
@@ -77,11 +94,15 @@ type CloudflareAccess struct {
 	certsURL string
 	client   *http.Client
 	now      func() time.Time
+	log      *slog.Logger
 
 	mu        sync.Mutex
 	keys      map[string]*rsa.PublicKey // by kid
-	fetchedAt time.Time
-	triedAt   time.Time // last fetch attempt, successful or not
+	fetchedAt time.Time                 // when the keys were fetched (the last successful fetch began)
+	triedAt   time.Time                 // when the last fetch began, successful or not
+	fetching  chan struct{}             // closed when the running fetch ends; nil when none runs
+	fetchErr  error                     // the last fetch's error
+	untrusted bool                      // the keys passed keysMaxTrust (logged once)
 }
 
 // NewCloudflareAccess returns a verifier. The keys are fetched on first use. now is the clock
@@ -96,6 +117,7 @@ func NewCloudflareAccess(c CloudflareAccessConfig, now func() time.Time) *Cloudf
 		certsURL: cmp.Or(c.CertsURL, "https://"+c.TeamDomain+"/cdn-cgi/access/certs"),
 		client:   &http.Client{Timeout: 10 * time.Second},
 		now:      now,
+		log:      slog.Default(),
 	}
 }
 
@@ -211,49 +233,94 @@ func decodePart(s string, v any) error {
 	return json.Unmarshal(b, v)
 }
 
-// key returns the signing key kid. Without keys, or for an unknown kid, it fetches them first;
-// stale keys are used while a refresh runs in the background. Fetches are rate-limited
-// (keysMinRefresh), and a failed one keeps the keys there are.
+// key returns the signing key kid (see keysMaxAge and the constants with it).
 func (a *CloudflareAccess) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := a.now()
-	k, ok := a.keys[kid]
-	may := a.keys == nil || now.Sub(a.triedAt) >= keysMinRefresh
-	switch {
-	case ok && now.Sub(a.fetchedAt) > keysMaxAge && may:
-		a.triedAt = now
-		go a.refresh(context.WithoutCancel(ctx), now)
-	case !ok && may:
-		a.triedAt = now
-		keys, err := a.fetch(ctx)
-		if err != nil && a.keys == nil {
-			return nil, fmt.Errorf("fetching the signing keys from %s: %w", a.certsURL, err)
-		}
-		if err == nil {
-			a.keys, a.fetchedAt = keys, now
-		}
-		k, ok = a.keys[kid]
+	k, err := a.cached(kid)
+	if err == nil {
+		a.mu.Unlock()
+		return k, nil
 	}
+	done := a.startFetch()
+	a.mu.Unlock()
+	if done == nil {
+		return nil, err // no fetch may start yet: refused at once
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if k, err = a.cached(kid); err != nil && a.fetchErr != nil {
+		err = fmt.Errorf("%w (fetching the signing keys from %s: %v)", err, a.certsURL, a.fetchErr)
+	}
+	return k, err
+}
+
+// cached returns a trusted cached key, starting a background refresh of keys older than
+// keysMaxAge. a.mu is held.
+func (a *CloudflareAccess) cached(kid string) (*rsa.PublicKey, error) {
+	if a.keys == nil {
+		return nil, errors.New("no signing keys yet")
+	}
+	age := a.now().Sub(a.fetchedAt)
+	if age > keysMaxTrust {
+		if !a.untrusted {
+			a.untrusted = true
+			a.log.Error("Cloudflare Access: refusing every assertion: the signing keys could not be refreshed for over 24h",
+				"certs_url", a.certsURL, "fetched_at", a.fetchedAt, "err", a.fetchErr)
+		}
+		return nil, fmt.Errorf("the signing keys were last fetched %s ago; refusing them until a refresh succeeds", age.Truncate(time.Minute))
+	}
+	k, ok := a.keys[kid]
 	if !ok {
 		return nil, fmt.Errorf("unknown signing key %q", kid)
+	}
+	if age > keysMaxAge {
+		a.startFetch()
 	}
 	return k, nil
 }
 
-// refresh fetches the keys and replaces them if that works; at is when it was started.
-func (a *CloudflareAccess) refresh(ctx context.Context, at time.Time) {
-	keys, err := a.fetch(ctx)
-	if err != nil {
-		return
+// startFetch starts a fetch of the keys unless one runs (whose channel it returns) or the last
+// began less than keysMinRefresh ago (nil). The channel is closed when the fetch ends. a.mu is
+// held.
+func (a *CloudflareAccess) startFetch() chan struct{} {
+	if a.fetching != nil {
+		return a.fetching
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.keys, a.fetchedAt = keys, at
+	now := a.now()
+	if !a.triedAt.IsZero() && now.Sub(a.triedAt) < keysMinRefresh {
+		return nil
+	}
+	a.triedAt = now
+	done := make(chan struct{})
+	a.fetching = done
+	go func() {
+		// Not tied to the request that started it: the others wait on it too.
+		keys, err := a.fetch(context.Background())
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.fetchErr = err
+		if err == nil {
+			a.keys, a.fetchedAt = keys, now
+			if a.untrusted {
+				a.log.Info("Cloudflare Access: the signing keys were refreshed; assertions are accepted again", "certs_url", a.certsURL)
+			}
+			a.untrusted = false
+		} else {
+			a.log.Warn("Cloudflare Access: fetching the signing keys failed", "certs_url", a.certsURL, "err", err)
+		}
+		a.fetching = nil
+		close(done)
+	}()
+	return done
 }
 
 func (a *CloudflareAccess) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodGet, a.certsURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.certsURL, nil)
 	if err != nil {
 		return nil, err
 	}
