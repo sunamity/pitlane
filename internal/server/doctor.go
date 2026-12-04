@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -20,6 +21,12 @@ func (s *Server) doctor(c *call) (any, error) {
 		}
 		checks = append(checks, ck)
 	}
+
+	version := s.opts.Version
+	if version == "" {
+		version = "unknown"
+	}
+	add("version", true, "pitlane "+version, "")
 
 	err := s.store.Ping(ctx)
 	add("database", err == nil, errDetail(err, "writable"), "check that "+s.opts.DataDir+" is writable by the server")
@@ -45,6 +52,15 @@ func (s *Server) doctor(c *call) (any, error) {
 	}
 	add("machines", err == nil && online > 0, fmt.Sprintf("%d of %d machine(s) online", online, len(machines)),
 		"machines.invite, then `pitlane machine join` on a machine")
+
+	// Informational: without these files the one-line installer cannot download pitlane, but the
+	// server works, and machines can install the binary another way.
+	if missing := s.downloadsState(); len(missing) == 0 {
+		add("downloads", true, "installer binaries in "+s.opts.DownloadsDir, "")
+	} else {
+		add("downloads", true, fmt.Sprintf("installer files missing in %s: %s; the one-line installer needs them (`pitlane release fetch` on the server)",
+			s.opts.DownloadsDir, strings.Join(missing, ", ")), "")
+	}
 
 	add("clock", clockSane(), time.Now().UTC().Format(time.RFC3339), "sync the server clock (NTP)")
 	return api.Doctor{Checks: checks}, nil

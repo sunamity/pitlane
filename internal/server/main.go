@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,10 +27,27 @@ const DefaultConfigPath = "/etc/pitlane/serve.yaml"
 
 // Config is serve.yaml: the bootstrap settings. Everything else is data managed through the API.
 type Config struct {
-	Listen    string `yaml:"listen"` // "tailscale", "IP" or "IP:PORT"
-	Port      int    `yaml:"port"`
-	DataDir   string `yaml:"data_dir"`
-	PublicURL string `yaml:"public_url"`
+	Listen       string `yaml:"listen"` // "tailscale", "IP" or "IP:PORT"
+	Port         int    `yaml:"port"`
+	DataDir      string `yaml:"data_dir"`
+	PublicURL    string `yaml:"public_url"`
+	DownloadsDir string `yaml:"downloads_dir"` // installer binaries; default <data_dir>/downloads
+	ReleaseRepo  string `yaml:"release_repo"`  // owner/name of the GitHub releases; default: the build's
+}
+
+// Downloads is the directory GET /dl/{file} serves from.
+func (c Config) Downloads() string {
+	if c.DownloadsDir != "" {
+		return c.DownloadsDir
+	}
+	return filepath.Join(c.DataDir, "downloads")
+}
+
+// Build describes the running binary: its version and the repository its releases come from
+// (both set at build time with -ldflags -X in internal/cli).
+type Build struct {
+	Version     string
+	ReleaseRepo string
 }
 
 // LoadConfig reads serve.yaml. A missing file at the default path means all defaults.
@@ -107,7 +125,7 @@ func tailscaleIP(ctx context.Context) (string, error) {
 }
 
 // Main runs `pitlane serve` until ctx is done. Flags: --config PATH, --listen-unsafe ADDR.
-func Main(ctx context.Context, args []string) error {
+func Main(ctx context.Context, args []string, build Build) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	configPath := flags.String("config", DefaultConfigPath, "path to serve.yaml")
 	unsafeAddr := flags.String("listen-unsafe", "", "listen on this address without the tailnet/loopback check (tests only)")
@@ -131,7 +149,12 @@ func Main(ctx context.Context, args []string) error {
 		log.Warn("listening without the tailnet/loopback check", "addr", addr)
 	}
 
-	srv, err := New(ctx, Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log})
+	repo := cfg.ReleaseRepo
+	if repo == "" {
+		repo = build.ReleaseRepo
+	}
+	srv, err := New(ctx, Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
+		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: repo})
 	if err != nil {
 		return err
 	}
@@ -165,7 +188,7 @@ func Main(ctx context.Context, args []string) error {
 	}()
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
-	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir)
+	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir, "version", build.Version)
 
 	select {
 	case <-ctx.Done():

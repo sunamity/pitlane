@@ -73,11 +73,12 @@ func (a *App) cmdMachine(ctx context.Context, args []string) int {
 }
 
 func (a *App) machineInvite(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine invite", "[--ttl 24h] [--label l]...")
+	cf := a.newFlags("machine invite", "[--ttl 24h] [--label l]... [--share-link URL]")
 	ttl := cf.String("ttl", "", "how long the code is valid (default 24h)")
 	var labels multi
 	labels.split = true
 	cf.Var(&labels, "label", "suggested label for the machine (repeatable)")
+	share := cf.String("share-link", "", "Tailscale share link to the server machine, for a person in their own tailnet (goes into the gh install command)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
@@ -85,15 +86,33 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	var inv api.Invite
-	if err := c.Do(ctx, "machines.invite", nil, nil, api.InviteRequest{TTL: *ttl, Labels: labels.vals}, &inv); err != nil {
+	var inv api.InviteResult
+	if err := c.Do(ctx, "machines.invite", nil, nil, api.InviteRequest{TTL: *ttl, Labels: labels.vals, ShareLink: *share}, &inv); err != nil {
 		return a.fail(cf.c, err)
 	}
+	if inv.JoinCommand == "" { // a server from before install commands
+		inv.JoinCommand = "pitlane machine join --server " + c.Server + " --code " + inv.Code
+	}
 	if cf.c.json {
-		a.printJSON(map[string]any{"invite": inv, "command": "pitlane machine join --server " + c.Server + " --code " + inv.Code})
+		a.printJSON(map[string]any{"invite": inv, "command": inv.JoinCommand, "install_command": inv.InstallCommand})
 		return 0
 	}
-	fmt.Fprintf(a.Stdout, "Join code (valid until %s):\n\n  pitlane machine join --server %s --code %s\n", inv.ExpiresAt.Format("2006-01-02 15:04 MST"), c.Server, inv.Code)
+	w := a.Stdout
+	fmt.Fprintf(w, "One-time join code, valid until %s.\n\n", inv.ExpiresAt.Format("2006-01-02 15:04 MST"))
+	if inv.InstallCommand != "" {
+		fmt.Fprintf(w, "On the new machine (it installs missing prerequisites with your consent, pitlane, and the agent service):\n\n  %s\n\n", inv.InstallCommand)
+	}
+	if len(inv.Steps) > 0 {
+		fmt.Fprintln(w, "The machine must reach the server first:")
+		for _, s := range inv.Steps {
+			fmt.Fprintf(w, "  %s\n", s)
+		}
+		fmt.Fprintln(w)
+	}
+	fmt.Fprintf(w, "With pitlane already installed:\n\n  %s\n", inv.JoinCommand)
+	if inv.Warning != "" {
+		fmt.Fprintf(a.Stderr, "warning: %s\n", inv.Warning)
+	}
 	return 0
 }
 
@@ -121,7 +140,7 @@ func (a *App) physicalMemory(ctx context.Context) int64 {
 }
 
 func (a *App) machineJoin(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine join", "--server URL --code CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--no-service]")
+	cf := a.newFlags("machine join", "--server URL --code CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--no-service] [--skip-if-joined]")
 	code := cf.String("code", "", "join code from `pitlane machine invite` (required)")
 	name := cf.String("name", "", "machine name (default: host name)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: all)")
@@ -130,11 +149,21 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	labels.split = true
 	cf.Var(&labels, "label", "machine label (repeatable)")
 	noService := cf.Bool("no-service", false, "do not install auto-start; run `pitlane agent` yourself")
+	dockerHost := cf.String("docker-host", "", "container runtime socket for the agent (default: discovered; e.g. a Podman socket)")
+	skipJoined := cf.Bool("skip-if-joined", false, "if this machine already joined this server, keep that and only (re)install the agent service")
 	if _, c, ok := a.parseExact(cf, args, 0); !ok {
 		return c
 	}
 	if cf.c.server == "" || *code == "" {
 		return a.usageErr(cf, "--server and --code are required")
+	}
+	if *dockerHost != "" && !strings.HasPrefix(*dockerHost, "unix://") && !strings.HasPrefix(*dockerHost, "tcp://") {
+		return a.usageErr(cf, "--docker-host must be unix:///path or tcp://host:port")
+	}
+	if *skipJoined {
+		if old, err := agent.LoadConfig(a.Env.AgentConfigPath()); err == nil && client.NormalizeServer(old.Server) == client.NormalizeServer(cf.c.server) {
+			return a.alreadyJoined(ctx, cf.c, old, *noService)
+		}
 	}
 	if *name == "" {
 		h, _ := a.Hostname()
@@ -165,7 +194,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels}
+	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels, DockerHost: *dockerHost}
 	if cfg.Name == "" {
 		cfg.Name = *name
 	}
@@ -183,6 +212,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	result := map[string]any{"machine": res.Machine, "config": path}
+	result["helper_image"] = a.pullHelper(ctx, cf.c, cfg)
 	if !*noService {
 		bin, err := a.Executable()
 		if err == nil {
@@ -209,6 +239,62 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	if *noService {
 		fmt.Fprintln(a.Stdout, "Start the agent with: pitlane agent")
 	}
+	return 0
+}
+
+// pullHelper pulls the agent's helper image right after a join, so a private image is noticed
+// now rather than at the first job. A failure is a warning with the fix, never a failed join.
+func (a *App) pullHelper(ctx context.Context, c common, cfg *agent.Config) map[string]any {
+	ref := helperImage(cfg)
+	if !c.json {
+		fmt.Fprintf(a.Stdout, "Pulling the helper image %s ...\n", ref)
+	}
+	pctx, cancel := context.WithTimeout(ctx, helperPullTimeout)
+	defer cancel()
+	_, err := a.EnsureImage(pctx, cfg.DockerHost, ref)
+	if err == nil {
+		return map[string]any{"image": ref, "ok": true}
+	}
+	hint := pullHint(ref, err)
+	fmt.Fprintf(a.Stderr, "warning: cannot pull %s: %v\n  fix: %s\n  Jobs on this machine fail until the agent can pull it; `pitlane doctor` checks again.\n", ref, err, hint)
+	return map[string]any{"image": ref, "ok": false, "error": err.Error(), "next": hint}
+}
+
+// alreadyJoined handles `machine join --skip-if-joined` on a machine that joined the same server
+// before: the join code is left unused, and the agent service is (re)installed unless it is
+// already in place.
+func (a *App) alreadyJoined(ctx context.Context, c common, cfg *agent.Config, noService bool) int {
+	path := a.Env.AgentConfigPath()
+	result := map[string]any{"already_joined": true, "machine": map[string]any{"name": cfg.Name}, "config": path}
+	if !noService {
+		bin, err := a.Executable()
+		if err == nil {
+			bin, err = filepath.Abs(bin)
+		}
+		if err != nil {
+			return a.fail(c, err)
+		}
+		s, err := a.agentService(bin)
+		if err != nil {
+			return a.fail(c, err)
+		}
+		if cur, err := os.ReadFile(s.path); err != nil || string(cur) != s.content {
+			if s, err = a.installService(ctx, bin); err != nil {
+				return a.fail(c, err)
+			}
+			result["service_installed"] = true
+		}
+		result["service"] = s.path
+	}
+	if c.json {
+		a.printJSON(result)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "Already joined %s as %q (agent config %s); the join code was not used.\n", cfg.Server, cfg.Name, path)
+	if result["service_installed"] == true {
+		fmt.Fprintln(a.Stdout, "Installed the agent service.")
+	}
+	fmt.Fprintln(a.Stdout, "To join again (e.g. under another name): pitlane machine leave, then join with a new code.")
 	return 0
 }
 

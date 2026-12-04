@@ -88,10 +88,10 @@ func TestGoArchAndAuthErrors(t *testing.T) {
 	if GoArch("x86_64") != "amd64" || GoArch("aarch64") != "arm64" {
 		t.Fatal("GoArch mapping")
 	}
-	if !isAuthError(&Error{500, "pull access denied for x, repository does not exist or may require 'docker login'"}) {
+	if !IsAuthError(&Error{500, "pull access denied for x, repository does not exist or may require 'docker login'"}) {
 		t.Fatal("denied pull should count as an auth error")
 	}
-	if isAuthError(&Error{500, "manifest unknown"}) || isAuthError(nil) {
+	if IsAuthError(&Error{500, "manifest unknown"}) || IsAuthError(nil) {
 		t.Fatal("not an auth error")
 	}
 }

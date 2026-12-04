@@ -29,6 +29,11 @@ import (
 // Version is set at build time: -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=v0.1.0".
 var Version = "dev"
 
+// ReleaseRepo is the GitHub repository (owner/name) whose releases carry the binaries and
+// install.sh, set at build time like Version (the release workflow passes its own repository).
+// `pitlane release fetch` and the server's invites use it unless configured otherwise.
+var ReleaseRepo = ""
+
 // Process exit codes (see `pitlane help exit-codes`).
 const (
 	ExitOK        = 0
@@ -56,6 +61,9 @@ type App struct {
 	SystemUnitDir string
 	// DockerSockets overrides the default container runtime sockets doctor tries.
 	DockerSockets []string
+	// EnsureImage makes sure ref is present on the Docker daemon at host ("" = discover), pulling
+	// it if needed (with stored credentials as a fallback); pulled reports whether it pulled.
+	EnsureImage func(ctx context.Context, host, ref string) (pulled bool, err error)
 
 	RaceInterval time.Duration // --race-cmd period (2s)
 	QueuedPoll   time.Duration // log long-poll while queued (2s)
@@ -78,7 +86,11 @@ func NewApp() *App {
 		LookPath: exec.LookPath, SystemUnitDir: "/etc/systemd/system",
 		RaceInterval: 2 * time.Second, QueuedPoll: 2 * time.Second, RunningPoll: 30 * time.Second,
 		RetryDelay: time.Second, RetryMax: 120,
-		ServerMain: server.Main, AgentMain: agent.Main, HelperMain: helper.Main,
+		EnsureImage: ensureImage,
+		ServerMain: func(ctx context.Context, args []string) error {
+			return server.Main(ctx, args, server.Build{Version: Version, ReleaseRepo: ReleaseRepo})
+		},
+		AgentMain: agent.Main, HelperMain: helper.Main,
 	}
 }
 
@@ -119,6 +131,7 @@ func commands() []command {
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},
+		{"release", "fetch: put release binaries into the server's downloads dir (for the installer)", (*App).cmdRelease},
 		{"schema", "Print operations, event types and error codes as JSON (no server needed)", (*App).cmdSchema},
 		{"serve", "Run the server", func(a *App, ctx context.Context, args []string) int { return a.entry(ctx, a.ServerMain, args) }},
 		{"agent", "Run the machine agent", func(a *App, ctx context.Context, args []string) int { return a.entry(ctx, a.AgentMain, args) }},

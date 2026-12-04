@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -587,11 +589,28 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	}
 	var checks []api.Check
 	add := func(ch api.Check) { checks = append(checks, ch) }
+	add(api.Check{Name: "version", OK: true, Detail: fmt.Sprintf("pitlane %s %s/%s", Version, runtime.GOOS, runtime.GOARCH)})
 
+	acfg, agentErr := agent.LoadConfig(a.Env.AgentConfigPath())
 	cfg, err := a.Env.Resolve(cf.c.server, cf.c.token)
-	if err != nil {
+	switch {
+	case errors.Is(err, client.ErrNoServer) && agentErr == nil:
+		// A machine with only the agent: its token cannot read the server's doctor, so check
+		// that the agent's server answers.
+		c := client.New(client.Config{Server: acfg.Server})
+		hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		var body []byte
+		err := c.Do(hctx, "health", nil, nil, nil, &body)
+		cancel()
+		if err != nil {
+			add(api.Check{Name: "server", Detail: acfg.Server + ": " + api.AsError(err).Message,
+				Next: "check that this machine reaches the server: tailscale status (in your own tailnet, accept the server's share link)"})
+		} else {
+			add(api.Check{Name: "server", OK: true, Detail: acfg.Server + " is reachable (the server's own checks need `pitlane login`)"})
+		}
+	case err != nil:
 		add(api.Check{Name: "config", Detail: err.Error(), Next: "pitlane login --server URL --token T"})
-	} else {
+	default:
 		add(api.Check{Name: "config", OK: true, Detail: fmt.Sprintf("server %s (from %s), token from %s", cfg.Server, cfg.ServerSource, dash(cfg.TokenSource))})
 		c := client.New(cfg)
 		hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -620,7 +639,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 			}
 		}
 	}
-	if acfg, err := agent.LoadConfig(a.Env.AgentConfigPath()); err == nil {
+	if agentErr == nil {
 		checks = append(checks, a.agentChecks(ctx, acfg)...)
 	}
 
@@ -718,6 +737,9 @@ func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
 		}
 	}
 	out = append(out, docker)
+	if docker.OK {
+		out = append(out, a.helperCheck(ctx, cfg))
+	}
 
 	if _, err := a.LookPath("tailscale"); err == nil {
 		ts := api.Check{Name: "tailscale"}

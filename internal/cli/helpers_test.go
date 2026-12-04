@@ -38,6 +38,8 @@ type testApp struct {
 	env       map[string]string
 	mu        sync.Mutex
 	system    [][]string
+	pulls     []string // EnsureImage refs
+	pullErr   error    // what EnsureImage returns
 }
 
 func (ta *testApp) commands() []string {
@@ -82,6 +84,13 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		},
 		LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
 		SystemUnitDir: t.TempDir(), DockerSockets: []string{"/nonexistent/docker.sock"},
+		EnsureImage: func(ctx context.Context, host, ref string) (bool, error) {
+			ta.mu.Lock()
+			ta.pulls = append(ta.pulls, ref)
+			err := ta.pullErr
+			ta.mu.Unlock()
+			return false, err
+		},
 		RaceInterval: 20 * time.Millisecond, QueuedPoll: 20 * time.Millisecond, RunningPoll: 200 * time.Millisecond,
 		RetryDelay: 10 * time.Millisecond, RetryMax: 3,
 		ServerMain: func(context.Context, []string) error { return nil },

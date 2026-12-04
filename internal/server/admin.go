@@ -10,6 +10,8 @@ import (
 func (s *Server) handlers() map[string]handler {
 	h := map[string]handler{
 		"health":               s.health,
+		"install.script":       s.installScript,
+		"downloads.get":        s.downloadsGet,
 		"schema":               s.schema,
 		"doctor":               s.doctor,
 		"jobs.submit":          s.submit,

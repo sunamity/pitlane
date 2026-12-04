@@ -382,7 +382,7 @@ func TestLoginDoctorSchema(t *testing.T) {
 		Checks []api.Check
 	}
 	json.Unmarshal([]byte(ta.out.String()), &d)
-	if !d.OK || len(d.Checks) != 3 || d.Checks[2].Name != "server: store" {
+	if !d.OK || len(d.Checks) != 4 || d.Checks[0].Name != "version" || d.Checks[3].Name != "server: store" {
 		t.Fatalf("%+v", d)
 	}
 	// with an agent config, local runtime checks run too

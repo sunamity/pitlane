@@ -3,7 +3,10 @@ package server
 import (
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -37,12 +40,82 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 		}
 		ttl = d
 	}
+	if req.ShareLink != "" {
+		if u, err := url.Parse(req.ShareLink); err != nil || u.Scheme != "https" || u.Host == "" {
+			return nil, api.E(api.CodeBadRequest, "", "share_link %q must be an https URL (a Tailscale share link)", req.ShareLink)
+		}
+	}
 	code := newSecret("plj_")
 	inv := api.Invite{Code: code, ExpiresAt: time.Now().Add(ttl).UTC().Truncate(time.Second), Labels: emptyIfNil(req.Labels)}
 	if err := s.store.CreateInvite(c.r.Context(), c.org(), hashSecret(code), inv.ExpiresAt, inv.Labels, c.p.Name); err != nil {
 		return nil, err
 	}
-	return api.InviteResult{Invite: inv, Server: s.publicURL(c.r)}, nil
+	return s.inviteResult(inv, s.publicURL(c.r), req.ShareLink), nil
+}
+
+// inviteResult adds the install commands and the ways onto the server's network to an invite.
+func (s *Server) inviteResult(inv api.Invite, server, shareLink string) api.InviteResult {
+	args := " --server " + shellQuote(server) + " --code " + shellQuote(inv.Code)
+	res := api.InviteResult{Invite: inv, Server: server,
+		InstallCommand: "curl -fsSL " + shellQuote(server+"/install.sh") + " | sh -s --" + args,
+		JoinCommand:    "pitlane machine join" + args,
+	}
+	if s.opts.ReleaseRepo != "" {
+		tag := ""
+		if api.IsReleaseVersion(s.opts.Version) {
+			tag = " " + s.opts.Version
+		}
+		gh := args
+		if shareLink != "" {
+			gh += " --share-link " + shellQuote(shareLink)
+		}
+		res.GHInstallCommand = "gh release download" + tag + " -R " + shellQuote(s.opts.ReleaseRepo) + " -p install.sh -O - | sh -s --" + gh
+	}
+	res.Steps = []string{
+		"(a) Same tailnet as the server: install Tailscale and sign in (macOS: brew install --cask tailscale-app; " +
+			"Linux: curl -fsSL https://tailscale.com/install.sh | sh), then run the install command.",
+	}
+	if res.GHInstallCommand != "" {
+		res.Steps = append(res.Steps, "(b) Not on a tailnet yet, but gh is signed in to GitHub: run "+res.GHInstallCommand+
+			" . It installs and starts Tailscale first; add --ts-authkey KEY (a reusable, non-ephemeral auth key of your own tailnet) to sign in without a browser.")
+	}
+	c := "(c) Own Tailscale account (another tailnet): ask the server's admin to share the server machine with you " +
+		"(Tailscale admin console, Machines, Share) and accept the share link; then run the install command."
+	if res.GHInstallCommand != "" {
+		c += " The gh command takes --share-link URL and opens the link for you."
+	}
+	if shareLink != "" {
+		c = "(c) Own Tailscale account (another tailnet): accept the share link " + shareLink + " first; then run the install command."
+		if res.GHInstallCommand != "" {
+			c += " The gh command already includes the link."
+		}
+	}
+	res.Steps = append(res.Steps, c)
+	if loopbackURL(server) {
+		res.Warning = "the server URL " + server + " is a loopback address that other machines cannot reach: set public_url in serve.yaml to the server's tailnet URL"
+	}
+	return res
+}
+
+func loopbackURL(server string) bool {
+	u, err := url.Parse(server)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	if h == "localhost" {
+		return true
+	}
+	a, err := netip.ParseAddr(h)
+	return err == nil && a.Unmap().IsLoopback()
+}
+
+// shellQuote quotes s for sh when it holds anything but plain URL and token characters.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@%+=,") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func (s *Server) publicURL(r *http.Request) string {

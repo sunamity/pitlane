@@ -1,0 +1,291 @@
+package cli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sunamity/pitlane/internal/agent"
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client/clienttest"
+	"github.com/sunamity/pitlane/internal/docker"
+)
+
+func TestMachineInviteOutput(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Token = "test-token"
+	f.Canned["machines.invite"] = api.InviteResult{
+		Invite:           api.Invite{Code: "plj_x"},
+		Server:           "http://pitlane.example.ts.net:7420",
+		InstallCommand:   "curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s -- --server http://pitlane.example.ts.net:7420 --code plj_x",
+		GHInstallCommand: "gh release download -R example-org/pitlane -p install.sh -O - | sh -s -- --server http://pitlane.example.ts.net:7420 --code plj_x",
+		JoinCommand:      "pitlane machine join --server http://pitlane.example.ts.net:7420 --code plj_x",
+		Steps:            []string{"(a) one", "(b) two", "(c) three"},
+		Warning:          "loopback",
+	}
+	ta := newTestApp(t, f)
+	if code := ta.run("machine", "invite", "--share-link", "https://login.tailscale.com/admin/invite/abc"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	var req api.InviteRequest
+	json.Unmarshal(f.CallsOf("machines.invite")[0].Body, &req)
+	if req.ShareLink != "https://login.tailscale.com/admin/invite/abc" {
+		t.Fatalf("request %+v", req)
+	}
+	out := ta.out.String()
+	for _, want := range []string{"curl -fsSL http://pitlane.example.ts.net:7420/install.sh | sh -s --", "(a) one", "(b) two", "(c) three", "pitlane machine join --server"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(ta.errb.String(), "warning: loopback") {
+		t.Errorf("stderr %q", ta.errb.String())
+	}
+
+	ta.out.b.Reset()
+	if code := ta.run("machine", "invite", "--json"); code != 0 {
+		t.Fatal(code)
+	}
+	var j struct {
+		Invite         api.InviteResult `json:"invite"`
+		Command        string           `json:"command"`
+		InstallCommand string           `json:"install_command"`
+	}
+	if err := json.Unmarshal([]byte(ta.out.String()), &j); err != nil || j.Invite.Code != "plj_x" || j.InstallCommand == "" || !strings.HasPrefix(j.Command, "pitlane machine join") {
+		t.Fatalf("json %v %+v", err, j)
+	}
+}
+
+func TestMachineJoinPullsHelperImage(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+
+	ta := newTestApp(t, nil)
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	if len(ta.pulls) != 1 || ta.pulls[0] != agent.DefaultHelperImage || ta.errb.String() != "" {
+		t.Fatalf("pulls %q stderr %q", ta.pulls, ta.errb.String())
+	}
+
+	// A private image: the join still succeeds, with the exact fix.
+	denied := newTestApp(t, nil)
+	denied.pullErr = &docker.Error{Status: 500, Message: "Head \"https://ghcr.io/v2/x/manifests/latest\": denied"}
+	if code := denied.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB"); code != 0 {
+		t.Fatalf("exit %d: %s", code, denied.errb.String())
+	}
+	errs := denied.errb.String()
+	for _, want := range []string{"warning: cannot pull " + agent.DefaultHelperImage, "docker login ghcr.io -u <your GitHub user>", "read:packages", "https://github.com/settings/tokens/new"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errs)
+		}
+	}
+	if !strings.Contains(denied.out.String(), "Installed systemd user unit") {
+		t.Fatalf("the service must still be installed: %s", denied.out.String())
+	}
+
+	// --json stays valid JSON on stdout and reports the failure.
+	js := newTestApp(t, nil)
+	js.pullErr = errors.New("cannot connect to the Docker daemon")
+	if code := js.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service", "--json"); code != 0 {
+		t.Fatal(code)
+	}
+	var res struct {
+		HelperImage struct {
+			OK   bool
+			Next string
+		} `json:"helper_image"`
+	}
+	if err := json.Unmarshal([]byte(js.out.String()), &res); err != nil || res.HelperImage.OK || !strings.Contains(res.HelperImage.Next, "start the container runtime") {
+		t.Fatalf("json %v %s", err, js.out.String())
+	}
+}
+
+func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+	ta := newTestApp(t, nil)
+	sock := "unix:///run/user/1000/podman/podman.sock"
+	if code := ta.run("machine", "join", "--server", f.URL+"/", "--code", "c", "--memory", "4GiB", "--docker-host", sock, "--skip-if-joined"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	cfg, err := agent.LoadConfig(ta.Env.AgentConfigPath())
+	if err != nil || cfg.DockerHost != sock {
+		t.Fatalf("config %+v %v", cfg, err)
+	}
+	unit := filepath.Join(ta.home, ".config", "systemd", "user", "pitlane-agent.service")
+	before := len(ta.commands())
+
+	// Again with a fresh code: nothing joins, the unit is in place, so nothing is restarted.
+	ta.out.b.Reset()
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c2", "--skip-if-joined"); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	if n := len(f.CallsOf("machines.join")); n != 1 {
+		t.Fatalf("joined %d times", n)
+	}
+	if !strings.Contains(ta.out.String(), "Already joined") || len(ta.commands()) != before {
+		t.Fatalf("out %q commands %q", ta.out.String(), ta.commands()[before:])
+	}
+	// A missing unit is installed again.
+	os.Remove(unit)
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c3", "--skip-if-joined", "--json"); code != 0 {
+		t.Fatal(code)
+	}
+	if _, err := os.Stat(unit); err != nil || len(f.CallsOf("machines.join")) != 1 {
+		t.Fatalf("unit %v, joins %d", err, len(f.CallsOf("machines.join")))
+	}
+	// Another server: a real join.
+	other := clienttest.New()
+	defer other.Close()
+	other.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t2"}
+	if code := ta.run("machine", "join", "--server", other.URL, "--code", "c4", "--memory", "4GiB", "--skip-if-joined"); code != 0 || len(other.CallsOf("machines.join")) != 1 {
+		t.Fatalf("join to another server: %d", code)
+	}
+
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--docker-host", "/var/run/docker.sock"); code != ExitUsage {
+		t.Fatalf("a docker host without scheme: %d", code)
+	}
+}
+
+func TestDoctorOnAMachineOnly(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	ta := newTestApp(t, nil)
+	// A tcp docker_host is not probed, so the runtime check passes and the helper check runs.
+	(&agent.Config{Name: "box", Server: f.URL, DockerHost: "tcp://127.0.0.1:1"}).Save(ta.Env.AgentConfigPath())
+	if code := ta.run("doctor"); code != 0 {
+		t.Fatalf("doctor on a machine without a login: %d\n%s", code, ta.out.String())
+	}
+	out := ta.out.String()
+	if !strings.Contains(out, "ok   server: "+f.URL+" is reachable") || !strings.Contains(out, "ok   helper image: "+agent.DefaultHelperImage+" present") || strings.Contains(out, "FAIL config") {
+		t.Fatalf("doctor:\n%s", out)
+	}
+	ta.out.b.Reset()
+	ta.pullErr = &docker.Error{Status: 500, Message: "unauthorized"}
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "FAIL helper image") || !strings.Contains(ta.out.String(), "docker login ghcr.io") {
+		t.Fatalf("doctor with a private image: %d\n%s", code, ta.out.String())
+	}
+	f.Close()
+	ta.out.b.Reset()
+	ta.pullErr = nil
+	if code := ta.run("doctor"); code != ExitFailed || !strings.Contains(ta.out.String(), "share link") {
+		t.Fatalf("doctor, server down: %d\n%s", code, ta.out.String())
+	}
+}
+
+// fakeRelease returns a System func that plays `gh release download` by writing the given files
+// into its --dir.
+func fakeRelease(t *testing.T, ta *testApp, files map[string]string) {
+	t.Helper()
+	ta.LookPath = func(name string) (string, error) {
+		if name == "gh" {
+			return "/usr/bin/gh", nil
+		}
+		return "", errors.New("not found")
+	}
+	ta.System = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		ta.mu.Lock()
+		ta.system = append(ta.system, append([]string{name}, args...))
+		ta.mu.Unlock()
+		if name != "gh" {
+			return nil, errors.New("unexpected " + name)
+		}
+		dir := ""
+		for i, a := range args {
+			if a == "--dir" {
+				dir = args[i+1]
+			}
+		}
+		for n, content := range files {
+			if err := os.WriteFile(filepath.Join(dir, n), []byte(content), 0o600); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+}
+
+func releaseFiles(corrupt string) map[string]string {
+	files := map[string]string{}
+	var sums strings.Builder
+	for _, n := range api.DownloadFiles {
+		if n == "SHA256SUMS" {
+			continue
+		}
+		files[n] = "binary " + n
+		sum := sha256.Sum256([]byte(files[n]))
+		fmt.Fprintf(&sums, "%s  %s\n", hex.EncodeToString(sum[:]), n)
+		if n == corrupt {
+			files[n] = "tampered"
+		}
+	}
+	files["SHA256SUMS"] = sums.String()
+	return files
+}
+
+func TestReleaseFetch(t *testing.T) {
+	ta := newTestApp(t, nil)
+	dir := filepath.Join(t.TempDir(), "data")
+	cfgPath := filepath.Join(t.TempDir(), "serve.yaml")
+	os.WriteFile(cfgPath, []byte("data_dir: "+dir+"\nrelease_repo: example-org/pitlane\n"), 0o644)
+
+	if code := ta.run("release", "fetch", "--config", cfgPath); code != ExitUsage || !strings.Contains(ta.errb.String(), "gh") {
+		t.Fatalf("without gh: %d %s", code, ta.errb.String())
+	}
+
+	fakeRelease(t, ta, releaseFiles(""))
+	if code := ta.run("release", "fetch", "--config", cfgPath, "--version", "v1.2.3"); code != 0 {
+		t.Fatalf("fetch: %s", ta.errb.String())
+	}
+	gh := ta.commands()[0]
+	if !strings.HasPrefix(gh, "gh release download v1.2.3 --repo example-org/pitlane --dir ") || !strings.Contains(gh, "--pattern pitlane-linux-arm64") || !strings.Contains(gh, "--pattern SHA256SUMS") {
+		t.Fatalf("gh call %q", gh)
+	}
+	dl := filepath.Join(dir, "downloads")
+	ents, _ := os.ReadDir(dl)
+	if len(ents) != len(api.DownloadFiles) {
+		t.Fatalf("downloads dir: %v", ents)
+	}
+	for _, n := range api.DownloadFiles {
+		st, err := os.Stat(filepath.Join(dl, n))
+		if err != nil || st.Mode().Perm() != 0o644 {
+			t.Fatalf("%s: %v %v", n, err, st)
+		}
+	}
+
+	// A tampered binary is refused and nothing is replaced.
+	bad := newTestApp(t, nil)
+	fakeRelease(t, bad, releaseFiles("pitlane-darwin-arm64"))
+	other := t.TempDir()
+	if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), "checksum mismatch for pitlane-darwin-arm64") {
+		t.Fatalf("tampered: %d %s", code, bad.errb.String())
+	}
+	if ents, _ := os.ReadDir(other); len(ents) != 0 {
+		t.Fatalf("a failed fetch left %v", ents)
+	}
+	// A binary missing from SHA256SUMS is refused too.
+	files := releaseFiles("")
+	files["SHA256SUMS"] = strings.Join(strings.Split(files["SHA256SUMS"], "\n")[1:], "\n")
+	fakeRelease(t, bad, files)
+	if code := bad.run("release", "fetch", "--config", cfgPath, "--dir", other); code != ExitUsage || !strings.Contains(bad.errb.String(), "no line for") {
+		t.Fatalf("incomplete sums: %d %s", code, bad.errb.String())
+	}
+	// No repository known anywhere.
+	none := newTestApp(t, nil)
+	plain := filepath.Join(t.TempDir(), "serve.yaml")
+	os.WriteFile(plain, []byte("data_dir: "+dir+"\n"), 0o644)
+	if code := none.run("release", "fetch", "--config", plain); code != ExitUsage || !strings.Contains(none.errb.String(), "--repo") {
+		t.Fatalf("no repo: %d %s", code, none.errb.String())
+	}
+}
