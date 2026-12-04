@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -31,7 +30,7 @@ var verifyWords = []string{
 func randInt(n int) int {
 	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
 	if err != nil {
-		panic(err) // crypto/rand does not fail
+		panic(err) // unreachable: crypto/rand crashes the program rather than return a read error
 	}
 	return int(v.Int64())
 }
@@ -40,49 +39,18 @@ func newVerify() string {
 	return fmt.Sprintf("%s-%04d", verifyWords[randInt(len(verifyWords))], randInt(10000))
 }
 
-// machineName normalizes a requested machine name and checks it as a join does.
-func machineName(raw string) (string, error) {
-	name := strings.ToLower(strings.TrimSpace(raw))
-	if !store.ValidName(name) {
-		return "", api.E(api.CodeBadRequest, "", "machine name %q must match ^[a-z0-9][a-z0-9-_.]{0,62}$", raw)
-	}
-	return name, nil
-}
-
-// checkAsk validates a join request from an unauthenticated caller: the name and budget as a
-// join checks them, and bounded sizes for everything else it stores.
-func checkAsk(req api.JoinAsk) (api.JoinAsk, error) {
-	name, err := machineName(req.Name)
-	if err != nil {
-		return req, err
-	}
-	req.Name = name
-	if err := validBudget(req.Budget); err != nil {
-		return req, err
-	}
-	if len(req.Labels) > store.MaxJoinAskLabels {
-		return req, api.E(api.CodeBadRequest, "", "at most %d labels", store.MaxJoinAskLabels)
-	}
-	for _, f := range append([]string{req.Platform, req.Version, req.InstallID, req.Budget.Memory}, req.Labels...) {
-		if len(f) > store.MaxJoinAskField {
-			return req, api.E(api.CodeBadRequest, "", "%q is longer than %d characters", f[:store.MaxJoinAskField]+"…", store.MaxJoinAskField)
-		}
-	}
-	req.Labels = emptyIfNil(req.Labels)
-	return req, nil
-}
-
 // askAgain is the next step for a machine whose request is gone.
 const askAgain = "ask to join again (re-run the installer or `pitlane machine join`)"
 
 const joinRequestCols = `id, verify, state, name, cpus, memory, labels, platform, version, install_id, source, created_at, expires_at, decided_by`
 
-func scanJoinRequest(row interface{ Scan(...any) error }, now time.Time) (api.MachineRequest, error) {
+// scanJoinRequest scans joinRequestCols, then any extra columns into extra.
+func scanJoinRequest(row interface{ Scan(...any) error }, now time.Time, extra ...any) (api.MachineRequest, error) {
 	var r api.MachineRequest
 	var labels string
 	var created, expires int64
-	err := row.Scan(&r.ID, &r.Verify, &r.State, &r.Name, &r.Budget.CPUs, &r.Budget.Memory, &labels, &r.Platform,
-		&r.Version, &r.InstallID, &r.Source, &created, &expires, &r.DecidedBy)
+	err := row.Scan(append([]any{&r.ID, &r.Verify, &r.State, &r.Name, &r.Budget.CPUs, &r.Budget.Memory, &labels, &r.Platform,
+		&r.Version, &r.InstallID, &r.Source, &created, &expires, &r.DecidedBy}, extra...)...)
 	if err != nil {
 		return r, err
 	}
@@ -94,49 +62,73 @@ func scanJoinRequest(row interface{ Scan(...any) error }, now time.Time) (api.Ma
 	return r, nil
 }
 
-func (s *Store) RequestJoin(ctx context.Context, org string, req api.JoinAsk, source, secretHash string) (api.MachineRequest, error) {
-	req, err := checkAsk(req)
+// replaces is the condition for the pending requests a new request replaces: a machine asking
+// again (an installer run again) from the same address, with the same name or install id. A
+// machine that never joined has no saved install id, so the name is what stays the same.
+const replaces = `state = 'pending' AND source = ? AND (name = ? OR (install_id != '' AND install_id = ?))`
+
+// admit checks whether a request from source may be recorded now: the setting, the limits and
+// a token hash no one uses. It only reads, so RequestJoin runs it before it takes the write lock
+// (a refused request writes nothing) and again inside the transaction.
+func admit(ctx context.Context, q querier, now time.Time, org string, req api.JoinAsk, source string) error {
+	st, err := settings(ctx, q, org)
 	if err != nil {
+		return err
+	}
+	if st.JoinRequests == "off" {
+		return api.E(api.CodeJoinRequestsOff, "ask an admin for an invite (pitlane machine invite)", "this server takes no join requests (settings join_requests: off)")
+	}
+	live := ms(now)
+	var hour, pending, fromSource int
+	var hashUsed bool
+	if err := q.QueryRowContext(ctx, `SELECT
+		COUNT(*) FILTER (WHERE source = ? AND created_at > ?),
+		COUNT(*) FILTER (WHERE state = 'pending' AND expires_at > ? AND NOT (`+replaces+`)),
+		COUNT(*) FILTER (WHERE state = 'pending' AND expires_at > ? AND source = ? AND NOT (`+replaces+`)),
+		EXISTS (SELECT 1 FROM tokens WHERE hash = ?) OR COUNT(*) FILTER (WHERE token_hash = ?) > 0
+		FROM join_requests WHERE org = ?`,
+		source, ms(now.Add(-store.JoinRequestWindow)),
+		live, source, req.Name, req.InstallID,
+		live, source, source, req.Name, req.InstallID,
+		req.TokenHash, req.TokenHash, org).Scan(&hour, &pending, &fromSource, &hashUsed); err != nil {
+		return err
+	}
+	switch {
+	case hour >= store.MaxJoinRequestsPerSource:
+		return api.E(api.CodeBusy, "retry within the hour, or ask an admin for an invite (pitlane machine invite)",
+			"%s made %d join requests within the last hour", source, hour)
+	case fromSource >= store.MaxPendingJoinRequestsPerSource:
+		return api.E(api.CodeBusy, "ask an admin to decide the pending requests from this address (machines.requests)",
+			"%d join requests from %s are pending already", fromSource, source)
+	case pending >= store.MaxPendingJoinRequests:
+		return api.E(api.CodeBusy, "ask an admin to approve or reject the pending requests (machines.requests)",
+			"%d join requests are pending already", pending)
+	case hashUsed:
+		return api.E(api.CodeBadRequest, "make a new machine token for this request", "token_hash is in use")
+	}
+	return nil
+}
+
+func (s *Store) RequestJoin(ctx context.Context, org string, req api.JoinAsk, source, secretHash string) (api.MachineRequest, error) {
+	req, err := store.CheckJoinAsk(req)
+	if err != nil {
+		return api.MachineRequest{}, err
+	}
+	if err := admit(ctx, s.db, s.now(), org, req, source); err != nil {
 		return api.MachineRequest{}, err
 	}
 	var out api.MachineRequest
 	err = s.tx(ctx, func(t *txn) error {
-		st, err := settings(ctx, t, org)
-		if err != nil {
+		if err := admit(ctx, t, t.now, org, req, source); err != nil { // again: another request may have come first
 			return err
-		}
-		if st.JoinRequests == "off" {
-			return api.E(api.CodeJoinRequestsOff, "ask an admin for an invite (pitlane machine invite)", "this server takes no join requests (settings join_requests: off)")
 		}
 		now := ms(t.now)
 		if _, err := t.ExecContext(ctx, `DELETE FROM join_requests WHERE org = ? AND expires_at <= ?`, org, now); err != nil {
 			return err
 		}
-		var fromSource, pending int
-		if err := t.QueryRowContext(ctx, `SELECT
-			COUNT(*) FILTER (WHERE source = ? AND created_at > ?),
-			COUNT(*) FILTER (WHERE state = 'pending')
-			FROM join_requests WHERE org = ?`, source, ms(t.now.Add(-store.JoinRequestWindow)), org).Scan(&fromSource, &pending); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = 'replaced' WHERE org = ? AND `+replaces,
+			org, source, req.Name, req.InstallID); err != nil {
 			return err
-		}
-		if fromSource >= store.MaxJoinRequestsPerSource {
-			return api.E(api.CodeBusy, "retry within the hour, or ask an admin for an invite (pitlane machine invite)",
-				"%s made %d join requests within the last hour", source, fromSource)
-		}
-		// A machine asking again (an installer run again) replaces its pending request, so the
-		// admin sees one request per machine: same address, and the same name or install id. A
-		// machine that never joined has no saved install id, so the name is what stays the same.
-		res, err := t.ExecContext(ctx, `UPDATE join_requests SET state = 'replaced'
-			WHERE org = ? AND state = 'pending' AND source = ? AND (name = ? OR (install_id != '' AND install_id = ?))`,
-			org, source, req.Name, req.InstallID)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		pending -= int(n)
-		if pending >= store.MaxPendingJoinRequests {
-			return api.E(api.CodeBusy, "ask an admin to approve or reject the pending requests (machines.requests)",
-				"%d join requests are pending already", pending)
 		}
 		verify, err := t.freeVerify(ctx, org)
 		if err != nil {
@@ -145,10 +137,10 @@ func (s *Store) RequestJoin(ctx context.Context, org string, req api.JoinAsk, so
 		out = api.MachineRequest{ID: newID("jr_"), Verify: verify, State: api.RequestPending, Name: req.Name, Budget: req.Budget,
 			Labels: req.Labels, Platform: req.Platform, Version: req.Version, InstallID: req.InstallID, Source: source,
 			CreatedAt: fromMs(now), ExpiresAt: fromMs(ms(t.now.Add(store.JoinRequestTTL)))}
-		if _, err := t.ExecContext(ctx, `INSERT INTO join_requests (`+joinRequestCols+`, org, secret_hash)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`, out.ID, out.Verify, out.State, out.Name, out.Budget.CPUs,
+		if _, err := t.ExecContext(ctx, `INSERT INTO join_requests (`+joinRequestCols+`, org, secret_hash, token_hash)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`, out.ID, out.Verify, out.State, out.Name, out.Budget.CPUs,
 			out.Budget.Memory, toJSON(out.Labels), out.Platform, out.Version, out.InstallID, out.Source, now, ms(out.ExpiresAt),
-			org, secretHash); err != nil {
+			org, secretHash, req.TokenHash); err != nil {
 			return err
 		}
 		return t.emitRequest(ctx, org, api.EvMachineRequested, "", out)
@@ -178,15 +170,19 @@ func (t *txn) emitRequest(ctx context.Context, org, typ, actor string, r api.Mac
 }
 
 func (s *Store) JoinRequests(ctx context.Context, org string) ([]api.MachineRequest, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests
-		WHERE org = ? AND state = 'pending' AND expires_at > ? ORDER BY created_at, id`, org, ms(s.now()))
+	return s.joinRequests(ctx, s.db, s.now(), `org = ? AND state = 'pending' AND expires_at > ?`, org, ms(s.now()))
+}
+
+// joinRequests reads the requests matching where, oldest first.
+func (s *Store) joinRequests(ctx context.Context, q querier, now time.Time, where string, args ...any) ([]api.MachineRequest, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests WHERE `+where+` ORDER BY created_at, id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []api.MachineRequest{}
 	for rows.Next() {
-		r, err := scanJoinRequest(rows, s.now())
+		r, err := scanJoinRequest(rows, now)
 		if err != nil {
 			return nil, err
 		}
@@ -195,20 +191,30 @@ func (s *Store) JoinRequests(ctx context.Context, org string) ([]api.MachineRequ
 	return out, rows.Err()
 }
 
-// decide loads the live request ref (id or verification code) for an admin decision.
-func (t *txn) decide(ctx context.Context, org, ref string) (api.MachineRequest, error) {
+// decide loads the live request for an admin decision: by verification code, or (byID) also by
+// request id.
+func (t *txn) decide(ctx context.Context, org, ref string, byID bool) (api.MachineRequest, error) {
+	code, isCode := store.Verify(ref)
+	if !isCode && !byID {
+		return api.MachineRequest{}, api.E(api.CodeBadRequest, "approve the code the machine shows, as a person read it off its screen",
+			"approve takes a verification code like KITE-4821, not %.40q", ref)
+	}
+	id := ref
+	if !byID {
+		id = ""
+	}
 	r, err := scanJoinRequest(t.QueryRowContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests
-		WHERE org = ? AND (id = ? OR verify = ?) AND state != 'replaced'`, org, ref, strings.ToUpper(strings.TrimSpace(ref))), t.now)
+		WHERE org = ? AND (id = ? OR verify = ?) AND state != 'replaced'`, org, id, code), t.now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, notFound("join request", ref, "machines.requests")
 	}
 	return r, err
 }
 
-func (s *Store) ApproveJoin(ctx context.Context, org, ref string, o api.ApproveRequest, actor string) (api.MachineRequest, error) {
+func (s *Store) ApproveJoin(ctx context.Context, org, code string, o api.ApproveRequest, actor string) (api.MachineRequest, error) {
 	var out api.MachineRequest
 	err := s.tx(ctx, func(t *txn) error {
-		r, err := t.decide(ctx, org, ref)
+		r, err := t.decide(ctx, org, code, false)
 		if err != nil {
 			return err
 		}
@@ -216,7 +222,7 @@ func (s *Store) ApproveJoin(ctx context.Context, org, ref string, o api.ApproveR
 			return err
 		}
 		if o.Name != "" {
-			if r.Name, err = machineName(o.Name); err != nil {
+			if r.Name, err = store.MachineName(o.Name); err != nil {
 				return err
 			}
 		}
@@ -226,10 +232,13 @@ func (s *Store) ApproveJoin(ctx context.Context, org, ref string, o api.ApproveR
 		if o.Budget.Memory != "" {
 			r.Budget.Memory = o.Budget.Memory
 		}
-		if err := validBudget(r.Budget); err != nil {
+		if err := store.CheckBudget(r.Budget); err != nil {
 			return err
 		}
 		if o.Labels != nil {
+			if err := store.CheckLabels("labels", o.Labels); err != nil {
+				return err
+			}
 			r.Labels = o.Labels
 		}
 		// The machine polls at least every minute; a request approved just before it expires
@@ -262,7 +271,7 @@ func undecided(r api.MachineRequest) error {
 func (s *Store) RejectJoin(ctx context.Context, org, ref, actor string) (api.MachineRequest, error) {
 	var out api.MachineRequest
 	err := s.tx(ctx, func(t *txn) error {
-		r, err := t.decide(ctx, org, ref)
+		r, err := t.decide(ctx, org, ref, true)
 		if err != nil {
 			return err
 		}
@@ -270,54 +279,103 @@ func (s *Store) RejectJoin(ctx context.Context, org, ref, actor string) (api.Mac
 		if err := undecided(r); err != nil && r.State != api.RequestApproved {
 			return err
 		}
-		r.State, r.DecidedBy = api.RequestRejected, actor
-		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, decided_by = ? WHERE id = ?`, r.State, actor, r.ID); err != nil {
-			return err
-		}
-		out = r
-		return t.emitRequest(ctx, org, api.EvMachineRejected, actor, r)
+		out, err = t.reject(ctx, org, r, actor)
+		return err
 	})
 	return out, err
 }
 
-// pollable reads the request id for its machine's poll: pending or approved, or the error the
-// machine gets for any other state. An unknown id and a wrong secret get the same answer.
-func pollable(ctx context.Context, q querier, now time.Time, org, id, secretHash string) (api.MachineRequest, error) {
-	r, err := scanJoinRequest(q.QueryRowContext(ctx, `SELECT `+joinRequestCols+` FROM join_requests
-		WHERE org = ? AND id = ? AND secret_hash = ?`, org, id, secretHash), now)
+func (t *txn) reject(ctx context.Context, org string, r api.MachineRequest, actor string) (api.MachineRequest, error) {
+	r.State, r.DecidedBy = api.RequestRejected, actor
+	if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, decided_by = ? WHERE id = ?`, r.State, actor, r.ID); err != nil {
+		return r, err
+	}
+	return r, t.emitRequest(ctx, org, api.EvMachineRejected, actor, r)
+}
+
+func (s *Store) RejectJoinSource(ctx context.Context, org, source, actor string) ([]api.MachineRequest, error) {
+	var out []api.MachineRequest
+	err := s.tx(ctx, func(t *txn) error {
+		rs, err := s.joinRequests(ctx, t, t.now, `org = ? AND source = ? AND state IN ('pending', 'approved') AND expires_at > ?`, org, source, ms(t.now))
+		if err != nil {
+			return err
+		}
+		out = make([]api.MachineRequest, len(rs))
+		for i, r := range rs {
+			if out[i], err = t.reject(ctx, org, r, actor); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// pollable reads the request id for its machine's poll: pending, approved or joined, or the
+// error the machine gets for any other state. An unknown id and a wrong secret get the same
+// answer.
+func pollable(ctx context.Context, q querier, now time.Time, org, id, secretHash string) (api.MachineRequest, string, error) {
+	var tokenHash string
+	r, err := scanJoinRequest(q.QueryRowContext(ctx, `SELECT `+joinRequestCols+`, token_hash FROM join_requests
+		WHERE org = ? AND id = ? AND secret_hash = ?`, org, id, secretHash), now, &tokenHash)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return r, api.E(api.CodeJoinExpired, askAgain, "join request %q is unknown or expired", id)
+		return r, "", api.E(api.CodeJoinExpired, askAgain, "join request %q is unknown or expired", id)
 	case err != nil:
-		return r, err
+		return r, "", err
 	}
 	switch r.State {
 	case api.RequestRejected:
-		return r, api.E(api.CodeJoinRejected, "ask the server's admin", "join request %s was rejected by %s", r.Verify, r.DecidedBy)
+		return r, "", api.E(api.CodeJoinRejected, "ask the server's admin", "join request %s was rejected by %s", r.Verify, r.DecidedBy)
 	case api.RequestExpired:
-		return r, api.E(api.CodeJoinExpired, askAgain, "join request %s expired", r.Verify)
+		return r, "", api.E(api.CodeJoinExpired, askAgain, "join request %s expired", r.Verify)
 	case api.RequestReplaced:
-		return r, api.E(api.CodeJoinExpired, askAgain, "join request %s was replaced by a newer one from this machine", r.Verify)
-	case api.RequestJoined:
-		return r, api.E(api.CodeConflict, "if this machine lost its token: pitlane machine remove "+r.Name+", then ask to join again",
-			"join request %s was collected already", r.Verify)
+		return r, "", api.E(api.CodeJoinExpired, askAgain, "join request %s was replaced by a newer one from this machine", r.Verify)
 	}
-	return r, nil
+	return r, tokenHash, nil
 }
 
-func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash, tokenHash string) (api.JoinRequestStatus, error) {
-	// A pending request is answered with a plain read: machines poll while they wait, and a write
-	// transaction would hold the only connection for nothing.
-	r, err := pollable(ctx, s.db, s.now(), org, id, secretHash)
-	if err != nil || r.State == api.RequestPending {
-		return api.JoinRequestStatus{State: r.State, Verify: r.Verify}, err
+// joined answers a poll of a request whose machine has its token: the machine, while a token
+// with the request's hash exists.
+func (s *Store) joined(ctx context.Context, q querier, org string, r api.MachineRequest, tokenHash string) (api.JoinRequestStatus, error) {
+	var name string
+	err := q.QueryRowContext(ctx, `SELECT machine FROM tokens WHERE org = ? AND hash = ?`, org, tokenHash).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.JoinRequestStatus{}, api.E(api.CodeJoinExpired, askAgain, "the machine that joined with request %s was removed", r.Verify)
+	}
+	if err != nil {
+		return api.JoinRequestStatus{}, err
+	}
+	m, err := s.machine(ctx, q, org, name)
+	if err != nil {
+		return api.JoinRequestStatus{}, err
+	}
+	return api.JoinRequestStatus{State: api.RequestJoined, Verify: r.Verify, Machine: &m}, nil
+}
+
+func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash string) (api.JoinRequestStatus, error) {
+	// Pending and joined requests are answered with reads: machines poll while they wait, and a
+	// write transaction would hold the only connection for nothing.
+	r, tokenHash, err := pollable(ctx, s.db, s.now(), org, id, secretHash)
+	switch {
+	case err != nil:
+		return api.JoinRequestStatus{}, err
+	case r.State == api.RequestPending:
+		return api.JoinRequestStatus{State: r.State, Verify: r.Verify}, nil
+	case r.State == api.RequestJoined:
+		return s.joined(ctx, s.db, org, r, tokenHash)
 	}
 	var out api.JoinRequestStatus
 	err = s.tx(ctx, func(t *txn) error {
-		r, err := pollable(ctx, t, t.now, org, id, secretHash) // again: another poll may have collected it
-		if err != nil || r.State != api.RequestApproved {
-			out = api.JoinRequestStatus{State: r.State, Verify: r.Verify}
+		r, tokenHash, err := pollable(ctx, t, t.now, org, id, secretHash) // again: another poll may have collected it
+		switch {
+		case err != nil:
 			return err
+		case r.State == api.RequestJoined:
+			out, err = s.joined(ctx, t, org, r, tokenHash)
+			return err
+		case r.State != api.RequestApproved: // rejected meanwhile is an error above; this is unreachable
+			return api.E(api.CodeConflict, "", "join request %s is %s", r.Verify, r.State)
 		}
 		m, err := t.addMachine(ctx, org, api.JoinRequest{Name: r.Name, Budget: r.Budget, Labels: r.Labels,
 			Platform: r.Platform, Version: r.Version}, tokenHash)

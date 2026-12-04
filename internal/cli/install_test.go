@@ -169,7 +169,7 @@ func TestMachineJoinRequestMode(t *testing.T) {
 	defer f.Close()
 	f.Canned["machines.request"] = api.JoinAskResult{ID: "jr_1", Secret: "plr_s", Verify: "KITE-4821"}
 	f.JoinStatuses = []api.JoinRequestStatus{{State: api.RequestPending}, {State: api.RequestPending},
-		{State: api.RequestJoined, Token: "plm_t", Machine: &api.Machine{Name: "studio", Budget: api.Budget{CPUs: 2, Memory: "6GiB"}, Labels: []string{"gpu"}}}}
+		{State: api.RequestJoined, Machine: &api.Machine{Name: "studio", Budget: api.Budget{CPUs: 2, Memory: "6GiB"}, Labels: []string{"gpu"}}}}
 
 	ta := newTestApp(t, nil)
 	if code := ta.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--label", "mac", "--no-service"); code != 0 {
@@ -183,7 +183,7 @@ func TestMachineJoinRequestMode(t *testing.T) {
 	}
 	var ask api.JoinAsk
 	json.Unmarshal(f.CallsOf("machines.request")[0].Body, &ask)
-	if ask.Name != "box" || ask.Budget.Memory != "4GiB" || strings.Join(ask.Labels, ",") != "mac" || ask.Platform == "" || ask.InstallID == "" {
+	if ask.Name != "box" || ask.Budget.Memory != "4GiB" || strings.Join(ask.Labels, ",") != "mac" || ask.Platform == "" || ask.InstallID == "" || len(ask.TokenHash) != 64 {
 		t.Fatalf("request: %+v", ask)
 	}
 	polls := f.CallsOf("machines.request_status")
@@ -192,9 +192,15 @@ func TestMachineJoinRequestMode(t *testing.T) {
 		t.Fatalf("polls: %+v", polls)
 	}
 	cfg, err := agent.LoadConfig(ta.Env.AgentConfigPath())
-	if err != nil || cfg.Token != "plm_t" || cfg.Name != "studio" || cfg.Budget != (api.Budget{CPUs: 2, Memory: "6GiB"}) ||
-		strings.Join(cfg.Labels, ",") != "gpu" || cfg.InstallID != ask.InstallID {
+	// The machine made its token: the request carried only its hash, and no call carried the token.
+	if err != nil || !strings.HasPrefix(cfg.Token, "plm_") || api.HashSecret(cfg.Token) != ask.TokenHash || cfg.Name != "studio" ||
+		cfg.Budget != (api.Budget{CPUs: 2, Memory: "6GiB"}) || strings.Join(cfg.Labels, ",") != "gpu" || cfg.InstallID != ask.InstallID {
 		t.Fatalf("agent config: %+v %v", cfg, err)
+	}
+	for _, call := range f.Calls {
+		if strings.Contains(string(call.Body), cfg.Token) || strings.Contains(fmt.Sprint(call.Header, call.Query), cfg.Token) {
+			t.Fatalf("%s carried the machine token", call.Op)
+		}
 	}
 
 	// Rejected (or expired): a clear error, and nothing is written.
@@ -244,7 +250,7 @@ func TestMachineRequestsApproveReject(t *testing.T) {
 	call := f.CallsOf("machines.approve")[0]
 	var req api.ApproveRequest
 	json.Unmarshal(call.Body, &req)
-	if call.Path["ref"] != "KITE-4821" || req.Name != "studio" || req.Budget.CPUs != 3 || req.Budget.Memory != "" || strings.Join(req.Labels, ",") != "gpu,arm" {
+	if call.Path["code"] != "KITE-4821" || req.Name != "studio" || req.Budget.CPUs != 3 || req.Budget.Memory != "" || strings.Join(req.Labels, ",") != "gpu,arm" {
 		t.Fatalf("approve call: %+v %+v", call, req)
 	}
 	if !strings.Contains(ta.out.String(), `Approved KITE-4821: "studio" (3 cpu / 8GiB) joins at its next poll.`) {
@@ -256,6 +262,20 @@ func TestMachineRequestsApproveReject(t *testing.T) {
 	}
 	if code := ta.run("machine", "approve"); code != ExitUsage {
 		t.Fatalf("approve without a code: %d", code)
+	}
+	f.Canned["machines.reject_source"] = []api.MachineRequest{{Verify: "KITE-4821", Name: "box", Source: "100.64.0.7"}, {Verify: "MOSS-0001", Name: "box2", Source: "100.64.0.7"}}
+	if code := ta.run("machine", "reject", "--source", "100.64.0.7"); code != 0 || !strings.Contains(ta.out.String(), "Rejected MOSS-0001 (box2 from 100.64.0.7).") {
+		t.Fatalf("reject --source: %d %s", code, ta.out.String())
+	}
+	var rs api.RejectSourceRequest
+	json.Unmarshal(f.CallsOf("machines.reject_source")[0].Body, &rs)
+	if rs.Source != "100.64.0.7" {
+		t.Fatalf("reject_source body: %+v", rs)
+	}
+	for _, args := range [][]string{{"reject"}, {"reject", "KITE-4821", "--source", "100.64.0.7"}, {"reject", "a", "b"}} {
+		if code := ta.run(append([]string{"machine"}, args...)...); code != ExitUsage {
+			t.Fatalf("%v: %d", args, code)
+		}
 	}
 }
 

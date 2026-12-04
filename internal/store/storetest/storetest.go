@@ -85,6 +85,8 @@ func Run(t *testing.T, open Factory) {
 		{"JoinRequests", testJoinRequests},
 		{"JoinRequestExpiry", testJoinRequestExpiry},
 		{"JoinRequestLimits", testJoinRequestLimits},
+		{"JoinRequestFormats", testJoinRequestFormats},
+		{"JoinCollectRace", testJoinCollectRace},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

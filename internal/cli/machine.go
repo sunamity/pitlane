@@ -53,7 +53,7 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 	return 0
 }
 
-const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE | leave | drain NAME | pause NAME | resume NAME | remove NAME"
+const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | remove NAME"
 
 func (a *App) cmdMachine(ctx context.Context, args []string) int {
 	if len(args) == 0 {
@@ -340,7 +340,12 @@ const joinPollMax = 60 * time.Second
 
 // requestJoin asks the server to join without a code, shows the verification code and waits up
 // to wait for an admin's decision. Approved, it returns the machine and its token as a join does.
+//
+// The machine makes its own token and sends only its hash: the approved machine gets that token,
+// so the server never sees it, and an answer lost on the way is simply asked for again.
 func (a *App) requestJoin(ctx context.Context, c common, cl *client.Client, ask api.JoinAsk, wait time.Duration) (api.JoinResult, error) {
+	token := api.NewSecret("plm_")
+	ask.TokenHash = api.HashSecret(token)
 	r, err := cl.RequestJoin(ctx, ask)
 	if err != nil {
 		return api.JoinResult{}, err
@@ -375,11 +380,11 @@ func (a *App) requestJoin(ctx context.Context, c common, cl *client.Client, ask 
 		}
 		failures = 0
 		if st.State == api.RequestJoined {
-			if st.Machine == nil || st.Token == "" {
-				return api.JoinResult{}, api.E(api.CodeInternal, "", "join request %s: approved, but the server sent no token", r.Verify)
+			if st.Machine == nil {
+				return api.JoinResult{}, api.E(api.CodeInternal, "", "join request %s: approved, but the server sent no machine", r.Verify)
 			}
 			fmt.Fprintf(w, "Approved.\n")
-			return api.JoinResult{Machine: *st.Machine, Token: st.Token}, nil
+			return api.JoinResult{Machine: *st.Machine, Token: token}, nil
 		}
 	}
 }
@@ -416,7 +421,7 @@ func (a *App) machineRequests(ctx context.Context, args []string) int {
 }
 
 func (a *App) machineApprove(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine approve", "CODE|ID [--name N] [--cpus C] [--memory 8GiB] [--label l]...  (labels replace the requested ones)")
+	cf := a.newFlags("machine approve", "CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]...  (CODE: the verification code the machine shows, e.g. KITE-4821; labels replace the requested ones)")
 	name := cf.String("name", "", "machine name (default: the requested one)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: the requested budget)")
 	memory := cf.String("memory", "", "memory jobs may use (default: the requested budget)")
@@ -432,34 +437,56 @@ func (a *App) machineApprove(ctx context.Context, args []string) int {
 			return a.usageErr(cf, "%v", err)
 		}
 	}
-	return a.decideJoin(ctx, cf.c, "machines.approve", pos[0], api.ApproveRequest{Name: *name, Budget: api.Budget{CPUs: *cpus, Memory: *memory}, Labels: labels.vals})
-}
-
-func (a *App) machineReject(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine reject", "CODE|ID")
-	pos, code, ok := a.parseExact(cf, args, 1)
-	if !ok {
-		return code
-	}
-	return a.decideJoin(ctx, cf.c, "machines.reject", pos[0], nil)
-}
-
-func (a *App) decideJoin(ctx context.Context, cc common, op, ref string, in any) int {
-	c, err := a.client(cc)
+	c, err := a.client(cf.c)
 	if err != nil {
-		return a.fail(cc, err)
+		return a.fail(cf.c, err)
 	}
 	var r api.MachineRequest
-	if err := c.Do(ctx, op, map[string]string{"ref": ref}, nil, in, &r); err != nil {
-		return a.fail(cc, err)
+	req := api.ApproveRequest{Name: *name, Budget: api.Budget{CPUs: *cpus, Memory: *memory}, Labels: labels.vals}
+	if err := c.Do(ctx, "machines.approve", map[string]string{"code": pos[0]}, nil, req, &r); err != nil {
+		return a.fail(cf.c, err)
 	}
-	if cc.json {
+	if cf.c.json {
 		a.printJSON(r)
 		return 0
 	}
-	if r.State == api.RequestApproved {
-		fmt.Fprintf(a.Stdout, "Approved %s: %q (%g cpu / %s) joins at its next poll.\n", r.Verify, r.Name, r.Budget.CPUs, r.Budget.Memory)
+	fmt.Fprintf(a.Stdout, "Approved %s: %q (%g cpu / %s) joins at its next poll.\n", r.Verify, r.Name, r.Budget.CPUs, r.Budget.Memory)
+	return 0
+}
+
+func (a *App) machineReject(ctx context.Context, args []string) int {
+	cf := a.newFlags("machine reject", "CODE|ID | --source ADDR")
+	source := cf.String("source", "", "reject every undecided request from this source address")
+	pos, code, ok := a.parseExact(cf, args, -1)
+	if !ok {
+		return code
+	}
+	if (*source == "") == (len(pos) != 1) || len(pos) > 1 {
+		return a.usageErr(cf, "give a request (its code or id) or --source ADDR")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var rs []api.MachineRequest
+	if *source != "" {
+		err = c.Do(ctx, "machines.reject_source", nil, nil, api.RejectSourceRequest{Source: *source}, &rs)
 	} else {
+		var r api.MachineRequest
+		err = c.Do(ctx, "machines.reject", map[string]string{"ref": pos[0]}, nil, nil, &r)
+		rs = []api.MachineRequest{r}
+	}
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(rs)
+		return 0
+	}
+	if len(rs) == 0 {
+		fmt.Fprintf(a.Stdout, "No undecided requests from %s.\n", *source)
+	}
+	for _, r := range rs {
 		fmt.Fprintf(a.Stdout, "Rejected %s (%s from %s).\n", r.Verify, r.Name, r.Source)
 	}
 	return 0

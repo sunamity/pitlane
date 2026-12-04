@@ -153,7 +153,7 @@ func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time
 }
 
 func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error) {
-	name, err := machineName(req.Name)
+	name, err := store.MachineName(req.Name)
 	if err != nil {
 		return api.Machine{}, err
 	}

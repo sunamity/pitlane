@@ -30,13 +30,20 @@ func newHarnessAt(t *testing.T, now func() time.Time) *harness {
 }
 
 // newHarnessWith is newHarness with options; DataDir and Logger are filled in.
-func newHarnessWith(t *testing.T, opts Options) *harness {
+func newHarnessWith(t *testing.T, opts Options) *harness { return newHarnessSetup(t, opts, nil) }
+
+// newHarnessSetup is newHarnessWith, with setup run on the server before it serves or runs
+// anything (to wrap its store or shrink its limits).
+func newHarnessSetup(t *testing.T, opts Options, setup func(*Server)) *harness {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	opts.DataDir, opts.Logger = t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv, err := New(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if setup != nil {
+		setup(srv)
 	}
 	created, err := srv.EnsureAdminToken(ctx)
 	if err != nil || !created {

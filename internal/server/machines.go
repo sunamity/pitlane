@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
@@ -189,13 +191,21 @@ const maxAsk = 16 << 10
 // machinesRequest records a join request from a machine without a code (no token). Like every
 // public operation but logging in, it is served on the main listener only: UIHandler does not
 // route it (nor machines.request_status), so a request through the tunnel gets not_found.
+//
+// Each source address has a token bucket, taken before the body is read or the store is asked,
+// so a flood from one address costs neither. The store applies the per-hour and pending limits.
 func (s *Server) machinesRequest(c *call) (any, error) {
+	source := sourceAddr(c.r)
+	if !s.joinBuckets.take(source, s.now()) {
+		return nil, api.E(api.CodeBusy, "retry in a few minutes, or ask an admin for an invite (pitlane machine invite)",
+			"%s asked to join too often: at most %d at once, then %d an hour", source, joinBurst, int(time.Hour/joinRefill))
+	}
 	var req api.JoinAsk
 	if err := decode(c, &req, maxAsk); err != nil {
 		return nil, err
 	}
 	secret := newSecret("plr_")
-	r, err := s.store.RequestJoin(c.r.Context(), c.org(), req, sourceAddr(c.r), hashSecret(secret))
+	r, err := s.store.RequestJoin(c.r.Context(), c.org(), req, source, hashSecret(secret))
 	if err != nil {
 		return nil, err
 	}
@@ -211,30 +221,38 @@ func sourceAddr(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// machinesRequestStatus long-polls a join request until it is decided. The first answer after
-// an approval creates the machine and carries its token; the token is minted here so that it is
-// never stored.
+// machinesRequestStatus long-polls a join request until it is decided. The poll that first sees
+// the approval creates the machine, with the token the machine made itself; later polls answer
+// joined again, so an answer lost on the way costs nothing. Open polls are bounded server-wide
+// (pollSlots) and per request (joinPolls: a newer poll ends the oldest).
 func (s *Server) machinesRequestStatus(c *call) (any, error) {
 	secret := strings.TrimSpace(c.r.Header.Get(api.HeaderRequestSecret))
 	if secret == "" {
 		return nil, api.E(api.CodeUnauthorized, "send the request secret in "+api.HeaderRequestSecret, "missing join request secret")
 	}
+	select {
+	case s.pollSlots <- struct{}{}:
+		defer func() { <-s.pollSlots }()
+	default:
+		return nil, api.E(api.CodeBusy, "retry in a few seconds", "the server has %d join request polls open", cap(s.pollSlots))
+	}
 	wait, err := waitParam(c)
 	if err != nil {
 		return nil, err
 	}
-	ctx, id, secretHash := c.r.Context(), c.r.PathValue("id"), hashSecret(secret)
+	id, secretHash := c.r.PathValue("id"), hashSecret(secret)
+	ctx, cancel := context.WithCancelCause(c.r.Context())
+	defer cancel(nil)
+	defer s.joinPolls.add(id+" "+secretHash, cancel)()
 	var out api.JoinRequestStatus
 	err = s.poll(ctx, wait, func() (bool, error) {
-		token := newSecret("plm_")
-		st, err := s.store.CollectJoin(ctx, c.org(), id, secretHash, hashSecret(token))
-		if err == nil && st.State == api.RequestJoined {
-			st.Token = token
-			s.log.Info("machine joined", "machine", st.Machine.Name, "platform", st.Machine.Platform, "verify", st.Verify)
-		}
+		st, err := s.store.CollectJoin(ctx, c.org(), id, secretHash)
 		out = st
 		return st.State != api.RequestPending, err
 	})
+	if errors.Is(context.Cause(ctx), errSuperseded) {
+		return nil, api.E(api.CodeSuperseded, "poll a join request from one place at a time", "a newer poll of join request %s took over", id)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +268,19 @@ func (s *Server) machinesApprove(c *call) (any, error) {
 	if err := decode(c, &req, maxJSON); err != nil {
 		return nil, err
 	}
-	return s.store.ApproveJoin(c.r.Context(), c.org(), c.r.PathValue("ref"), req, c.p.Name)
+	return s.store.ApproveJoin(c.r.Context(), c.org(), c.r.PathValue("code"), req, c.p.Name)
+}
+
+func (s *Server) machinesRejectSource(c *call) (any, error) {
+	var req api.RejectSourceRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		return nil, api.E(api.CodeBadRequest, "machines.requests", "source is required: the address shown on the requests")
+	}
+	return s.store.RejectJoinSource(c.r.Context(), c.org(), source, c.p.Name)
 }
 
 func (s *Server) machinesReject(c *call) (any, error) {

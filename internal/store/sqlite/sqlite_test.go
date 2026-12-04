@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -216,5 +217,45 @@ func TestAgentsQueryPlan(t *testing.T) {
 	all := strings.Join(plan, "\n")
 	if strings.Contains(all, "SCAN jobs") || !strings.Contains(all, "jobs_created") || !strings.Contains(all, "jobs_finished") || !strings.Contains(all, "jobs_state") {
 		t.Fatalf("plan:\n%s", all)
+	}
+}
+
+// Unauthenticated join requests and polls that are refused, or still pending, never take the
+// write lock: a flood of them cannot hold up the store.
+func TestJoinRefusalsTakeNoWriteLock(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(context.Background(), Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ask := func(name string) api.JoinAsk {
+		return api.JoinAsk{Name: name, Budget: api.Budget{CPUs: 1, Memory: "1GiB"}, Platform: "linux/amd64", Version: "dev",
+			TokenHash: api.HashSecret(api.NewSecret("plm_"))}
+	}
+	var reqs []api.MachineRequest
+	for i := range store.MaxPendingJoinRequestsPerSource {
+		r, err := s.RequestJoin(ctx, api.DefaultOrg, ask(fmt.Sprint("m", i)), "100.64.0.1", fmt.Sprint("s", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqs = append(reqs, r)
+	}
+	before := s.WriteTransactions()
+	if _, err := s.RequestJoin(ctx, api.DefaultOrg, ask("over"), "100.64.0.1", "s"); !api.IsCode(err, api.CodeBusy) {
+		t.Fatalf("over the cap: %v", err)
+	}
+	if _, err := s.RequestJoin(ctx, api.DefaultOrg, api.JoinAsk{Name: "bad name"}, "100.64.0.1", "s"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("bad request: %v", err)
+	}
+	if _, err := s.CollectJoin(ctx, api.DefaultOrg, reqs[0].ID, "wrong"); !api.IsCode(err, api.CodeJoinExpired) {
+		t.Fatalf("wrong secret: %v", err)
+	}
+	if st, err := s.CollectJoin(ctx, api.DefaultOrg, reqs[0].ID, "s0"); err != nil || st.State != api.RequestPending {
+		t.Fatalf("pending: %+v %v", st, err)
+	}
+	if n := s.WriteTransactions() - before; n != 0 {
+		t.Fatalf("%d write transactions for refused or pending calls", n)
 	}
 }

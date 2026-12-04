@@ -5,9 +5,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base32"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -65,6 +63,12 @@ type Server struct {
 	cop *http.CrossOriginProtection
 	// csrfKey keys the CSRF tokens of people the proxy logs in (proxyCSRF).
 	csrfKey []byte
+
+	// Join requests: a token bucket per source address, the open polls of each request, and a
+	// slot per open poll, server-wide (tests shrink it).
+	joinBuckets *buckets
+	joinPolls   *livePolls
+	pollSlots   chan struct{}
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -118,7 +122,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
-		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection()}
+		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill),
+		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls)}
 	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
 	if err != nil {
 		return nil, fmt.Errorf("the CSRF key: %w", err)
@@ -207,6 +212,7 @@ func (s *Server) Run(ctx context.Context) {
 // prunes each project's mirror of commits no stored job uses and nobody has uploaded, negotiated
 // or submitted within the retention. It logs one summary line, nothing per job.
 func (s *Server) retain(ctx context.Context, now time.Time) {
+	s.joinBuckets.purge(now)
 	org := api.DefaultOrg
 	st, err := s.store.Settings(ctx, org)
 	if err != nil {
@@ -355,14 +361,11 @@ var secretEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").With
 
 func randomString(nBytes int) string {
 	b := make([]byte, nBytes)
-	rand.Read(b)
+	rand.Read(b) // never returns an error: crypto/rand crashes the program instead (Go 1.24+)
 	return secretEncoding.EncodeToString(b)
 }
 
 // newSecret returns prefix + 160 random bits.
-func newSecret(prefix string) string { return prefix + randomString(20) }
+func newSecret(prefix string) string { return api.NewSecret(prefix) }
 
-func hashSecret(secret string) string {
-	sum := sha256.Sum256([]byte(secret))
-	return hex.EncodeToString(sum[:])
-}
+func hashSecret(secret string) string { return api.HashSecret(secret) }

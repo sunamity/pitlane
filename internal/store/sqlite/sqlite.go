@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -35,6 +36,8 @@ type Store struct {
 	waiting     store.WaitingFunc
 	notify      *store.Notifier // every change
 	schedNotify *store.Notifier // scheduling changes
+
+	writes atomic.Int64 // write transactions begun (WriteTransactions)
 
 	mu    sync.Mutex
 	gen   uint64                 // scheduling changes so far; cached snapshots are valid for one
@@ -82,7 +85,7 @@ CREATE TABLE IF NOT EXISTS join_requests (
 	id TEXT PRIMARY KEY, org TEXT NOT NULL, verify TEXT NOT NULL, secret_hash TEXT NOT NULL, state TEXT NOT NULL,
 	name TEXT NOT NULL, cpus REAL NOT NULL, memory TEXT NOT NULL, labels TEXT NOT NULL, platform TEXT NOT NULL,
 	version TEXT NOT NULL, install_id TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL,
-	expires_at INTEGER NOT NULL, decided_by TEXT NOT NULL DEFAULT '');
+	expires_at INTEGER NOT NULL, decided_by TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS join_requests_org ON join_requests (org, state);
 CREATE TABLE IF NOT EXISTS events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT, org TEXT NOT NULL, type TEXT NOT NULL, at INTEGER NOT NULL,
@@ -253,7 +256,12 @@ type txn struct {
 	learned bool // measured usage or settings changed: drops cached estimates too
 }
 
+// WriteTransactions counts the write transactions begun so far, for tests of what does not take
+// the write lock.
+func (s *Store) WriteTransactions() int64 { return s.writes.Load() }
+
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
+	s.writes.Add(1)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -327,7 +335,7 @@ var idEncoding = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadd
 // newID returns prefix + 16 random base32 characters.
 func newID(prefix string) string {
 	b := make([]byte, 10)
-	rand.Read(b)
+	rand.Read(b) // never returns an error: crypto/rand crashes the program instead (Go 1.24+)
 	return prefix + idEncoding.EncodeToString(b)
 }
 

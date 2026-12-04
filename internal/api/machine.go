@@ -1,6 +1,10 @@
 package api
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
 	"regexp"
 	"time"
 )
@@ -82,6 +86,10 @@ type JoinAsk struct {
 	// InstallID is the agent install's id (agent.yaml install_id). A new request from the same
 	// address with the same name or install id replaces its pending one.
 	InstallID string `json:"install_id,omitempty"`
+	// TokenHash is HashSecret of the machine token the machine made for itself (NewSecret("plm_"),
+	// as the server makes machine tokens). The approved machine gets exactly that token, so the server never
+	// sees it and a lost answer loses nothing.
+	TokenHash string `json:"token_hash"`
 }
 
 // JoinAskResult is machines.request's answer. Secret is shown only here: it lets the machine
@@ -119,12 +127,31 @@ type ApproveRequest struct {
 	Labels []string `json:"labels,omitempty"`
 }
 
-// JoinRequestStatus is machines.request_status's answer: pending, or joined with the machine and
-// its token (on the first answer after the approval only). A rejected, expired or already
-// collected request is an error (join_rejected, join_expired, conflict).
+// JoinRequestStatus is machines.request_status's answer: pending, or joined with the machine
+// record, answered again to the secret's holder until the request expires (the machine already
+// holds its token). A rejected or expired request is an error (join_rejected, join_expired).
 type JoinRequestStatus struct {
 	State   string   `json:"state"` // pending | joined
 	Verify  string   `json:"verify"`
 	Machine *Machine `json:"machine,omitempty"`
-	Token   string   `json:"token,omitempty"`
+}
+
+// RejectSourceRequest rejects every undecided join request from one source address.
+type RejectSourceRequest struct {
+	Source string `json:"source"`
+}
+
+var secretEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// NewSecret returns prefix + 160 random bits (32 base32 characters): tokens, codes and secrets.
+func NewSecret(prefix string) string {
+	b := make([]byte, 20)
+	rand.Read(b) // never returns an error: crypto/rand crashes the program instead (Go 1.24+)
+	return prefix + secretEncoding.EncodeToString(b)
+}
+
+// HashSecret is how a secret is stored and compared: hex SHA-256.
+func HashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
 }

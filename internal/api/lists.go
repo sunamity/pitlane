@@ -15,7 +15,7 @@ var ErrorCodes = []string{
 	CodeBadRequest, CodeUnauthorized, CodeForbidden, CodeNotFound, CodeUnknownProject, CodeUnknownScope,
 	CodeCommandRefused, CodeCommitMissing, CodeNoIdleMachine, CodeNoCapacity, CodeStaleLease, CodeNotQueued,
 	CodeNotWithdrawable, CodeInvalidSpec, CodeInviteInvalid, CodeConflict, CodeBusy, CodeInternal,
-	CodeJoinRequestsOff, CodeJoinRejected, CodeJoinExpired,
+	CodeJoinRequestsOff, CodeJoinRejected, CodeJoinExpired, CodeSuperseded,
 }
 
 // StatusOf returns the HTTP status for an error code (500 for unknown codes).
