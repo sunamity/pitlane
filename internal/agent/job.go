@@ -35,13 +35,38 @@ const (
 	pathMirror    = "/git"
 	pathIn        = "/in"
 	pathOut       = "/pitlane/out"
+	pathState     = "/pitlane/state" // the job script's markers for the agent (see jobScript)
 	stopGrace     = 10 * time.Second
 	timeoutExit   = 124
 	oomExit       = 137 // 128 + SIGKILL, as a shell reports a process the kernel killed for memory
 )
 
-// jobScript runs the setup lines (one shell, so exports carry over) and then the command.
-const jobScript = `eval "$PITLANE_SETUP"; exec sh -c "$PITLANE_COMMAND"`
+// jobScript runs the setup lines (one shell, so exports carry over; a failing line stops it)
+// and then the command as a child, forwarding TERM/INT/HUP to it. After a failure it compares the
+// cgroup's OOM-kill count with the count before the command and leaves a marker in
+// pathState when the kernel killed a process for memory: the runtime's own OOM flag can be lost
+// when the container exits right after the kill. Only shell builtins are used.
+const jobScript = `set -e
+eval "$PITLANE_SETUP"
+set +e
+oomkills() {
+  for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control; do
+    if [ -r "$f" ]; then
+      while read -r k v; do [ "$k" = oom_kill ] && { echo "$v"; return; }; done <"$f"
+    fi
+  done
+  echo 0
+}
+before=$(oomkills)
+sh -c "$PITLANE_COMMAND" &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+while :; do
+  wait "$child"; rc=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+if [ "$rc" -ne 0 ] && [ "$(oomkills)" != "$before" ]; then : >` + pathState + `/oom; fi
+exit "$rc"`
 
 type job struct {
 	a      *Agent
@@ -201,6 +226,11 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		return j.fail(ctx, err)
 	}
 	os.Chmod(outDir, 0o777) // non-root job images must be able to write here; umask may have masked it
+	stateDir := filepath.Join(j.dir, "state")
+	if err := os.MkdirAll(stateDir, 0o777); err != nil {
+		return j.fail(ctx, err)
+	}
+	os.Chmod(stateDir, 0o777)
 
 	// Images first: the job image's user decides the workspace owner.
 	for _, img := range []string{a.cfg.HelperImage, spec.Image} {
@@ -251,6 +281,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		{Type: "volume", Source: wsVol, Target: pathWorkspace},
 		{Type: "volume", Source: mirrorVol, Target: pathMirror, ReadOnly: true},
 		{Type: "bind", Source: outDir, Target: pathOut},
+		{Type: "bind", Source: stateDir, Target: pathState},
 	}
 	mounts = append(mounts, j.cacheMounts(spec.Caches)...)
 
@@ -279,7 +310,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	cfg := docker.ContainerConfig{
 		Image:      spec.Image,
 		Entrypoint: []string{}, // the image needs only a POSIX shell; its entrypoint is not used
-		Cmd:        []string{"sh", "-ec", jobScript},
+		Cmd:        []string{"sh", "-c", jobScript},
 		Env:        j.env(),
 		WorkingDir: pathWorkspace,
 		Labels:     j.labels,
@@ -826,6 +857,10 @@ func (j *job) serviceOOM(ctx context.Context, err error) *api.Report {
 // arrive just after the container exits, so a SIGKILL exit (137) is checked again for a moment
 // before it counts as an ordinary failure.
 func (j *job) oomKilled(ctx context.Context, code int) (memLimit, bool) {
+	// The job script's own record of an OOM kill in the job container (see jobScript).
+	if _, err := os.Stat(filepath.Join(j.dir, "state", "oom")); err == nil && len(j.limits) > 0 && j.limits[0].who == "" {
+		return j.limits[0], true
+	}
 	tries := 1
 	if code == oomExit {
 		tries = 10
