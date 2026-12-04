@@ -437,26 +437,40 @@ func TestInstallAuthKeyRefused(t *testing.T) {
 	}
 }
 
-// The socket the installer verified is the agent's --docker-host.
+// The socket the installer verified is the agent's --docker-host: the first of the sockets
+// that answers, or $DOCKER_HOST.
 func TestInstallPassesVerifiedSocket(t *testing.T) {
-	e := newEnv(t, "linux", "amd64")
-	sock := filepath.Join(e.dir, "d.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Skip(err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "OK") })}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
-	e.vars["PITLANE_INSTALL_SOCKETS"] = filepath.Join(e.dir, "missing.sock") + ":" + sock
-	code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service")
-	if code != 0 {
-		t.Fatalf("exit %d:\n%s", code, out)
-	}
-	mustContain(t, "output", out, "Container runtime: Docker API at "+sock)
-	mustContain(t, "calls", e.calls(), "--docker-host unix://"+sock+" --no-service\n")
-	if strings.Contains(e.calls(), "docker info") {
-		t.Fatalf("docker info although a socket answered:\n%s", e.calls())
+	for name, tc := range map[string]struct{ sockets, dockerHost func(dir, sock string) string }{
+		"first":       {sockets: func(dir, sock string) string { return sock + ":" + filepath.Join(dir, "missing.sock") }},
+		"second":      {sockets: func(dir, sock string) string { return filepath.Join(dir, "missing.sock") + ":" + sock }},
+		"docker_host": {dockerHost: func(dir, sock string) string { return "unix://" + sock }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, "linux", "amd64")
+			sock := filepath.Join(e.dir, "d.sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Skip(err)
+			}
+			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "OK") })}
+			go srv.Serve(ln)
+			t.Cleanup(func() { srv.Close() })
+			if tc.sockets != nil {
+				e.vars["PITLANE_INSTALL_SOCKETS"] = tc.sockets(e.dir, sock)
+			}
+			if tc.dockerHost != nil {
+				e.vars["DOCKER_HOST"] = tc.dockerHost(e.dir, sock)
+			}
+			code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			mustContain(t, "output", out, "Container runtime: Docker API at "+sock)
+			mustContain(t, "calls", e.calls(), "--docker-host unix://"+sock+" --no-service\n")
+			if strings.Contains(e.calls(), "docker info") {
+				t.Fatalf("docker info although a socket answered:\n%s", e.calls())
+			}
+		})
 	}
 }
 

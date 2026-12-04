@@ -364,9 +364,10 @@ sock_ok() { [ -S "$1" ] && curl -fsS --max-time 5 --unix-socket "$1" -o /dev/nul
 runtime_ok() {
 	[ -n "$RUNTIME" ] && return 0
 	dh=${DOCKER_HOST:-}
+	socks=${dh#unix://}:$SOCKETS # one word: IFS splits only the result of an expansion
 	old_ifs=$IFS
 	IFS=:
-	for s in ${dh#unix://}:$SOCKETS; do
+	for s in $socks; do
 		IFS=$old_ifs
 		case $s in
 		'' | *://*) continue ;;
