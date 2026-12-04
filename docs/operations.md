@@ -165,7 +165,13 @@ Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl 
 
 Restore: stop the server, put the files back in `data_dir` (owned by `pitlane`), and start it. Machines keep working: their tokens are in the database.
 
-## 8. Troubleshooting
+## 8. Disk use
+
+What grows, and what bounds it (settings via `pitlane settings`, agent fields in `agent.yaml`):
+
+- **Job logs** (`logs/`): at most `log_max` per job (setting, default `32MiB`, all attempts together). The server keeps the first `log_max` bytes, then writes one `[pitlane] log truncated at N bytes` line and drops the rest of the job's output; its own lines (requeued, passed, …) still follow. Write long reports to `$PITLANE_OUT` instead, which has its own cap (`outputs_max`).
+
+## 9. Troubleshooting
 
 Start with `pitlane doctor`: on the server it checks the database, disk space, git, projects, online machines and the clock. On a machine it also checks the agent config, the Docker socket and Tailscale. Every failing check prints a `next` step.
 
@@ -175,6 +181,7 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
 | Job `error` with a pull reason | `docker pull <image>` on that machine | `docker login`; publish the image for the machine's architecture (`linux/arm64` on Apple silicon) |
 | Job requeued or `lost` | The job log has `[pitlane] … lost the lease; requeued` | The machine slept or lost the network; raise `max_attempts` or keep it awake |
+| Log ends in `[pitlane] log truncated` | The job printed more than `log_max` | Print less, write reports to `$PITLANE_OUT`, or raise `log_max` |
 | `forbidden` | `pitlane tokens` | Use a token with the right scope |
 | `commit_missing` from an adapter | | Upload first (`git.negotiate` + `git.upload`), or use `pitlane submit --snapshot`/`--commit` |
 | Server does not start | `journalctl -u pitlane` | `listen` must be a tailnet or loopback address; Tailscale must be up (`tailscale ip -4`) |

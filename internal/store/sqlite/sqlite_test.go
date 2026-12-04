@@ -50,6 +50,30 @@ func TestReopen(t *testing.T) {
 	}
 }
 
+// A database from before a column was added gets it when opened.
+func TestOpenMigratesOldDatabase(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE jobs DROP COLUMN log_dropped`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'log_dropped'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("log_dropped not added: %d %v", n, err)
+	}
+}
+
 // Bytes a rolled-back transaction left at the end of a log file are overwritten, not kept.
 func TestLogTailFromRollback(t *testing.T) {
 	dir := t.TempDir()

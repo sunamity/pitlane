@@ -46,6 +46,42 @@ func (t *txn) appendLog(ctx context.Context, org, id string, b []byte) error {
 	return f.Close()
 }
 
+// appendMachineLog appends bytes a machine sent, keeping the job's log within limit bytes (the
+// log_max setting). The first write that would cross it keeps what fits and adds one
+// "[pitlane] log truncated" line; later machine bytes are counted in log_dropped and not stored.
+// The server's own lines (marker) are always written, so a job's final state stays in its log.
+func (t *txn) appendMachineLog(ctx context.Context, org, id string, b []byte, limit int64) error {
+	if len(b) == 0 {
+		return nil
+	}
+	var size, dropped int64
+	if err := t.QueryRowContext(ctx, `SELECT log_size, log_dropped FROM jobs WHERE id = ?`, id).Scan(&size, &dropped); err != nil {
+		return err
+	}
+	if dropped == 0 && size+int64(len(b)) <= limit {
+		return t.appendLog(ctx, org, id, b)
+	}
+	keep := int64(0)
+	if dropped == 0 {
+		keep = min(int64(len(b)), max(limit-size, 0))
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET log_dropped = log_dropped + ? WHERE id = ?`, int64(len(b))-keep, id); err != nil {
+		return err
+	}
+	if dropped > 0 {
+		t.changed = true // heartbeats still move the job's state forward for waiters
+		return nil
+	}
+	if err := t.appendLog(ctx, org, id, b[:keep]); err != nil {
+		return err
+	}
+	tail := ""
+	if keep > 0 && b[keep-1] != '\n' {
+		tail = "\n"
+	}
+	return t.appendLog(ctx, org, id, []byte(tail+fmt.Sprintf("[pitlane] log truncated at %d bytes (log_max); further output of this job is dropped. Write large reports to $PITLANE_OUT.\n", limit)))
+}
+
 // marker writes one of the server's own log lines.
 func (t *txn) marker(ctx context.Context, org, id, format string, a ...any) error {
 	return t.appendLog(ctx, org, id, []byte("[pitlane] "+fmt.Sprintf(format, a...)+"\n"))

@@ -127,17 +127,22 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 			return api.E(api.CodeConflict, "resend from offset "+strconv.FormatInt(l.attemptBytes, 10),
 				"offset %d is beyond the %d bytes accepted for this attempt", offset, l.attemptBytes)
 		}
+		st, err := settings(ctx, t, org)
+		if err != nil {
+			return err
+		}
 		if err := t.extend(ctx, org, id); err != nil {
 			return err
 		}
-		// A retry may resend bytes the server already holds; keep only the new suffix.
+		// A retry may resend bytes the server already holds; keep only the new suffix. Bytes
+		// over log_max still count as accepted, so the machine's offsets keep moving.
 		if skip := l.attemptBytes - offset; skip < int64(len(data)) {
 			fresh := data[skip:]
 			if _, err := t.ExecContext(ctx, `UPDATE jobs SET attempt_bytes = attempt_bytes + ? WHERE id = ?`, len(fresh), id); err != nil {
 				return err
 			}
 			reply.Accepted += int64(len(fresh))
-			return t.appendLog(ctx, org, id, fresh)
+			return t.appendMachineLog(ctx, org, id, fresh, store.LogMax(st))
 		}
 		return nil
 	})

@@ -104,7 +104,7 @@ scopes:
 limits: { full: 1 }           # server-wide class limits live in the server resource
 ```
 
-`projects.apply` validates the config, supports `--dry-run` (shows the diff and what queued jobs it would affect: none, since jobs are frozen), and stores a new version; `projects.rollback` restores one. The server's own settings (listen address, lease TTL, class limits) are also a resource; only the data directory and bootstrap token live in a file.
+`projects.apply` validates the config, supports `--dry-run` (shows the diff and what queued jobs it would affect: none, since jobs are frozen), and stores a new version; `projects.rollback` restores one. The server's own settings (lease TTL, max attempts, class limits, `log_max`, `retention`, `reserve_after`) are also a resource; only the data directory and bootstrap token live in a file.
 
 ## 6. MCP and CLI: one set of operations
 

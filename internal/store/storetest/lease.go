@@ -309,3 +309,47 @@ func testServiceCost(t *testing.T, e *env) {
 		Actor: "alice", Waiting: []string{tight}})
 	e.wantCode(err, api.CodeNoIdleMachine)
 }
+
+// A job's log is capped at log_max: the first write over it keeps what fits plus one marker,
+// later machine bytes are dropped but still accepted (the machine's offsets keep moving and
+// heartbeats keep the lease), and the server's own lines still land.
+func testLogCap(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.LogMax = "64KiB" })
+	m := e.join("m1", 8, "16GiB")
+	j := e.submit("unit")
+	l := e.claim(m)
+	chunk := []byte(strings.Repeat("x", 1023) + "\n")
+	var sent int64
+	post := func(n int) {
+		t.Helper()
+		data := []byte(strings.Repeat(string(chunk), n))
+		r, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, data)
+		e.must(err)
+		sent += int64(len(data))
+		if r.Accepted != sent {
+			t.Fatalf("accepted %d, want every byte sent (%d)", r.Accepted, sent)
+		}
+	}
+	post(40)
+	post(40) // crosses 64KiB
+	post(40) // past the cap
+	e.clock.Advance(20 * time.Second)
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, nil) // heartbeat
+	e.must(err)
+	e.clock.Advance(20 * time.Second)
+	if n, _ := e.s.Reap(e.ctx, org); n != 0 {
+		t.Fatal("heartbeats past the cap must still extend the lease")
+	}
+	e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
+	log := e.log(j.ID)
+	if c := strings.Count(log, "[pitlane] log truncated at 65536 bytes"); c != 1 {
+		t.Fatalf("%d truncation markers", c)
+	}
+	if !strings.HasSuffix(log, "[pitlane] passed (exit 0)\n") {
+		t.Fatalf("the final server line is missing: ...%q", log[len(log)-200:])
+	}
+	if len(log) > 64<<10+512 {
+		t.Fatalf("log is %d bytes, cap 64KiB", len(log))
+	}
+}

@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	submitted_by TEXT NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
 	cancel_req INTEGER NOT NULL DEFAULT 0, class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
-	outputs TEXT NOT NULL DEFAULT '{}');
+	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
@@ -106,8 +106,31 @@ func (s *Store) init(ctx context.Context) error {
 	if !strings.EqualFold(mode, "wal") {
 		return fmt.Errorf("sqlite: journal_mode is %q, want wal", mode)
 	}
-	_, err := s.db.ExecContext(ctx, schema)
-	return err
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	return s.migrate(ctx)
+}
+
+// columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an existing table as
+// it was, so each is added here when missing.
+var addedColumns = []struct{ table, column, def string }{
+	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0"}, // machine log bytes dropped past log_max
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	for _, c := range addedColumns {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.def); err != nil {
+				return fmt.Errorf("sqlite: adding %s.%s: %w", c.table, c.column, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error             { return s.db.Close() }
