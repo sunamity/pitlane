@@ -35,7 +35,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `outputs.get` | `GET /v1/jobs/{id}/outputs` → `{name: base64}` | submit |
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | submit |
-| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `doctor` | see `pitlane schema` | varies |
+| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
 
@@ -71,6 +71,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `job.queued` | a job is accepted (not when joined) | `state`, `scope`, `commit` |
 | `job.started` | a machine leased it (the event's `machine` names it) | `state`, `attempt` |
 | `job.requeued` | a lease expired or its machine was removed | `state`, `attempt`, `reason` |
+| `job.preempted` | a preemptible job was stopped for a higher-priority one and queued again (the attempt does not count) | `state`, `attempt`, `reason` |
 | `job.finished` | any final state | `state`, `attempt`, `reason`, `exit_code` (when there is one) |
 | `job.cancel_requested` | cancel on a running job (the machine stops it at its next heartbeat) | `reason` |
 | `job.prioritized` | moved to the front | `priority` |
@@ -79,7 +80,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
 | `machine.removed` | a machine was forgotten | |
 | `project.applied` | a new project version | `version` |
-| `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` |
+| `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` and the scheduling knobs (architecture §3) |
 | `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
 
 Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.

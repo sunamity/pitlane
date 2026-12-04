@@ -47,7 +47,8 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `machines_invite`, `machines_remove` | Add or forget a machine (admin). |
 | `projects_list`, `projects_get`, `projects_history` | Read project configs and versions. |
 | `projects_apply`, `projects_rollback` | Change project configs; `dry_run` shows the diff (admin). |
-| `settings_get`, `settings_put` | Class limits, lease TTL, max attempts (put: admin). |
+| `settings_get`, `settings_put` | Class limits, lease TTL, max attempts, scheduling knobs (put: admin). |
+| `profiles_list` | Learned usage per scope against its declared cost, and the cost the scheduler uses. |
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
 | `events_list`, `usage_report`, `doctor`, `schema` | Audit trail, usage, health checks, the full contract. |
 

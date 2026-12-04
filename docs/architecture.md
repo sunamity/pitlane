@@ -41,6 +41,7 @@ A job is: project, scope, commit, labels, priority and optional keys. Everything
 | `priority` | Integer; higher goes first; FIFO within a priority. `jobs.prioritize` moves a job to the front. |
 | `cost` | `cpus`, `memory`, optional `class` (e.g. `full`). |
 | `requires` | Machine labels the job needs (e.g. `arm64`, `linux`). |
+| `preemptible` | From the scope or the submission: the job may be stopped and requeued for a higher-priority job (§3). |
 
 States: `queued → running → passed | failed | cancelled | error`, plus `withdrawn` (taken back while queued, e.g. by a hand-off hook that runs it locally) and `lost` (the lease expired more than `max_attempts` times). Leases are **fenced**: every lease has an id, and calls with an old lease get `409`, so a machine that comes back from a network partition cannot overwrite a newer attempt. A missed heartbeat (default TTL 30 s) requeues the job on another machine. The machine enforces the same TTL from its side: once it has had no successful heartbeat for a full TTL (measured on its monotonic clock from when the last successful one was sent, so never later than the server's expiry), or its token is rejected (`machines.remove`), it kills the job's containers and does not report. So a machine cut off by a network partition stops the job about when the server hands it to another machine, instead of running it twice until it ends.
 
@@ -48,15 +49,70 @@ States: `queued → running → passed | failed | cancelled | error`, plus `with
 
 ## 3. Load balancing
 
-Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a long poll, so it gets a job within milliseconds) only while it has free capacity. The server hands it the highest-priority, oldest job that:
+Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a long poll, so it gets a job within milliseconds) while the jobs it runs leave room. Each time a machine asks, the server builds one snapshot (machines with their running jobs, the queue, the settings, the machines waiting right now, recent usage per requester) and a pure function (`internal/sched`) decides from it alone. The same function picks a job for the polling machine, explains why each queued job waits, predicts when it starts, and chooses preemption victims. A discrete-event simulator in its tests runs synthetic workloads through it.
 
-1. fits the agent's free budget (`cpus`, `memory`). A job's cost is its scope's `cost` **plus the cost of each of its services** (default 0.5 cpus / 512 MiB per service), frozen at submit;
-2. has `requires` labels the machine has;
-3. respects the global **class limits** (e.g. `full: 1`: at most one full suite at a time anywhere, whichever machine runs it).
+**Fit.** A job fits a machine when:
 
-A job that does not fit is skipped, so smaller jobs behind it can use the remaining capacity (backfill). So that backfill never starves a big job, a **reservation** applies once the first job in serving order has been queued longer than `reserve_after` (setting, default 10 min), its class limit is open, it fits no machine right now, and some online machine's whole budget could fit it: exactly one such machine, the one closest to fitting it, stops taking jobs queued behind it. As that machine's running jobs finish, the big job fits there and runs. Other machines, and jobs ahead of the big one (higher priority), are not affected; a job no machine could ever fit, or one held by its class limit, reserves nothing.
+1. its **scheduling cost** fits the machine's free capacity. CPU may be overcommitted up to `cpu_overcommit` × the budget (default 1.25); memory never is. Free memory is the budget minus the larger of the scheduled memory and the memory the machine reports in use;
+2. the machine has its `requires` labels;
+3. its **class limit** is open (e.g. `full: 1`: at most one full suite at a time anywhere, whichever machine runs it).
 
-So a bigger machine runs more jobs at once, a busy machine stops asking, and adding or closing a laptop adds or removes capacity with no reconfiguration. A machine can be **drained** (`machines.drain`: finish current jobs, take no new ones) or **paused**. Day one uses CPU, memory and labels. Battery, power and thermal signals come later as an agent-side policy: below a threshold the agent reports zero free capacity.
+A job's declared cost is its scope's `cost` **plus the cost of each of its services** (default 0.5 cpus / 512 MiB per service), frozen at submit. The container's hard limits stay the declared cost, so a job can always burst up to it.
+
+**Measured costs.** While a job runs, the agent samples the job container and its service containers every 2 s (`/containers/{id}/stats`): peak memory (the highest summed working set, since cgroup v2 keeps no maximum), average and p95 CPU in cores, and wall time. It reports them with the result, and with every lease poll it reports the memory its jobs use right now. The server keeps a **profile** per project scope (and per command hash for `allow_command` submissions) from the last `profile_window` successful runs (default 20; a run needs 3 samples to count):
+
+- estimated memory = p90 of the peaks × `memory_headroom` (default 1.2);
+- estimated CPU = p75 of the average CPU;
+- estimated duration = p75 of the wall time, and p90 where a conservative guess is needed.
+
+From 3 runs on, the scheduling cost is the smaller of the declared cost and the estimate, per dimension, but at least 0.25 CPU and 128 MiB; with fewer runs it is the declared cost. It is frozen on the job when a machine leases it. `profiles.list` (`pitlane profiles`) shows the estimates against the declared costs, and `doctor` warns when a scope declares more than twice what it measures ("lower cost in project config").
+
+**Order.** Jobs are served by priority (higher first). Within a priority, jobs that have waited `reserve_after` (default 10 min) come first, oldest first. The rest are ordered by **fair share**: each requester (the job label `requester`, else the submitting token's name) is charged its CPU-seconds, decayed with a half-life of `fair_halflife` (default 1 h), and running jobs are charged for their predicted duration from the moment they start. Repeatedly the oldest job of the least-charged requester goes next, so one requester's burst is interleaved with everyone else's instead of served whole.
+
+**Backfill.** The **head job** is the first job in serving order whose class limit is open, that some online machine could fit once idle, but that fits no machine right now. Its **shadow time** is the earliest time a machine is predicted to have room for it, from the running jobs' start times plus their estimated durations (re-predicted with p90, then the timeout, if a job overruns). That machine takes jobs queued behind the head only if they are predicted (p90) to end by the shadow time, or fit in the room the head leaves there at that time. Every other machine backfills freely, and jobs ahead of the head are unaffected. When the running jobs' durations are not known, the **reservation** rule applies instead: once the head has waited `reserve_after`, the one machine closest to fitting it takes nothing queued behind it. A job no machine could ever fit, or one held by its class limit, reserves nothing. `backfill: off` keeps only the reservation rule.
+
+**Packing.** Among the first `pack_window` jobs (default 8) of the highest priority that fit the polling machine, it takes the one with the best score:
+
+- **fit**: the projection of the job's need on the machine's free CPU and memory, both normalised by its capacity. A job that uses what the running jobs leave (the dimension they do not dominate) scores high, and one that fills the machine scores 1;
+- **age**: a bonus that grows with the time queued (up to 0.3), plus a small one for serving order (up to 0.2), so older jobs win ties and nothing starves;
+- **warmth**: 0.15 if the machine ran the project within the last hour (its caches are warm).
+
+A lower priority is never taken while a higher-priority job fits, except where the backfill shadow keeps that job off the machine for a head job of at least its priority. `pack_window: 1` is plain first fit.
+
+**Machine choice.** In a pull model the polling machine is not always the best place for a job. A machine leaves a job to another one that ranks strictly higher for it, at most `hold_max` (default 15 s) after the job was queued:
+
+- a machine that is the only one that could ever fit some other queued job, and would no longer fit it after this job, ranks below one that is not;
+- then a machine that ran the project recently ranks above one that did not.
+
+The other machine must either be waiting now and pick this very job itself, or (when the polling machine is the scarce one) be predicted to have room within the hold. Because the ranking is strict, two machines never defer to each other, and the long poll checks again when a hold ends.
+
+**Preemption.** A job is preemptible if its scope says `preemptible: true` or it was submitted with `preemptible: true` (`--preemptible`). Once a higher-priority job has waited `preempt_after` (default 2 min), its class limit is open and it fits no machine, the server picks preemptible running jobs of lower priority on one machine whose removal makes it fit: the fewest jobs, then the least progress lost (shortest run so far). It marks them; their next heartbeat asks the machine to stop them; the machine reports `preempted`; the server requeues them without counting the attempt against `max_attempts`, writes a log line and emits `job.preempted`. Until the room is used, that machine takes only the waiting job or jobs ahead of it. A cancel wins over a preemption.
+
+**Explanations.** Queued jobs in `jobs.list` and `jobs.get` carry `wait_reason` (e.g. `needs 5 CPU`, `held for #3`, `full class at limit`, `behind fair share`, `waiting for build-2`, `starts ~3m on build-1`) and, when the durations allow it, `estimated_start`, from a plan that places queued jobs in serving order at the earliest time a machine has room for their whole predicted run. Every job carries its `sched_cost` and its scope's learned `estimate` next to the declared cost.
+
+| Setting | Default | Off |
+| --- | --- | --- |
+| `profile_window` | 20 runs | `-1`: declared costs only |
+| `memory_headroom` | 1.2 | (at least 1) |
+| `cpu_overcommit` | 1.25 | `1` |
+| `pack_window` | 8 | `1`: first fit |
+| `hold_max` | `15s` | `0` |
+| `fair_halflife` | `1h` | `0`: FIFO within a priority |
+| `preempt_after` | `2m` | `0` |
+| `backfill` | `on` | `off`: reservation rule only |
+| `reserve_after` | `10m` | `0`: no reservation, no strict order for old jobs |
+
+**What the simulator shows.** Three machines (16, 8 and 4 CPUs), about 100 jobs in bursts from three requesters with padded declared costs, a few urgent and preemptible jobs, CPU contention and memory ramp-up modelled; mean of 5 seeds:
+
+| Scheduler | Makespan | Mean wait | Longest wait | CPU used | Urgent jobs' mean wait |
+| --- | --- | --- | --- | --- | --- |
+| first fit, FIFO | 3h28m | 33m | 3h12m | 49% | 10m |
+| first fit + `reserve_after` (v0.1) | 3h03m | 56m | 2h46m | 56% | 4m |
+| this scheduler, defaults | 2h25m | 20m | 2h02m | 71% | 1m |
+
+No class limit, memory admission or priority rule was broken. In a stream of small jobs, a machine-sized job waits 2 min instead of the 3 h first fit gives it; two requesters bursting one after the other each get half the machines while both wait. The trade-off: a job scheduled by its estimate can still use up to its declared memory, so a run far above its history can push a machine past its budget; the admission rule (scheduled or actual memory, whichever is larger, plus the new job's estimate) is what the scheduler guarantees.
+
+So a bigger machine runs more jobs at once, a busy machine stops asking, and adding or closing a laptop adds or removes capacity with no reconfiguration. A machine can be **drained** (`machines.drain`: finish current jobs, take no new ones) or **paused**. Battery, power and thermal signals come later as an agent-side policy: below a threshold the agent reports zero free capacity.
 
 ## 4. Execution: a fresh container per job
 
@@ -65,8 +121,8 @@ For each job the agent:
 1. fetches the commit from `pitlane serve` as a **git bundle**, excluding the commits the machine already has. Machines need no repository credentials and no git on the host. The machine's mirror (`pitlane-git-<project>` volume) and the job's workspace (`pitlane-ws-<job>` volume) are **container volumes**, filled by a short-lived helper container from `pitlane-base`. The code never sits on the host filesystem, so macOS and Linux share one code path, with no case-insensitive or slow bind-mounted checkouts.
 2. starts the project's **service containers** if the scope declares any (e.g. `redis`), on a private network for this job, like CI services. Each is limited to its own `cost` (default 0.5 cpus / 512 MiB);
 3. starts a **fresh job container** from the project image with `--cpus`/`--memory` from the job's cost. It mounts the workspace volume at `/workspace` and the project's cache volumes. The container runs the setup steps and then the command with `sh`, under the container runtime's own init (`--init`), which reaps processes and forwards signals. The image needs nothing except a POSIX shell.
-4. streams the log to the server, which doubles as the heartbeat, and stops everything on cancellation or timeout. The agent holds at most 8 MiB of log the server has not accepted yet; beyond that it drops the oldest unsent bytes and puts one `[pitlane] dropped N bytes of log` line in their place;
-5. collects the files the job wrote to `$PITLANE_OUT` (size-capped), reports the exit code, and removes the containers, the network and the workspace volume.
+4. streams the log to the server, which doubles as the heartbeat, and stops everything on cancellation, preemption or timeout. Meanwhile it samples the containers' CPU and memory every 2 s (§3). The agent holds at most 8 MiB of log the server has not accepted yet; beyond that it drops the oldest unsent bytes and puts one `[pitlane] dropped N bytes of log` line in their place;
+5. collects the files the job wrote to `$PITLANE_OUT` (size-capped), reports the exit code and the measured usage, and removes the containers, the network and the workspace volume.
 
 Every container, network and volume the agent creates carries the labels `dev.pitlane.agent` (the machine name), `dev.pitlane.install` (a random id generated at join and kept in the agent config as `install_id`) and, for per-job objects, `dev.pitlane.job`. When the agent starts, it removes any left over from jobs it no longer holds, selecting by name **and** install id: resources from before install ids existed (no `dev.pitlane.install` label) are never touched and can be removed by hand. A machine whose lease was taken away (`409`), whose token is rejected, or that has gone a full lease TTL without a successful heartbeat kills the job's containers at once.
 
@@ -106,7 +162,7 @@ scopes:
 limits: { full: 1 }           # server-wide class limits live in the server resource
 ```
 
-`projects.apply` validates the config, supports `--dry-run` (shows the diff and what queued jobs it would affect: none, since jobs are frozen), and stores a new version; `projects.rollback` restores one. The server's own settings (lease TTL, max attempts, class limits, `log_max`, `retention`, `reserve_after`) are also a resource; only the data directory and bootstrap token live in a file.
+`projects.apply` validates the config, supports `--dry-run` (shows the diff and what queued jobs it would affect: none, since jobs are frozen), and stores a new version; `projects.rollback` restores one. The server's own settings (lease TTL, max attempts, class limits, `log_max`, `retention`, and the scheduling knobs of §3) are also a resource; only the data directory and bootstrap token live in a file.
 
 ## 6. MCP and CLI: one set of operations
 
@@ -120,7 +176,8 @@ Every operation exists in three forms generated from one definition: an HTTP end
 | Machines | `machines.list`, `machines.invite` (one-time join code), `machines.drain`, `machines.pause`, `machines.resume`, `machines.remove` |
 | Projects | `projects.list`, `projects.get`, `projects.apply`, `projects.rollback`, `projects.history` |
 | Access | `tokens.create` (scoped), `tokens.list`, `tokens.revoke` |
-| Health | `doctor` (server and, on a machine, agent: runtime, tailnet, disk, image pulls, clock), `events.watch`, `audit.list` |
+| Health | `doctor` (server and, on a machine, agent: runtime, tailnet, disk, image pulls, clock; warns about padded costs), `events.watch`, `audit.list` |
+| Scheduling | `profiles.list` (learned usage per scope against the declared cost) |
 
 Agent-friendly by rule:
 

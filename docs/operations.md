@@ -247,7 +247,8 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 
 | Symptom | Check | Usual fix |
 | --- | --- | --- |
-| Job stays `queued` | `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory` and the labels in the scope's `requires`? `pitlane settings`: is a class limit reached? | Resume or add a machine, lower the scope's cost, raise the budget, add the label |
+| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit`, `held for #3`, `starts ~3m on build-1`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`? | Resume or add a machine, lower the scope's cost, raise the budget, add the label |
+| Machines look busy but run little | `pitlane profiles`: declared costs far above the measured ones (`doctor` warns) | Lower the cost in the project config; the scheduler already packs by the measured cost after 3 runs |
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
 | Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |
 | Installer: no `pitlane-<os>-<arch>` to download | `pitlane doctor` on the server (`downloads`) | `pitlane release fetch` on the server |
