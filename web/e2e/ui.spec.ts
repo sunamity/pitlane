@@ -170,10 +170,24 @@ test("a read token sees everything and is offered no action", async ({ page }) =
   pl(["cancel", id])
 })
 
+// One Access team for the whole file: the server caches its key by key id, so a second team
+// (a new key under the same id) would not verify until the server fetched the keys again.
+let team: AccessTeam | undefined
+async function accessTeam(): Promise<AccessTeam> {
+  if (!team) {
+    team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
+    await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
+  }
+  return team
+}
+test.afterAll(async () => {
+  await team?.close()
+  team = undefined
+})
+
 test("Cloudflare Access logs people in on ui_listen; the API needs a login there", async ({ browser }) => {
-  const team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
-  await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
-  try {
+  const team = await accessTeam()
+  {
     const ui = env("PITLANE_E2E_UI_URL")
     // Without an assertion: the UI's login page, and 401 from the API; no installer on this port.
     const anon = await browser.newContext({ baseURL: ui })
@@ -220,20 +234,16 @@ test("Cloudflare Access logs people in on ui_listen; the API needs a login there
     const bad = await browser.newContext({ baseURL: ui, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": forged.assertion("operator@example.com") } })
     expect((await bad.request.get("/v1/me")).status()).toBe(401)
     await bad.close()
-  } finally {
-    await team.close()
   }
 })
 
 test("ui_listen: a Secure __Host- session cookie, Access beats a token session, invites need public_url", async ({ browser }) => {
-  const team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
-  await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
-  try {
+  const team = await accessTeam()
+  {
     const ui = env("PITLANE_E2E_UI_URL")
-    const ctx = await browser.newContext({ baseURL: ui })
-    const page = hardened(await ctx.newPage())
     // The tunnel terminates TLS in front of ui_listen: the cookie is always Secure, host-bound.
-    const res = await page.request.post("/v1/session", { data: { token: env("PITLANE_E2E_ADMIN") } })
+    const api = await browser.newContext({ baseURL: ui })
+    const res = await api.request.post("/v1/session", { data: { token: env("PITLANE_E2E_ADMIN") } })
     expect(res.status()).toBe(200)
     const set = res.headersArray().filter((h) => h.name.toLowerCase() === "set-cookie").map((h) => h.value)
     expect(set).toHaveLength(1)
@@ -242,6 +252,10 @@ test("ui_listen: a Secure __Host- session cookie, Access beats a token session, 
     expect(set[0]).toContain("HttpOnly")
     expect(set[0]).toContain("Path=/")
     expect(set[0]).not.toContain("Domain")
+    await api.close()
+
+    const ctx = await browser.newContext({ baseURL: ui })
+    const page = hardened(await ctx.newPage())
 
     // A token login in the browser on ui_listen works with that cookie.
     await page.goto("/login")
@@ -263,8 +277,6 @@ test("ui_listen: a Secure __Host- session cookie, Access beats a token session, 
     await page.getByRole("button", { name: /viewer@example\.com/ }).click()
     await expect(page.locator("[data-via]")).toContainText("signed in via Cloudflare Access")
     await ctx.close()
-  } finally {
-    await team.close()
   }
 })
 
