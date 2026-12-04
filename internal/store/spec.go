@@ -87,6 +87,17 @@ func ValidateSpec(s api.ProjectSpec) error {
 			if strings.TrimSpace(def.Image) == "" {
 				bad("scope %s: service %s needs an image", name, svc)
 			}
+			if c := def.Cost; c != nil {
+				if c.CPUs <= 0 {
+					bad("scope %s: service %s: cost.cpus must be > 0", name, svc)
+				}
+				if m, err := api.ParseSize(c.Memory); err != nil || m <= 0 {
+					bad("scope %s: service %s: cost.memory %q must be a size like 512MiB", name, svc, c.Memory)
+				}
+				if c.Class != "" {
+					bad("scope %s: service %s: cost.class is not allowed on a service (the job's class covers it)", name, svc)
+				}
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -145,13 +156,26 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 	for _, m := range []map[string]string{p.Spec.Env, sc.Env, req.Env} {
 		maps.Copy(env, m)
 	}
+	// Services are frozen with their effective cost, so the agent's limits and the scheduler's
+	// fit never depend on a default that might change later.
+	var services map[string]api.Service
+	if len(sc.Services) > 0 {
+		services = make(map[string]api.Service, len(sc.Services))
+		for name, svc := range sc.Services {
+			c := svc.EffectiveCost()
+			svc.Cost = &c
+			svc.Env = maps.Clone(svc.Env)
+			svc.Command = slices.Clone(svc.Command)
+			services[name] = svc
+		}
+	}
 	spec := api.JobSpec{
 		Image:      p.Spec.Image,
 		Caches:     maps.Clone(p.Spec.Caches),
 		Env:        env,
 		Setup:      slices.Clone(p.Spec.Setup),
 		Command:    command,
-		Services:   maps.Clone(sc.Services),
+		Services:   services,
 		Cost:       sc.Cost,
 		Requires:   slices.Clone(sc.Requires),
 		TimeoutSec: int64(timeout / time.Second),
@@ -184,7 +208,25 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.MaxAttempts == 0 {
 		s.MaxAttempts = 2
 	}
+	if s.LogMax == "" {
+		s.LogMax = "32MiB"
+	}
+	if s.Retention == "" {
+		s.Retention = "30d"
+	}
+	if s.ReserveAfter == "" {
+		s.ReserveAfter = "10m"
+	}
 	var errs []string
+	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
+		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))
+	}
+	if d, err := api.ParseDuration(s.Retention); err != nil || (d != 0 && d < time.Hour) {
+		errs = append(errs, fmt.Sprintf("retention %q must be 0 (keep forever) or a duration of at least 1h, like 30d", s.Retention))
+	}
+	if d, err := api.ParseDuration(s.ReserveAfter); err != nil || d < 0 {
+		errs = append(errs, fmt.Sprintf("reserve_after %q must be 0 (off) or a duration like 10m", s.ReserveAfter))
+	}
 	if d, err := time.ParseDuration(s.LeaseTTL); err != nil || d < time.Second {
 		errs = append(errs, fmt.Sprintf("lease_ttl %q must be a duration of at least 1s", s.LeaseTTL))
 	}
@@ -208,4 +250,29 @@ func LeaseTTL(s api.Settings) time.Duration {
 		return d
 	}
 	return 30 * time.Second
+}
+
+// LogMax returns the settings' per-job log cap in bytes (default 32MiB).
+func LogMax(s api.Settings) int64 {
+	if n, err := api.ParseSize(s.LogMax); err == nil && n >= 64<<10 {
+		return n
+	}
+	return 32 << 20
+}
+
+// Retention returns how long finished jobs are kept; 0 means forever.
+func Retention(s api.Settings) time.Duration {
+	if d, err := api.ParseDuration(s.Retention); err == nil && (d == 0 || d >= time.Hour) {
+		return d
+	}
+	return 30 * 24 * time.Hour
+}
+
+// ReserveAfter returns how long a job may wait before the scheduler reserves a machine for it;
+// 0 means never.
+func ReserveAfter(s api.Settings) time.Duration {
+	if d, err := api.ParseDuration(s.ReserveAfter); err == nil && d >= 0 {
+		return d
+	}
+	return 10 * time.Minute
 }

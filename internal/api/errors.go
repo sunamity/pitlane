@@ -40,6 +40,7 @@ const (
 	CodeInvalidSpec     = "invalid_spec"
 	CodeInviteInvalid   = "invite_invalid"
 	CodeConflict        = "conflict"
+	CodeBusy            = "busy" // the server is at its limit for this kind of work; retry shortly
 	CodeInternal        = "internal"
 )
 
@@ -49,7 +50,7 @@ var statusOf = map[string]int{
 	CodeForbidden: 403,
 	CodeNotFound:  404, CodeUnknownProject: 404,
 	CodeStaleLease: 409, CodeNotQueued: 409, CodeNotWithdrawable: 409, CodeConflict: 409, CodeNoIdleMachine: 409,
-	CodeCommitMissing: 412, CodeNoCapacity: 422,
+	CodeCommitMissing: 412, CodeNoCapacity: 422, CodeBusy: 429,
 	CodeInternal: 500,
 }
 

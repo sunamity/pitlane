@@ -47,10 +47,24 @@ type Cost struct {
 }
 
 // Service is a sidecar container started on the job's private network, reachable by its name.
+// Cost limits the service container (class is not allowed); nil means DefaultServiceCost. A
+// service's cost counts toward the job's cost when the scheduler fits the job on a machine.
 type Service struct {
 	Image   string            `json:"image" yaml:"image"`
 	Env     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Command []string          `json:"command,omitempty" yaml:"command,omitempty"`
+	Cost    *Cost             `json:"cost,omitempty" yaml:"cost,omitempty"`
+}
+
+// DefaultServiceCost limits a service container that declares no cost.
+var DefaultServiceCost = Cost{CPUs: 0.5, Memory: "512MiB"}
+
+// EffectiveCost is the service's cost, or DefaultServiceCost when it declares none.
+func (s Service) EffectiveCost() Cost {
+	if s.Cost == nil {
+		return DefaultServiceCost
+	}
+	return *s.Cost
 }
 
 type ScopeSpec struct {
@@ -105,6 +119,16 @@ type Settings struct {
 	Limits      map[string]int `json:"limits"`       // class -> max running jobs of that class, all machines
 	LeaseTTL    string         `json:"lease_ttl"`    // default "30s"
 	MaxAttempts int            `json:"max_attempts"` // default 2
+	// LogMax caps one job's stored log (all attempts). Log bytes past it are dropped, once marked
+	// with a "[pitlane] log truncated" line; the server's own lines are still written. Default "32MiB".
+	LogMax string `json:"log_max"`
+	// Retention is how long finished jobs (row, log, outputs) and unreferenced mirror commits are
+	// kept, e.g. "30d" or "720h"; "0" keeps them forever. Default "30d".
+	Retention string `json:"retention"`
+	// ReserveAfter is how long the first queued job may wait before one machine stops taking jobs
+	// queued behind it, so it is not starved by smaller jobs (architecture §3); "0" disables.
+	// Default "10m".
+	ReserveAfter string `json:"reserve_after"`
 }
 
 // ---- jobs ----
@@ -141,6 +165,20 @@ type JobSpec struct {
 	Requires   []string           `json:"requires,omitempty"`
 	TimeoutSec int64              `json:"timeout_s"`
 	OutputsMax int64              `json:"outputs_max"`
+}
+
+// Total is what the job takes from a machine: the job container's cost plus every service's
+// (effective) cost. The scheduler fits jobs by Total; Cost alone limits the job container.
+func (s JobSpec) Total() (cpus float64, memory int64) {
+	cpus = s.Cost.CPUs
+	memory, _ = ParseSize(s.Cost.Memory)
+	for _, svc := range s.Services {
+		c := svc.EffectiveCost()
+		cpus += c.CPUs
+		m, _ := ParseSize(c.Memory)
+		memory += m
+	}
+	return cpus, memory
 }
 
 type Job struct {
@@ -283,6 +321,10 @@ type Lease struct {
 	Spec        JobSpec           `json:"spec"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	HeartbeatMs int64             `json:"heartbeat_ms"`
+	// LeaseTTLMs is the lease TTL when the lease was granted. A machine that has had no
+	// successful heartbeat for this long stops the job without reporting it: by then the server
+	// has requeued it. 0 (older servers) means 30 s.
+	LeaseTTLMs int64 `json:"lease_ttl_ms,omitempty"`
 }
 
 // LogReply answers POST /v1/jobs/{id}/log?lease=&offset= (raw body; empty = plain heartbeat).

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ParseSize parses "512MiB", "6GiB", "1.5GiB", "800KiB" or plain bytes.
@@ -40,4 +41,18 @@ func FormatSize(n int64) string {
 		return fmt.Sprintf("%.1fGiB", float64(n)/(1<<30))
 	}
 	return strconv.FormatInt(n, 10)
+}
+
+// ParseDuration is time.ParseDuration plus a whole-day suffix ("30d", "14d"), for retention
+// settings. "0" is zero.
+func ParseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if d, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := strconv.Atoi(d)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(s)
 }
