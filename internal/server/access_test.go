@@ -24,12 +24,15 @@ const (
 
 // accessHarness is a server that logs people in through Cloudflare Access, with a test issuer
 // and the UI listener's handler on its own test server.
-func accessHarness(t *testing.T) (*harness, *accesstest.Issuer, string) {
+func accessHarness(t *testing.T, opts ...func(*proxyauth.CloudflareAccessConfig)) (*harness, *accesstest.Issuer, string) {
 	t.Helper()
 	iss := accesstest.New(t, accessTeam)
 	cfg := proxyauth.CloudflareAccessConfig{TeamDomain: accessTeam, Audience: accessAud, CertsURL: iss.CertsURL(),
 		ScopeMap: proxyauth.ScopeMap{DefaultScope: "read", Scopes: map[string][]string{
 			"operate": {"alice@example.com"}, "admin": {"owner@example.com"}, "submit": {"testers"}}}}
+	for _, o := range opts {
+		o(&cfg)
+	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -49,8 +52,11 @@ func TestCloudflareAccessLogin(t *testing.T) {
 		return iss.Sign(accesstest.Claims{Email: email, Groups: groups, Aud: accessAud, IssuedAt: time.Now()})
 	}
 
-	// A verified assertion is a logged-in person, on the UI listener and the main one.
-	for _, base := range []string{uiURL, h.ts.URL} {
+	// A verified assertion is a logged-in person on the UI listener; the main listener ignores it.
+	resp, data := accessBrowser(h, h.ts.URL, sign("alice@example.com")).do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 401)
+	{
+		base := uiURL
 		b := accessBrowser(h, base, sign("alice@example.com"))
 		resp, data := b.do("GET", "/v1/me", nil, nil)
 		wantStatus(t, resp, data, 200, `"name":"alice@example.com"`, `"auth":"proxy"`, `"via":"Cloudflare Access"`, `"scopes":["operate"]`)
@@ -78,7 +84,7 @@ func TestCloudflareAccessLogin(t *testing.T) {
 
 	// The cookie Access sets in the browser works too.
 	b := &browser{h: h, base: uiURL}
-	resp, data := b.do("GET", "/v1/me", nil, map[string]string{"Cookie": proxyauth.CloudflareCookie + "=" + sign("owner@example.com")})
+	resp, data = b.do("GET", "/v1/me", nil, map[string]string{"Cookie": proxyauth.CloudflareCookie + "=" + sign("owner@example.com")})
 	wantStatus(t, resp, data, 200, `"scopes":["admin"]`)
 
 	// Mapping: default read, by group, and no access without a default.
@@ -113,7 +119,55 @@ func TestCloudflareAccessLogin(t *testing.T) {
 	b = accessBrowser(h, uiURL, sign("bob@example.com"))
 	resp, data = b.do("GET", "/v1/me", nil, map[string]string{"Authorization": "Bearer " + h.admin})
 	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"bearer"`)
-	// So does a token session opened through the tunnel.
+}
+
+// A shared browser: on ui_listen, the person Access signed in wins over a token session the
+// browser still holds; without an assertion the token session works there as before.
+func TestAccessWinsOverTokenSessionOnUI(t *testing.T) {
+	h, iss, uiURL := accessHarness(t, func(c *proxyauth.CloudflareAccessConfig) { c.DefaultScope = "" })
+	sign := func(email string) string {
+		return iss.Sign(accesstest.Claims{Email: email, Aud: accessAud, IssuedAt: time.Now()})
+	}
+	adminCookie := h.login(h.admin).cookie
+
+	b := accessBrowser(h, uiURL, sign("alice@example.com"))
+	b.cookie = adminCookie
+	resp, data := b.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"alice@example.com"`, `"auth":"proxy"`, `"scopes":["operate"]`)
+	resp, data = b.do("GET", "/v1/session", nil, nil)
+	wantStatus(t, resp, data, 200, `"user":"alice@example.com"`, `"via":"Cloudflare Access"`)
+	// The token session is ignored, not ended: the admin's own browser keeps it.
+	if b.cookie != adminCookie {
+		t.Fatalf("the token session cookie changed: %q", b.cookie)
+	}
+	// Someone Access admits but serve.yaml does not list gets 403, even with a token session.
+	stranger := accessBrowser(h, uiURL, sign("mallory@example.com"))
+	stranger.cookie = adminCookie
+	resp, data = stranger.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 403, "no access")
+	// An assertion that does not verify falls back to the token session.
+	broken := accessBrowser(h, uiURL, "not.a.jwt")
+	broken.cookie = adminCookie
+	resp, data = broken.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"session"`)
+	// Without an assertion, the token session works on ui_listen.
+	plain := &browser{h: h, base: uiURL, cookie: adminCookie}
+	resp, data = plain.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"session"`)
+	// The main listener ignores the assertion: the token session it carries is the caller.
+	main := accessBrowser(h, h.ts.URL, sign("alice@example.com"))
+	main.cookie = adminCookie
+	resp, data = main.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"session"`)
+}
+
+// apply_on_main honours Access assertions on the main listener too.
+func TestAccessApplyOnMain(t *testing.T) {
+	h, iss, _ := accessHarness(t, func(c *proxyauth.CloudflareAccessConfig) { c.ApplyOnMain = true })
+	b := accessBrowser(h, h.ts.URL, iss.Sign(accesstest.Claims{Email: "alice@example.com", Aud: accessAud, IssuedAt: time.Now()}))
+	resp, data := b.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"alice@example.com"`, `"auth":"proxy"`)
+	// The session still wins there, as before.
 	b.cookie = h.login(h.admin).cookie
 	resp, data = b.do("GET", "/v1/me", nil, nil)
 	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"session"`)

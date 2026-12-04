@@ -70,4 +70,7 @@ func (m ScopeMap) Scope(id Identity) string {
 type Login struct {
 	Provider
 	ScopeMap
+	// ApplyOnMain also honours the proxy's assertion on the main listener; by default only
+	// ui_listen, the listener the proxy's tunnel reaches, does.
+	ApplyOnMain bool
 }

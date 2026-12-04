@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/web"
 )
@@ -62,9 +64,21 @@ func (s *Server) Handler() http.Handler {
 // people use. Nothing a request without a login can reach is served except logging in: no
 // installer, downloads, schema or join, and no machine operations.
 func (s *Server) UIHandler() http.Handler {
-	return s.handler(func(op api.Op) bool {
+	h := s.handler(func(op api.Op) bool {
 		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || op.Login)
 	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), uiListenerKey{}, true)))
+	})
+}
+
+type uiListenerKey struct{}
+
+// onUI reports whether the request came in on ui_listen (UIHandler), the listener a tunnel
+// points at. Only the handler sets it; no header or host name can.
+func onUI(r *http.Request) bool {
+	ui, _ := r.Context().Value(uiListenerKey{}).(bool)
+	return ui
 }
 
 func (s *Server) handler(serve func(api.Op) bool) http.Handler {
@@ -164,9 +178,27 @@ type who struct {
 	via  string // the proxy's name, for auth "proxy"
 }
 
-// browserCaller authenticates a request without a bearer token: by the session cookie, else by
-// the proxy's assertion. A session that is no longer valid gives way to the proxy's assertion.
+// browserCaller authenticates a request without a bearer token: by the session cookie or by the
+// proxy's assertion. The proxy's assertion counts only on ui_listen (the tunnel's listener), or
+// on the main listener too with apply_on_main. On ui_listen a valid assertion wins over a token
+// session: a shared browser may still hold someone's token session, but the person the proxy
+// signed in is the one at the keyboard. Elsewhere the session wins, and a session that is no
+// longer valid gives way to the assertion.
 func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, error) {
+	login := s.opts.Login
+	if login != nil && !onUI(r) && !login.ApplyOnMain {
+		login = nil
+	}
+	var (
+		id       proxyauth.Identity
+		asserted bool
+		idErr    error
+	)
+	if login != nil && onUI(r) {
+		if id, asserted, idErr = login.Identify(r); asserted && idErr == nil {
+			return s.proxyCaller(login, id)
+		}
+	}
 	sess, sessErr := s.cookieSession(w, r)
 	if sess != nil {
 		return who{p: sess.Principal, auth: "session", csrf: sess.CSRF, sess: sess}, nil
@@ -174,24 +206,30 @@ func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, err
 	if sessErr != nil && !api.IsCode(sessErr, api.CodeUnauthorized) {
 		return who{}, sessErr
 	}
-	if s.opts.Login != nil {
-		id, ok, err := s.opts.Login.Identify(r)
-		if err != nil {
-			return who{}, api.E(api.CodeUnauthorized, "sign in through "+s.opts.Login.Name()+" again", "%s assertion rejected: %v", s.opts.Login.Name(), err)
+	if login != nil && !asserted {
+		id, asserted, idErr = login.Identify(r)
+	}
+	if asserted {
+		if idErr != nil {
+			return who{}, api.E(api.CodeUnauthorized, "sign in through "+login.Name()+" again", "%s assertion rejected: %v", login.Name(), idErr)
 		}
-		if ok {
-			scope := s.opts.Login.Scope(id)
-			if scope == "" {
-				return who{}, api.E(api.CodeForbidden, "ask an admin to add you to auth in serve.yaml", "%s has no access to this server", id.Email)
-			}
-			p := store.Principal{Org: api.DefaultOrg, Name: id.Email, Scopes: []string{scope}}
-			return who{p: p, auth: "proxy", csrf: s.proxyCSRF(id.Email), via: s.opts.Login.Name()}, nil
-		}
+		return s.proxyCaller(login, id)
 	}
 	if sessErr != nil {
 		return who{}, sessErr
 	}
 	return who{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
+}
+
+// proxyCaller is the person a proxy's verified assertion names, with the scope serve.yaml maps
+// them to (403 without one).
+func (s *Server) proxyCaller(login *proxyauth.Login, id proxyauth.Identity) (who, error) {
+	scope := login.Scope(id)
+	if scope == "" {
+		return who{}, api.E(api.CodeForbidden, "ask an admin to add you to auth in serve.yaml", "%s has no access to this server", id.Email)
+	}
+	p := store.Principal{Org: api.DefaultOrg, Name: id.Email, Scopes: []string{scope}}
+	return who{p: p, auth: "proxy", csrf: s.proxyCSRF(id.Email), via: login.Name()}, nil
 }
 
 // authorize is the scope check of every operation.

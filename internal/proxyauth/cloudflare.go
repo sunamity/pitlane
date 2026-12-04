@@ -34,7 +34,10 @@ type CloudflareAccessConfig struct {
 	// CertsURL is where the signing keys are; default https://<team_domain>/cdn-cgi/access/certs.
 	// Only for tests and unusual setups: the issuer is always https://<team_domain>.
 	CertsURL string `yaml:"certs_url"`
-	ScopeMap `yaml:",inline"`
+	// ApplyOnMain honours Access assertions on the main listener too, for a proxy in front of
+	// it; by default only ui_listen (where the tunnel points) logs people in through Access.
+	ApplyOnMain bool `yaml:"apply_on_main"`
+	ScopeMap    `yaml:",inline"`
 }
 
 // Validate checks the configuration.
@@ -98,7 +101,7 @@ func NewCloudflareAccess(c CloudflareAccessConfig, now func() time.Time) *Cloudf
 
 // Login is the configured login: the verifier with the scope map.
 func (c CloudflareAccessConfig) Login(now func() time.Time) *Login {
-	return &Login{Provider: NewCloudflareAccess(c, now), ScopeMap: c.ScopeMap}
+	return &Login{Provider: NewCloudflareAccess(c, now), ScopeMap: c.ScopeMap, ApplyOnMain: c.ApplyOnMain}
 }
 
 func (*CloudflareAccess) Name() string { return "Cloudflare Access" }
