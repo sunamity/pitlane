@@ -116,7 +116,27 @@ func (s *Store) init(ctx context.Context) error {
 // it was, so each is added here when missing.
 var addedColumns = []struct{ table, column, def string }{
 	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0"}, // machine log bytes dropped past log_max
+	// Smart scheduling.
+	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0"},    // when it last entered the queue (0: created_at)
+	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''"},    // project/scope[/command hash]
+	{"jobs", "fair_key", "TEXT NOT NULL DEFAULT ''"},       // requester label or token
+	{"jobs", "preemptible", "INTEGER NOT NULL DEFAULT 0"},  //
+	{"jobs", "preempt_for", "TEXT NOT NULL DEFAULT ''"},    // set: preemption requested, for this queued job
+	{"jobs", "preemptions", "INTEGER NOT NULL DEFAULT 0"},  // not counted against max_attempts
+	{"jobs", "sched_cpus", "REAL NOT NULL DEFAULT 0"},      // scheduling cost frozen at lease (0: declared)
+	{"jobs", "sched_mem", "INTEGER NOT NULL DEFAULT 0"},    //
+	{"jobs", "usage", "TEXT NOT NULL DEFAULT ''"},          // api.JobUsage of the last report
+	{"jobs", "u_samples", "INTEGER NOT NULL DEFAULT 0"},    // measured usage, for profiles
+	{"jobs", "u_peak", "INTEGER NOT NULL DEFAULT 0"},       //
+	{"jobs", "u_cpu", "REAL NOT NULL DEFAULT 0"},           //
+	{"jobs", "u_ms", "INTEGER NOT NULL DEFAULT 0"},         //
+	{"machines", "mem_used", "INTEGER NOT NULL DEFAULT 0"}, // memory its containers use (last lease poll)
 }
+
+// indexes on added columns, created after migrate added them.
+const addedIndexes = `
+CREATE INDEX IF NOT EXISTS jobs_profile ON jobs (org, profile_key, finished_at) WHERE u_samples > 0;
+`
 
 func (s *Store) migrate(ctx context.Context) error {
 	for _, c := range addedColumns {
@@ -130,7 +150,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	_, err := s.db.ExecContext(ctx, addedIndexes)
+	return err
 }
 
 func (s *Store) Close() error             { return s.db.Close() }

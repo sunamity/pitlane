@@ -164,7 +164,7 @@ func testMachines(t *testing.T, e *env) {
 		t.Fatalf("duplicate name: %s", m2.Name)
 	}
 
-	e.must(e.s.TouchMachine(e.ctx, org, "builder", api.Budget{CPUs: 6, Memory: "12GiB"}, nil, "v1"))
+	e.must(e.s.TouchMachine(e.ctx, org, "builder", store.Touch{Budget: api.Budget{CPUs: 6, Memory: "12GiB"}, Version: "v1"}))
 	j := e.submit("unit")
 	l := e.claim("builder")
 	if l == nil || l.JobID != j.ID {
@@ -218,7 +218,7 @@ func testEventsAndChanges(t *testing.T, e *env) {
 		t.Fatal("an empty claim must not wake waiters")
 	default:
 	}
-	e.must(e.s.TouchMachine(e.ctx, org, m, api.Budget{}, nil, ""))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{}))
 	select {
 	case <-ch:
 		t.Fatal("a touch must not wake waiters")

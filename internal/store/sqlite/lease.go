@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -11,84 +12,63 @@ import (
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-func (s *Store) Claim(ctx context.Context, org, machine string) (*api.Lease, error) {
-	var lease *api.Lease
+func (s *Store) Claim(ctx context.Context, org, machine string, waiting []string) (store.Claimed, error) {
+	var out store.Claimed
 	err := s.tx(ctx, func(t *txn) error {
-		views, running, err := machineViews(ctx, t, org)
+		sn, err := loadSnapshot(ctx, t, org, t.now, waiting)
 		if err != nil {
 			return err
 		}
-		v, ok := views[machine]
+		v, ok := sn.views[machine]
 		if !ok {
 			return notFound("machine", machine, "pitlane machine join")
 		}
 		if v.sched.State != sched.Active {
 			return nil
 		}
+		d := sn.st.Pick(machine)
+		out.Recheck = d.Recheck
+		if !d.OK {
+			return nil
+		}
+		pick := d.Job
 		st, err := settings(ctx, t, org)
 		if err != nil {
 			return err
 		}
-		queue, err := queuedJobs(ctx, t, org)
-		if err != nil {
-			return err
-		}
-		all := make([]sched.Machine, 0, len(views))
-		for _, mv := range views {
-			m := mv.sched
-			m.Online = t.now.Sub(mv.api.LastSeen) < store.OnlineWindow
-			all = append(all, m)
-		}
-		pick, ok := sched.PickReserving(v.sched, all, queue, running.classes, st.Limits, t.now, store.ReserveAfter(st))
-		if !ok {
-			return nil
-		}
-
 		ttl := store.LeaseTTL(st)
 		leaseID := newID("l")
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'running', attempt = attempt + 1, machine = ?, lease_id = ?,
-			lease_expires = ?, started_at = ?, attempt_bytes = 0, cancel_req = 0 WHERE id = ? AND state = 'queued'`,
-			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.ID); err != nil {
+			lease_expires = ?, started_at = ?, attempt_bytes = 0, cancel_req = 0, preempt_for = '', sched_cpus = ?, sched_mem = ?
+			WHERE id = ? AND state = 'queued'`,
+			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
 			return err
 		}
 		j, err := getJob(ctx, t, org, pick.ID)
 		if err != nil {
 			return err
 		}
-		if err := t.marker(ctx, org, j.ID, "attempt %d on %s", j.Attempt, machine); err != nil {
+		if err := t.marker(ctx, org, j.ID, "attempt %d on %s%s", j.Attempt, machine, costNote(sn.queued[j.ID].declared, pick.Need)); err != nil {
 			return err
 		}
 		if err := t.emit(ctx, jobEvent(api.EvJobStarted, "", j, map[string]any{"state": j.State, "attempt": j.Attempt})); err != nil {
 			return err
 		}
-		lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
+		out.Lease = &api.Lease{JobID: j.ID, LeaseID: leaseID, Attempt: j.Attempt, Project: j.Project, Scope: j.Scope,
 			Commit: j.Commit, Spec: j.Spec, Labels: j.Labels, HeartbeatMs: sched.HeartbeatInterval(ttl).Milliseconds(),
-			LeaseTTLMs: ttl.Milliseconds()}
+			LeaseTTLMs: ttl.Milliseconds(), SchedCost: apiResources(pick.Need), CPUOvercommit: sn.set.CPUOvercommit}
 		return nil
 	})
-	return lease, err
+	return out, err
 }
 
-func queuedJobs(ctx context.Context, q querier, org string) ([]sched.Job, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, created_at FROM jobs
-		WHERE org = ? AND state = 'queued' ORDER BY priority DESC, seq`, org)
-	if err != nil {
-		return nil, err
+// costNote says in the log when the scheduler counts a job as less than it declares.
+func costNote(declared, need sched.Resources) string {
+	if need == declared || declared == (sched.Resources{}) {
+		return ""
 	}
-	defer rows.Close()
-	var out []sched.Job
-	for rows.Next() {
-		var j sched.Job
-		var requires string
-		var created int64
-		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &created); err != nil {
-			return nil, err
-		}
-		j.Queued = fromMs(created)
-		j.Requires = fromJSON[[]string](requires)
-		out = append(out, j)
-	}
-	return out, rows.Err()
+	return fmt.Sprintf(" (scheduled as %g cpus / %s from measured runs; declared %g cpus / %s)",
+		need.CPUs, api.FormatSize(need.Mem), declared.CPUs, api.FormatSize(declared.Mem))
 }
 
 // leased is the fenced view of a job for the machine protocol.
@@ -130,7 +110,7 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 		if err != nil {
 			return err
 		}
-		reply = api.LogReply{Accepted: l.attemptBytes, Cancel: l.job.CancelReq}
+		reply = api.LogReply{Accepted: l.attemptBytes, Cancel: l.job.CancelReq, Preempt: l.job.PreemptReq && !l.job.CancelReq}
 		if offset < 0 || offset > l.attemptBytes {
 			return api.E(api.CodeConflict, "resend from offset "+strconv.FormatInt(l.attemptBytes, 10),
 				"offset %d is beyond the %d bytes accepted for this attempt", offset, l.attemptBytes)
@@ -169,13 +149,25 @@ func (s *Store) LeasedJob(ctx context.Context, org, machine, id, lease string) (
 
 func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r api.Report) error {
 	switch r.State {
-	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError:
+	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError, api.StatePreempted:
 	default:
-		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled or error (got %q)", r.State)
+		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled, error or preempted (got %q)", r.State)
 	}
 	return s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
 		if err != nil {
+			return err
+		}
+		if r.State == api.StatePreempted {
+			if !l.job.PreemptReq {
+				return api.E(api.CodeBadRequest, "report the job's own result", "job %s was not asked to stop for preemption", id)
+			}
+			if l.job.CancelReq { // a cancel wins over a preemption
+				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
+			}
+			return t.preempted(ctx, l.job, "stopped by "+machine, store.MachineTokenPrefix+machine)
+		}
+		if err := t.recordUsage(ctx, id, r.Usage); err != nil {
 			return err
 		}
 		outputs, dropped := capOutputs(r.Outputs, l.job.Spec.OutputsMax)
@@ -256,10 +248,12 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 			switch {
 			case j.CancelReq:
 				err = t.finish(ctx, j, api.StateCancelled, nil, j.Reason+" ("+j.Machine+" stopped responding)", "")
-			case j.Attempt < st.MaxAttempts:
+			case j.PreemptReq:
+				err = t.preempted(ctx, j, j.Machine+" lost the lease while stopping", "")
+			case j.Attempt-j.Preemptions < st.MaxAttempts:
 				err = t.requeue(ctx, j, j.Machine+" lost the lease", "")
 			default:
-				err = t.finish(ctx, j, api.StateLost, nil, j.Machine+" lost the lease; attempt "+itoa(j.Attempt)+" of "+itoa(st.MaxAttempts), "")
+				err = t.finish(ctx, j, api.StateLost, nil, j.Machine+" lost the lease; attempt "+itoa(j.Attempt-j.Preemptions)+" of "+itoa(st.MaxAttempts), "")
 			}
 			if err != nil {
 				return err
@@ -275,8 +269,7 @@ func (t *txn) requeue(ctx context.Context, j api.Job, why, actor string) error {
 	if j.CancelReq {
 		return t.finish(ctx, j, api.StateCancelled, nil, j.Reason, actor)
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
-		started_at = NULL, attempt_bytes = 0 WHERE id = ?`, j.ID); err != nil {
+	if err := t.toQueue(ctx, j.ID); err != nil {
 		return err
 	}
 	if err := t.marker(ctx, j.Org, j.ID, "%s; requeued", why); err != nil {
@@ -286,3 +279,71 @@ func (t *txn) requeue(ctx context.Context, j api.Job, why, actor string) error {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// toQueue puts a running job back in the queue.
+func (t *txn) toQueue(ctx context.Context, id string) error {
+	_, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
+		started_at = NULL, attempt_bytes = 0, queued_at = ?, preempt_for = '', sched_cpus = 0, sched_mem = 0 WHERE id = ?`, ms(t.now), id)
+	return err
+}
+
+// preempted requeues a job stopped for a higher-priority one. The attempt does not count
+// against max_attempts.
+func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error {
+	if err := t.toQueue(ctx, j.ID); err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET preemptions = preemptions + 1 WHERE id = ?`, j.ID); err != nil {
+		return err
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "preempted (%s); requeued, the attempt does not count", why); err != nil {
+		return err
+	}
+	return t.emit(ctx, jobEvent(api.EvJobPreempted, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
+}
+
+// recordUsage stores what an attempt measured; runs with samples feed the scope's profile.
+func (t *txn) recordUsage(ctx context.Context, id string, u *api.JobUsage) error {
+	if u == nil {
+		return nil
+	}
+	n := u.Samples
+	if u.DurationMs <= 0 || u.PeakMemory <= 0 {
+		n = 0 // nothing usable was measured
+	}
+	_, err := t.ExecContext(ctx, `UPDATE jobs SET usage = ?, u_samples = ?, u_peak = ?, u_cpu = ?, u_ms = ? WHERE id = ?`,
+		toJSON(u), n, u.PeakMemory, u.AvgCPUs, u.DurationMs, id)
+	return err
+}
+
+// Preempt marks the scheduler's victims; their machines stop them on the next heartbeat.
+func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
+	n := 0
+	err := s.tx(ctx, func(t *txn) error {
+		sn, err := loadSnapshot(ctx, t, org, t.now, nil)
+		if err != nil {
+			return err
+		}
+		for _, v := range sn.st.Preempt() {
+			res, err := t.ExecContext(ctx, `UPDATE jobs SET preempt_for = ? WHERE org = ? AND id = ? AND state = 'running'
+				AND preempt_for = '' AND cancel_req = 0`, v.For, org, v.JobID)
+			if err != nil {
+				return err
+			}
+			if k, _ := res.RowsAffected(); k == 0 {
+				continue
+			}
+			n++
+			for_, err := getJob(ctx, t, org, v.For)
+			if err != nil {
+				return err
+			}
+			if err := t.marker(ctx, org, v.JobID, "preemption requested: making room for job %s (#%d, priority %d)", for_.ID, for_.Seq, for_.Priority); err != nil {
+				return err
+			}
+			t.changed = true
+		}
+		return nil
+	})
+	return n, err
+}

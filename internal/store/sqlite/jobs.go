@@ -12,18 +12,28 @@ import (
 )
 
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
-	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, cancel_req`
+	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, cancel_req,
+	preemptible, preempt_for, preemptions, sched_cpus, sched_mem, usage`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
-	var spec, labels string
+	var spec, labels, preemptFor, usage string
 	var exit, started, finished sql.NullInt64
-	var created int64
+	var created, schedMem int64
+	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &j.CancelReq)
+		&started, &finished, &j.CancelReq, &j.Preemptible, &preemptFor, &j.Preemptions, &schedCPUs, &schedMem, &usage)
 	if err != nil {
 		return j, err
+	}
+	j.PreemptReq = preemptFor != ""
+	if schedCPUs > 0 {
+		j.SchedCost = &api.Resources{CPUs: schedCPUs, Memory: schedMem}
+	}
+	if usage != "" {
+		u := fromJSON[api.JobUsage](usage)
+		j.Usage = &u
 	}
 	j.Spec, j.Labels = fromJSON[api.JobSpec](spec), fromJSON[map[string]string](labels)
 	if j.Labels == nil {
@@ -46,7 +56,13 @@ func getJob(ctx context.Context, q querier, org, id string) (api.Job, error) {
 }
 
 func (s *Store) Job(ctx context.Context, org, id string) (api.Job, error) {
-	return getJob(ctx, s.db, org, id)
+	j, err := getJob(ctx, s.db, org, id)
+	if err != nil {
+		return j, err
+	}
+	jobs := []api.Job{j}
+	err = annotate(ctx, s.db, org, s.now(), store.Waiting(ctx), jobs)
+	return jobs[0], err
 }
 
 func (s *Store) ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error) {
@@ -84,7 +100,11 @@ func (s *Store) Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Jo
 	if limit <= 0 {
 		limit = 100
 	}
-	return selectJobs(ctx, s.db, org, f, limit)
+	jobs, err := selectJobs(ctx, s.db, org, f, limit)
+	if err != nil {
+		return nil, err
+	}
+	return jobs, annotate(ctx, s.db, org, s.now(), store.Waiting(ctx), jobs)
 }
 
 // selectJobs returns matching jobs newest first; limit <= 0 means all.
@@ -177,7 +197,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return res, err
 	}
 	if req.IfIdle {
-		idle, err := t.idleMachineFits(ctx, org, sub.Waiting, spec)
+		idle, err := t.idleMachineFits(ctx, org, sub.Waiting, spec, req)
 		if err != nil {
 			return res, err
 		}
@@ -193,10 +213,11 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	id := newID("j")
 	_, err = t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
-		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires))
+		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
+		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible)
 	if err != nil {
 		return res, err
 	}
@@ -237,23 +258,25 @@ func (t *txn) remember(ctx context.Context, org string, sub store.Submission, re
 	return err
 }
 
-// idleMachineFits applies the scheduler's own eligibility test to the waiting machines.
-func (t *txn) idleMachineFits(ctx context.Context, org string, waiting []string, spec api.JobSpec) (bool, error) {
+// idleMachineFits applies the scheduler's own fit test, with the job's learned cost, to the
+// waiting machines.
+func (t *txn) idleMachineFits(ctx context.Context, org string, waiting []string, spec api.JobSpec, req api.SubmitRequest) (bool, error) {
 	if len(waiting) == 0 {
 		return false, nil
 	}
-	views, running, err := machineViews(ctx, t, org)
-	if err != nil {
-		return false, err
-	}
-	st, err := settings(ctx, t, org)
+	sn, err := loadSnapshot(ctx, t, org, t.now, waiting)
 	if err != nil {
 		return false, err
 	}
 	cpus, mem := spec.Total()
-	j := sched.Job{Need: sched.Resources{CPUs: cpus, Mem: mem}, Class: spec.Cost.Class, Requires: spec.Requires}
+	need := sched.Resources{CPUs: cpus, Mem: mem}
+	e, err := estimate(ctx, t, org, store.ProfileKey(req.Project, req.Scope, req.Command), sn.set)
+	if err != nil {
+		return false, err
+	}
+	j := sched.Job{Need: sched.SchedCost(need, e), Class: spec.Cost.Class, Requires: spec.Requires}
 	for _, name := range waiting {
-		if v, ok := views[name]; ok && sched.Eligible(v.sched, j, running.classes, st.Limits) {
+		if sn.st.Eligible(name, j) {
 			return true, nil
 		}
 	}

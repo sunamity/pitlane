@@ -59,8 +59,13 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `ALTER TABLE jobs DROP COLUMN log_dropped`); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DROP INDEX jobs_profile`); err != nil {
 		t.Fatal(err)
+	}
+	for _, c := range addedColumns {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+c.table+` DROP COLUMN `+c.column); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s.Close()
 	s, err = Open(ctx, opts)
@@ -68,9 +73,14 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'log_dropped'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("log_dropped not added: %d %v", n, err)
+	for _, c := range addedColumns {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("%s.%s not added: %d %v", c.table, c.column, n, err)
+		}
+	}
+	if _, err := s.Machines(ctx, "default"); err != nil {
+		t.Fatal(err)
 	}
 }
 

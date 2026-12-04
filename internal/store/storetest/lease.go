@@ -32,7 +32,8 @@ func testClaimConcurrent(t *testing.T, e *env) {
 			go func() {
 				defer wg.Done()
 				for {
-					l, err := e.s.Claim(e.ctx, org, m)
+					c, err := e.s.Claim(e.ctx, org, m, nil)
+					l := c.Lease
 					if err != nil {
 						t.Error(err)
 						return
@@ -111,7 +112,7 @@ func testClaimRules(t *testing.T, e *env) {
 	if l := e.claim(big); l != nil && l.HeartbeatMs != 3000 {
 		t.Fatalf("heartbeat: %+v", l)
 	}
-	_, err = e.s.Claim(e.ctx, org, "ghost")
+	_, err = e.s.Claim(e.ctx, org, "ghost", nil)
 	e.wantCode(err, api.CodeNotFound)
 }
 
@@ -281,8 +282,9 @@ func testServiceCost(t *testing.T, e *env) {
 	if res.Project.Spec.Scopes["it"].Services["cache"].Cost != nil {
 		t.Fatal("the stored project must keep the service as written (no default filled in)")
 	}
-	tight := e.join("tight", 2, "3GiB") // fits the job container alone, not with its services
-	roomy := e.join("roomy", 3, "4GiB") // fits 1 + 1 + 0.5 cpus, 1 + 1 + 0.5 GiB
+	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 }) // exact budgets
+	tight := e.join("tight", 2, "3GiB")                       // fits the job container alone, not with its services
+	roomy := e.join("roomy", 3, "4GiB")                       // fits 1 + 1 + 0.5 cpus, 1 + 1 + 0.5 GiB
 	j, err := e.s.Submit(e.ctx, org, store.Submission{Request: api.SubmitRequest{Project: "svc", Scope: "it", Commit: e.commit()}, Actor: "alice"})
 	e.must(err)
 	if c := j.Job.Spec.Services["cache"].Cost; c == nil || c.CPUs != 0.5 || c.Memory != "512MiB" {
@@ -358,11 +360,13 @@ func testLogCap(t *testing.T, e *env) {
 // from backfilling smaller jobs, until it can take the big one.
 func testReservation(t *testing.T, e *env) {
 	e.project()
+	// Exact budgets: with the default CPU overcommit the big job would simply fit.
+	e.settings(func(s *api.Settings) { s.CPUOvercommit = 1 })
 	m1 := e.join("m1", 8, "32GiB")
 	m2 := e.join("m2", 2, "4GiB") // can never fit the big job
 	touch := func() {
-		e.must(e.s.TouchMachine(e.ctx, org, m1, api.Budget{CPUs: 8, Memory: "32GiB"}, nil, "test"))
-		e.must(e.s.TouchMachine(e.ctx, org, m2, api.Budget{CPUs: 2, Memory: "4GiB"}, nil, "test"))
+		e.must(e.s.TouchMachine(e.ctx, org, m1, store.Touch{Budget: api.Budget{CPUs: 8, Memory: "32GiB"}, Version: "test"}))
+		e.must(e.s.TouchMachine(e.ctx, org, m2, store.Touch{Budget: api.Budget{CPUs: 2, Memory: "4GiB"}, Version: "test"}))
 	}
 	finish := func(l *api.Lease) {
 		t.Helper()

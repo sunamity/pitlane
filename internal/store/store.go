@@ -65,8 +65,9 @@ type Store interface {
 	// ReadLog returns up to max bytes of the job log from offset, the job, and the log size.
 	ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error)
 
-	// Machine protocol. Claim returns nil when nothing fits.
-	Claim(ctx context.Context, org, machine string) (*api.Lease, error)
+	// Machine protocol. Claim asks the scheduler for a job for machine; waiting names the
+	// machines with an open lease poll (the scheduler may hold a job back for one of them).
+	Claim(ctx context.Context, org, machine string, waiting []string) (Claimed, error)
 	// AppendLog stores attempt log bytes at offset and extends the lease. On a conflict the reply
 	// still carries the accepted count.
 	AppendLog(ctx context.Context, org, machine, id, lease string, offset int64, data []byte) (api.LogReply, error)
@@ -75,13 +76,19 @@ type Store interface {
 	LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error)
 	// Reap requeues, loses or cancels running jobs whose lease expired. Returns how many changed.
 	Reap(ctx context.Context, org string) (int, error)
+	// Preempt asks machines to stop the preemptible jobs the scheduler picks as victims for
+	// higher-priority jobs that have waited preempt_after. Returns how many it asked to stop.
+	Preempt(ctx context.Context, org string) (int, error)
+	// Profiles lists the learned usage per project scope (all projects for "").
+	Profiles(ctx context.Context, org, project string) ([]api.Profile, error)
 
 	// Machines.
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
 	Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error)
 	Machines(ctx context.Context, org string) ([]api.Machine, error)
-	// TouchMachine records a lease poll: last seen, and budget/labels/version when given.
-	TouchMachine(ctx context.Context, org, name string, budget api.Budget, labels []string, version string) error
+	// TouchMachine records a lease poll: last seen, the memory in use, and budget/labels/version
+	// when given.
+	TouchMachine(ctx context.Context, org, name string, t Touch) error
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 
@@ -101,6 +108,37 @@ type Store interface {
 	// Ping checks the store accepts writes.
 	Ping(ctx context.Context) error
 	Close() error
+}
+
+// Claimed is the answer to a claim. Lease is nil when the machine gets nothing; Recheck is when
+// to ask again even if nothing changes (a hold expires), zero when only a change can help.
+type Claimed struct {
+	Lease   *api.Lease
+	Recheck time.Time
+}
+
+// Touch is what a lease poll tells about the machine. Zero fields are left unchanged, except
+// MemUsed, which is always recorded (0 = unknown).
+type Touch struct {
+	Budget  api.Budget
+	Labels  []string
+	Version string
+	MemUsed int64
+}
+
+// waitingKey carries the machines with an open lease poll to Job and Jobs.
+type waitingKey struct{}
+
+// WithWaiting attaches the machines with an open lease poll, so a store explaining queued jobs
+// (Job, Jobs) knows which machines a job may be held for.
+func WithWaiting(ctx context.Context, machines []string) context.Context {
+	return context.WithValue(ctx, waitingKey{}, machines)
+}
+
+// Waiting returns the machines WithWaiting attached.
+func Waiting(ctx context.Context) []string {
+	w, _ := ctx.Value(waitingKey{}).([]string)
+	return w
 }
 
 // OnlineWindow is how recently a machine must have called in to count as online.

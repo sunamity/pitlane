@@ -31,12 +31,16 @@ var Floor = Resources{CPUs: 0.25, Mem: 128 << 20}
 
 // Learn computes an estimate from samples (any order). ok is false with fewer than MinSamples.
 func Learn(samples []Sample, headroom float64) (Estimate, bool) {
-	if len(samples) < MinSamples {
-		return Estimate{Samples: len(samples)}, false
+	e := Summarize(samples, headroom)
+	return e, len(samples) >= MinSamples
+}
+
+// Summarize computes the estimate's numbers from any number of samples (zero for none).
+func Summarize(samples []Sample, headroom float64) Estimate {
+	if len(samples) == 0 {
+		return Estimate{}
 	}
-	if headroom < 1 {
-		headroom = 1
-	}
+	headroom = max(headroom, 1)
 	peaks := make([]float64, len(samples))
 	cpus := make([]float64, len(samples))
 	durs := make([]float64, len(samples))
@@ -49,7 +53,7 @@ func Learn(samples []Sample, headroom float64) (Estimate, bool) {
 		Duration:    time.Duration(Percentile(durs, 75)),
 		DurationP90: time.Duration(Percentile(durs, 90)),
 		Samples:     len(samples),
-	}, true
+	}
 }
 
 // Percentile is the p-th percentile (0..100) of xs with linear interpolation between ranks.

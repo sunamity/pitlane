@@ -267,19 +267,39 @@ func (s *Server) waitingMachines(org string) []string {
 // poll calls check until it reports done, the store changes no more before wait, or ctx ends.
 // The change channel is taken before each check so no change is missed.
 func (s *Server) poll(ctx context.Context, wait time.Duration, check func() (bool, error)) error {
+	return s.pollUntil(ctx, wait, func() (bool, time.Time, error) {
+		done, err := check()
+		return done, time.Time{}, err
+	})
+}
+
+// pollUntil is poll whose check may also name a time to check again without a change (a
+// scheduler hold that expires); zero means only a change.
+func (s *Server) pollUntil(ctx context.Context, wait time.Duration, check func() (bool, time.Time, error)) error {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
 		changed := s.store.Changes()
-		if done, err := check(); done || err != nil {
+		done, recheck, err := check()
+		if done || err != nil {
 			return err
+		}
+		var again <-chan time.Time
+		var recheckTimer *time.Timer
+		if !recheck.IsZero() {
+			recheckTimer = time.NewTimer(max(time.Until(recheck), 10*time.Millisecond))
+			again = recheckTimer.C
 		}
 		select {
 		case <-changed:
+		case <-again:
 		case <-timer.C:
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+		if recheckTimer != nil {
+			recheckTimer.Stop()
 		}
 	}
 }

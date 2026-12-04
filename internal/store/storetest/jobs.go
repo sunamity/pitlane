@@ -168,6 +168,7 @@ func testCancel(t *testing.T, e *env) {
 		t.Fatalf("reaped cancel: %+v", j)
 	}
 
+	e.settings(func(s *api.Settings) { s.PackWindow = 1 }) // first fit: x1 before the bigger x2
 	x1 := e.submit("unit", label("branch", "y"))
 	x2 := e.submit("full", label("branch", "y"))
 	other := e.submit("unit", label("branch", "z"))

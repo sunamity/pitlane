@@ -11,6 +11,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // maxHaves caps the commits a machine may list for bundle exclusion.
@@ -187,16 +188,17 @@ func (s *Server) lease(c *call) (any, error) {
 		return nil, err
 	}
 	ctx, org, machine := c.r.Context(), c.org(), c.p.Machine
-	if err := s.store.TouchMachine(ctx, org, machine, req.Budget, req.Labels, req.Version); err != nil {
+	if err := s.store.TouchMachine(ctx, org, machine, store.Touch{Budget: req.Budget, Labels: req.Labels,
+		Version: req.Version, MemUsed: req.MemUsed}); err != nil {
 		return nil, err
 	}
 	defer s.startWaiting(org, machine)()
 	wait := time.Duration(min(max(req.WaitMs, 0), 60000)) * time.Millisecond
 	var lease *api.Lease
-	err := s.poll(ctx, wait, func() (bool, error) {
-		var err error
-		lease, err = s.store.Claim(ctx, org, machine)
-		return lease != nil, err
+	err := s.pollUntil(ctx, wait, func() (bool, time.Time, error) {
+		c, err := s.store.Claim(ctx, org, machine, s.waitingMachines(org))
+		lease = c.Lease
+		return lease != nil, c.Recheck, err
 	})
 	if err != nil || lease == nil {
 		return nil, err

@@ -170,16 +170,17 @@ func Resolve(p api.Project, req api.SubmitRequest) (api.JobSpec, string, error) 
 		}
 	}
 	spec := api.JobSpec{
-		Image:      p.Spec.Image,
-		Caches:     maps.Clone(p.Spec.Caches),
-		Env:        env,
-		Setup:      slices.Clone(p.Spec.Setup),
-		Command:    command,
-		Services:   services,
-		Cost:       sc.Cost,
-		Requires:   slices.Clone(sc.Requires),
-		TimeoutSec: int64(timeout / time.Second),
-		OutputsMax: outputsMax,
+		Image:       p.Spec.Image,
+		Caches:      maps.Clone(p.Spec.Caches),
+		Env:         env,
+		Setup:       slices.Clone(p.Spec.Setup),
+		Command:     command,
+		Services:    services,
+		Cost:        sc.Cost,
+		Requires:    slices.Clone(sc.Requires),
+		TimeoutSec:  int64(timeout / time.Second),
+		OutputsMax:  outputsMax,
+		Preemptible: sc.Preemptible || req.Preemptible,
 	}
 
 	var key string
@@ -396,4 +397,23 @@ func SchedSettings(s api.Settings) Sched {
 		out.PackWindow = 8
 	}
 	return out
+}
+
+// ProfileKey names the usage profile a job's runs feed: project/scope, plus 12 hex digits of
+// the command's hash when the submission brought its own command (allow_command scopes).
+func ProfileKey(project, scope, command string) string {
+	key := project + "/" + scope
+	if command != "" {
+		sum := sha256.Sum256([]byte(command))
+		key += "/" + hex.EncodeToString(sum[:6])
+	}
+	return key
+}
+
+// FairKey is the fairness key of a job: its requester label, else the submitting token's name.
+func FairKey(labels map[string]string, actor string) string {
+	if r := labels["requester"]; r != "" {
+		return "requester:" + r
+	}
+	return "token:" + actor
 }

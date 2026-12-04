@@ -65,6 +65,12 @@ func Run(t *testing.T, open Factory) {
 		{"LogCap", testLogCap},
 		{"Purge", testPurge},
 		{"Reservation", testReservation},
+		{"Profiles", testProfiles},
+		{"MemoryPressure", testMemoryPressure},
+		{"Preemption", testPreemption},
+		{"PreemptCancel", testPreemptCancel},
+		{"WaitReasons", testWaitReasons},
+		{"FairShare", testFairShareStore},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,9 +181,9 @@ func (e *env) submit(scope string, opts ...sub) api.Job {
 
 func (e *env) claim(machine string) *api.Lease {
 	e.t.Helper()
-	l, err := e.s.Claim(e.ctx, org, machine)
+	c, err := e.s.Claim(e.ctx, org, machine, nil)
 	e.must(err)
-	return l
+	return c.Lease
 }
 
 func (e *env) job(id string) api.Job {
