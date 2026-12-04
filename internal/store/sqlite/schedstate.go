@@ -2,6 +2,8 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -107,10 +109,10 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 		}
 	}
 
-	// Warmth: which projects each machine started within the warm window.
+	// Warmth: which projects each machine ran within the warm window (running, or finished then).
 	warm := map[string]map[string]bool{}
-	rows, err = t.QueryContext(ctx, `SELECT DISTINCT machine, project FROM jobs WHERE org = ? AND machine != ''
-		AND started_at IS NOT NULL AND started_at >= ?`, org, ms(now.Add(-warmWindow)))
+	rows, err = t.QueryContext(ctx, `SELECT machine, project FROM jobs WHERE org = ? AND state = 'running'
+		UNION SELECT machine, project FROM jobs WHERE org = ? AND finished_at >= ? AND machine != ''`, org, org, ms(now.Add(-warmWindow)))
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +140,6 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 		m.Online = now.Sub(v.api.LastSeen) < store.OnlineWindow
 		m.Waiting = slices.Contains(waiting, name)
 		m.Warm = warm[name]
-		m.ActualMem = v.memUsed
 		for _, r := range v.running {
 			run := r.run
 			if e := sn.est[r.key]; e != nil {
@@ -150,31 +151,29 @@ func loadSnapshot(ctx context.Context, t querier, org string, now time.Time, wai
 		state.Machines = append(state.Machines, m)
 	}
 
-	// Fair share: CPU-seconds per requester over the last few half-lives.
+	// Fair share: each requester's decayed CPU-seconds of ended attempts (fair_usage), plus
+	// its running jobs.
 	if hl := sn.set.FairHalflife; hl > 0 {
-		rows, err := t.QueryContext(ctx, `SELECT fair_key, sched_cpus, cpus, started_at, finished_at FROM jobs
-			WHERE org = ? AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at >= ?`, org, ms(now.Add(-6*hl)))
+		fair := sched.FairUsage(uses, now, hl)
+		rows, err := t.QueryContext(ctx, `SELECT key, value, at FROM fair_usage WHERE org = ?`, org)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var key string
-			var schedCPUs, cpus float64
-			var started, finished int64
-			if err := rows.Scan(&key, &schedCPUs, &cpus, &started, &finished); err != nil {
+			var value float64
+			var at int64
+			if err := rows.Scan(&key, &value, &at); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			if schedCPUs > 0 {
-				cpus = schedCPUs
-			}
-			uses = append(uses, sched.Use{Key: key, CPUs: cpus, Start: fromMs(started), End: fromMs(finished)})
+			fair[key] += sched.Decay(value, now.Sub(fromMs(at)), hl)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		state.Fair = sched.FairUsage(uses, now, hl)
+		state.Fair = fair
 	}
 	sn.st = state
 	return sn, nil
@@ -302,7 +301,7 @@ func profileKeys(ctx context.Context, q querier, org string, jobs []api.Job) (ma
 		for _, j := range batch {
 			args = append(args, j.ID)
 		}
-		rows, err := q.QueryContext(ctx, `SELECT id, profile_key FROM jobs WHERE org = ? AND id IN (`+placeholders(len(batch))+`)`, args...)
+		rows, err := q.QueryContext(ctx, `SELECT id, profile_key FROM jobs WHERE +org = ? AND id IN (`+placeholders(len(batch))+`)`, args...) // +org: look up by id
 		if err != nil {
 			return nil, err
 		}
@@ -386,4 +385,43 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// chargeFair adds an ending attempt's CPU-seconds (scheduling cost x run time) to its
+// requester's decayed usage. Call it while the job is still running.
+func (t *txn) chargeFair(ctx context.Context, id string) error {
+	var org, key, state string
+	var schedCPUs, cpus float64
+	var started sql.NullInt64
+	if err := t.QueryRowContext(ctx, `SELECT org, fair_key, sched_cpus, cpus, started_at, state FROM jobs WHERE id = ?`, id).
+		Scan(&org, &key, &schedCPUs, &cpus, &started, &state); err != nil {
+		return err
+	}
+	if state != api.StateRunning || !started.Valid || key == "" {
+		return nil
+	}
+	st, err := settings(ctx, t, org)
+	if err != nil {
+		return err
+	}
+	hl := store.SchedSettings(st).FairHalflife
+	if hl <= 0 {
+		return nil
+	}
+	if schedCPUs > 0 {
+		cpus = schedCPUs
+	}
+	add := cpus * max(t.now.Sub(fromMs(started.Int64)), 0).Seconds()
+	var value float64
+	var at int64
+	err = t.QueryRowContext(ctx, `SELECT value, at FROM fair_usage WHERE org = ? AND key = ?`, org, key).Scan(&value, &at)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		value = sched.Decay(value, t.now.Sub(fromMs(at)), hl)
+	}
+	_, err = t.ExecContext(ctx, `INSERT INTO fair_usage (org, key, value, at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (org, key) DO UPDATE SET value = excluded.value, at = excluded.at`, org, key, value+add, ms(t.now))
+	return err
 }

@@ -12,6 +12,7 @@ import (
 // emit appends an event in the transaction and marks it as a change.
 func (t *txn) emit(ctx context.Context, ev api.Event) error {
 	t.changed = true
+	t.sched = true // every event is a job, machine, project, settings or token change
 	if ev.Labels == nil {
 		ev.Labels = map[string]string{}
 	}

@@ -189,15 +189,25 @@ func (s *Server) lease(c *call) (any, error) {
 	}
 	ctx, org, machine := c.r.Context(), c.org(), c.p.Machine
 	if err := s.store.TouchMachine(ctx, org, machine, store.Touch{Budget: req.Budget, Labels: req.Labels,
-		Version: req.Version, MemUsed: req.MemUsed}); err != nil {
+		Version: req.Version, JobMemory: req.JobMemory}); err != nil {
 		return nil, err
 	}
 	defer s.startWaiting(org, machine)()
 	wait := time.Duration(min(max(req.WaitMs, 0), 60000)) * time.Millisecond
 	var lease *api.Lease
+	var lastGen uint64
+	var recheck time.Time
+	claimed := false
 	err := s.pollUntil(ctx, wait, func() (bool, time.Time, error) {
+		// Only a scheduling change or a due recheck can change the answer: log bytes, which
+		// also wake this poll, do not rerun the scheduler.
+		gen := s.store.Generation()
+		if claimed && gen == lastGen && (recheck.IsZero() || time.Now().Before(recheck)) {
+			return false, recheck, nil
+		}
+		claimed, lastGen = true, gen
 		c, err := s.store.Claim(ctx, org, machine, s.waitingMachines(org))
-		lease = c.Lease
+		lease, recheck = c.Lease, c.Recheck
 		return lease != nil, c.Recheck, err
 	})
 	if err != nil || lease == nil {

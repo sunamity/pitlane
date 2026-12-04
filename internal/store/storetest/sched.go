@@ -112,18 +112,30 @@ func testProfiles(t *testing.T, e *env) {
 	}
 }
 
-// The memory the machine reports in use counts when it exceeds what is scheduled there.
+// A running job counts as the larger of its scheduled and its measured memory; a job that
+// ended drops out even if the last report still lists it.
 func testMemoryPressure(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m", 8, "16GiB")
 	e.submit("unit") // 4 GiB
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{MemUsed: 13 * gib}))
+	a := e.claim(m)
+	e.submit("unit")
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{JobMemory: map[string]int64{a.JobID: 13 * gib, "unknown": 50 * gib}}))
 	if l := e.claim(m); l != nil {
 		t.Fatalf("13 GiB in use + 4 GiB exceeds 16 GiB: %+v", l)
 	}
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{MemUsed: 2 * gib}))
+	if w := e.job(e.events(api.EvJobQueued)[1].JobID).WaitReason; w != "needs 4GiB memory" {
+		t.Fatalf("wait reason: %q", w)
+	}
+	e.must(e.s.Report(e.ctx, org, m, a.JobID, a.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
+	b := e.claim(m)
+	if b == nil {
+		t.Fatal("the job that used 13 GiB ended: room again")
+	}
+	e.submit("unit")
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{JobMemory: map[string]int64{b.JobID: gib}}))
 	if l := e.claim(m); l == nil {
-		t.Fatal("2 GiB in use leaves room")
+		t.Fatal("below its scheduled memory the schedule counts: 4 + 4 GiB fit")
 	}
 }
 
@@ -305,5 +317,31 @@ func testFairShareStore(t *testing.T, e *env) {
 	e.submit("unit", by("bob"))
 	if l := e.claim(m); l.JobID != first.ID {
 		t.Fatal("fair share off: FIFO")
+	}
+}
+
+// The generation moves with scheduling changes, not with log bytes.
+func testGeneration(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m", 8, "16GiB")
+	g0 := e.s.Generation()
+	j := e.submit("unit")
+	g1 := e.s.Generation()
+	if g1 == g0 {
+		t.Fatal("submit must move the generation")
+	}
+	l := e.claim(m)
+	g2 := e.s.Generation()
+	if g2 == g1 {
+		t.Fatal("claim must move the generation")
+	}
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("hello\n"))
+	e.must(err)
+	if e.s.Generation() != g2 {
+		t.Fatal("log bytes must not move the generation")
+	}
+	e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
+	if e.s.Generation() == g2 {
+		t.Fatal("report must move the generation")
 	}
 }

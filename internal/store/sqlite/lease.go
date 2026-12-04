@@ -167,7 +167,7 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			}
 			return t.preempted(ctx, l.job, "stopped by "+machine, store.MachineTokenPrefix+machine)
 		}
-		if err := t.recordUsage(ctx, id, r.Usage); err != nil {
+		if err := t.recordUsage(ctx, l.job, r.Usage); err != nil {
 			return err
 		}
 		outputs, dropped := capOutputs(r.Outputs, l.job.Spec.OutputsMax)
@@ -282,8 +282,11 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 // toQueue puts a running job back in the queue.
 func (t *txn) toQueue(ctx context.Context, id string) error {
+	if err := t.chargeFair(ctx, id); err != nil {
+		return err
+	}
 	_, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'queued', machine = '', lease_id = '', lease_expires = 0,
-		started_at = NULL, attempt_bytes = 0, queued_at = ?, preempt_for = '', sched_cpus = 0, sched_mem = 0 WHERE id = ?`, ms(t.now), id)
+		started_at = NULL, attempt_bytes = 0, queued_at = ?, preempt_for = '', sched_cpus = 0, sched_mem = 0, mem_now = 0 WHERE id = ?`, ms(t.now), id)
 	return err
 }
 
@@ -306,7 +309,9 @@ func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error
 const minUsageSamples = 3
 
 // recordUsage stores what an attempt measured; runs with samples feed the scope's profile.
-func (t *txn) recordUsage(ctx context.Context, id string, u *api.JobUsage) error {
+// The profile's duration is from the lease to this report (image pull, checkout and services
+// included), the span the scheduler predicts for a running job from its lease time.
+func (t *txn) recordUsage(ctx context.Context, j api.Job, u *api.JobUsage) error {
 	if u == nil {
 		return nil
 	}
@@ -314,8 +319,13 @@ func (t *txn) recordUsage(ctx context.Context, id string, u *api.JobUsage) error
 	if n < minUsageSamples || u.DurationMs <= 0 || u.PeakMemory <= 0 {
 		n = 0 // too little was measured: a run of a second or two shows no real peak
 	}
+	dur := u.DurationMs
+	if j.StartedAt != nil {
+		dur = max(t.now.Sub(*j.StartedAt).Milliseconds(), dur)
+	}
+	t.sched = true
 	_, err := t.ExecContext(ctx, `UPDATE jobs SET usage = ?, u_samples = ?, u_peak = ?, u_cpu = ?, u_ms = ? WHERE id = ?`,
-		toJSON(u), n, u.PeakMemory, u.AvgCPUs, u.DurationMs, id)
+		toJSON(u), n, u.PeakMemory, u.AvgCPUs, dur, j.ID)
 	return err
 }
 
@@ -323,6 +333,17 @@ func (t *txn) recordUsage(ctx context.Context, id string, u *api.JobUsage) error
 func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
 	n := 0
 	err := s.tx(ctx, func(t *txn) error {
+		// Cheap checks first: this runs every second.
+		st, err := settings(ctx, t, org)
+		if err != nil || store.SchedSettings(st).PreemptAfter <= 0 {
+			return err
+		}
+		var queued int
+		if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE org = ? AND state = 'queued'
+			AND priority > (SELECT MIN(priority) FROM jobs WHERE org = ? AND state = 'running' AND preemptible = 1)`,
+			org, org).Scan(&queued); err != nil || queued == 0 {
+			return err
+		}
 		sn, err := loadSnapshot(ctx, t, org, t.now, nil)
 		if err != nil {
 			return err
@@ -344,7 +365,7 @@ func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
 			if err := t.marker(ctx, org, v.JobID, "preemption requested: making room for job %s (#%d, priority %d)", for_.ID, for_.Seq, for_.Priority); err != nil {
 				return err
 			}
-			t.changed = true
+			t.changed, t.sched = true, true
 		}
 		return nil
 	})

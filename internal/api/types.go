@@ -360,10 +360,11 @@ type LeaseRequest struct {
 	Running []string `json:"running"` // job ids the agent is still running (lets the server spot drift)
 	WaitMs  int64    `json:"wait_ms"` // <= 60000
 	Version string   `json:"version"`
-	// MemUsed is the memory the machine's job and service containers use right now (bytes,
-	// from container stats); 0 = unknown. The server admits a job only if the larger of this
-	// and the scheduled memory, plus the job's estimate, fits the budget.
-	MemUsed int64 `json:"mem_used,omitempty"`
+	// JobMemory is the memory each running job's containers (job and services) use right now,
+	// by job id, in bytes, from container stats. The server counts each running job as the
+	// larger of this and its scheduled memory, and admits a job only if that sum plus the job's
+	// estimate fits the budget. A job that ends drops out, however old this report is.
+	JobMemory map[string]int64 `json:"job_memory,omitempty"`
 }
 
 // Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.

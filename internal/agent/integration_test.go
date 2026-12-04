@@ -124,7 +124,11 @@ func (f *fakeServer) handler() http.Handler {
 		}
 		f.mu.Lock()
 		f.lastReq, f.leaseReq = req, f.leaseReq+1
-		f.maxMem = max(f.maxMem, req.MemUsed)
+		var inUse int64
+		for _, n := range req.JobMemory {
+			inUse += n
+		}
+		f.maxMem = max(f.maxMem, inUse)
 		f.mu.Unlock()
 		select {
 		case l := <-f.queue:

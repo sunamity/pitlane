@@ -262,12 +262,12 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			continue
 		}
 		req := api.LeaseRequest{
-			Budget:  a.cfg.Budget,
-			Labels:  a.labels,
-			Running: a.runningIDs(),
-			WaitMs:  leaseWait.Milliseconds(),
-			Version: Version,
-			MemUsed: a.memInUse(),
+			Budget:    a.cfg.Budget,
+			Labels:    a.labels,
+			Running:   a.runningIDs(),
+			WaitMs:    leaseWait.Milliseconds(),
+			Version:   Version,
+			JobMemory: a.memInUse(),
 		}
 		l, err := a.mc.Lease(ctx, req)
 		if err != nil {
@@ -326,17 +326,24 @@ func (a *Agent) hasCapacity() bool {
 	return cpus < a.cfg.Budget.CPUs*over && mem < a.budgetMem
 }
 
-// memInUse is the memory the running jobs' containers use, from their latest stats samples.
-func (a *Agent) memInUse() int64 {
+// memInUse is the memory each running job's containers use, from their latest stats samples
+// (jobs not sampled yet are left out).
+func (a *Agent) memInUse() map[string]int64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var n int64
-	for _, rj := range a.running {
-		if rj.usage != nil {
-			n += rj.usage.inUse()
+	var out map[string]int64
+	for id, rj := range a.running {
+		if rj.usage == nil {
+			continue
+		}
+		if n := rj.usage.inUse(); n > 0 {
+			if out == nil {
+				out = map[string]int64{}
+			}
+			out[id] = n
 		}
 	}
-	return n
+	return out
 }
 
 // setSampler attaches a job's usage sampler (nil detaches it).

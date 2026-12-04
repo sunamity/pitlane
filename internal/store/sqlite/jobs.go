@@ -352,6 +352,9 @@ func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, re
 	if exit != nil {
 		exitArg = *exit
 	}
+	if err := t.chargeFair(ctx, j.ID); err != nil {
+		return err
+	}
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = ?, exit_code = ?, reason = ?, finished_at = ?,
 		lease_id = '', lease_expires = 0 WHERE id = ?`, state, exitArg, reason, ms(t.now), j.ID); err != nil {
 		return err

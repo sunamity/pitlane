@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -31,6 +32,7 @@ type Store struct {
 	logDir string
 	now    func() time.Time
 	notify *store.Notifier
+	gen    atomic.Uint64 // see Generation
 }
 
 var _ store.Store = (*Store)(nil)
@@ -73,6 +75,8 @@ CREATE TABLE IF NOT EXISTS events (
 	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,
 	labels TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_org ON events (org, seq);
+CREATE TABLE IF NOT EXISTS fair_usage (
+	org TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (org, key));
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -117,20 +121,20 @@ func (s *Store) init(ctx context.Context) error {
 var addedColumns = []struct{ table, column, def string }{
 	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0"}, // machine log bytes dropped past log_max
 	// Smart scheduling.
-	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0"},    // when it last entered the queue (0: created_at)
-	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''"},    // project/scope[/command hash]
-	{"jobs", "fair_key", "TEXT NOT NULL DEFAULT ''"},       // requester label or token
-	{"jobs", "preemptible", "INTEGER NOT NULL DEFAULT 0"},  //
-	{"jobs", "preempt_for", "TEXT NOT NULL DEFAULT ''"},    // set: preemption requested, for this queued job
-	{"jobs", "preemptions", "INTEGER NOT NULL DEFAULT 0"},  // not counted against max_attempts
-	{"jobs", "sched_cpus", "REAL NOT NULL DEFAULT 0"},      // scheduling cost frozen at lease (0: declared)
-	{"jobs", "sched_mem", "INTEGER NOT NULL DEFAULT 0"},    //
-	{"jobs", "usage", "TEXT NOT NULL DEFAULT ''"},          // api.JobUsage of the last report
-	{"jobs", "u_samples", "INTEGER NOT NULL DEFAULT 0"},    // measured usage, for profiles
-	{"jobs", "u_peak", "INTEGER NOT NULL DEFAULT 0"},       //
-	{"jobs", "u_cpu", "REAL NOT NULL DEFAULT 0"},           //
-	{"jobs", "u_ms", "INTEGER NOT NULL DEFAULT 0"},         //
-	{"machines", "mem_used", "INTEGER NOT NULL DEFAULT 0"}, // memory its containers use (last lease poll)
+	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0"},   // when it last entered the queue (0: created_at)
+	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''"},   // project/scope[/command hash]
+	{"jobs", "fair_key", "TEXT NOT NULL DEFAULT ''"},      // requester label or token
+	{"jobs", "preemptible", "INTEGER NOT NULL DEFAULT 0"}, //
+	{"jobs", "preempt_for", "TEXT NOT NULL DEFAULT ''"},   // set: preemption requested, for this queued job
+	{"jobs", "preemptions", "INTEGER NOT NULL DEFAULT 0"}, // not counted against max_attempts
+	{"jobs", "sched_cpus", "REAL NOT NULL DEFAULT 0"},     // scheduling cost frozen at lease (0: declared)
+	{"jobs", "sched_mem", "INTEGER NOT NULL DEFAULT 0"},   //
+	{"jobs", "usage", "TEXT NOT NULL DEFAULT ''"},         // api.JobUsage of the last report
+	{"jobs", "u_samples", "INTEGER NOT NULL DEFAULT 0"},   // measured usage, for profiles
+	{"jobs", "u_peak", "INTEGER NOT NULL DEFAULT 0"},      //
+	{"jobs", "u_cpu", "REAL NOT NULL DEFAULT 0"},          //
+	{"jobs", "u_ms", "INTEGER NOT NULL DEFAULT 0"},        //
+	{"jobs", "mem_now", "INTEGER NOT NULL DEFAULT 0"},     // memory its containers use (last lease poll)
 }
 
 // indexes on added columns, created after migrate added them.
@@ -156,6 +160,7 @@ func (s *Store) migrate(ctx context.Context) error {
 
 func (s *Store) Close() error             { return s.db.Close() }
 func (s *Store) Changes() <-chan struct{} { return s.notify.C() }
+func (s *Store) Generation() uint64       { return s.gen.Load() }
 func (s *Store) Ping(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO meta (k, v) VALUES ('ping', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
 		s.now().UTC().Format(time.RFC3339Nano))
@@ -169,6 +174,7 @@ type txn struct {
 	s       *Store
 	now     time.Time
 	changed bool
+	sched   bool // a change the scheduler decides on (bumps Generation)
 }
 
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
@@ -183,6 +189,9 @@ func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if t.sched {
+		s.gen.Add(1)
 	}
 	if t.changed {
 		s.notify.Broadcast()

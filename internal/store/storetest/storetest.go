@@ -71,6 +71,7 @@ func Run(t *testing.T, open Factory) {
 		{"PreemptCancel", testPreemptCancel},
 		{"WaitReasons", testWaitReasons},
 		{"FairShare", testFairShareStore},
+		{"Generation", testGeneration},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

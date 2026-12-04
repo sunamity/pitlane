@@ -105,6 +105,10 @@ type Store interface {
 	// Changes returns a channel closed at the next state change (job, machine, event, log bytes).
 	// Take it before reading state so a change in between is not missed.
 	Changes() <-chan struct{}
+	// Generation counts committed changes that can alter a scheduling decision (jobs,
+	// machines, settings, measured usage; not log bytes). A lease poll woken by a change claims
+	// again only if it moved, so log traffic does not rerun the scheduler.
+	Generation() uint64
 	// Ping checks the store accepts writes.
 	Ping(ctx context.Context) error
 	Close() error
@@ -117,13 +121,13 @@ type Claimed struct {
 	Recheck time.Time
 }
 
-// Touch is what a lease poll tells about the machine. Zero fields are left unchanged, except
-// MemUsed, which is always recorded (0 = unknown).
+// Touch is what a lease poll tells about the machine. Zero fields are left unchanged.
+// JobMemory is recorded on the machine's running jobs it names.
 type Touch struct {
-	Budget  api.Budget
-	Labels  []string
-	Version string
-	MemUsed int64
+	Budget    api.Budget
+	Labels    []string
+	Version   string
+	JobMemory map[string]int64
 }
 
 // waitingKey carries the machines with an open lease poll to Job and Jobs.
