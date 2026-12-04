@@ -103,6 +103,9 @@ type Agent struct {
 	extra      map[string]string // extra labels on everything created (tests)
 	heartbeat  time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
 	statsEvery time.Duration     // container stats interval (0: statsEvery; tests shorten it)
+	releaseKey string            // verifies the base image download (default build.ReleaseSigningKey; tests)
+	arch       string            // the container runtime's architecture (Go name), set by Run
+	platform   string            // linux/<arch>: the platform of the images this machine runs
 
 	mu       sync.Mutex
 	running  map[string]*runningJob
@@ -158,6 +161,12 @@ func New(cfg *Config) (*Agent, error) {
 
 func (a *Agent) logf(format string, args ...any) { a.logger.Printf(format, args...) }
 
+// baseLoader loads or builds the base (helper) image, logging to logf.
+func (a *Agent) baseLoader(logf func(string, ...any)) BaseLoader {
+	return BaseLoader{Docker: a.dk, Server: a.cfg.Server, Arch: a.arch, ReleaseKey: a.releaseKey, TmpDir: a.cfg.WorkDir,
+		HTTP: a.mc.hc, Labels: a.baseLabels(), Logf: logf}
+}
+
 // StopJobs stops every running job now (without reporting them).
 func (a *Agent) StopJobs() {
 	a.mu.Lock()
@@ -179,7 +188,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("container runtime: %w", err)
 	}
-	a.labels = machineLabels(a.cfg.Labels, docker.GoArch(info.Architecture))
+	a.arch = docker.GoArch(info.Architecture)
+	a.platform = "linux/" + a.arch
+	a.labels = machineLabels(a.cfg.Labels, a.arch)
 	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
 		return err
 	}

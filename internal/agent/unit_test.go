@@ -408,7 +408,7 @@ func TestConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Server != "http://pitlane.example:7070" || got.Budget.CPUs != 6 || got.HelperImage != DefaultHelperImage ||
+	if got.Server != "http://pitlane.example:7070" || got.Budget.CPUs != 6 || got.HelperImage != DefaultHelperImage() ||
 		!strings.HasSuffix(got.WorkDir, filepath.Join(".pitlane", "agent")) || got.Labels[0] != "gpu" {
 		t.Fatalf("loaded %+v", got)
 	}

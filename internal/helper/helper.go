@@ -31,14 +31,14 @@ const (
 
 var shaRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
-// Main runs a helper subcommand: haves | checkout.
+// Main runs a helper subcommand: haves | checkout | chown.
 func Main(ctx context.Context, args []string) error {
 	return run(ctx, args, os.Stdout, os.Stderr)
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pitlane helper haves|checkout [flags]")
+		return errors.New("usage: pitlane helper haves|checkout|chown [flags]")
 	}
 	switch args[0] {
 	case "haves":
@@ -70,6 +70,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return Checkout(ctx, o, stderr)
+	case "chown":
+		// After a job image is built from the workspace, its user gets the workspace.
+		fs := flag.NewFlagSet("chown", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		workspace := fs.String("workspace", "/workspace", "workspace directory")
+		owner := fs.String("uid", "", "uid[:gid] (required)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		uid, gid, err := parseUID(*owner)
+		if err != nil {
+			return err
+		}
+		return chownTree(*workspace, uid, gid)
 	}
 	return fmt.Errorf("unknown helper command %q (want haves or checkout)", args[0])
 }

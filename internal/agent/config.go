@@ -14,9 +14,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// DefaultHelperImage holds git and the linux pitlane binary; it fills mirror and workspace volumes.
-const DefaultHelperImage = "ghcr.io/sunamity/pitlane-base:latest"
-
 // Config is the machine agent's file (default ~/.config/pitlane/agent.yaml), written by
 // `pitlane machine join`.
 type Config struct {
@@ -25,7 +22,9 @@ type Config struct {
 	Name        string     `yaml:"name"`                   // machine name (unique per server)
 	Budget      api.Budget `yaml:"budget"`                 // {cpus, memory} this machine lends to jobs
 	Labels      []string   `yaml:"labels,omitempty"`       // extra labels; linux and the arch are added
-	HelperImage string     `yaml:"helper_image,omitempty"` // default DefaultHelperImage
+	// HelperImage fills mirror and workspace volumes, and is the base image builds get as
+	// PITLANE_BASE. Default DefaultHelperImage(), loaded from the server.
+	HelperImage string `yaml:"helper_image,omitempty"`
 	DockerHost  string     `yaml:"docker_host,omitempty"`  // unix:///path or tcp://; default discovered
 	WorkDir     string     `yaml:"work_dir,omitempty"`     // default ~/.pitlane/agent
 	// InstallID is this install's random id, generated at join (or on first start). Everything
@@ -112,7 +111,7 @@ func ReadConfig(path string) (*Config, error) {
 func (c *Config) applyDefaults() {
 	c.Server = strings.TrimRight(c.Server, "/")
 	if c.HelperImage == "" {
-		c.HelperImage = DefaultHelperImage
+		c.HelperImage = DefaultHelperImage()
 	}
 	if c.WorkDir == "" {
 		c.WorkDir = "~/.pitlane/agent"
