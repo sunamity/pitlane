@@ -52,7 +52,8 @@ func TestReopen(t *testing.T) {
 }
 
 // A database from before a column was added gets it when opened, filled from the columns it
-// replaces (an in-flight cancel of v0.1 becomes a stop request), and those columns are dropped.
+// replaces (an in-flight cancel of v0.1 becomes a stop request). Pre-release columns are
+// dropped; released ones stay, so the release can still open the database.
 func TestOpenMigratesOldDatabase(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -71,8 +72,8 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	for _, c := range addedColumns {
 		exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
 	}
-	exec(`ALTER TABLE jobs ADD COLUMN cancel_req INTEGER NOT NULL DEFAULT 0`) // as v0.1 had it
-	exec(`CREATE INDEX jobs_profile ON jobs (org, created_at)`)               // an index this version replaced
+	exec(`ALTER TABLE jobs ADD COLUMN preempt_for TEXT NOT NULL DEFAULT ''`) // as a pre-release build had it
+	exec(`CREATE INDEX jobs_profile ON jobs (org, created_at)`)              // an index this version replaced
 	for i, st := range []string{"running", "queued"} {
 		exec(`INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 			state, submitted_by, created_at, class, cpus, mem, requires, cancel_req) VALUES (?, 'default', 'p', 's', 'c', 1, '{}', '{}',
@@ -83,7 +84,7 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { s.Close() }()
 	has := func(table, column string) bool {
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
@@ -101,6 +102,9 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 			t.Fatalf("%s.%s not dropped", c.table, c.column)
 		}
 	}
+	if !has("jobs", "cancel_req") {
+		t.Fatal("v0.1's cancel_req stays")
+	}
 	j, err := s.Job(ctx, "default", "jrunning")
 	if err != nil || !j.CancelReq || j.PreemptReq {
 		t.Fatalf("the cancel carried over: %+v %v", j, err)
@@ -116,6 +120,17 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	}
 	if _, err := s.Machines(ctx, "default"); err != nil {
 		t.Fatal(err)
+	}
+	// A row a pre-release build queued without queued_at is repaired at the next open.
+	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET queued_at = 0 WHERE id = 'jqueued'`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT queued_at FROM jobs WHERE id = 'jqueued'`).Scan(&queuedAt); err != nil || queuedAt != 1001 {
+		t.Fatalf("queued_at repaired: %d %v", queuedAt, err)
 	}
 }
 

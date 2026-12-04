@@ -457,3 +457,31 @@ func testSnapshotCache(t *testing.T, e *env) {
 		t.Fatalf("offline: %q", w)
 	}
 }
+
+// A machine that stops calling goes offline without any change being written; the preemption
+// pass notices without waiting for another change.
+func testPreemptAfterOffline(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.PreemptAfter = "2m" })
+	m := e.join("m", 2, "8GiB")
+	idle := e.join("idle", 2, "8GiB")
+	v := e.submit("unit", func(s *store.Submission) { s.Request.Preemptible = true })
+	lv := e.claim(m)
+	e.submit("unit", prio(5))
+	beat := func(d time.Duration) {
+		t.Helper()
+		e.clock.Advance(d)
+		_, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0)
+		e.must(err)
+	}
+	beat(time.Minute)
+	e.must(e.s.TouchMachine(e.ctx, org, idle, store.Touch{})) // the idle machine's last call
+	beat(time.Minute + time.Second)
+	if n, _ := e.s.Preempt(e.ctx, org); n != 0 {
+		t.Fatal("the urgent job fits the idle machine: nothing to preempt")
+	}
+	beat(90 * time.Second) // the idle machine has not called for 2.5 minutes: offline
+	if n, err := e.s.Preempt(e.ctx, org); err != nil || n != 1 {
+		t.Fatalf("the idle machine went offline: preempt, got %d %v", n, err)
+	}
+}

@@ -75,6 +75,7 @@ func Run(t *testing.T, open Factory) {
 		{"SchedChanges", testSchedChanges},
 		{"StopRequest", testStopRequest},
 		{"SnapshotCache", testSnapshotCache},
+		{"PreemptAfterOffline", testPreemptAfterOffline},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

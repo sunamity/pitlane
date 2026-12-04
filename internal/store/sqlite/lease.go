@@ -33,7 +33,7 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 			return err
 		}
 		d := st.Pick(machine)
-		out.Recheck = st.NextChange()
+		out.Recheck = earliest(st.NextChange(), offlineAt(seen, t.now))
 		if !d.OK {
 			return nil
 		}
@@ -416,7 +416,11 @@ func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
 			next(at)
 			return nil
 		}
-		st, _, err := t.schedState(ctx, org, nil)
+		seen, err := machinesSeen(ctx, t, org)
+		if err != nil {
+			return err
+		}
+		st, _, err := t.schedState(ctx, org, seen)
 		if err != nil {
 			return err
 		}
@@ -440,7 +444,7 @@ func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
 			t.changed, t.sched = true, true
 		}
 		if n == 0 {
-			next(st.NextChange())
+			next(earliest(st.NextChange(), offlineAt(seen, t.now)))
 		}
 		return nil
 	})

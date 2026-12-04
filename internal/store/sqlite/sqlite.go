@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	attempt INTEGER NOT NULL DEFAULT 0, machine TEXT NOT NULL DEFAULT '', lease_id TEXT NOT NULL DEFAULT '',
 	lease_expires INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, reason TEXT NOT NULL DEFAULT '',
 	submitted_by TEXT NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
-	cancel_req INTEGER NOT NULL DEFAULT 0, class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
+	cancel_req INTEGER NOT NULL DEFAULT 0, -- v0.1; unused since stop, kept so v0.1 can still open the database
+	class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
 	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
@@ -127,23 +128,24 @@ func (s *Store) init(ctx context.Context) error {
 }
 
 // columns added after the first release: CREATE TABLE IF NOT EXISTS leaves an existing table as
-// it was, so each is added here when missing, and then fill fills it from the old columns.
+// it was, so each is added here when missing, and fill fills it from the old columns in the
+// same transaction.
 var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0", ""}, // machine log bytes dropped past log_max
 	// Smart scheduling.
-	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0", "UPDATE jobs SET queued_at = created_at"}, // when it last entered the queue
-	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''", ""},                                       // project/scope[/command hash]
-	{"jobs", "fair_key", "TEXT NOT NULL DEFAULT ''", ""},                                          // requester label or token
-	{"jobs", "preemptible", "INTEGER NOT NULL DEFAULT 0", ""},                                     //
-	{"jobs", "preemptions", "INTEGER NOT NULL DEFAULT 0", ""},                                     // not counted against max_attempts
-	{"jobs", "sched_cpus", "REAL NOT NULL DEFAULT 0", ""},                                         // scheduling cost frozen at lease (0: declared)
-	{"jobs", "sched_mem", "INTEGER NOT NULL DEFAULT 0", ""},                                       //
-	{"jobs", "usage", "TEXT NOT NULL DEFAULT ''", ""},                                             // api.JobUsage of the last report
-	{"jobs", "u_samples", "INTEGER NOT NULL DEFAULT 0", ""},                                       // measured usage, for profiles
-	{"jobs", "u_peak", "INTEGER NOT NULL DEFAULT 0", ""},                                          //
-	{"jobs", "u_cpu", "REAL NOT NULL DEFAULT 0", ""},                                              //
-	{"jobs", "u_ms", "INTEGER NOT NULL DEFAULT 0", ""},                                            //
-	{"jobs", "mem_now", "INTEGER NOT NULL DEFAULT 0", ""},                                         // memory its containers use (last heartbeat)
+	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0", ""},   // when it last entered the queue (see repairs)
+	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''", ""},   // project/scope[/command hash]
+	{"jobs", "fair_key", "TEXT NOT NULL DEFAULT ''", ""},      // requester label or token
+	{"jobs", "preemptible", "INTEGER NOT NULL DEFAULT 0", ""}, //
+	{"jobs", "preemptions", "INTEGER NOT NULL DEFAULT 0", ""}, // not counted against max_attempts
+	{"jobs", "sched_cpus", "REAL NOT NULL DEFAULT 0", ""},     // scheduling cost frozen at lease (0: declared)
+	{"jobs", "sched_mem", "INTEGER NOT NULL DEFAULT 0", ""},   //
+	{"jobs", "usage", "TEXT NOT NULL DEFAULT ''", ""},         // api.JobUsage of the last report
+	{"jobs", "u_samples", "INTEGER NOT NULL DEFAULT 0", ""},   // measured usage, for profiles
+	{"jobs", "u_peak", "INTEGER NOT NULL DEFAULT 0", ""},      //
+	{"jobs", "u_cpu", "REAL NOT NULL DEFAULT 0", ""},          //
+	{"jobs", "u_ms", "INTEGER NOT NULL DEFAULT 0", ""},        //
+	{"jobs", "mem_now", "INTEGER NOT NULL DEFAULT 0", ""},     // memory its containers use (last heartbeat)
 	// A stop request on a running job: cancel, or preempt for the queued job stop_for.
 	// stop_sent: a preempt was delivered to the machine (it can no longer be withdrawn).
 	{"jobs", "stop", "TEXT NOT NULL DEFAULT ''", "UPDATE jobs SET stop = 'cancel' WHERE cancel_req = 1"},
@@ -151,12 +153,15 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "stop_sent", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
-// droppedColumns are columns of earlier versions that are no longer used, dropped once
-// addedColumns has carried their data over.
+// droppedColumns are columns of unreleased versions that are no longer used, dropped once
+// addedColumns has carried their data over. (Released columns stay, unused, so the release can
+// still open the database.)
 var droppedColumns = []struct{ table, column string }{
-	{"jobs", "cancel_req"},  // v0.1: now stop = 'cancel'
 	{"jobs", "preempt_for"}, // pre-release: now stop = 'preempt' and stop_for
 }
+
+// repairs run at every open: rows written before a column existed, or by a pre-release build.
+const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
 
 // indexes on added columns, created after migrate added them.
 const addedIndexes = `
@@ -178,13 +183,18 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.def); err != nil {
-			return fmt.Errorf("sqlite: adding %s.%s: %w", c.table, c.column, err)
-		}
-		if c.fill != "" {
-			if _, err := s.db.ExecContext(ctx, c.fill); err != nil {
-				return fmt.Errorf("sqlite: filling %s.%s: %w", c.table, c.column, err)
+		err = s.tx(ctx, func(t *txn) error {
+			if _, err := t.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.def); err != nil {
+				return err
 			}
+			if c.fill != "" {
+				_, err := t.ExecContext(ctx, c.fill)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("sqlite: adding %s.%s: %w", c.table, c.column, err)
 		}
 	}
 	for _, c := range droppedColumns {
@@ -198,7 +208,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
-	_, err := s.db.ExecContext(ctx, addedIndexes)
+	_, err := s.db.ExecContext(ctx, repairs+addedIndexes)
 	return err
 }
 

@@ -102,6 +102,26 @@ func machinesSeen(ctx context.Context, q querier, org string) (map[string]seenRo
 	return out, rows.Err()
 }
 
+// offlineAt is when the first machine online now goes offline unless it calls again (zero: none
+// online). Calls are not scheduling changes, so a decision that counted it re-decides then.
+func offlineAt(seen map[string]seenRow, now time.Time) time.Time {
+	var at time.Time
+	for _, r := range seen {
+		if t := r.last.Add(store.OnlineWindow); t.After(now) {
+			at = earliest(at, t)
+		}
+	}
+	return at
+}
+
+// earliest is the earlier of two times, zero meaning none.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
 // schedState is the scheduler's view of the org now: the cached inputs, the machines' last
 // calls (seen, read now if nil) and the open lease polls.
 func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRow) (*sched.State, *base, error) {
