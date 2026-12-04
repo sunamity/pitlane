@@ -327,6 +327,8 @@ type Job struct {
 	// EstimatedStart is when a queued job is predicted to start, if the running jobs' durations
 	// are known.
 	EstimatedStart *time.Time `json:"estimated_start,omitempty"`
+	// EstimatedMachine is where it is predicted to start (with EstimatedStart).
+	EstimatedMachine string `json:"estimated_machine,omitempty"`
 	// SchedCost is what the scheduler counts the job as taking: min(declared, estimate), with a
 	// floor. Frozen when the job is leased; the container limit stays the declared cost.
 	SchedCost *Resources `json:"sched_cost,omitempty"`

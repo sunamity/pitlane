@@ -464,7 +464,7 @@ func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error 
 				j.WaitReason = w.Reason
 				if !w.Start.IsZero() {
 					at := w.Start.UTC()
-					j.EstimatedStart = &at
+					j.EstimatedStart, j.EstimatedMachine = &at, w.Machine
 				}
 			}
 		}
