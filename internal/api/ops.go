@@ -69,6 +69,7 @@ var Ops = []Op{
 	{Name: "machines.remove", Method: "DELETE", Path: "/v1/machines/{name}", Scope: ScopeAdmin, Summary: "Forget a machine and revoke its token; its running jobs are requeued.", Query: []Param{{"name", "string", "machine name"}}, MCP: true},
 
 	// machine protocol
+	{Name: "machine.self", Method: "GET", Path: "/v1/machine", Scope: ScopeMachine, Summary: "The calling machine; side-effect free, so it checks a machine token without counting as a heartbeat.", Out: Machine{}},
 	{Name: "machine.lease", Method: "POST", Path: "/v1/machine/lease", Scope: ScopeMachine, Summary: "Long-poll for a job that fits this machine's free capacity.", In: LeaseRequest{}, Out: Lease{}},
 	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat.", Query: []Param{pathID, qLease, qOffset}, Body: "raw", Out: LogReply{}},
 	{Name: "machine.bundle", Method: "GET", Path: "/v1/jobs/{id}/attempt/bundle", Scope: ScopeMachine, Summary: "Git bundle of the job's commit without the given haves; 204 if nothing is missing. Single ref refs/pitlane/job/<lease>.", Query: []Param{pathID, qLease, qHave}, Body: "raw"},

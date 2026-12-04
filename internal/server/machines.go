@@ -161,6 +161,22 @@ func (s *Server) machinesRemove(c *call) (any, error) {
 	return nil, s.store.RemoveMachine(c.r.Context(), c.org(), c.r.PathValue("name"), c.p.Name)
 }
 
+// machineSelf returns the calling machine. It changes nothing (not even last_seen), so
+// `machine join --skip-if-joined` and doctor can check a machine token.
+func (s *Server) machineSelf(c *call) (any, error) {
+	ms, err := s.store.Machines(c.r.Context(), c.org())
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range ms {
+		if m.Name == c.p.Machine {
+			m.Waiting = s.isWaiting(c.org(), m.Name)
+			return m, nil
+		}
+	}
+	return nil, api.E(api.CodeNotFound, "pitlane machine join with a new code", "machine %s is not on the server", c.p.Machine)
+}
+
 // lease long-polls for a job that fits the calling machine. The machine counts as waiting while
 // the poll is open (machines.list, if_idle).
 func (s *Server) lease(c *call) (any, error) {
