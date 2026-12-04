@@ -1,0 +1,190 @@
+package agent
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"gopkg.in/yaml.v3"
+)
+
+// DefaultHelperImage holds git and the linux pitlane binary; it fills mirror and workspace volumes.
+const DefaultHelperImage = "ghcr.io/sunamity/pitlane-base:latest"
+
+// Config is the machine agent's file (default ~/.config/pitlane/agent.yaml), written by
+// `pitlane machine join`.
+type Config struct {
+	Server      string     `yaml:"server"`                 // server base URL
+	Token       string     `yaml:"token"`                  // machine token from machines.join
+	Name        string     `yaml:"name"`                   // machine name (unique per server)
+	Budget      api.Budget `yaml:"budget"`                 // {cpus, memory} this machine lends to jobs
+	Labels      []string   `yaml:"labels,omitempty"`       // extra labels; linux and the arch are added
+	HelperImage string     `yaml:"helper_image,omitempty"` // default DefaultHelperImage
+	DockerHost  string     `yaml:"docker_host,omitempty"`  // unix:///path or tcp://; default discovered
+	WorkDir     string     `yaml:"work_dir,omitempty"`     // default ~/.pitlane/agent
+	// InstallID is this install's random id, generated at join (or on first start). Everything
+	// the agent creates is labelled dev.pitlane.install=<id>, and it only ever lists or removes
+	// objects carrying both its name and this id, so two installs that share a name and a
+	// container runtime never touch each other's containers or volumes.
+	InstallID string `yaml:"install_id,omitempty"`
+	// PidsLimit caps the processes of every job, service and helper container. Default 4096.
+	PidsLimit int64 `yaml:"pids_limit,omitempty"`
+	// VolumeRetention: mirror and cache volumes unused for this long are removed ("14d", "336h";
+	// "0" keeps them). Default 14d.
+	VolumeRetention string `yaml:"volume_retention,omitempty"`
+}
+
+// Defaults for the optional config fields.
+const (
+	DefaultPidsLimit       = 4096
+	DefaultVolumeRetention = "14d"
+)
+
+// NewInstallID returns a random install id (16 hex characters).
+func NewInstallID() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// volumeRetention parses VolumeRetention (0 = keep forever).
+func (c *Config) volumeRetention() time.Duration {
+	d, err := api.ParseDuration(c.VolumeRetention)
+	if err != nil || d < 0 {
+		return 14 * 24 * time.Hour
+	}
+	return d
+}
+
+// DefaultConfigPath is ~/.config/pitlane/agent.yaml.
+func DefaultConfigPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "agent.yaml"
+	}
+	return filepath.Join(home, ".config", "pitlane", "agent.yaml")
+}
+
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, strings.TrimPrefix(p, "~"))
+		}
+	}
+	return p
+}
+
+// LoadConfig reads a config file and applies defaults. It does not validate (so `pitlane doctor`
+// can inspect a partial config); New and Main call Validate.
+func LoadConfig(path string) (*Config, error) {
+	b, err := os.ReadFile(expandHome(path))
+	if err != nil {
+		return nil, err
+	}
+	var c Config
+	if err := yaml.Unmarshal(b, &c); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	c.applyDefaults()
+	return &c, nil
+}
+
+func (c *Config) applyDefaults() {
+	c.Server = strings.TrimRight(c.Server, "/")
+	if c.HelperImage == "" {
+		c.HelperImage = DefaultHelperImage
+	}
+	if c.WorkDir == "" {
+		c.WorkDir = "~/.pitlane/agent"
+	}
+	if c.PidsLimit == 0 {
+		c.PidsLimit = DefaultPidsLimit
+	}
+	if c.VolumeRetention == "" {
+		c.VolumeRetention = DefaultVolumeRetention
+	}
+	c.WorkDir = expandHome(c.WorkDir)
+}
+
+// EnsureInstallID gives the config file at path an install_id if it has none (configs written
+// before install ids existed), leaving every other field as written. It returns the id.
+func EnsureInstallID(path string) (string, error) {
+	path = expandHome(path)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var raw Config
+	if err := yaml.Unmarshal(b, &raw); err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	if raw.InstallID != "" {
+		return raw.InstallID, nil
+	}
+	raw.InstallID = NewInstallID()
+	return raw.InstallID, raw.Save(path)
+}
+
+// Validate checks the fields the agent cannot run without.
+func (c *Config) Validate() error {
+	var errs []error
+	if c.Server == "" {
+		errs = append(errs, errors.New("server is required"))
+	}
+	if c.Token == "" {
+		errs = append(errs, errors.New("token is required"))
+	}
+	if c.Name == "" {
+		errs = append(errs, errors.New("name is required"))
+	}
+	if c.Budget.CPUs <= 0 {
+		errs = append(errs, errors.New("budget.cpus must be > 0"))
+	}
+	if m, err := api.ParseSize(c.Budget.Memory); err != nil || m <= 0 {
+		errs = append(errs, fmt.Errorf("budget.memory must be a size like 8GiB, got %q", c.Budget.Memory))
+	}
+	if c.PidsLimit < 0 {
+		errs = append(errs, fmt.Errorf("pids_limit must be > 0, got %d", c.PidsLimit))
+	}
+	if c.VolumeRetention != "" {
+		if d, err := api.ParseDuration(c.VolumeRetention); err != nil || d < 0 {
+			errs = append(errs, fmt.Errorf("volume_retention must be a duration like 14d or 0, got %q", c.VolumeRetention))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Save writes the config with mode 0600 (it holds the machine token), creating the directory.
+func (c *Config) Save(path string) error {
+	path = expandHome(path)
+	b, err := yaml.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-*.yaml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

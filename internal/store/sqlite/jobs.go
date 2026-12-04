@@ -1,0 +1,400 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
+	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, cancel_req`
+
+func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
+	var j api.Job
+	var spec, labels string
+	var exit, started, finished sql.NullInt64
+	var created int64
+	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
+		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
+		&started, &finished, &j.CancelReq)
+	if err != nil {
+		return j, err
+	}
+	j.Spec, j.Labels = fromJSON[api.JobSpec](spec), fromJSON[map[string]string](labels)
+	if j.Labels == nil {
+		j.Labels = map[string]string{}
+	}
+	if exit.Valid {
+		code := int(exit.Int64)
+		j.ExitCode = &code
+	}
+	j.CreatedAt, j.StartedAt, j.FinishedAt = fromMs(created), fromNullMs(started), fromNullMs(finished)
+	return j, nil
+}
+
+func getJob(ctx context.Context, q querier, org, id string) (api.Job, error) {
+	j, err := scanJob(q.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND id = ?`, org, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return j, notFound("job", id, "jobs.list")
+	}
+	return j, err
+}
+
+func (s *Store) Job(ctx context.Context, org, id string) (api.Job, error) {
+	return getJob(ctx, s.db, org, id)
+}
+
+func (s *Store) ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error) {
+	var j api.Job
+	var size int64
+	err := s.tx(ctx, func(t *txn) error {
+		var err error
+		if j, err = getJob(ctx, t, org, id); err != nil {
+			return err
+		}
+		return t.QueryRowContext(ctx, `SELECT log_size FROM jobs WHERE id = ?`, id).Scan(&size)
+	})
+	if err != nil {
+		return nil, j, 0, err
+	}
+	b, size, err := s.readLogFile(org, id, offset, max, size)
+	return b, j, size, err
+}
+
+func (s *Store) Outputs(ctx context.Context, org, id string) (map[string][]byte, error) {
+	var out string
+	err := s.db.QueryRowContext(ctx, `SELECT outputs FROM jobs WHERE org = ? AND id = ?`, org, id).Scan(&out)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, notFound("job", id, "jobs.list")
+	}
+	m := fromJSON[map[string][]byte](out)
+	if m == nil {
+		m = map[string][]byte{}
+	}
+	return m, err
+}
+
+func (s *Store) Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Job, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	return selectJobs(ctx, s.db, org, f, limit)
+}
+
+// selectJobs returns matching jobs newest first; limit <= 0 means all.
+func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, limit int) ([]api.Job, error) {
+	query := `SELECT ` + jobCols + ` FROM jobs WHERE org = ?`
+	args := []any{org}
+	if len(f.States) > 0 {
+		query += ` AND state IN (` + placeholders(len(f.States)) + `)`
+		for _, st := range f.States {
+			args = append(args, st)
+		}
+	}
+	if f.Project != "" {
+		query += ` AND project = ?`
+		args = append(args, f.Project)
+	}
+	query += ` ORDER BY seq DESC`
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []api.Job{}
+	for rows.Next() && (limit <= 0 || len(out) < limit) {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		if labelsMatch(j.Labels, f.Labels) {
+			out = append(out, j)
+		}
+	}
+	return out, rows.Err()
+}
+
+func labelsMatch(have, want map[string]string) bool {
+	for k, v := range want {
+		if have[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) Submit(ctx context.Context, org string, sub store.Submission) (api.SubmitResult, error) {
+	var res api.SubmitResult
+	err := s.tx(ctx, func(t *txn) error {
+		var err error
+		res, err = t.submit(ctx, org, sub)
+		return err
+	})
+	return res, err
+}
+
+func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api.SubmitResult, error) {
+	req := sub.Request
+	if req.RequestID != "" {
+		var id string
+		var joined bool
+		err := t.QueryRowContext(ctx, `SELECT job_id, joined FROM requests WHERE org = ? AND token = ? AND request_id = ?`,
+			org, sub.Actor, req.RequestID).Scan(&id, &joined)
+		if err == nil {
+			j, err := getJob(ctx, t, org, id)
+			return api.SubmitResult{Job: j, Joined: joined}, err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return api.SubmitResult{}, err
+		}
+	}
+	if !store.ValidCommit(req.Commit) {
+		return api.SubmitResult{}, api.E(api.CodeBadRequest, "pass the full commit hash (git rev-parse HEAD)", "commit %q is not a full object name", req.Commit)
+	}
+	p, ok, err := currentProject(ctx, t, org, req.Project)
+	if err != nil {
+		return api.SubmitResult{}, err
+	}
+	if !ok {
+		return api.SubmitResult{}, unknownProject(req.Project)
+	}
+	spec, key, err := store.Resolve(p, req)
+	if err != nil {
+		return api.SubmitResult{}, err
+	}
+
+	res, found, err := t.findActive(ctx, org, key)
+	if err != nil || found {
+		if err == nil {
+			err = t.remember(ctx, org, sub, res)
+		}
+		return res, err
+	}
+	if req.IfIdle {
+		idle, err := t.idleMachineFits(ctx, org, sub.Waiting, spec)
+		if err != nil {
+			return res, err
+		}
+		if !idle {
+			return res, api.E(api.CodeNoIdleMachine, "machines.list", "no waiting machine can take %s/%s now", req.Project, req.Scope)
+		}
+	}
+
+	cpus, mem := spec.Total() // the job plus its services: what the scheduler fits
+	labels := req.Labels
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	id := newID("j")
+	_, err = t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
+		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
+		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires))
+	if err != nil {
+		return res, err
+	}
+	j, err := getJob(ctx, t, org, id)
+	if err != nil {
+		return res, err
+	}
+	res = api.SubmitResult{Job: j}
+	if err := t.marker(ctx, org, id, "queued %s/%s at %s (project v%d) by %s", j.Project, j.Scope, short(j.Commit), j.ProjectVer, sub.Actor); err != nil {
+		return res, err
+	}
+	if err := t.emit(ctx, jobEvent(api.EvJobQueued, sub.Actor, j, map[string]any{"state": j.State, "scope": j.Scope, "commit": j.Commit})); err != nil {
+		return res, err
+	}
+	return res, t.remember(ctx, org, sub, res)
+}
+
+// findActive returns the queued or running job with the dedupe key, if any. A job that is being
+// cancelled is not joined.
+func (t *txn) findActive(ctx context.Context, org, key string) (api.SubmitResult, bool, error) {
+	if key == "" {
+		return api.SubmitResult{}, false, nil
+	}
+	j, err := scanJob(t.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND dedupe_key = ?
+		AND state IN ('queued', 'running') AND cancel_req = 0 ORDER BY seq LIMIT 1`, org, key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.SubmitResult{}, false, nil
+	}
+	return api.SubmitResult{Job: j, Joined: true}, err == nil, err
+}
+
+func (t *txn) remember(ctx context.Context, org string, sub store.Submission, res api.SubmitResult) error {
+	if sub.Request.RequestID == "" {
+		return nil
+	}
+	_, err := t.ExecContext(ctx, `INSERT INTO requests (org, token, request_id, job_id, joined) VALUES (?, ?, ?, ?, ?)`,
+		org, sub.Actor, sub.Request.RequestID, res.Job.ID, res.Joined)
+	return err
+}
+
+// idleMachineFits applies the scheduler's own eligibility test to the waiting machines.
+func (t *txn) idleMachineFits(ctx context.Context, org string, waiting []string, spec api.JobSpec) (bool, error) {
+	if len(waiting) == 0 {
+		return false, nil
+	}
+	views, running, err := machineViews(ctx, t, org)
+	if err != nil {
+		return false, err
+	}
+	st, err := settings(ctx, t, org)
+	if err != nil {
+		return false, err
+	}
+	cpus, mem := spec.Total()
+	j := sched.Job{Need: sched.Resources{CPUs: cpus, Mem: mem}, Class: spec.Cost.Class, Requires: spec.Requires}
+	for _, name := range waiting {
+		if v, ok := views[name]; ok && sched.Eligible(v.sched, j, running.classes, st.Limits) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) Cancel(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error) {
+	res := api.CancelResult{Cancelled: []string{}, Stopping: []string{}}
+	err := s.tx(ctx, func(t *txn) error {
+		j, err := getJob(ctx, t, org, id)
+		if err != nil {
+			return err
+		}
+		if ownerOnly && j.SubmittedBy != actor {
+			return api.E(api.CodeForbidden, "ask a token with operate scope", "job %s was submitted by %s; a submit token may only cancel its own jobs", id, j.SubmittedBy)
+		}
+		return t.cancel(ctx, j, reason, actor, &res)
+	})
+	return res, err
+}
+
+func (s *Store) CancelMatching(ctx context.Context, org string, f api.JobFilter, reason, actor string) (api.CancelResult, error) {
+	res := api.CancelResult{Cancelled: []string{}, Stopping: []string{}}
+	active := []string{api.StateQueued, api.StateRunning}
+	if len(f.States) > 0 {
+		active = slices.DeleteFunc(slices.Clone(f.States), func(s string) bool { return !slices.Contains(active, s) })
+		if len(active) == 0 {
+			return res, nil
+		}
+	}
+	f.States = active
+	err := s.tx(ctx, func(t *txn) error {
+		jobs, err := selectJobs(ctx, t, org, f, 0)
+		if err != nil {
+			return err
+		}
+		for _, j := range jobs {
+			if err := t.cancel(ctx, j, reason, actor, &res); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return res, err
+}
+
+func (t *txn) cancel(ctx context.Context, j api.Job, reason, actor string, res *api.CancelResult) error {
+	if reason == "" {
+		reason = "cancelled by " + actor
+	}
+	switch {
+	case j.State == api.StateQueued:
+		res.Cancelled = append(res.Cancelled, j.ID)
+		return t.finish(ctx, j, api.StateCancelled, nil, reason, actor)
+	case j.State == api.StateRunning && !j.CancelReq:
+		res.Stopping = append(res.Stopping, j.ID)
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET cancel_req = 1, reason = ? WHERE id = ?`, reason, j.ID); err != nil {
+			return err
+		}
+		if err := t.marker(ctx, j.Org, j.ID, "cancel requested: %s", reason); err != nil {
+			return err
+		}
+		return t.emit(ctx, jobEvent(api.EvJobCancelRequested, actor, j, map[string]any{"reason": reason}))
+	case j.State == api.StateRunning:
+		res.Stopping = append(res.Stopping, j.ID)
+	}
+	return nil
+}
+
+// finish moves a job to a final state, ends its lease and emits job.finished.
+func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, reason, actor string) error {
+	var exitArg any
+	if exit != nil {
+		exitArg = *exit
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = ?, exit_code = ?, reason = ?, finished_at = ?,
+		lease_id = '', lease_expires = 0 WHERE id = ?`, state, exitArg, reason, ms(t.now), j.ID); err != nil {
+		return err
+	}
+	msg := state
+	if exit != nil {
+		msg += " (exit " + itoa(*exit) + ")"
+	}
+	if reason != "" {
+		msg += ": " + reason
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "%s", msg); err != nil {
+		return err
+	}
+	data := map[string]any{"state": state, "attempt": j.Attempt, "reason": reason}
+	if exit != nil {
+		data["exit_code"] = *exit
+	}
+	return t.emit(ctx, jobEvent(api.EvJobFinished, actor, j, data))
+}
+
+func (s *Store) Withdraw(ctx context.Context, org, id, actor string) (api.Job, error) {
+	var out api.Job
+	err := s.tx(ctx, func(t *txn) error {
+		j, err := getJob(ctx, t, org, id)
+		if err != nil {
+			return err
+		}
+		if !j.Handoff {
+			return api.E(api.CodeNotWithdrawable, "jobs.cancel", "job %s was not submitted as a handoff", id)
+		}
+		if j.State != api.StateQueued {
+			return api.E(api.CodeNotQueued, "jobs.wait "+id, "job %s is %s, not queued", id, j.State)
+		}
+		if err := t.finish(ctx, j, api.StateWithdrawn, nil, "withdrawn by "+actor, actor); err != nil {
+			return err
+		}
+		out, err = getJob(ctx, t, org, id)
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) Prioritize(ctx context.Context, org, id, actor string) (api.Job, error) {
+	var out api.Job
+	err := s.tx(ctx, func(t *txn) error {
+		j, err := getJob(ctx, t, org, id)
+		if err != nil {
+			return err
+		}
+		if j.State != api.StateQueued {
+			return api.E(api.CodeNotQueued, "jobs.get "+id, "job %s is %s, not queued", id, j.State)
+		}
+		var top int
+		if err := t.QueryRowContext(ctx, `SELECT COALESCE(MAX(priority), 0) FROM jobs WHERE org = ? AND state = 'queued'`, org).Scan(&top); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET priority = ? WHERE id = ?`, top+1, id); err != nil {
+			return err
+		}
+		if out, err = getJob(ctx, t, org, id); err != nil {
+			return err
+		}
+		return t.emit(ctx, jobEvent(api.EvJobPrioritized, actor, out, map[string]any{"priority": out.Priority}))
+	})
+	return out, err
+}
+
+func short(commit string) string { return commit[:min(12, len(commit))] }

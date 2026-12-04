@@ -1,0 +1,226 @@
+# Writing adapters
+
+This guide is written for AI agents (and people) that connect Pitlane to another tool: a local job queue, an agent runtime, a dashboard, a status check. Adapters live in your own repositories, never in this one. They use only the public contract described here.
+
+Placeholders used below: server `http://pitlane.example.ts.net:7420`, project `example`, token `$PITLANE_TOKEN`.
+
+## 1. Contract surfaces
+
+| Surface | Use it for | Source of truth |
+| --- | --- | --- |
+| CLI with `--json` | Shell adapters; anything that ships code (snapshots, uploads) | `pitlane help`, `pitlane <cmd> --help` |
+| HTTP API | Long-running adapters in any language | `pitlane schema` (offline) or `GET /v1/schema` |
+| Events (SSE) | Reacting to state changes without polling | `GET /v1/events` |
+| MCP | Agents that call tools directly | `pitlane mcp`, see [mcp.md](mcp.md) |
+
+All four come from one operation table (`internal/api/ops.go`): the HTTP route, the MCP tool (`jobs.submit` → `jobs_submit`) and the CLI command cannot drift apart. `pitlane schema` prints every operation (name, method, path, minimum scope, summary), the event types and the error codes as JSON. Read it instead of guessing.
+
+### HTTP
+
+- Every request except `/healthz` and `POST /v1/machines/join` sends `Authorization: Bearer <token>`.
+- JSON in, JSON out. A few endpoints are raw: `logs.get` (log bytes), `git.upload` (a git bundle), `events.watch` (SSE).
+- Writes accept an optional `request_id`. A retry with the same token and `request_id` returns the first result instead of acting twice. Always set it when you retry.
+- `jobs.wait` and `logs.get` long-poll with `wait_ms` (max 60000). Loop on them; never sleep-poll `jobs.get`.
+
+| Operation | HTTP | Scope |
+| --- | --- | --- |
+| `jobs.submit` | `POST /v1/jobs` | submit |
+| `jobs.list` | `GET /v1/jobs?state=&project=&label=k=v&limit=` | submit |
+| `jobs.get` / `jobs.wait` | `GET /v1/jobs/{id}` / `GET /v1/jobs/{id}/wait?wait_ms=` | submit |
+| `jobs.cancel` | `POST /v1/jobs/{id}/cancel` | submit (own jobs), operate (any) |
+| `jobs.cancel_matching` | `POST /v1/jobs/cancel` with `{"filter":{"labels":{…}}}` | operate |
+| `jobs.withdraw` | `POST /v1/jobs/{id}/withdraw` | submit |
+| `jobs.prioritize` | `POST /v1/jobs/{id}/prioritize` | operate |
+| `logs.get` | `GET /v1/jobs/{id}/log?offset=&wait_ms=` | submit |
+| `outputs.get` | `GET /v1/jobs/{id}/outputs` → `{name: base64}` | submit |
+| `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
+| `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | submit |
+| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `doctor` | see `pitlane schema` | varies |
+
+`logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
+
+**Shipping code.** A job names a commit that must already be in the server's mirror, or `jobs.submit` fails with `commit_missing`. The CLI does this for you: `--snapshot` commits the dirty work tree to a throwaway, deterministic commit, and `git.negotiate` plus `git.upload` send only the missing objects. Shell out to `pitlane submit` rather than reimplementing this. If you must do it over HTTP: `negotiate {commit}` → if not `present`, `git bundle create` the commit `--not` the returned `tips` you have locally → `POST` the bundle to `upload`.
+
+### Jobs
+
+States: `queued → running → passed | failed | cancelled | error`, plus `withdrawn` (a hand-off job taken back while queued) and `lost` (the lease expired more than `max_attempts` times). Final states: `passed failed cancelled withdrawn lost error`. A running job whose machine stops heartbeating goes back to `queued` (event `job.requeued`, `attempt` + 1), and its log continues with a `[pitlane] … requeued` line.
+
+A job's spec (image, command, env, cost, services) is frozen when it is submitted. Applying a new project version never changes a queued job.
+
+Dedupe: by default an identical active job (same project, scope, commit, command and extra submit env) is joined, and `SubmitResult.joined` is `true`. Labels are not part of the key: a joined job keeps the labels of whoever submitted it first. Pass `dedupe_key: ""` to never join. Hand-off jobs never join and are never joined.
+
+### Events
+
+`GET /v1/events?since=<seq>&types=job.started,job.finished` is a Server-Sent Events stream:
+
+```
+id: 1042
+event: job.finished
+data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:00Z","actor":"","job_id":"…","machine":"mac-1","project":"example","labels":{"session":"s-123"},"data":{"state":"passed","exit_code":0,"attempt":1}}
+
+: keepalive
+```
+
+- `id` is the event's `seq`, strictly increasing. On reconnect, send `Last-Event-ID: <last seq>` (or `?since=`). The server replays everything after it, so you miss nothing across restarts. Persist the last seq if you must survive your own restarts.
+- Lines starting with `:` are keep-alives (every 15 s). Ignore them.
+- There is no server-side label filter. Every job event carries the job's `labels`; filter on them client-side.
+- `GET /v1/events/list?since=&types=&limit=` returns the same events as a JSON page. It is also the audit log: events with an `actor` (token name) were caused by that token.
+
+| Type | Emitted when | `data` (v0.1) |
+| --- | --- | --- |
+| `job.queued` | a job is accepted (not when joined) | `state`, `scope`, `commit` |
+| `job.started` | a machine leased it (the event's `machine` names it) | `state`, `attempt` |
+| `job.requeued` | a lease expired or its machine was removed | `state`, `attempt`, `reason` |
+| `job.finished` | any final state | `state`, `attempt`, `reason`, `exit_code` (when there is one) |
+| `job.cancel_requested` | cancel on a running job (the machine stops it at its next heartbeat) | `reason` |
+| `job.prioritized` | moved to the front | `priority` |
+| `machine.invited` | a join code was created (never the code itself) | `expires_at`, `labels` |
+| `machine.joined` | a machine joined | `budget`, `labels`, `platform`, `version` |
+| `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
+| `machine.removed` | a machine was forgotten | |
+| `project.applied` | a new project version | `version` |
+| `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` |
+| `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
+
+Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.
+
+### Errors
+
+Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Branch on `code`, never on `message`. `next` names the operation or command that fixes it.
+
+| Code | HTTP | Meaning → what to do |
+| --- | --- | --- |
+| `bad_request` | 400 | Malformed input. Fix the request. |
+| `invalid_spec` | 400 | Project spec rejected by validation; `message` says where. |
+| `unknown_scope` | 400 | The project has no such scope → `projects.get`. |
+| `command_not_allowed` | 400 | A custom command on a scope without `allow_command`. Use the project's `run` scope. |
+| `unauthorized` | 401 | Missing or revoked token. |
+| `invite_invalid` | 401 | Join code unknown, used or expired → `machines.invite`. |
+| `forbidden` | 403 | The token lacks the scope. Don't retry. |
+| `not_found` / `unknown_project` | 404 | Wrong id or name → `jobs.list` / `projects.list`. |
+| `stale_lease` | 409 | Machine protocol only: the lease moved on. |
+| `not_queued` | 409 | Withdraw or prioritize lost the race: a machine already claimed the job. Follow it instead. |
+| `not_withdrawable` | 409 | Only hand-off jobs can be withdrawn. |
+| `no_idle_machine` | 409 | `if_idle` and no matching machine is waiting right now. Run locally, or submit without it. |
+| `conflict` | 409 | A concurrent change; re-read and retry. |
+| `commit_missing` | 412 | Upload first → `git.negotiate` + `git.upload` (the CLI's `--snapshot` / `--commit` do it). |
+| `no_capacity` | 422 | No online machine could ever fit this cost or these labels → `machines.list`. |
+| `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. |
+| `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
+
+### CLI
+
+`--json` prints the operation's result on stdout. Errors go to stderr with their `code` and `next`. Blocking commands (`run`, `wait`, `submit` without `--detach`) exit with:
+
+| Exit | Meaning |
+| --- | --- |
+| the job's own code | the job ran (0 passed, anything else failed; a failed job without a code gives 1; a timeout is usually 124) |
+| 2 | usage, client or server error, or the job ended in state `error` |
+| 3 | not taken: declined or withdrawn (hand-off) |
+| 4 | lost |
+| 130 | cancelled (including by SIGINT or SIGTERM to the CLI) |
+
+A test can exit 2, 3, 4 or 130 by itself. When the distinction matters, read `--result-file` or the job's `state` and `exit_code`, not the process status.
+
+## 2. Labels
+
+Labels are free-form `key=value` pairs that Pitlane stores, returns, filters on (`--label k=v`, `?label=k=v`, `filter.labels`) and copies into every job event. It never interprets them. Use these keys so adapters and people can read each other's jobs:
+
+| Key | Value |
+| --- | --- |
+| `requester` | Who asked: a person's handle or an agent's name |
+| `source` | The adapter that submitted the job, e.g. `local-queue`, `agent-runtime` |
+| `session` | The agent session or conversation id the result must go back to |
+| `branch` | Git branch name |
+| `pr` | Pull/merge request number |
+| `<adapter>.<key>` | Anything adapter-specific, namespaced, e.g. `local-queue.job=1234` |
+
+Keep values short, and never put secrets in labels: everyone with a `submit` token can read them.
+
+## 3. Recipes
+
+### (a) Hand-off from an existing job-directory queue
+
+Situation: a local queue already runs tests on one machine. It stores each job in a directory, say `$QUEUE/<id>/` with `log`, `state` and `exit`. You want it to give jobs to Pitlane when a remote machine is free, and to keep running them locally otherwise. The queue stays the source of truth for its users; Pitlane is one more place a job can run.
+
+Hook: just before the queue would start job `<id>` locally (or while it waits for a local slot), run:
+
+```sh
+#!/bin/sh
+# handoff.sh <job-dir> <scope> <repo-dir>; exit status tells the queue what happened
+job=$1 scope=$2 repo=$3
+rm -f "$job/result"
+pitlane submit --project example --scope "$scope" \
+  --snapshot --repo "$repo" \
+  --label source=local-queue --label "local-queue.job=$(basename "$job")" \
+  --label "requester=$(cat "$job/requester" 2>/dev/null || echo unknown)" \
+  --if-idle --claim-timeout 20s --decline-on-requeue \
+  --race-cmd "test -e '$job/local-slot-free'" \
+  --on-start "echo \"running on \$PITLANE_MACHINE as \$PITLANE_JOB_ID\" > '$job/state'" \
+  --log "$job/log" --out-dir "$job/outputs" --result-file "$job/result"
+case "$(cat "$job/result" 2>/dev/null)" in
+  "exit "*)   sed 's/^exit //' "$job/result" > "$job/exit"; exit 0 ;;  # finished remotely
+  declined*)  exit 10 ;;  # not taken: run it locally as before
+  lost)       exit 10 ;;  # remote machine vanished twice: run locally (or fail it)
+  cancelled)  exit 11 ;;  # cancelled (by the queue or an operator)
+  *)          exit 10 ;;  # "error <reason>" (e.g. image pull failed) or no result: run locally
+esac
+```
+
+What the flags do (each of `--if-idle`, `--claim-timeout`, `--race-cmd`, `--decline-on-requeue` implies `--handoff`):
+
+| Flag | Behaviour |
+| --- | --- |
+| `--handoff` | The job may be withdrawn. It gets no dedupe key, so taking it back never takes a job from someone else. |
+| `--if-idle` | Submit only if a machine that fits is waiting right now. Otherwise the result is `declined no_idle_machine` at once. |
+| `--claim-timeout 20s` | If no machine claims it within 20 s, withdraw it → `declined …`. |
+| `--race-cmd CMD` | Runs `sh -c CMD` every 2 s while the job is queued. Exit 0 means the local queue can run it now, so withdraw → `declined …`. |
+| `--decline-on-requeue` | If the remote machine loses the lease, withdraw instead of waiting for another remote machine. |
+| `--on-start CMD` | Runs once when a machine starts the job, with `PITLANE_JOB_ID` and `PITLANE_MACHINE` set. Use it to mirror "running remotely" into the queue's record. |
+| `--log FILE` | Appends the job log (including `[pitlane] …` lines) to FILE as it streams. |
+| `--out-dir DIR` | On finish, writes the files the job put in `$PITLANE_OUT`. |
+| `--result-file FILE` | On finish, writes exactly one line: `exit <n>`, `declined <reason>` (reason: `no_idle_machine`, `no_capacity`, `claim_timeout`, `race`, `requeued`, `withdrawn`), `lost`, `cancelled` or `error <reason>`. `error detached` (exit 130): a signal stopped a submission that had joined someone else's identical job; that job keeps running for them and was not cancelled. |
+| `--commit SHA` | Instead of `--snapshot`, if the queue already pinned a commit. |
+
+Withdrawing can lose a race: a machine may claim the job at the same moment. Then withdraw returns `not_queued` and `submit` keeps following the job to its end. The result file then says `exit <n>`, and you must not also run the job locally.
+
+**Cancelling.** To abort a handed-off job, send SIGTERM (or SIGINT) to the `pitlane submit` process, the same signal the queue already uses for local jobs. It cancels the remote job (or withdraws it if still queued), writes `cancelled` and exits 130. Don't SIGKILL it first: the remote job would keep running. As a fallback, an `operate` token can run `pitlane cancel --label local-queue.job=<id>`.
+
+**Class caveat: hand off light scopes only.** Pitlane enforces class limits such as `full: 1` across all its machines, but it cannot see what the local queue runs. If full suites run both locally and through Pitlane, two can run at once. Hand off only scopes whose class the local queue does not also enforce (typically lint and unit), or route every job of that class through Pitlane.
+
+### (b) Agent runtime adapter
+
+Goal: coding agents in some runtime request test runs, and each result goes back to the session that asked.
+
+1. Give the runtime a `submit` token (see [mcp.md](mcp.md)). Agents that speak MCP can use `jobs_run` directly and need no adapter.
+2. Submit with the session in the labels and return at once:
+   ```sh
+   pitlane submit --project example --scope unit --snapshot --repo "$WORKTREE" \
+     --label session="$SESSION_ID" --label requester="$AGENT_NAME" --label source=agent-runtime \
+     --detach --json
+   ```
+3. One long-lived watcher per runtime (not per job) reads `GET /v1/events?types=job.started,job.requeued,job.finished`. It keeps only events whose `labels.session` belongs to a live session and resumes with `Last-Event-ID` after reconnecting.
+4. On `job.finished`, fetch the tail of `GET /v1/jobs/{id}/log` and, if needed, `outputs.get`. Post `state`, `exit_code`, the tail and the job id to the session. On `job.requeued`, tell the session the job restarted; don't treat it as a failure.
+5. When a session ends, cancel what it left running: `POST /v1/jobs/{id}/cancel` for each of its jobs (`jobs.list?label=session=<id>&state=queued,running`).
+
+### (c) Status checks and dashboards
+
+1. Backfill: `GET /v1/jobs?state=queued,running` and `GET /v1/machines`.
+2. Stream: `GET /v1/events?since=<seq>` from the last seq you stored (`since` is a sequence number, not a time; with nothing stored, start at 0 and let replayed events update the backfill). Apply each event to your view keyed by `job_id`, ignoring events whose `seq` is not newer than the last one applied to that job. Updates are then idempotent and replays are harmless.
+3. For commit status checks, map `job.started` → pending, `passed` → success, `failed`/`error`/`lost` → failure, `cancelled`/`withdrawn` → cancelled. Key the check by `project`, `scope` and `commit` (or labels `branch` and `pr`).
+4. Capacity panels: `machines.list` gives `free_cpus`, `free_memory`, `state`, `online`, `waiting` and `jobs` per machine. `settings.get` gives the class limits.
+
+## 4. An adapter is correct when…
+
+- [ ] It decides outcomes from `--result-file` or the job's `state`/`exit_code`, never from the CLI exit status alone.
+- [ ] It handles every final state: `passed failed cancelled error withdrawn lost`.
+- [ ] It survives `job.requeued`: the same job id, `attempt` + 1, and the log continues.
+- [ ] It resumes the event stream with `Last-Event-ID`/`since` and tolerates replays, unknown event types and unknown fields.
+- [ ] Every write it retries carries a `request_id`.
+- [ ] It branches on error `code` and follows `next`; it never parses `message`.
+- [ ] Every job it submits carries `source` and, where it applies, `requester`/`session`/`branch`/`pr` labels, and it lists and cancels by label.
+- [ ] When its own work is cancelled, it cancels or withdraws the Pitlane job (SIGTERM to `pitlane submit`, or `jobs.cancel`), so nothing runs orphaned.
+- [ ] A hand-off adapter treats `not_queued` on withdraw as "a machine has it", and hands off only scopes whose class limit Pitlane alone enforces.
+- [ ] It uses the least token scope that works (`submit` for nearly everything) and never logs the token.
+- [ ] It never assumes a particular machine, a single attempt, or that a queued job starts within a fixed time.
+- [ ] It was tested against: a claim timeout, a lost lease (stop the agent mid-job), cancel while queued and while running, a withdraw race, and a server restart during an event stream.

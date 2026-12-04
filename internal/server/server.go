@@ -1,0 +1,288 @@
+// Package server is `pitlane serve`: the HTTP API over a Store and the git relay, the lease long-poll,
+// the event stream and the lease reaper. Routes and scope checks come from api.Ops.
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/gitrelay"
+	"github.com/sunamity/pitlane/internal/store"
+	"github.com/sunamity/pitlane/internal/store/sqlite"
+)
+
+// Options configure New.
+type Options struct {
+	DataDir   string       // database, logs, git mirrors, admin.token
+	PublicURL string       // shown in invites; default: the URL the invite request came in on
+	Logger    *slog.Logger // default slog.Default()
+}
+
+// Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
+type Server struct {
+	opts  Options
+	store store.Store
+	relay *gitrelay.Relay
+	log   *slog.Logger
+
+	mu      sync.Mutex
+	waiting map[string]int // "org/machine" -> open lease polls
+
+	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
+	gitSlots   chan struct{}
+	uploadWait time.Duration // uploadSlotWait; tests shorten it
+}
+
+// Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
+// no slot within uploadSlotWait is refused with `busy` (the CLI retries); a machine's bundle
+// download waits for a slot, since the machine can do nothing else with its lease meanwhile.
+const (
+	gitConcurrency = 4
+	uploadSlotWait = 5 * time.Second
+)
+
+// gitSlot takes a slot, waiting at most wait (forever if wait < 0) or until ctx ends. It returns
+// the release function, or a `busy` error.
+func (s *Server) gitSlot(ctx context.Context, wait time.Duration) (func(), error) {
+	release := func() { <-s.gitSlots }
+	select {
+	case s.gitSlots <- struct{}{}:
+		return release, nil
+	default:
+	}
+	var timeout <-chan time.Time
+	if wait >= 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case s.gitSlots <- struct{}{}:
+		return release, nil
+	case <-timeout:
+		return nil, api.E(api.CodeBusy, "retry", "the server is busy with %d git uploads and bundles; retry in a few seconds", gitConcurrency)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// New opens the data directory (creating it and the SQLite database if needed).
+func New(ctx context.Context, opts Options) (*Server, error) {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.DataDir == "" {
+		return nil, errors.New("server: DataDir is required")
+	}
+	if err := os.MkdirAll(opts.DataDir, 0o750); err != nil {
+		return nil, err
+	}
+	st, err := sqlite.Open(ctx, sqlite.Options{
+		Path:   filepath.Join(opts.DataDir, "pitlane.db"),
+		LogDir: filepath.Join(opts.DataDir, "logs"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("opening the database: %w", err)
+	}
+	relay, err := gitrelay.New(filepath.Join(opts.DataDir, "git"), filepath.Join(opts.DataDir, "tmp"))
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	return &Server{opts: opts, store: st, relay: relay, log: opts.Logger, waiting: map[string]int{},
+		gitSlots: make(chan struct{}, gitConcurrency), uploadWait: uploadSlotWait}, nil
+}
+
+// Close closes the store. Stop Run and the HTTP server first.
+func (s *Server) Close() error { return s.store.Close() }
+
+// How often the retention task runs, and how long after start it first runs.
+const (
+	retentionEvery = time.Hour
+	retentionFirst = time.Minute
+)
+
+// Run reaps expired leases every second, and applies the retention every hour, until ctx is done.
+func (s *Server) Run(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	retain := time.NewTimer(retentionFirst)
+	defer retain.Stop()
+	var pass sync.WaitGroup
+	defer pass.Wait() // the store is closed after Run returns
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if n, err := s.store.Reap(ctx, api.DefaultOrg); err != nil && ctx.Err() == nil {
+				s.log.Error("reaper", "err", err)
+			} else if n > 0 {
+				s.log.Info("reaper: expired leases handled", "jobs", n)
+			}
+		case <-retain.C:
+			// In the background: a long git gc must not hold up lease reaping. The timer is
+			// re-armed only when the pass ends, so passes never overlap.
+			pass.Add(1)
+			go func() {
+				defer pass.Done()
+				s.retain(ctx, time.Now())
+				retain.Reset(retentionEvery)
+			}()
+		}
+	}
+}
+
+// retain deletes jobs that finished longer than the retention ago (rows, logs, outputs), then
+// prunes each project's mirror of commits no stored job uses and nobody has uploaded, negotiated
+// or submitted within the retention. It logs one summary line, nothing per job.
+func (s *Server) retain(ctx context.Context, now time.Time) {
+	org := api.DefaultOrg
+	st, err := s.store.Settings(ctx, org)
+	if err != nil {
+		s.log.Error("retention", "err", err)
+		return
+	}
+	keepFor := store.Retention(st)
+	if keepFor == 0 {
+		return
+	}
+	cutoff := now.Add(-keepFor)
+	jobs, err := s.store.Purge(ctx, org, cutoff)
+	if err != nil {
+		s.log.Error("retention: purging jobs", "err", err)
+	}
+	commits, err := s.store.Commits(ctx, org)
+	if err != nil {
+		s.log.Error("retention: listing commits", "err", err)
+		return
+	}
+	projects, err := s.relay.Projects(org)
+	if err != nil {
+		s.log.Error("retention: listing mirrors", "err", err)
+		return
+	}
+	pruned := 0
+	for _, p := range projects {
+		n, err := s.relay.Prune(ctx, org, p, commits[p], cutoff)
+		if err != nil {
+			s.log.Error("retention: pruning mirror", "project", p, "err", err)
+		}
+		pruned += n
+	}
+	if jobs > 0 || pruned > 0 {
+		s.log.Info("retention: removed old data", "jobs", jobs, "mirror_commits", pruned, "older_than", cutoff.UTC().Format(time.RFC3339))
+	}
+}
+
+// AdminTokenPath is where the bootstrap admin token is written.
+func (s *Server) AdminTokenPath() string { return filepath.Join(s.opts.DataDir, "admin.token") }
+
+// EnsureAdminToken creates an admin token if none exists and writes its secret to
+// AdminTokenPath (0600). It reports whether it created one.
+func (s *Server) EnsureAdminToken(ctx context.Context) (bool, error) {
+	ok, err := s.store.HasScope(ctx, api.DefaultOrg, api.ScopeAdmin)
+	if err != nil || ok {
+		return false, err
+	}
+	name := "admin"
+	secret, err := s.CreateToken(ctx, name, api.ScopeAdmin)
+	if api.IsCode(err, api.CodeConflict) {
+		name = "admin-" + randomString(6)
+		secret, err = s.CreateToken(ctx, name, api.ScopeAdmin)
+	}
+	if err != nil {
+		return false, err
+	}
+	path := s.AdminTokenPath()
+	if err := os.WriteFile(path, []byte(secret), 0o600); err != nil {
+		return false, err
+	}
+	return true, os.Chmod(path, 0o600)
+}
+
+// CreateToken creates an API token in the default org and returns its secret.
+func (s *Server) CreateToken(ctx context.Context, name string, scopes ...string) (string, error) {
+	secret := newSecret("plt_")
+	_, err := s.store.CreateToken(ctx, api.DefaultOrg, name, scopes, hashSecret(secret), "")
+	return secret, err
+}
+
+func (s *Server) startWaiting(org, machine string) func() {
+	key := org + "/" + machine
+	s.mu.Lock()
+	s.waiting[key]++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if s.waiting[key]--; s.waiting[key] <= 0 {
+			delete(s.waiting, key)
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *Server) isWaiting(org, machine string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiting[org+"/"+machine] > 0
+}
+
+func (s *Server) waitingMachines(org string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for key := range s.waiting {
+		if len(key) > len(org) && key[:len(org)+1] == org+"/" {
+			out = append(out, key[len(org)+1:])
+		}
+	}
+	return out
+}
+
+// poll calls check until it reports done, the store changes no more before wait, or ctx ends.
+// The change channel is taken before each check so no change is missed.
+func (s *Server) poll(ctx context.Context, wait time.Duration, check func() (bool, error)) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		changed := s.store.Changes()
+		if done, err := check(); done || err != nil {
+			return err
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+var secretEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+func randomString(nBytes int) string {
+	b := make([]byte, nBytes)
+	rand.Read(b)
+	return secretEncoding.EncodeToString(b)
+}
+
+// newSecret returns prefix + 160 random bits.
+func newSecret(prefix string) string { return prefix + randomString(20) }
+
+func hashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}

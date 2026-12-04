@@ -1,0 +1,40 @@
+# Pitlane
+
+> Self-hosted, technology-agnostic control plane for test runs. Jobs (project + scope + commit) run in a fresh container from the project's own image on whichever joined machine has free capacity. Everything, setup included, is available as HTTP API, MCP tools (`pitlane mcp`) and a JSON CLI generated from one operation table.
+
+Key facts for agents:
+- Run tests remotely like local ones: `pitlane run --project P --scope S` (or `pitlane run --project P -- <cmd>` on an `allow_command` scope). It ships the dirty work tree as a snapshot, streams the log, and exits with the job's exit code. 130 = cancelled, 3 = not taken, 4 = lost, 2 = usage/server error or job state `error` (`pitlane help exit-codes`).
+- Over MCP, prefer the `jobs_run` tool (snapshot + submit + wait + log tail), then `jobs_wait`/`logs_tail`.
+- Label every job you submit: `requester`, `session`, `source`, `branch`, `pr`. Filter and cancel by label.
+- Errors are `{"code","message","next"}`. Branch on `code` and call `next`.
+- The contract is machine-readable: `pitlane schema` (offline; operations, event types, error codes, exit codes, result-file lines) or `GET /v1/schema`.
+- Token scopes: `submit` (coding agents), `operate` (cancel any job, drain machines), `admin` (projects, tokens, invites).
+
+## Docs
+
+- [README](README.md): what Pitlane is, quickstart
+- [Adapter guide](docs/adapters.md): HTTP, events (SSE), CLI `--json`, error codes, labels, hand-off from a local queue, agent-runtime and dashboard recipes, correctness checklist
+- [MCP](docs/mcp.md): client config, tool list, token scopes per agent role
+- [Operations](docs/operations.md): server install (systemd), bootstrap, projects, joining machines, drain/upgrade/backup, troubleshooting
+- [Architecture](docs/architecture.md): design and rationale
+
+## Contract
+
+- [internal/api/ops.go](internal/api/ops.go): the operation table (HTTP route, scope, MCP tool, CLI command)
+- [internal/api/types.go](internal/api/types.go): wire types (ProjectSpec, SubmitRequest, Job, Event, …)
+- [internal/api/errors.go](internal/api/errors.go): stable error codes and HTTP statuses
+
+## Examples
+
+- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, services, scopes, an `allow_command` run scope)
+- [examples/images/node/Dockerfile](examples/images/node/Dockerfile): a project image FROM any base
+
+## Key commands
+
+- `pitlane login --server URL --token T`
+- `pitlane run [--project P] [--scope S] [--label k=v] [--detach] [-- cmd...]`
+- `pitlane submit --project P --scope S --snapshot --repo DIR [--handoff --if-idle --claim-timeout D --race-cmd CMD --decline-on-requeue --on-start CMD] [--log F --out-dir D --result-file F]`
+- `pitlane wait JOB`, `pitlane logs JOB -f`, `pitlane jobs --label k=v --json`, `pitlane cancel JOB | --label k=v`, `pitlane outputs JOB --out-dir D`
+- `pitlane machines`, `pitlane machine invite|join|leave|drain|pause|resume|remove`
+- `pitlane project apply FILE [--dry-run]`, `pitlane project get|history|rollback`, `pitlane settings`
+- `pitlane token create NAME --scope submit|operate|admin`, `pitlane tokens`, `pitlane events -f`, `pitlane doctor`, `pitlane schema`, `pitlane mcp`

@@ -1,0 +1,185 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// DefaultConfigPath is where Main looks for serve.yaml.
+const DefaultConfigPath = "/etc/pitlane/serve.yaml"
+
+// Config is serve.yaml: the bootstrap settings. Everything else is data managed through the API.
+type Config struct {
+	Listen    string `yaml:"listen"` // "tailscale", "IP" or "IP:PORT"
+	Port      int    `yaml:"port"`
+	DataDir   string `yaml:"data_dir"`
+	PublicURL string `yaml:"public_url"`
+}
+
+// LoadConfig reads serve.yaml. A missing file at the default path means all defaults.
+func LoadConfig(path string, mustExist bool) (Config, error) {
+	cfg := Config{Listen: "tailscale", Port: 7420, DataDir: "/var/lib/pitlane"}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) && !mustExist {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 7420
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = "tailscale"
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = "/var/lib/pitlane"
+	}
+	return cfg, nil
+}
+
+var (
+	tailnetV4 = netip.MustParsePrefix("100.64.0.0/10")
+	tailnetV6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+// ListenAddr resolves cfg.Listen to host:port and refuses anything but a tailnet or loopback address.
+func ListenAddr(ctx context.Context, cfg Config) (string, error) {
+	listen := strings.TrimSpace(cfg.Listen)
+	if listen == "tailscale" {
+		ip, err := tailscaleIP(ctx)
+		if err != nil {
+			return "", err
+		}
+		listen = ip
+	}
+	var ap netip.AddrPort
+	if a, err := netip.ParseAddr(listen); err == nil {
+		ap = netip.AddrPortFrom(a, uint16(cfg.Port))
+	} else if ap, err = netip.ParseAddrPort(listen); err != nil {
+		return "", fmt.Errorf("listen %q: want \"tailscale\", an IP or IP:PORT", cfg.Listen)
+	}
+	if !allowedListen(ap.Addr()) {
+		return "", fmt.Errorf("refusing to listen on %s: only tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48) and loopback addresses are allowed; use --listen-unsafe to override", ap.Addr())
+	}
+	return ap.String(), nil
+}
+
+func allowedListen(a netip.Addr) bool {
+	a = a.Unmap()
+	if !a.IsValid() || a.IsUnspecified() {
+		return false
+	}
+	return a.IsLoopback() || tailnetV4.Contains(a) || tailnetV6.Contains(a)
+}
+
+func tailscaleIP(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, "tailscale", "ip", "-4").Output()
+	if err != nil {
+		return "", fmt.Errorf("listen: tailscale: running `tailscale ip -4`: %w (is Tailscale installed and up?)", err)
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	if line == "" {
+		return "", errors.New("listen: tailscale: `tailscale ip -4` printed no address")
+	}
+	return strings.TrimSpace(line), nil
+}
+
+// Main runs `pitlane serve` until ctx is done. Flags: --config PATH, --listen-unsafe ADDR.
+func Main(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	configPath := flags.String("config", DefaultConfigPath, "path to serve.yaml")
+	unsafeAddr := flags.String("listen-unsafe", "", "listen on this address without the tailnet/loopback check (tests only)")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	explicit := false
+	flags.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "config" })
+	cfg, err := LoadConfig(*configPath, explicit)
+	if err != nil {
+		return err
+	}
+	log := slog.Default()
+
+	addr := *unsafeAddr
+	if addr == "" {
+		if addr, err = ListenAddr(ctx, cfg); err != nil {
+			return err
+		}
+	} else {
+		log.Warn("listening without the tailnet/loopback check", "addr", addr)
+	}
+
+	srv, err := New(ctx, Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+	created, err := srv.EnsureAdminToken(ctx)
+	if err != nil {
+		return fmt.Errorf("creating the admin token: %w", err)
+	}
+	if created {
+		log.Info("created an admin token", "file", srv.AdminTokenPath())
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	// Request contexts derive from runCtx so long polls and event streams end at shutdown, which
+	// also happens when Serve fails.
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	hs := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		srv.Run(runCtx)
+	}()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve(ln) }()
+	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir)
+
+	select {
+	case <-ctx.Done():
+	case err = <-serveErr:
+	}
+	stop()
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if hs.Shutdown(shutdown) != nil {
+		hs.Close()
+	}
+	wg.Wait()
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	return err
+}

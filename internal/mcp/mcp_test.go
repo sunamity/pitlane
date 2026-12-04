@@ -1,0 +1,333 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client"
+	"github.com/sunamity/pitlane/internal/client/clienttest"
+)
+
+type session struct {
+	t      *testing.T
+	in     *io.PipeWriter
+	mu     sync.Mutex
+	byID   map[string]chan map[string]any
+	others chan map[string]any
+	done   chan error
+}
+
+func start(t *testing.T, factory func() (*client.Client, error)) *session {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &session{t: t, in: inW, byID: map[string]chan map[string]any{}, others: make(chan map[string]any, 10), done: make(chan error, 1)}
+	srv := &Server{Version: "test", Client: factory}
+	go func() { s.done <- srv.Serve(ctx, inR, outW); outW.Close() }()
+	go func() {
+		sc := bufio.NewScanner(outR)
+		sc.Buffer(nil, 1<<24)
+		for sc.Scan() {
+			var m map[string]any
+			if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+				t.Errorf("server wrote non-JSON: %q", sc.Text())
+				continue
+			}
+			id := fmt.Sprint(m["id"])
+			s.mu.Lock()
+			ch := s.byID[id]
+			s.mu.Unlock()
+			if ch != nil {
+				ch <- m
+			} else {
+				s.others <- m
+			}
+		}
+	}()
+	t.Cleanup(func() { inW.Close(); cancel() })
+	return s
+}
+
+func (s *session) send(v any) {
+	b, _ := json.Marshal(v)
+	if _, err := s.in.Write(append(b, '\n')); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// call sends a request and returns a channel for its response.
+func (s *session) call(id int, method string, params any) chan map[string]any {
+	ch := make(chan map[string]any, 1)
+	s.mu.Lock()
+	s.byID[fmt.Sprint(id)] = ch
+	s.mu.Unlock()
+	s.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	return ch
+}
+
+func (s *session) rpc(id int, method string, params any) map[string]any {
+	s.t.Helper()
+	select {
+	case m := <-s.call(id, method, params):
+		return m
+	case <-time.After(10 * time.Second):
+		s.t.Fatalf("no answer to %s", method)
+	}
+	return nil
+}
+
+// tool calls a tool and returns the decoded text content and isError.
+func (s *session) tool(id int, name string, args any) (map[string]any, bool) {
+	s.t.Helper()
+	m := s.rpc(id, "tools/call", map[string]any{"name": name, "arguments": args})
+	if m["error"] != nil {
+		s.t.Fatalf("rpc error: %v", m["error"])
+	}
+	res := m["result"].(map[string]any)
+	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+	var v map[string]any
+	if err := json.Unmarshal([]byte(text), &v); err != nil {
+		var arr []any
+		if json.Unmarshal([]byte(text), &arr) == nil {
+			return map[string]any{"items": arr}, res["isError"].(bool)
+		}
+		s.t.Fatalf("tool text not JSON: %q", text)
+	}
+	return v, res["isError"].(bool)
+}
+
+func fakeClient(f *clienttest.Fake) func() (*client.Client, error) {
+	return func() (*client.Client, error) { return client.New(client.Config{Server: f.URL, Token: "tok"}), nil }
+}
+
+func TestHandshakeAndList(t *testing.T) {
+	s := start(t, func() (*client.Client, error) { return nil, errors.New("no server configured: run pitlane login") })
+	init := s.rpc(1, "initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "t", "version": "1"}})
+	res := init["result"].(map[string]any)
+	if res["protocolVersion"] != "2025-06-18" || res["capabilities"].(map[string]any)["tools"] == nil || init["jsonrpc"] != "2.0" {
+		t.Fatalf("initialize: %v", init)
+	}
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	if p := s.rpc(2, "ping", nil); p["result"] == nil {
+		t.Fatalf("ping %v", p)
+	}
+	list := s.rpc(3, "tools/list", map[string]any{})["result"].(map[string]any)["tools"].([]any)
+	names := map[string]bool{}
+	for _, raw := range list {
+		tl := raw.(map[string]any)
+		name := tl["name"].(string)
+		if names[name] {
+			t.Errorf("duplicate tool %s", name)
+		}
+		names[name] = true
+		sch := tl["inputSchema"].(map[string]any)
+		if sch["type"] != "object" || sch["required"] == nil || tl["description"] == "" {
+			t.Errorf("%s: bad schema %v", name, sch)
+		}
+	}
+	for _, op := range api.Ops {
+		if names[ToolName(op)] != op.MCP {
+			t.Errorf("op %s: MCP=%v but listed=%v", op.Name, op.MCP, names[ToolName(op)])
+		}
+	}
+	if !names["jobs_run"] || !names["logs_tail"] {
+		t.Fatal("composite tools missing")
+	}
+	// tools/list works without a server; calls report the config error
+	v, isErr := s.tool(4, "jobs_list", map[string]any{})
+	if !isErr || v["code"] != "no_server" || v["next"] == nil {
+		t.Fatalf("%v %v", v, isErr)
+	}
+	if m := s.rpc(5, "bogus/method", nil); m["error"].(map[string]any)["code"].(float64) != -32601 {
+		t.Fatalf("%v", m)
+	}
+	if m := s.rpc(6, "tools/call", map[string]any{"name": "nope"}); m["error"] == nil {
+		t.Fatal("unknown tool accepted")
+	}
+	// an older protocol version the server supports is echoed
+	if r := s.rpc(7, "initialize", map[string]any{"protocolVersion": "2025-03-26"}); r["result"].(map[string]any)["protocolVersion"] != "2025-03-26" {
+		t.Fatalf("%v", r)
+	}
+	// a notification never gets an answer
+	select {
+	case m := <-s.others:
+		t.Fatalf("unexpected message %v", m)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestToolCalls(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Token = "tok"
+	s := start(t, fakeClient(f))
+	s.rpc(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	id := f.AddJob(api.Job{Project: "p", Scope: "s", Handoff: true})
+
+	v, isErr := s.tool(2, "jobs_get", map[string]any{"id": id})
+	if isErr || v["id"] != id || v["state"] != "queued" {
+		t.Fatalf("jobs_get %v", v)
+	}
+	if _, isErr := s.tool(3, "jobs_list", map[string]any{"state": "queued", "project": "p", "limit": 1000000}); isErr {
+		t.Fatal("jobs_list failed")
+	}
+	if q := f.CallsOf("jobs.list")[0].Query; q["limit"][0] != "1000000" || q["state"][0] != "queued" {
+		t.Fatalf("query %v", q)
+	}
+	v, isErr = s.tool(4, "jobs_cancel", map[string]any{"id": id, "reason": "not needed"})
+	if isErr || v["cancelled"].([]any)[0] != id {
+		t.Fatalf("cancel %v", v)
+	}
+	call := f.CallsOf("jobs.cancel")[0]
+	if call.Path["id"] != id || !strings.Contains(string(call.Body), `"reason":"not needed"`) || strings.Contains(string(call.Body), `"id"`) {
+		t.Fatalf("cancel call %+v %s", call.Path, call.Body)
+	}
+	// API errors come back as isError with code/message/next
+	v, isErr = s.tool(5, "jobs_withdraw", map[string]any{"id": id})
+	if !isErr || v["code"] != api.CodeNotQueued || v["next"] != "jobs.wait" {
+		t.Fatalf("withdraw %v", v)
+	}
+	v, isErr = s.tool(6, "jobs_get", map[string]any{"id": id, "bogus": 1})
+	if !isErr || v["code"] != api.CodeBadRequest || !strings.Contains(v["message"].(string), "bogus") {
+		t.Fatalf("unknown arg %v", v)
+	}
+	v, isErr = s.tool(7, "jobs_get", map[string]any{})
+	if !isErr || v["code"] != api.CodeBadRequest {
+		t.Fatalf("missing id %v", v)
+	}
+	// 204 ops
+	if v, isErr = s.tool(8, "tokens_revoke", map[string]any{"name": "old"}); isErr || v["ok"] != true {
+		t.Fatalf("revoke %v", v)
+	}
+	// raw log op
+	id2 := f.AddJob(api.Job{Project: "p", State: api.StateRunning, Machine: "m1"})
+	f.AppendLog(id2, "a\nb\nc\n")
+	v, isErr = s.tool(9, "logs_get", map[string]any{"id": id2, "offset": 2})
+	if isErr || v["log"] != "b\nc\n" || v["next_offset"].(float64) != 6 || v["state"] != "running" || v["machine"] != "m1" {
+		t.Fatalf("logs_get %v", v)
+	}
+	v, _ = s.tool(10, "logs_tail", map[string]any{"id": id2, "lines": 2})
+	if v["log_tail"] != "b\nc\n" {
+		t.Fatalf("logs_tail %v", v)
+	}
+	// typed body
+	f.Canned["machines.invite"] = api.Invite{Code: "c"}
+	if v, isErr = s.tool(11, "machines_invite", map[string]any{"ttl": "1h", "labels": []string{"linux"}}); isErr || v["code"] != "c" {
+		t.Fatalf("invite %v", v)
+	}
+	var ir api.InviteRequest
+	json.Unmarshal(f.CallsOf("machines.invite")[0].Body, &ir)
+	if ir.TTL != "1h" || ir.Labels[0] != "linux" {
+		t.Fatalf("invite body %+v", ir)
+	}
+}
+
+func TestPingDuringLongCall(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	s := start(t, fakeClient(f))
+	id := f.AddJob(api.Job{Project: "p"})
+	long := s.call(2, "tools/call", map[string]any{"name": "jobs_wait", "arguments": map[string]any{"id": id, "wait_ms": 5000}})
+	time.Sleep(50 * time.Millisecond)
+	if p := s.rpc(3, "ping", nil); p["result"] == nil {
+		t.Fatal("ping blocked")
+	}
+	select {
+	case <-long:
+		t.Fatal("wait returned early")
+	default:
+	}
+	// cancelling the request ends the call
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": 2}})
+	select {
+	case m := <-long:
+		if !m["result"].(map[string]any)["isError"].(bool) {
+			t.Fatalf("cancelled call: %v", m)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancel did not end the call")
+	}
+}
+
+func TestJobsRun(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, k := range []string{"AUTHOR", "COMMITTER"} {
+		t.Setenv("GIT_"+k+"_NAME", "tester")
+		t.Setenv("GIT_"+k+"_EMAIL", "tester@example.invalid")
+	}
+	repo := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "init"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "x.go"), []byte("package x"), 0o644)
+
+	f := clienttest.New()
+	defer f.Close()
+	var mu sync.Mutex
+	var commit string
+	f.OnNegotiate = func(p string, r api.NegotiateRequest) api.NegotiateResult {
+		mu.Lock()
+		commit = r.Commit
+		mu.Unlock()
+		return api.NegotiateResult{}
+	}
+	f.OnUpload = func(p string, b []byte) (api.UploadResult, *api.Error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return api.UploadResult{Commits: []string{commit}}, nil
+	}
+	go func() {
+		for len(f.CallsOf("jobs.submit")) == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		f.Start("j1", "m1")
+		for i := 1; i <= 250; i++ {
+			f.AppendLog("j1", fmt.Sprintf("line %d\n", i))
+		}
+		f.Finish("j1", api.StateFailed, clienttest.Exit(1), "")
+	}()
+	s := start(t, fakeClient(f))
+	v, isErr := s.tool(1, "jobs_run", map[string]any{"project": "p", "command": "go test ./...", "repo_path": repo, "labels": map[string]any{"requester": "agent"}, "wait_seconds": 10})
+	if isErr {
+		t.Fatalf("jobs_run: %v", v)
+	}
+	job := v["job"].(map[string]any)
+	tail := v["log_tail"].(string)
+	if job["state"] != "failed" || job["exit_code"].(float64) != 1 || v["done"] != true {
+		t.Fatalf("job %v", job)
+	}
+	if strings.Count(tail, "\n") != 200 || !strings.HasPrefix(tail, "line 51\n") || !strings.HasSuffix(tail, "line 250\n") {
+		t.Fatalf("tail has %d lines: %.40q", strings.Count(tail, "\n"), tail)
+	}
+	var req api.SubmitRequest
+	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
+	mu.Lock()
+	defer mu.Unlock()
+	if req.Scope != "run" || req.Command != "go test ./..." || req.Labels["requester"] != "agent" || req.Commit != commit || len(f.CallsOf("git.upload")) != 1 {
+		t.Fatalf("submit %+v", req)
+	}
+
+	// wait_seconds 0 returns the queued job at once
+	f2 := clienttest.New()
+	defer f2.Close()
+	s2 := start(t, fakeClient(f2))
+	v, isErr = s2.tool(1, "jobs_run", map[string]any{"project": "p", "scope": "light", "repo_path": repo, "wait_seconds": 0})
+	if isErr || v["done"] != false || v["next"] == nil {
+		t.Fatalf("no wait: %v", v)
+	}
+}

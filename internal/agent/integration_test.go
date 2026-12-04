@@ -1,0 +1,701 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/docker"
+)
+
+const testLabel = "dev.pitlane.test"
+
+// ---- fake server: machine.lease / log / bundle / report against a local git repo ----
+
+type fakeJob struct {
+	lease      api.Lease
+	log        []byte
+	cancel     bool
+	stale      bool
+	cancelWhen string // set cancel once the log contains this
+	staleWhen  string // make the lease stale once the log contains this
+	report     *api.Report
+	reported   chan struct{}
+	logPosts   int
+}
+
+type fakeServer struct {
+	t       *testing.T
+	repo    string
+	project string
+	queue   chan *api.Lease
+
+	mu       sync.Mutex
+	jobs     map[string]*fakeJob
+	bundles  []int // status of each bundle answer (200 or 204)
+	lastReq  api.LeaseRequest
+	leaseReq int
+}
+
+func (f *fakeServer) job(id string) *fakeJob {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.jobs[id]
+}
+
+func (f *fakeServer) add(id string, spec api.JobSpec, commit string, mod func(*fakeJob)) *fakeJob {
+	j := &fakeJob{
+		lease: api.Lease{JobID: id, LeaseID: "lease-" + id, Attempt: 1, Project: f.project, Scope: "test",
+			Commit: commit, Spec: spec, HeartbeatMs: 200},
+		reported: make(chan struct{}),
+	}
+	if mod != nil {
+		mod(j)
+	}
+	f.mu.Lock()
+	f.jobs[id] = j
+	f.mu.Unlock()
+	f.queue <- &j.lease
+	return j
+}
+
+func writeErr(w http.ResponseWriter, e *api.Error, extra map[string]any) {
+	body := map[string]any{"code": e.Code, "message": e.Message}
+	for k, v := range extra {
+		body[k] = v
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.Status)
+	json.NewEncoder(w).Encode(body)
+}
+
+func (f *fakeServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	auth := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				writeErr(w, api.E(api.CodeUnauthorized, "", "bad token"), nil)
+				return
+			}
+			h(w, r)
+		}
+	}
+	// leased checks the lease query and returns the job, or answers 409 stale_lease.
+	leased := func(w http.ResponseWriter, r *http.Request) *fakeJob {
+		j := f.job(r.PathValue("id"))
+		if j == nil {
+			writeErr(w, api.E(api.CodeNotFound, "", "no job"), nil)
+			return nil
+		}
+		f.mu.Lock()
+		stale := j.stale || r.URL.Query().Get("lease") != j.lease.LeaseID
+		f.mu.Unlock()
+		if stale {
+			writeErr(w, api.E(api.CodeStaleLease, "", "lease moved on"), nil)
+			return nil
+		}
+		return j
+	}
+	mux.HandleFunc("POST /v1/machine/lease", auth(func(w http.ResponseWriter, r *http.Request) {
+		var req api.LeaseRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, api.E(api.CodeBadRequest, "", "%v", err), nil)
+			return
+		}
+		f.mu.Lock()
+		f.lastReq, f.leaseReq = req, f.leaseReq+1
+		f.mu.Unlock()
+		select {
+		case l := <-f.queue:
+			json.NewEncoder(w).Encode(l)
+		case <-time.After(time.Duration(req.WaitMs) * time.Millisecond):
+			w.WriteHeader(204)
+		case <-r.Context().Done():
+		}
+	}))
+	mux.HandleFunc("POST /v1/jobs/{id}/attempt/log", auth(func(w http.ResponseWriter, r *http.Request) {
+		j := leased(w, r)
+		if j == nil {
+			return
+		}
+		off, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		j.logPosts++
+		if off > int64(len(j.log)) {
+			n := len(j.log)
+			f.mu.Unlock()
+			w.Header().Set("X-Pitlane-Accepted", strconv.Itoa(n))
+			writeErr(w, api.E(api.CodeConflict, "", "gap"), nil)
+			return
+		}
+		defer f.mu.Unlock()
+		if skip := int64(len(j.log)) - off; skip < int64(len(body)) {
+			j.log = append(j.log, body[skip:]...)
+		}
+		if j.cancelWhen != "" && bytes.Contains(j.log, []byte(j.cancelWhen)) {
+			j.cancel = true
+		}
+		if j.staleWhen != "" && bytes.Contains(j.log, []byte(j.staleWhen)) {
+			j.stale = true // from the next call on
+		}
+		json.NewEncoder(w).Encode(api.LogReply{Accepted: int64(len(j.log)), Cancel: j.cancel})
+	}))
+	mux.HandleFunc("GET /v1/jobs/{id}/attempt/bundle", auth(func(w http.ResponseWriter, r *http.Request) {
+		j := leased(w, r)
+		if j == nil {
+			return
+		}
+		var haves []string
+		if h := r.URL.Query().Get("have"); h != "" {
+			haves = strings.Split(h, ",")
+		}
+		b, err := f.bundle(j.lease, haves)
+		if err != nil {
+			writeErr(w, api.E(api.CodeInternal, "", "%v", err), nil)
+			return
+		}
+		f.mu.Lock()
+		if b == nil {
+			f.bundles = append(f.bundles, 204)
+		} else {
+			f.bundles = append(f.bundles, 200)
+		}
+		f.mu.Unlock()
+		if b == nil {
+			w.WriteHeader(204)
+			return
+		}
+		w.Write(b)
+	}))
+	mux.HandleFunc("POST /v1/jobs/{id}/attempt/report", auth(func(w http.ResponseWriter, r *http.Request) {
+		j := leased(w, r)
+		if j == nil {
+			return
+		}
+		var rep api.Report
+		if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+			writeErr(w, api.E(api.CodeBadRequest, "", "%v", err), nil)
+			return
+		}
+		f.mu.Lock()
+		first := j.report == nil
+		j.report = &rep
+		f.mu.Unlock()
+		if first {
+			close(j.reported)
+		}
+		w.WriteHeader(204)
+	}))
+	return mux
+}
+
+// bundle returns the job's commit as a bundle without what haves already cover, or nil if the
+// machine has the commit (as machine.bundle's 204).
+func (f *fakeServer) bundle(l api.Lease, haves []string) ([]byte, error) {
+	f.mu.Lock() // one git writer at a time in the fixture repo
+	defer f.mu.Unlock()
+	excl := []string{}
+	for _, h := range haves {
+		if h == l.Commit {
+			return nil, nil
+		}
+		if exec.Command("git", "-C", f.repo, "cat-file", "-e", h+"^{commit}").Run() == nil {
+			excl = append(excl, "^"+h)
+		}
+	}
+	ref := "refs/pitlane/job/" + l.LeaseID
+	if out, err := exec.Command("git", "-C", f.repo, "update-ref", ref, l.Commit).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("update-ref: %v %s", err, out)
+	}
+	file := filepath.Join(f.t.TempDir(), "b.bundle")
+	args := append([]string{"-C", f.repo, "bundle", "create", "-q", file, ref}, excl...)
+	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("bundle create: %v %s", err, out)
+	}
+	return os.ReadFile(file)
+}
+
+// ---- fixtures ----
+
+func run(t *testing.T, dir string, name string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func goTool() string {
+	if p, err := exec.LookPath("go"); err == nil {
+		return p
+	}
+	return filepath.Join(runtime.GOROOT(), "bin", "go")
+}
+
+// buildImages builds the helper image (debian + git + a linux build of testdata/helperbin as
+// /usr/local/bin/pitlane) and a non-root job image on top of it. Both are removed at cleanup.
+func buildImages(t *testing.T, dk *docker.Client, sel docker.Selector, arch, suffix string) (helperImg, nonrootImg string) {
+	t.Helper()
+	dir := t.TempDir()
+	build := exec.Command(goTool(), "build", "-o", filepath.Join(dir, "pitlane"), "./testdata/helperbin")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build helper binary: %v\n%s", err, out)
+	}
+	helperImg = "pitlane-test-helper:" + suffix
+	nonrootImg = "pitlane-test-nonroot:" + suffix
+	t.Cleanup(func() {
+		dk.ImageRemove(context.Background(), sel, nonrootImg)
+		dk.ImageRemove(context.Background(), sel, helperImg)
+	})
+	var labelArgs []string // the images carry the test agent's labels, so ImageRemove may remove them
+	for k, v := range sel.Labels() {
+		labelArgs = append(labelArgs, "--label", k+"="+v)
+	}
+	os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(`FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY pitlane /usr/local/bin/pitlane
+`), 0o644)
+	run(t, dir, "docker", append(append([]string{"build", "-q", "--label", testLabel + "=1"}, labelArgs...), "-t", helperImg, ".")...)
+	dir2 := t.TempDir()
+	os.WriteFile(filepath.Join(dir2, "Dockerfile"), []byte("FROM "+helperImg+"\nRUN useradd -m -u 1234 tester\nUSER tester\n"), 0o644)
+	run(t, dir2, "docker", append(append([]string{"build", "-q", "--label", testLabel + "=1"}, labelArgs...), "-t", nonrootImg, ".")...)
+	return helperImg, nonrootImg
+}
+
+// leftovers lists everything still carrying the labels.
+func leftovers(ctx context.Context, dk *docker.Client, sel docker.Selector) (cs []docker.Container, ns []docker.Network, vs []docker.Volume) {
+	cs, _ = dk.ContainerList(ctx, sel)
+	ns, _ = dk.NetworkList(ctx, sel)
+	vs, _ = dk.VolumeList(ctx, sel)
+	return
+}
+
+func TestAgentRunsJobsInDocker(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	for _, tool := range []string{"git", "docker"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s CLI not installed", tool)
+		}
+	}
+	dk, err := docker.New("")
+	if err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	if err := dk.Ping(ctx); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	info, err := dk.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch := docker.GoArch(info.Architecture)
+	suffix := randHex(4)
+	name := "pt-" + suffix
+	install := "inst-" + suffix
+	mine, err := docker.Select(map[string]string{LabelAgent: name, LabelInstall: install})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Whatever happens, remove everything this test's agent created (mirror and cache included).
+	t.Cleanup(func() {
+		bg := context.Background()
+		cs, ns, vs := leftovers(bg, dk, mine)
+		for _, c := range cs {
+			dk.ContainerRemove(bg, mine, c.ID)
+		}
+		for _, n := range ns {
+			dk.NetworkRemove(bg, mine, n.ID)
+		}
+		for _, v := range vs {
+			removeVolume(bg, dk, mine, v.Name)
+		}
+	})
+
+	helperImg, nonrootImg := buildImages(t, dk, mine, arch, suffix)
+	if _, err := dk.EnsureImage(ctx, "alpine:3.20", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fixture repository with one commit.
+	repo := t.TempDir()
+	run(t, repo, "git", "init", "-q")
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello from repo\n"), 0o644)
+	run(t, repo, "git", "add", ".")
+	run(t, repo, "git", "commit", "-q", "-m", "init")
+	commit := run(t, repo, "git", "rev-parse", "HEAD")
+
+	// Leftovers from an earlier run of this agent: the startup sweep must remove them.
+	oldLabels := map[string]string{LabelAgent: name, LabelInstall: install, LabelJob: "old-job", testLabel: "1"}
+	if err := dk.VolumeCreate(ctx, "pitlane-ws-old-"+suffix, oldLabels); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dk.ContainerCreate(ctx, "", docker.ContainerConfig{Image: "alpine:3.20", Cmd: []string{"true"}, Labels: oldLabels}); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &fakeServer{t: t, repo: repo, project: "proj-" + suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{}}
+	srv := httptest.NewServer(fs.handler())
+	defer srv.Close()
+
+	workDir := t.TempDir()
+	a, err := New(&Config{Server: srv.URL, Token: "tok", Name: name, Budget: api.Budget{CPUs: 8, Memory: "8GiB"},
+		Labels: []string{"testbox"}, HelperImage: helperImg, WorkDir: workDir, InstallID: install, PidsLimit: 321})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.extra = map[string]string{testLabel: "1"}
+	a.heartbeat = 200 * time.Millisecond
+	a.Grace = 2 * time.Second
+	runCtx, stopAgent := context.WithCancel(ctx)
+	defer stopAgent()
+	runErr := make(chan error, 1)
+	go func() { runErr <- a.Run(runCtx) }()
+
+	small := api.Cost{CPUs: 0.5, Memory: "256MiB"}
+	// A: a service reachable by name, setup, cache, outputs, a failing exit code.
+	jobA := fs.add("job-a", api.JobSpec{
+		Image:  "alpine:3.20",
+		Caches: map[string]string{"deps": "/cache/deps"},
+		Env:    map[string]string{"GREETING": "hi"},
+		Setup:  []string{"export FOO=bar", "echo setup ran"},
+		Command: `cat README.md; echo "FOO=$FOO GREETING=$GREETING CI=$CI job=$PITLANE_JOB_ID"
+for i in $(seq 1 50); do r=$(nc -w 1 echo 7000 </dev/null) && [ -n "$r" ] && break; sleep 0.2; done
+echo "service said: $r"
+echo cached > /cache/deps/marker
+echo out1 > "$PITLANE_OUT/result.txt"
+head -c 3000 /dev/zero > "$PITLANE_OUT/zz-too-big.bin"
+echo to-stderr >&2
+exit 3`,
+		Services: map[string]api.Service{"echo": {Image: "alpine:3.20",
+			// The reply carries the service's memory limit: the default service cost (512MiB).
+			Command: []string{"sh", "-c", `while true; do echo "pong $(cat /sys/fs/cgroup/memory.max)" | nc -l -p 7000; done`}}},
+		Cost: small, TimeoutSec: 120, OutputsMax: 2048,
+	}, commit, nil)
+	// B: cancelled by the server while running.
+	jobB := fs.add("job-b", api.JobSpec{Image: "alpine:3.20", Command: "echo started-b; sleep 300",
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.cancelWhen = "started-b" })
+	// C: the lease goes stale while running: killed, cleaned up, never reported.
+	jobC := fs.add("job-c", api.JobSpec{Image: "alpine:3.20", Command: "echo started-c; sleep 300",
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.staleWhen = "started-c" })
+	// D: runs into its timeout.
+	jobD := fs.add("job-d", api.JobSpec{Image: "alpine:3.20", Command: "echo started-d; sleep 300",
+		Cost: small, TimeoutSec: 2}, commit, nil)
+	// E: a non-root image user (named, resolved to a uid) owns the workspace; git works in it.
+	jobE := fs.add("job-e", api.JobSpec{Image: nonrootImg, Command: `id -u
+git log --format=%s -1
+git status --short && echo git-ok
+touch new-file && echo ws-writable
+echo e > "$PITLANE_OUT/e.txt"`,
+		Cost: small, TimeoutSec: 120}, commit, nil)
+
+	// H: the job runs hardened: only the agent's capability set (bounding set 0x4eb: CHOWN,
+	// DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID, NET_BIND_SERVICE), no-new-privileges, the
+	// configured pids limit; mount and mknod fail even as root.
+	jobH := fs.add("job-h", api.JobSpec{Image: "alpine:3.20", Command: `grep -E '^(CapBnd|CapEff|NoNewPrivs)' /proc/self/status
+echo "pids.max=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids/pids.max)"
+mkdir -p /mnt/x && if mount -t tmpfs none /mnt/x 2>/dev/null; then echo mount-ok; else echo mount-refused; fi
+if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refused; fi`,
+		Cost: small, TimeoutSec: 120}, commit, nil)
+
+	waitReport := func(j *fakeJob) *api.Report {
+		t.Helper()
+		select {
+		case <-j.reported:
+		case <-time.After(4 * time.Minute):
+			fs.mu.Lock()
+			t.Fatalf("job %s: no report; log so far:\n%s", j.lease.JobID, j.log)
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		return j.report
+	}
+	logOf := func(j *fakeJob) string {
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		return string(j.log)
+	}
+
+	repA := waitReport(jobA)
+	logA := logOf(jobA)
+	if repA.State != api.StateFailed || repA.ExitCode == nil || *repA.ExitCode != 3 {
+		t.Errorf("A: report %+v\n%s", repA, logA)
+	}
+	for _, want := range []string{"hello from repo", "setup ran", "FOO=bar GREETING=hi CI=true job=job-a",
+		"service said: pong 536870912", "to-stderr", "[pitlane] service echo up", "[pitlane] exit code 3",
+		"zz-too-big.bin skipped: outputs_max"} {
+		if !strings.Contains(logA, want) {
+			t.Errorf("A: log lacks %q:\n%s", want, logA)
+		}
+	}
+	if string(repA.Outputs["result.txt"]) != "out1\n" || len(repA.Outputs) != 1 {
+		t.Errorf("A: outputs %v", sortedKeys(repA.Outputs))
+	}
+
+	repB := waitReport(jobB)
+	if repB.State != api.StateCancelled {
+		t.Errorf("B: report %+v\n%s", repB, logOf(jobB))
+	}
+
+	repD := waitReport(jobD)
+	if repD.State != api.StateFailed || repD.Reason != "timeout" || repD.ExitCode == nil || *repD.ExitCode != timeoutExit {
+		t.Errorf("D: report %+v\n%s", repD, logOf(jobD))
+	}
+
+	repE := waitReport(jobE)
+	logE := logOf(jobE)
+	if repE.State != api.StatePassed || string(repE.Outputs["e.txt"]) != "e\n" {
+		t.Errorf("E: report %+v\n%s", repE, logE)
+	}
+	for _, want := range []string{"1234\n", "init\n", "git-ok", "ws-writable"} {
+		if !strings.Contains(logE, want) {
+			t.Errorf("E: log lacks %q:\n%s", want, logE)
+		}
+	}
+
+	repH := waitReport(jobH)
+	logH := logOf(jobH)
+	if repH.State != api.StatePassed {
+		t.Errorf("H: report %+v\n%s", repH, logH)
+	}
+	for _, want := range []string{"CapBnd:\t00000000000004eb", "CapEff:\t00000000000004eb", "NoNewPrivs:\t1",
+		"pids.max=321", "mount-refused", "mknod-refused"} {
+		if !strings.Contains(logH, want) {
+			t.Errorf("H: log lacks %q:\n%s", want, logH)
+		}
+	}
+
+	// C: its containers disappear without a report.
+	cLabels := mine.With(LabelJob, "job-c")
+	deadline := time.Now().Add(time.Minute)
+	for {
+		fs.mu.Lock()
+		stale := jobC.stale
+		fs.mu.Unlock()
+		cs, ns, vs := leftovers(ctx, dk, cLabels)
+		if stale && len(cs)+len(ns)+len(vs) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("C: stale=%v, still %d containers, %d volumes\n%s", stale, len(cs), len(vs), logOf(jobC))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// G: the server hands the job out again (new lease) while attempt 1 still runs here: attempt 1
+	// is stopped without a report and attempt 2 runs and reports.
+	jobG1 := fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo started-g1; sleep 300",
+		Cost: small, TimeoutSec: 600}, commit, nil)
+	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(logOf(jobG1), "started-g1"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("G1 never started:\n%s", logOf(jobG1))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	jobG2 := fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo g2-ran",
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.lease.LeaseID, j.lease.Attempt = "lease-job-g-2", 2 })
+	repG := waitReport(jobG2)
+	if repG.State != api.StatePassed || !strings.Contains(logOf(jobG2), "g2-ran") {
+		t.Errorf("G2: report %+v\n%s", repG, logOf(jobG2))
+	}
+	fs.mu.Lock()
+	repG1 := jobG1.report
+	fs.mu.Unlock()
+	if repG1 != nil {
+		t.Errorf("G1: the replaced attempt was reported: %+v", repG1)
+	}
+
+	// F still runs when the agent shuts down: after the grace period it is stopped and cleaned up,
+	// and not reported (the server requeues it when the lease expires).
+	jobF := fs.add("job-f", api.JobSpec{Image: "alpine:3.20", Command: "echo started-f; sleep 300",
+		Cost: small, TimeoutSec: 600}, commit, nil)
+	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(logOf(jobF), "started-f"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("F never started:\n%s", logOf(jobF))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stopAgent()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("Run did not return after cancel and the grace period")
+	}
+	fs.mu.Lock()
+	repF := jobF.report
+	fs.mu.Unlock()
+	if repF != nil {
+		t.Errorf("F: a job stopped by shutdown was reported: %+v", repF)
+	}
+	fs.mu.Lock()
+	repC := jobC.report
+	fs.mu.Unlock()
+	if repC != nil {
+		t.Errorf("C: a stale job was reported: %+v", repC)
+	}
+
+	fs.mu.Lock()
+	req, bundles := fs.lastReq, append([]int(nil), fs.bundles...)
+	fs.mu.Unlock()
+	if strings.Join(req.Labels, ",") != "testbox,linux,"+arch || req.WaitMs != 30000 || req.Budget.CPUs != 8 {
+		t.Errorf("lease request: %+v", req)
+	}
+	has := func(code int) bool {
+		for _, b := range bundles {
+			if b == code {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(200) || !has(204) {
+		t.Errorf("bundle answers %v: want a full bundle first and 204 once the mirror has the commit", bundles)
+	}
+
+	// Nothing but the project's mirror and cache volumes is left, and no job directories.
+	cs, ns, vs := leftovers(ctx, dk, mine)
+	var vnames []string
+	for _, v := range vs {
+		vnames = append(vnames, v.Name)
+	}
+	sort.Strings(vnames)
+	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != "pitlane-cache-"+fs.project+"-deps,pitlane-git-"+fs.project {
+		t.Errorf("leftovers: %d containers, %d networks, volumes %v", len(cs), len(ns), vnames)
+	}
+	if ents, _ := os.ReadDir(filepath.Join(workDir, "jobs")); len(ents) != 0 {
+		t.Errorf("job directories left: %d", len(ents))
+	}
+
+	// Volume retention: 15 days later the mirror and cache volumes (unused for more than the
+	// default 14 days) go; another install's volume with the same agent name and labels stays.
+	foreign, _ := docker.Select(map[string]string{LabelAgent: name, LabelInstall: "other-" + suffix})
+	foreignVol := "pitlane-git-foreign-" + suffix
+	fl := foreign.With(LabelMirror, "1").Labels()
+	fl[testLabel] = "1"
+	if err := dk.VolumeCreate(ctx, foreignVol, fl); err != nil {
+		t.Fatal(err)
+	}
+	defer removeVolume(context.Background(), dk, foreign, foreignVol)
+	a.pruneVolumes(ctx, time.Now().Add(time.Hour)) // nothing is old yet
+	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 2 {
+		t.Errorf("volumes pruned too early: %d left", len(vs))
+	}
+	a.pruneVolumes(ctx, time.Now().Add(15*24*time.Hour))
+	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 0 {
+		t.Errorf("unused mirror/cache volumes kept: %+v", vs)
+	}
+	if vs, _ := dk.VolumeList(ctx, foreign); len(vs) != 1 {
+		t.Errorf("another install's volume was touched: %+v", vs)
+	}
+	for _, v := range vs {
+		if v.Labels[testLabel] != "1" {
+			t.Errorf("volume %s lacks the test label", v.Name)
+		}
+	}
+}
+
+// TestMainStartsAndStops runs the real entry point against a server that never has work.
+func TestMainStartsAndStops(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping a Docker test")
+	}
+	dk, err := docker.New("")
+	if err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	if err := dk.Ping(context.Background()); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	var mu sync.Mutex
+	var polls []api.LeaseRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req api.LeaseRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		polls = append(polls, req)
+		mu.Unlock()
+		if r.URL.Path != "/v1/machine/lease" || r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(400)
+			return
+		}
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	cfg := &Config{Server: srv.URL, Token: "tok", Name: "pt-main-" + randHex(4),
+		Budget: api.Budget{CPUs: 1, Memory: "1GiB"}, WorkDir: t.TempDir()}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Main(ctx, []string{"--config", path, "--grace", "1s"}) }()
+	time.Sleep(time.Second)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Main: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Main did not return after cancel")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(polls) < 2 || polls[0].Version != Version || polls[0].Budget.Memory != "1GiB" {
+		t.Fatalf("polls: %+v", polls)
+	}
+	// A config written before install ids existed gets one, saved before anything was created.
+	saved, err := LoadConfig(path)
+	if err != nil || len(saved.InstallID) != 16 || saved.Token != "tok" {
+		t.Fatalf("install_id not persisted: %+v %v", saved, err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), "pids_limit") {
+		t.Fatalf("defaults were written into the config:\n%s", raw)
+	}
+	// An invalid config is refused before anything runs.
+	os.WriteFile(path, []byte("server: x\n"), 0o600)
+	if err := Main(context.Background(), []string{"--config", path}); err == nil || !strings.Contains(err.Error(), "token is required") {
+		t.Fatalf("invalid config: %v", err)
+	}
+}

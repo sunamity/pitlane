@@ -1,0 +1,78 @@
+# Pitlane over MCP
+
+`pitlane mcp` is an MCP server over stdio (JSON-RPC 2.0, one message per line). It is a thin client of the Pitlane HTTP API. Its tools are generated from the same operation table as the API and the CLI, so names and arguments match: `jobs.submit` is the tool `jobs_submit`.
+
+## Add it to an MCP client
+
+Most clients take a JSON entry like this (the key that holds servers varies by client, often `mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "pitlane": {
+      "command": "pitlane",
+      "args": ["mcp"],
+      "env": {
+        "PITLANE_SERVER": "http://pitlane.example.ts.net:7420",
+        "PITLANE_TOKEN": "<a submit-scoped token>"
+      }
+    }
+  }
+}
+```
+
+- `command` must be on the client's `PATH`, or an absolute path such as `/usr/local/bin/pitlane`.
+- `env` is optional on a machine where `pitlane login` already ran: the server and token are then read from `~/.config/pitlane/config.yaml`. Resolution order: flags, then `PITLANE_SERVER`/`PITLANE_TOKEN`, then the config file.
+- Check it by hand:
+  ```sh
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | pitlane mcp
+  ```
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `jobs_run` | One call does it all: snapshots the repo at `repo_path` (dirty work tree included), uploads it, submits `project`/`scope` (or `command` on an `allow_command` scope), waits up to `wait_seconds`, and returns the job plus the last 200 log lines. **Start here.** |
+| `jobs_submit` | Queues a job for a commit already on the server. Use `jobs_run` when you have a local checkout. |
+| `jobs_wait`, `jobs_get`, `jobs_list` | Follow, read and find jobs. `jobs_list` filters by state, project and label. |
+| `logs_tail`, `logs_get` | The last N lines of a log, or raw bytes from an offset. |
+| `outputs_get` | Files the job wrote to `$PITLANE_OUT`. |
+| `jobs_cancel`, `jobs_withdraw` | Stop your own job, or take back a queued hand-off job. |
+| `jobs_cancel_matching`, `jobs_prioritize` | Cancel by filter, or move to the front (operate). |
+| `machines_list` | Capacity, labels, state and running jobs per machine. |
+| `machines_drain`, `machines_pause`, `machines_resume` | Machine operations (operate). |
+| `machines_invite`, `machines_remove` | Add or forget a machine (admin). |
+| `projects_list`, `projects_get`, `projects_history` | Read project configs and versions. |
+| `projects_apply`, `projects_rollback` | Change project configs; `dry_run` shows the diff (admin). |
+| `settings_get`, `settings_put` | Class limits, lease TTL, max attempts (put: admin). |
+| `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
+| `events_list`, `usage_report`, `doctor`, `schema` | Audit trail, usage, health checks, the full contract. |
+
+`tools/list` is authoritative: every tool carries a one-line summary and a JSON Schema for its arguments. A failed call returns `isError: true` with the error JSON `{"code","message","next"}`. Branch on `code`, and call the tool named in `next` when there is one. The error codes are listed in [adapters.md](adapters.md#errors).
+
+Tips for agents:
+
+- `jobs_run` with a small `wait_seconds` returns while the job still runs. Continue with `jobs_wait` and `logs_tail` instead of starting a new job.
+- Put your session id in `labels` (`{"session": "...", "requester": "..."}`) so you and others can find and cancel your jobs.
+- A `failed` job is a test failure to fix. `error` and `lost` are infrastructure problems: report them, and retry once at most.
+
+## Token scopes per agent role
+
+Every tool is listed regardless of the token, and calls beyond its scope return `forbidden`. Give each agent the smallest scope that works:
+
+| Role | Scope | Can |
+| --- | --- | --- |
+| Coding agent (runs tests on its changes) | `submit` | run, submit, wait, read logs, outputs, jobs, machines and projects; cancel and withdraw its own jobs |
+| Orchestrator or on-call agent | `operate` | everything in `submit`, plus cancel any job, cancel by label, prioritize, drain/pause/resume machines |
+| Setup agent (projects, machines, tokens) | `admin` | everything, including project apply, settings, invites and tokens. Use a short-lived token and revoke it when done |
+
+```sh
+pitlane token create coding-agents --scope submit   # the secret is printed once
+pitlane tokens                                      # names and scopes, never secrets
+pitlane token revoke coding-agents
+```
+
+Use one token per agent pool, not one shared admin token. The audit log (`events_list`) records which token did what.

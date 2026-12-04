@@ -1,0 +1,623 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client"
+	"github.com/sunamity/pitlane/internal/gitsnap"
+	"gopkg.in/yaml.v3"
+)
+
+// shellJoin turns argv into one sh command line; a single argument is passed through as is.
+func shellJoin(args []string) string {
+	if len(args) == 1 {
+		return args[0]
+	}
+	q := make([]string, len(args))
+	for i, s := range args {
+		if s != "" && strings.IndexFunc(s, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./=:,+@%", r))
+		}) < 0 {
+			q[i] = s
+		} else {
+			q[i] = "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+		}
+	}
+	return strings.Join(q, " ")
+}
+
+// repoProject reads `project:` from .pitlane.yml in dir or at the root of its git work tree.
+func repoProject(ctx context.Context, dir string) string {
+	cands := []string{filepath.Join(dir, ".pitlane.yml")}
+	if top, err := gitsnap.Toplevel(ctx, dir); err == nil {
+		cands = append(cands, filepath.Join(top, ".pitlane.yml"))
+	}
+	for _, p := range cands {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var v struct {
+			Project string `yaml:"project"`
+		}
+		if yaml.Unmarshal(b, &v) == nil && v.Project != "" {
+			return v.Project
+		}
+	}
+	return ""
+}
+
+// ship resolves the commit to run (a snapshot of the work tree, or a revision) and uploads it.
+func (a *App) ship(ctx context.Context, c *client.Client, project, repo string, snapshot bool, rev string) (string, error) {
+	var commit string
+	var err error
+	if snapshot {
+		commit, err = gitsnap.Snapshot(ctx, repo)
+	} else {
+		commit, err = gitsnap.Resolve(ctx, repo, rev)
+	}
+	if err != nil {
+		return "", err
+	}
+	top := repo
+	if t, err := gitsnap.Toplevel(ctx, repo); err == nil {
+		top = t
+	}
+	if _, err := gitsnap.Upload(ctx, c, project, top, commit); err != nil {
+		return commit, err
+	}
+	return commit, nil
+}
+
+func short(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+func (a *App) cmdRun(ctx context.Context, args []string) int {
+	cf := a.newFlags("run", "[--project P] [--scope S] [--label k=v]... [--priority N] [--detach] -- <command...>")
+	project := cf.String("project", "", "project (default: `project:` in ./.pitlane.yml)")
+	scope := cf.String("scope", "", "scope (default \"run\" when a command is given)")
+	labels := kv{}
+	cf.Var(labels, "label", "label k=v (repeatable)")
+	prio := cf.Int("priority", 0, "priority (higher first)")
+	detach := cf.Bool("detach", false, "print the job id and return at once")
+	cmdArgs, _, err := cf.parse(args, true)
+	if err != nil {
+		return exitForParse(err)
+	}
+	wd, _ := a.Getwd()
+	if *project == "" {
+		*project = repoProject(ctx, wd)
+	}
+	if *project == "" {
+		return a.usageErr(cf, "--project is required (or set `project:` in .pitlane.yml)")
+	}
+	command := ""
+	if len(cmdArgs) > 0 {
+		command = shellJoin(cmdArgs)
+		if *scope == "" {
+			*scope = "run"
+		}
+	}
+	if *scope == "" {
+		return a.usageErr(cf, "give a command after -- or a --scope")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	commit, err := a.ship(ctx, c, *project, wd, true, "")
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
+		Labels: labels, Priority: *prio})
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	o := followOpts{Sink: a.Stdout, Quiet: cf.c.json, Joined: res.Joined}
+	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
+	if *detach {
+		if cf.c.json {
+			a.printJSON(res)
+		} else {
+			fmt.Fprintln(a.Stdout, res.Job.ID)
+		}
+		return 0
+	}
+	if cf.c.json {
+		o.Sink = a.Stderr
+	}
+	out := a.follow(ctx, c, res.Job, o)
+	return a.finish(cf.c, out)
+}
+
+func joinedNote(joined bool) string {
+	if joined {
+		return ", joined an identical active job"
+	}
+	return ""
+}
+
+// finish prints the outcome and returns its exit code.
+func (a *App) finish(c common, out outcome) int {
+	if c.json {
+		a.printJSON(out)
+		return out.Exit
+	}
+	fmt.Fprintf(a.Stderr, "pitlane: %s\n", out.Line())
+	return out.Exit
+}
+
+func exitForParse(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	return ExitUsage
+}
+
+// parseEnvFile reads KEY=VALUE lines (blank lines, # comments and `export ` prefixes allowed).
+func parseEnvFile(path string, into map[string]string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	n := 0
+	for sc.Scan() {
+		n++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return fmt.Errorf("%s:%d: want KEY=VALUE", path, n)
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
+			v = v[1 : len(v)-1]
+		}
+		into[strings.TrimSpace(k)] = v
+	}
+	return sc.Err()
+}
+
+func (a *App) cmdSubmit(ctx context.Context, args []string) int {
+	cf := a.newFlags("submit", "--project P --scope S [--commit REV | --snapshot] [flags]  (hand-off primitive; see `pitlane help exit-codes`)")
+	project := cf.String("project", "", "project (required)")
+	scope := cf.String("scope", "", "scope (required)")
+	rev := cf.String("commit", "", "commit or revision to run (default HEAD)")
+	snapshot := cf.Bool("snapshot", false, "run a snapshot of the work tree (uncommitted changes included)")
+	repo := cf.String("repo", ".", "git work tree")
+	command := cf.String("command", "", "command for an allow_command scope")
+	env := kv{}
+	cf.Var(env, "env", "extra env K=V (repeatable)")
+	envFile := cf.String("env-file", "", "file of KEY=VALUE lines")
+	labels := kv{}
+	cf.Var(labels, "label", "label k=v (repeatable)")
+	prio := cf.Int("priority", 0, "priority (higher first)")
+	detach := cf.Bool("detach", false, "print the job and return at once")
+	logFile := cf.String("log", "", "append log bytes to this file (default stdout)")
+	outDir := cf.String("out-dir", "", "write the job's output files here when it ends")
+	resultFile := cf.String("result-file", "", "write one result line here: exit <n> | declined <reason> | lost | cancelled | error <reason>")
+	handoff := cf.Bool("handoff", false, "the job may be withdrawn (never joins another job)")
+	ifIdle := cf.Bool("if-idle", false, "decline unless a matching machine is waiting now (implies --handoff)")
+	claimTimeout := cf.Duration("claim-timeout", 0, "withdraw if no machine claims the job within this time (implies --handoff)")
+	raceCmd := cf.String("race-cmd", "", "while queued, run this (sh) every 2s; exit 0 withdraws the job (implies --handoff)")
+	declineRequeue := cf.Bool("decline-on-requeue", false, "withdraw the job if it is requeued (implies --handoff)")
+	onStart := cf.String("on-start", "", "run this (sh) once when the job starts; env PITLANE_JOB_ID, PITLANE_MACHINE")
+	requestID := cf.String("request-id", "", "idempotency key")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	// From here on every path writes exactly one result line.
+	done := func(o outcome) int {
+		if err := writeResult(*resultFile, o); err != nil {
+			fmt.Fprintf(a.Stderr, "pitlane: writing %s: %v\n", *resultFile, err)
+		}
+		return a.finish(cf.c, o)
+	}
+	usage := func(format string, args ...any) int {
+		msg := fmt.Sprintf(format, args...)
+		_ = writeResult(*resultFile, outcome{Kind: "error", Reason: "usage: " + msg})
+		return a.usageErr(cf, "%s", msg)
+	}
+	if *project == "" || *scope == "" {
+		return usage("--project and --scope are required")
+	}
+	if *snapshot && *rev != "" {
+		return usage("--commit and --snapshot are exclusive")
+	}
+	if *ifIdle || *claimTimeout > 0 || *raceCmd != "" || *declineRequeue {
+		*handoff = true
+	}
+	if *detach && (*handoff || *logFile != "" || *outDir != "" || *resultFile != "" || *onStart != "") {
+		return usage("%v", errDetachConflict)
+	}
+	if *envFile != "" {
+		if err := parseEnvFile(*envFile, env); err != nil {
+			return usage("%v", err)
+		}
+	}
+	if *rev == "" && !*snapshot {
+		*rev = "HEAD"
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return done(errOutcome(err, nil))
+	}
+	commit, err := a.ship(ctx, c, *project, *repo, *snapshot, *rev)
+	if ctx.Err() != nil {
+		return done(outcome{Kind: "cancelled", Exit: ExitCancelled, Reason: "interrupted"})
+	}
+	if err != nil {
+		return done(errOutcome(err, nil))
+	}
+	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
+		Labels: labels, Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID}
+	if len(env) == 0 {
+		req.Env = nil
+	}
+	res, err := c.Submit(ctx, req)
+	switch {
+	case ctx.Err() != nil:
+		return done(outcome{Kind: "cancelled", Exit: ExitCancelled, Reason: "interrupted"})
+	case api.IsCode(err, api.CodeNoIdleMachine):
+		return done(declined(api.CodeNoIdleMachine, nil))
+	case api.IsCode(err, api.CodeNoCapacity) && *handoff:
+		return done(declined(api.CodeNoCapacity, nil))
+	case err != nil:
+		return done(errOutcome(err, nil))
+	}
+	o := followOpts{Handoff: *handoff, ClaimTimeout: *claimTimeout, RaceCmd: *raceCmd,
+		DeclineOnRequeue: *declineRequeue, OnStart: *onStart, Quiet: cf.c.json, Joined: res.Joined}
+	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
+	if *detach {
+		if cf.c.json {
+			a.printJSON(res)
+		} else {
+			fmt.Fprintln(a.Stdout, res.Job.ID)
+		}
+		return 0
+	}
+	switch {
+	case *logFile != "":
+		f, err := os.OpenFile(*logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return done(errOutcome(err, &res.Job))
+		}
+		defer f.Close()
+		o.Sink = f
+	case cf.c.json:
+		o.Sink = a.Stderr
+	default:
+		o.Sink = a.Stdout
+	}
+	out := a.follow(ctx, c, res.Job, o)
+	if *outDir != "" && (out.Kind == "exit" || out.Kind == "error" && out.Job != nil && api.Final(out.Job.State)) {
+		files, err := c.Outputs(context.WithoutCancel(ctx), res.Job.ID)
+		if err == nil {
+			_, err = writeOutputs(*outDir, files)
+		}
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "pitlane: outputs: %v\n", err)
+		}
+	}
+	return done(out)
+}
+
+func (a *App) cmdWait(ctx context.Context, args []string) int {
+	cf := a.newFlags("wait", "JOB [--log FILE]")
+	logFile := cf.String("log", "", "append the job's log to this file while waiting")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	j, err := c.Job(ctx, pos[0])
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	o := followOpts{Quiet: true, Observe: true}
+	if *logFile != "" {
+		f, err := os.OpenFile(*logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		defer f.Close()
+		o.Sink = f
+		return a.finish(cf.c, a.follow(ctx, c, j, o))
+	}
+	for !api.Final(j.State) {
+		if j, err = c.Wait(ctx, j.ID, 60000); err != nil {
+			if ctx.Err() != nil {
+				return ExitCancelled // waiting was interrupted; the job is not ours to cancel
+			}
+			return a.fail(cf.c, err)
+		}
+	}
+	return a.finish(cf.c, final(j))
+}
+
+func (a *App) cmdLogs(ctx context.Context, args []string) int {
+	cf := a.newFlags("logs", "JOB [-f]")
+	follow := cf.Bool("f", false, "follow until the job ends")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var off int64
+	for {
+		wait := int64(0)
+		if *follow {
+			wait = 30000
+		}
+		ch, err := c.Log(ctx, pos[0], off, wait)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
+			return a.fail(cf.c, err)
+		}
+		a.Stdout.Write(ch.Data)
+		off += int64(len(ch.Data))
+		more := len(ch.Data) > 0 && (ch.Size < 0 || off < ch.Size)
+		if !more && (!*follow || api.Final(ch.State)) {
+			return 0
+		}
+	}
+}
+
+func ago(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	d := time.Since(t).Round(time.Second)
+	switch {
+	case d < time.Minute:
+		return d.String()
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+func labelString(m map[string]string) string {
+	if len(m) == 0 {
+		return "-"
+	}
+	return kv(m).String()
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func (a *App) table() *tabwriter.Writer { return tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0) }
+
+func (a *App) cmdJobs(ctx context.Context, args []string) int {
+	cf := a.newFlags("jobs", "[--state s[,s]] [--label k=v]... [--project p] [--limit N]")
+	var states multi
+	states.split = true
+	cf.Var(&states, "state", "states (repeatable or comma-separated)")
+	labels := kv{}
+	cf.Var(labels, "label", "label k=v (repeatable)")
+	project := cf.String("project", "", "project")
+	limit := cf.Int("limit", 0, "max jobs")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	jobs, err := c.ListJobs(ctx, api.JobFilter{States: states.vals, Project: *project, Labels: labels, Limit: *limit})
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(jobs)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "ID\tSTATE\tPROJECT\tSCOPE\tCOMMIT\tMACHINE\tEXIT\tAGE\tLABELS")
+	for _, j := range jobs {
+		exit := "-"
+		if j.ExitCode != nil {
+			exit = fmt.Sprint(*j.ExitCode)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, j.Project, j.Scope, short(j.Commit),
+			dash(j.Machine), exit, ago(j.CreatedAt), labelString(j.Labels))
+	}
+	tw.Flush()
+	return 0
+}
+
+func (a *App) printJob(j api.Job) {
+	tw := a.table()
+	row := func(k string, v any) { fmt.Fprintf(tw, "%s:\t%v\n", k, v) }
+	row("id", j.ID)
+	row("state", j.State)
+	row("project", fmt.Sprintf("%s (version %d)", j.Project, j.ProjectVer))
+	row("scope", j.Scope)
+	row("commit", j.Commit)
+	row("command", j.Spec.Command)
+	row("image", dash(j.Spec.Image))
+	row("cost", fmt.Sprintf("%g cpus, %s%s", j.Spec.Cost.CPUs, dash(j.Spec.Cost.Memory), map[bool]string{true: ", class " + j.Spec.Cost.Class}[j.Spec.Cost.Class != ""]))
+	row("labels", labelString(j.Labels))
+	row("priority", j.Priority)
+	row("attempt", j.Attempt)
+	row("machine", dash(j.Machine))
+	if j.ExitCode != nil {
+		row("exit code", *j.ExitCode)
+	}
+	if j.Reason != "" {
+		row("reason", j.Reason)
+	}
+	row("submitted", fmt.Sprintf("%s by %s", j.CreatedAt.Format(time.RFC3339), dash(j.SubmittedBy)))
+	if j.StartedAt != nil {
+		row("started", j.StartedAt.Format(time.RFC3339))
+	}
+	if j.FinishedAt != nil {
+		row("finished", j.FinishedAt.Format(time.RFC3339))
+	}
+	tw.Flush()
+}
+
+func (a *App) cmdJob(ctx context.Context, args []string) int {
+	cf := a.newFlags("job", "JOB")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	j, err := c.Job(ctx, pos[0])
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(j)
+	} else {
+		a.printJob(j)
+	}
+	return 0
+}
+
+func (a *App) cmdCancel(ctx context.Context, args []string) int {
+	cf := a.newFlags("cancel", "JOB | --label k=v... [--project p] [--state s]")
+	labels := kv{}
+	cf.Var(labels, "label", "cancel every queued or running job with these labels (repeatable)")
+	project := cf.String("project", "", "with --label: only this project")
+	var states multi
+	states.split = true
+	cf.Var(&states, "state", "with --label: only these states")
+	reason := cf.String("reason", "", "reason recorded on the job")
+	pos, code, ok := a.parseExact(cf, args, -1)
+	if !ok {
+		return code
+	}
+	if len(pos) == 1 == (len(labels) > 0) || len(pos) > 1 {
+		return a.usageErr(cf, "give one JOB or --label filters")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var res api.CancelResult
+	if len(pos) == 1 {
+		res, err = c.Cancel(ctx, pos[0], *reason)
+	} else {
+		res, err = c.CancelMatching(ctx, api.JobFilter{Labels: labels, Project: *project, States: states.vals}, *reason)
+	}
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(res)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "cancelled: %s\nstopping:  %s\n", dash(strings.Join(res.Cancelled, " ")), dash(strings.Join(res.Stopping, " ")))
+	return 0
+}
+
+// jobOp runs a single-job op that returns the job.
+func (a *App) jobOp(ctx context.Context, name, op string, args []string) int {
+	cf := a.newFlags(name, "JOB")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var j api.Job
+	if err := c.Do(ctx, op, map[string]string{"id": pos[0]}, nil, nil, &j); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(j)
+	} else {
+		fmt.Fprintf(a.Stdout, "%s %s (priority %d)\n", j.ID, j.State, j.Priority)
+	}
+	return 0
+}
+
+func (a *App) cmdWithdraw(ctx context.Context, args []string) int {
+	return a.jobOp(ctx, "withdraw", "jobs.withdraw", args)
+}
+
+func (a *App) cmdPrioritize(ctx context.Context, args []string) int {
+	return a.jobOp(ctx, "prioritize", "jobs.prioritize", args)
+}
+
+func (a *App) cmdOutputs(ctx context.Context, args []string) int {
+	cf := a.newFlags("outputs", "JOB --out-dir DIR")
+	dir := cf.String("out-dir", "", "directory to write the files into (required unless --json)")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	if *dir == "" && !cf.c.json {
+		return a.usageErr(cf, "--out-dir is required")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	files, err := c.Outputs(ctx, pos[0])
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var written []string
+	if *dir != "" {
+		if written, err = writeOutputs(*dir, files); err != nil {
+			return a.fail(cf.c, err)
+		}
+	}
+	sort.Strings(written)
+	if cf.c.json {
+		if *dir == "" {
+			a.printJSON(files)
+		} else {
+			a.printJSON(map[string]any{"written": written})
+		}
+		return 0
+	}
+	for _, p := range written {
+		fmt.Fprintln(a.Stdout, p)
+	}
+	return 0
+}

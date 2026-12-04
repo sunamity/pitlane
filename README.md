@@ -1,2 +1,69 @@
-# validation-queue
-Self-hosted test queue with Docker workers on any machine (work in progress)
+# Pitlane
+
+Pitlane is a self-hosted control plane for test runs. You point it at your machines (laptops, workstations, Linux boxes in your tailnet) and it runs jobs on whichever one has free capacity, each in a fresh container from your project's own image. It knows jobs, machines and results, but no languages or frameworks: a project is an image plus named scopes, each with a command and a cost in CPUs and memory. Machines pull work when they have room, so adding or closing a laptop adds or removes capacity with no reconfiguration.
+
+It is built for AI agents as much as for people. Every operation, setup included, exists as an HTTP endpoint, an MCP tool (`pitlane mcp`) and a CLI command with `--json`, all generated from one table. `pitlane run` ships your dirty work tree, streams the log and exits with the test's own exit code, so a remote run behaves like a local one. Integrations with other tools are small adapters written against the published contract ([docs/adapters.md](docs/adapters.md)).
+
+## Quickstart
+
+**1. Server** (a Linux host in your tailnet; for a local trial use `listen: 127.0.0.1`):
+
+```sh
+go build -o /usr/local/bin/pitlane ./cmd/pitlane     # or download a release binary
+cat > serve.yaml <<'EOF'
+listen: tailscale
+port: 7420
+data_dir: /var/lib/pitlane
+EOF
+pitlane serve --config serve.yaml                    # writes /var/lib/pitlane/admin.token on first start
+```
+
+For a systemd unit, backups and upgrades, see [docs/operations.md](docs/operations.md).
+
+**2. Log in and add a project:**
+
+```sh
+pitlane login --server http://pitlane.example.ts.net:7420 --token "$(sudo cat /var/lib/pitlane/admin.token)"
+pitlane project apply examples/projects/node.yaml    # adapt: image, setup, scopes and costs
+```
+
+**3. Add a machine** (needs Tailscale and OrbStack, Docker Desktop or Docker Engine):
+
+```sh
+pitlane machine invite                               # prints a one-time code
+# on the machine:
+pitlane machine join --server http://pitlane.example.ts.net:7420 --code <code> \
+  --name my-macbook --cpus 6 --memory 16GiB          # installs and starts the agent service
+pitlane machines
+```
+
+**4. Run tests** from any checkout of the project, dirty work tree included:
+
+```sh
+pitlane run --project web-app --scope unit           # streams the log, exits with the test's exit code
+pitlane run --project web-app -- npm test -- -t login   # any command, on a scope with allow_command
+```
+
+Exit codes: the job's own code when it ran; 130 cancelled; 3 not taken; 4 lost; 2 usage or server error, or a job that ended in `error` (`pitlane help exit-codes`).
+
+## For agents
+
+- Start at [llms.txt](llms.txt).
+- MCP: add `pitlane mcp` to your client and use `jobs_run` ([docs/mcp.md](docs/mcp.md)).
+- The machine-readable contract: `pitlane schema`.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): design
+- [docs/operations.md](docs/operations.md): install, machines, upgrade, backup, troubleshooting
+- [docs/adapters.md](docs/adapters.md): HTTP, events, error codes, labels, integration recipes
+- [docs/mcp.md](docs/mcp.md): MCP client setup and token scopes
+- [examples/](examples): project specs and a project image
+
+## Development
+
+```sh
+go vet ./... && go test -race ./...
+test/e2e/e2e.sh          # server + agent + Docker end to end; needs Docker with BuildKit
+docker build -t pitlane-base:dev .
+```

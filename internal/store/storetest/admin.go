@@ -1,0 +1,265 @@
+package storetest
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+func testTokens(t *testing.T, e *env) {
+	tok, err := e.s.CreateToken(e.ctx, org, "ci", []string{"submit", "operate"}, "hash-ci", "admin")
+	e.must(err)
+	if tok.Secret != "" || len(tok.Scopes) != 2 {
+		t.Fatalf("token %+v", tok)
+	}
+	p, err := e.s.Authenticate(e.ctx, org, "hash-ci")
+	e.must(err)
+	if p.Name != "ci" || p.Org != org || !api.ScopeAllows(p.Scopes, api.ScopeOperate) || p.Machine != "" {
+		t.Fatalf("principal %+v", p)
+	}
+	_, err = e.s.CreateToken(e.ctx, org, "ci", []string{"submit"}, "hash-other", "admin")
+	e.wantCode(err, api.CodeConflict)
+	_, err = e.s.CreateToken(e.ctx, org, "m", []string{"machine"}, "hash-m", "admin")
+	e.wantCode(err, api.CodeBadRequest)
+	_, err = e.s.CreateToken(e.ctx, org, "Bad Name", []string{"submit"}, "hash-b", "admin")
+	e.wantCode(err, api.CodeBadRequest)
+
+	if ok, _ := e.s.HasScope(e.ctx, org, api.ScopeAdmin); ok {
+		t.Fatal("no admin token yet")
+	}
+	_, err = e.s.CreateToken(e.ctx, org, "admin", []string{"admin"}, "hash-admin", "")
+	e.must(err)
+	if ok, _ := e.s.HasScope(e.ctx, org, api.ScopeAdmin); !ok {
+		t.Fatal("admin token exists")
+	}
+	list, err := e.s.ListTokens(e.ctx, org)
+	e.must(err)
+	if len(list) != 2 {
+		t.Fatalf("tokens: %+v", list)
+	}
+	e.must(e.s.RevokeToken(e.ctx, org, "ci", "admin"))
+	_, err = e.s.Authenticate(e.ctx, org, "hash-ci")
+	e.wantCode(err, api.CodeUnauthorized)
+	e.wantCode(e.s.RevokeToken(e.ctx, org, "ci", "admin"), api.CodeNotFound)
+	if evs := e.events(api.EvTokenCreated, api.EvTokenRevoked); len(evs) != 3 || evs[2].Actor != "admin" {
+		t.Fatalf("token events: %+v", evs)
+	}
+}
+
+func testProjects(t *testing.T, e *env) {
+	_, err := e.s.Project(e.ctx, org, "demo")
+	e.wantCode(err, api.CodeUnknownProject)
+
+	spec := demoSpec()
+	res, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	e.must(err)
+	if !res.Changed || res.Project.Version != 1 || !strings.HasPrefix(res.Diff, "--- /dev/null\n+++ demo@v1\n") {
+		t.Fatalf("first apply: %+v", res)
+	}
+	res, err = e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	e.must(err)
+	if res.Changed || res.Project.Version != 1 || res.Diff != "" {
+		t.Fatalf("unchanged apply: %+v", res)
+	}
+
+	spec.Image = "registry.example.com/demo:2"
+	res, err = e.s.ApplyProject(e.ctx, org, spec, true, "admin")
+	e.must(err)
+	if !res.Changed || !res.DryRun || res.Project.Version != 2 ||
+		!strings.Contains(res.Diff, "-image: registry.example.com/demo:1\n+image: registry.example.com/demo:2\n") {
+		t.Fatalf("dry run: %+v", res)
+	}
+	if p, _ := e.s.Project(e.ctx, org, "demo"); p.Version != 1 {
+		t.Fatalf("dry run stored a version: %d", p.Version)
+	}
+	res, err = e.s.ApplyProject(e.ctx, org, spec, false, "bob")
+	e.must(err)
+	if res.Project.Version != 2 || res.Project.AppliedBy != "bob" {
+		t.Fatalf("second apply: %+v", res.Project)
+	}
+
+	res, err = e.s.RollbackProject(e.ctx, org, "demo", 1, "admin")
+	e.must(err)
+	if !res.Changed || res.Project.Version != 3 || res.Project.Spec.Image != "registry.example.com/demo:1" {
+		t.Fatalf("rollback: %+v", res)
+	}
+	_, err = e.s.RollbackProject(e.ctx, org, "demo", 99, "admin")
+	e.wantCode(err, api.CodeNotFound)
+
+	hist, err := e.s.ProjectHistory(e.ctx, org, "demo")
+	e.must(err)
+	if len(hist) != 3 || hist[0].Version != 3 || hist[2].Version != 1 {
+		t.Fatalf("history: %+v", hist)
+	}
+	list, err := e.s.Projects(e.ctx, org)
+	e.must(err)
+	if len(list) != 1 || list[0].Version != 3 {
+		t.Fatalf("list: %+v", list)
+	}
+
+	bad := demoSpec()
+	bad.Image = ""
+	_, err = e.s.ApplyProject(e.ctx, org, bad, false, "admin")
+	e.wantCode(err, api.CodeInvalidSpec)
+
+	evs := e.events(api.EvProjectApplied)
+	if len(evs) != 3 || evs[2].Data["rollback_of"] == nil || evs[0].Project != "demo" {
+		t.Fatalf("events: %+v", evs)
+	}
+}
+
+func testSettings(t *testing.T, e *env) {
+	s, err := e.s.Settings(e.ctx, org)
+	e.must(err)
+	if s.LeaseTTL != "30s" || s.MaxAttempts != 2 || s.Limits == nil {
+		t.Fatalf("defaults: %+v", s)
+	}
+	s, err = e.s.PutSettings(e.ctx, org, api.Settings{Limits: map[string]int{"full": 1}, LeaseTTL: "1m"}, "admin")
+	e.must(err)
+	if s.MaxAttempts != 2 {
+		t.Fatalf("put fills defaults: %+v", s)
+	}
+	got, _ := e.s.Settings(e.ctx, org)
+	if got.LeaseTTL != "1m" || got.Limits["full"] != 1 {
+		t.Fatalf("stored: %+v", got)
+	}
+	_, err = e.s.PutSettings(e.ctx, org, api.Settings{LeaseTTL: "forever"}, "admin")
+	e.wantCode(err, api.CodeBadRequest)
+	if len(e.events(api.EvSettingsChanged)) != 1 {
+		t.Fatal("settings.changed event")
+	}
+}
+
+func testMachines(t *testing.T, e *env) {
+	e.project()
+	e.must(e.s.CreateInvite(e.ctx, org, "code1", e.clock.Now().Add(time.Hour), []string{"linux"}, "admin"))
+	req := api.JoinRequest{Name: "Builder", Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, Labels: []string{"arm64"}, Platform: "linux/arm64", Version: "v0"}
+	m, err := e.s.Join(e.ctx, org, "code1", req, "mtok1")
+	e.must(err)
+	if m.Name != "builder" || m.State != "active" || !m.Online || strings.Join(m.Labels, ",") != "arm64,linux" || m.FreeCPUs != 8 {
+		t.Fatalf("joined: %+v", m)
+	}
+	p, err := e.s.Authenticate(e.ctx, org, "mtok1")
+	e.must(err)
+	if p.Machine != "builder" || p.Name != store.MachineTokenPrefix+"builder" || !api.ScopeAllows(p.Scopes, api.ScopeMachine) {
+		t.Fatalf("machine principal: %+v", p)
+	}
+
+	_, err = e.s.Join(e.ctx, org, "code1", req, "mtok2")
+	e.wantCode(err, api.CodeInviteInvalid)
+	_, err = e.s.Join(e.ctx, org, "nope", req, "mtok2")
+	e.wantCode(err, api.CodeInviteInvalid)
+	e.must(e.s.CreateInvite(e.ctx, org, "code-expired", e.clock.Now().Add(time.Minute), nil, "admin"))
+	e.clock.Advance(2 * time.Minute)
+	_, err = e.s.Join(e.ctx, org, "code-expired", req, "mtok2")
+	e.wantCode(err, api.CodeInviteInvalid)
+
+	e.must(e.s.CreateInvite(e.ctx, org, "code2", e.clock.Now().Add(time.Hour), nil, "admin"))
+	m2, err := e.s.Join(e.ctx, org, "code2", req, "mtok2")
+	e.must(err)
+	if m2.Name != "builder-2" {
+		t.Fatalf("duplicate name: %s", m2.Name)
+	}
+
+	e.must(e.s.TouchMachine(e.ctx, org, "builder", api.Budget{CPUs: 6, Memory: "12GiB"}, nil, "v1"))
+	j := e.submit("unit")
+	l := e.claim("builder")
+	if l == nil || l.JobID != j.ID {
+		t.Fatalf("claim: %+v", l)
+	}
+	list, err := e.s.Machines(e.ctx, org)
+	e.must(err)
+	if len(list) != 2 || list[0].Name != "builder" || list[0].FreeCPUs != 4 || list[0].FreeMem != 8<<30 ||
+		len(list[0].Jobs) != 1 || list[0].Version != "v1" || len(list[1].Jobs) != 0 {
+		t.Fatalf("machines: %+v", list)
+	}
+
+	e.clock.Advance(3 * time.Minute)
+	list, _ = e.s.Machines(e.ctx, org)
+	if list[1].Online {
+		t.Fatal("machine silent for 3 minutes is offline")
+	}
+
+	dm, err := e.s.SetMachineState(e.ctx, org, "builder-2", "draining", "ops")
+	e.must(err)
+	if dm.State != "draining" {
+		t.Fatalf("drain: %+v", dm)
+	}
+	_, err = e.s.SetMachineState(e.ctx, org, "ghost", "paused", "ops")
+	e.wantCode(err, api.CodeNotFound)
+
+	e.must(e.s.RemoveMachine(e.ctx, org, "builder", "admin"))
+	if j := e.job(j.ID); j.State != api.StateQueued || j.Machine != "" {
+		t.Fatalf("job of removed machine: %+v", j)
+	}
+	if !strings.Contains(e.log(j.ID), "builder was removed; requeued") {
+		t.Fatalf("log: %s", e.log(j.ID))
+	}
+	_, err = e.s.Authenticate(e.ctx, org, "mtok1")
+	e.wantCode(err, api.CodeUnauthorized)
+	e.wantCode(e.s.RemoveMachine(e.ctx, org, "builder", "admin"), api.CodeNotFound)
+	if len(e.events(api.EvMachineJoined)) != 2 || len(e.events(api.EvMachineRemoved)) != 1 || len(e.events(api.EvMachineInvited)) != 3 {
+		t.Fatal("machine events")
+	}
+}
+
+func testEventsAndChanges(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 1, "1GiB")
+	ch := e.s.Changes()
+	if l := e.claim(m); l != nil {
+		t.Fatal("nothing to claim")
+	}
+	select {
+	case <-ch:
+		t.Fatal("an empty claim must not wake waiters")
+	default:
+	}
+	e.must(e.s.TouchMachine(e.ctx, org, m, api.Budget{}, nil, ""))
+	select {
+	case <-ch:
+		t.Fatal("a touch must not wake waiters")
+	default:
+	}
+	j := e.submit("arm", label("branch", "x"))
+	select {
+	case <-ch:
+	default:
+		t.Fatal("submit must wake waiters")
+	}
+	evs := e.events(api.EvJobQueued)
+	if len(evs) != 1 || evs[0].JobID != j.ID || evs[0].Labels["branch"] != "x" || evs[0].Actor != "alice" || evs[0].Seq == 0 {
+		t.Fatalf("events: %+v", evs)
+	}
+	all := e.events()
+	after, err := e.s.Events(e.ctx, org, all[len(all)-2].Seq, nil, 10)
+	e.must(err)
+	if len(after) != 1 || after[0].Seq != all[len(all)-1].Seq {
+		t.Fatalf("since: %+v", after)
+	}
+}
+
+func testUsage(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 8, "16GiB")
+	start := e.clock.Now()
+	j := e.submit("unit")
+	l := e.claim(m)
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("0123456789"))
+	e.must(err)
+	e.clock.Advance(10 * time.Second)
+	exit := 0
+	e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: &exit}))
+	u, err := e.s.Usage(e.ctx, org, start, e.clock.Now().Add(time.Second))
+	e.must(err)
+	if u.Jobs != 1 || u.JobSeconds != 10 || u.CPUSeconds != 20 || u.GiBSeconds != 40 || u.Machines != 1 || u.LogBytes < 10 {
+		t.Fatalf("usage: %+v", u)
+	}
+	u, _ = e.s.Usage(e.ctx, org, e.clock.Now().Add(time.Hour), e.clock.Now().Add(2*time.Hour))
+	if u.Jobs != 0 {
+		t.Fatalf("window: %+v", u)
+	}
+}

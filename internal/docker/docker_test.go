@@ -1,0 +1,264 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"time"
+)
+
+func TestDemuxKeepsOrderAndSplitsStreams(t *testing.T) {
+	var in bytes.Buffer
+	in.Write(Frame(StreamStdout, []byte("out1\n")))
+	in.Write(Frame(StreamStderr, []byte("err1\n")))
+	in.Write(Frame(StreamStdout, []byte("")))
+	in.Write(Frame(StreamStdout, bytes.Repeat([]byte("x"), 70000))) // larger than the copy buffer
+	in.Write(Frame(StreamStderr, []byte("err2")))
+
+	var both bytes.Buffer
+	if err := Demux(bytes.NewReader(in.Bytes()), &both, &both); err != nil {
+		t.Fatal(err)
+	}
+	want := "out1\nerr1\n" + strings.Repeat("x", 70000) + "err2"
+	if both.String() != want {
+		t.Fatalf("combined stream mismatch (len %d, want %d)", both.Len(), len(want))
+	}
+
+	var out, errb bytes.Buffer
+	// One byte per Read exercises partial headers and payloads.
+	if err := Demux(iotest.OneByteReader(bytes.NewReader(in.Bytes())), &out, &errb); err != nil {
+		t.Fatal(err)
+	}
+	if errb.String() != "err1\nerr2" || !strings.HasPrefix(out.String(), "out1\nxxx") || out.Len() != 5+70000 {
+		t.Fatalf("split: stdout %d bytes, stderr %q", out.Len(), errb.String())
+	}
+
+	// nil writers drop a stream.
+	out.Reset()
+	if err := Demux(bytes.NewReader(in.Bytes()), nil, &out); err != nil || out.String() != "err1\nerr2" {
+		t.Fatalf("nil stdout: %q %v", out.String(), err)
+	}
+}
+
+func TestDemuxErrors(t *testing.T) {
+	f := Frame(StreamStdout, []byte("hello"))
+	if err := Demux(bytes.NewReader(f[:5]), io.Discard, io.Discard); err == nil {
+		t.Fatal("truncated header: want error")
+	}
+	if err := Demux(bytes.NewReader(f[:10]), io.Discard, io.Discard); err == nil {
+		t.Fatal("truncated payload: want error")
+	}
+	bad := append([]byte(nil), f...)
+	bad[0] = 7
+	if err := Demux(bytes.NewReader(bad), io.Discard, io.Discard); err == nil {
+		t.Fatal("bad stream id: want error")
+	}
+	if err := Demux(bytes.NewReader(nil), io.Discard, io.Discard); err != nil {
+		t.Fatalf("empty stream: %v", err)
+	}
+}
+
+func TestDemuxRawStream(t *testing.T) {
+	var out bytes.Buffer
+	if err := Demux(&rawStream{io.NopCloser(strings.NewReader("tty bytes"))}, &out, nil); err != nil || out.String() != "tty bytes" {
+		t.Fatalf("raw: %q %v", out.String(), err)
+	}
+}
+
+func TestSplitRef(t *testing.T) {
+	for _, c := range []struct{ ref, name, tag string }{
+		{"alpine", "alpine", "latest"},
+		{"alpine:3.20", "alpine", "3.20"},
+		{"registry.example:5000/team/img", "registry.example:5000/team/img", "latest"},
+		{"registry.example:5000/team/img:v1", "registry.example:5000/team/img", "v1"},
+		{"img@sha256:abc", "img", "sha256:abc"},
+	} {
+		n, tg := SplitRef(c.ref)
+		if n != c.name || tg != c.tag {
+			t.Errorf("SplitRef(%q) = %q, %q; want %q, %q", c.ref, n, tg, c.name, c.tag)
+		}
+	}
+}
+
+func TestGoArchAndAuthErrors(t *testing.T) {
+	if GoArch("x86_64") != "amd64" || GoArch("aarch64") != "arm64" {
+		t.Fatal("GoArch mapping")
+	}
+	if !isAuthError(&Error{500, "pull access denied for x, repository does not exist or may require 'docker login'"}) {
+		t.Fatal("denied pull should count as an auth error")
+	}
+	if isAuthError(&Error{500, "manifest unknown"}) || isAuthError(nil) {
+		t.Fatal("not an auth error")
+	}
+}
+
+// testClient returns a client for the local daemon or skips.
+func testClient(t *testing.T) *Client {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("-short: skipping Docker test")
+	}
+	c, err := New("")
+	if err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Ping(ctx); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	return c
+}
+
+// TestPullFallback checks that a refused anonymous pull goes on to the docker CLI (whose stored
+// credentials would apply). With a repository that exists nowhere, the CLI fails as well.
+func TestPullFallback(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	ref := "pitlane-test-no-such-repo-" + time.Now().Format("150405000000") + "/none:never"
+	var progress bytes.Buffer
+	_, err := c.EnsureImage(ctx, ref, &progress)
+	if err == nil {
+		t.Fatal("pull of a missing image succeeded")
+	}
+	if dockerCLI() == "" {
+		if !strings.Contains(err.Error(), "no docker CLI") {
+			t.Fatalf("without a CLI: %v", err)
+		}
+		return
+	}
+	if !strings.Contains(progress.String(), "retrying with") || !strings.Contains(err.Error(), "docker pull "+ref) {
+		t.Fatalf("fallback not taken: err %v; progress %q", err, progress.String())
+	}
+}
+
+func TestDockerLifecycle(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	labels := map[string]string{"dev.pitlane.test": "1", LabelAgent: "docker-test-" + time.Now().Format("150405.000000"),
+		LabelInstall: "test"}
+	sel, err := Select(labels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		cs, _ := c.ContainerList(context.Background(), sel)
+		for _, x := range cs {
+			c.ContainerRemove(context.Background(), sel, x.ID)
+		}
+		ns, _ := c.NetworkList(context.Background(), sel)
+		for _, x := range ns {
+			c.NetworkRemove(context.Background(), sel, x.ID)
+		}
+		vs, _ := c.VolumeList(context.Background(), sel)
+		for _, x := range vs {
+			c.VolumeRemove(context.Background(), sel, x.Name)
+		}
+	}
+	t.Cleanup(cleanup)
+
+	const img = "alpine:3.20"
+	if _, err := c.EnsureImage(ctx, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := c.Info(ctx)
+	if err != nil || info.Architecture == "" {
+		t.Fatalf("info: %+v %v", info, err)
+	}
+
+	vol := "pitlane-test-vol-" + labels["dev.pitlane.agent"]
+	if err := c.VolumeCreate(ctx, vol, labels); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.VolumeCreate(ctx, vol, labels); err != nil { // idempotent
+		t.Fatalf("second create: %v", err)
+	}
+	netID, err := c.NetworkCreate(ctx, "pitlane-test-net-"+labels["dev.pitlane.agent"], labels)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	init := true
+	id, err := c.ContainerCreate(ctx, "", ContainerConfig{
+		Image:      img,
+		Entrypoint: []string{},
+		Cmd:        []string{"sh", "-c", "echo one; echo two >&2; echo three; echo data > /v/f; exit 7"},
+		Labels:     labels,
+		HostConfig: HostConfig{
+			Mounts:      []Mount{{Type: "volume", Source: vol, Target: "/v"}},
+			NetworkMode: "pitlane-test-net-" + labels["dev.pitlane.agent"],
+			Init:        &init,
+			Memory:      64 << 20,
+			NanoCPUs:    5e8,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ContainerStart(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	code, err := c.ContainerWait(ctx, id)
+	if err != nil || code != 7 {
+		t.Fatalf("wait: %d %v", code, err)
+	}
+	rc, err := c.ContainerLogs(ctx, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if err := Demux(rc, &out, &errb); err != nil {
+		t.Fatal(err)
+	}
+	rc.Close()
+	if out.String() != "one\nthree\n" || errb.String() != "two\n" {
+		t.Fatalf("logs: stdout %q stderr %q", out.String(), errb.String())
+	}
+
+	cs, err := c.ContainerList(ctx, sel)
+	if err != nil || len(cs) != 1 || cs[0].ID != id {
+		t.Fatalf("list: %+v %v", cs, err)
+	}
+	if err := c.ContainerKill(ctx, id, "KILL"); err != nil { // exited: not an error
+		t.Fatalf("kill exited: %v", err)
+	}
+	// Another install of the same agent name owns nothing here.
+	other := sel.With(LabelInstall, "other")
+	if err := c.ContainerRemove(ctx, other, id); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("remove with another install's selector: %v", err)
+	}
+	if err := c.VolumeRemove(ctx, other, vol); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("volume remove with another install's selector: %v", err)
+	}
+	if err := c.ContainerRemove(ctx, sel, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ContainerRemove(ctx, sel, id); err != nil { // gone: not an error
+		t.Fatalf("remove twice: %v", err)
+	}
+	if err := c.NetworkRemove(ctx, sel, netID); err != nil {
+		t.Fatal(err)
+	}
+	if vs, _ := c.VolumeList(ctx, sel); len(vs) != 1 {
+		t.Fatalf("volumes: %+v", vs)
+	}
+	if err := c.VolumeRemove(ctx, sel, vol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ImageInspect(ctx, "pitlane-test-no-such-image:never"); !IsNotFound(err) {
+		t.Fatalf("missing image: %v", err)
+	}
+	cleanup()
+	cs, _ = c.ContainerList(ctx, sel)
+	ns, _ := c.NetworkList(ctx, sel)
+	vs, _ := c.VolumeList(ctx, sel)
+	if len(cs)+len(ns)+len(vs) != 0 {
+		t.Fatalf("leftovers: %d containers, %d networks, %d volumes", len(cs), len(ns), len(vs))
+	}
+}

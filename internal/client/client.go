@@ -1,0 +1,383 @@
+// Package client is a Go client for every operation in api.Ops, driven by the op table.
+package client
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+// Client calls a Pitlane server. It sets no overall HTTP timeout: long polls and the event stream
+// are bounded by their own wait_ms and by the caller's context.
+type Client struct {
+	Server    string // base URL, e.g. http://127.0.0.1:7420
+	Token     string
+	HTTP      *http.Client
+	UserAgent string
+}
+
+// New returns a client for a resolved config.
+func New(c Config) *Client {
+	return &Client{Server: NormalizeServer(c.Server), Token: c.Token, HTTP: &http.Client{}, UserAgent: "pitlane-cli"}
+}
+
+// IsPathParam reports whether a param of op is a path parameter ({name} in the path).
+func IsPathParam(op api.Op, name string) bool { return strings.Contains(op.Path, "{"+name+"}") }
+
+// RawRequest reports whether op takes a raw request body (bytes in, JSON out).
+func RawRequest(op api.Op) bool { return op.Body == "raw" && op.Out != nil }
+
+// RawResponse reports whether op returns raw bytes.
+func RawResponse(op api.Op) bool { return op.Body == "raw" && op.Out == nil }
+
+// URL builds the full URL of op with path params substituted.
+func (c *Client) URL(op api.Op, path map[string]string, query url.Values) (string, error) {
+	p := op.Path
+	for _, prm := range op.Query {
+		if !IsPathParam(op, prm.Name) {
+			continue
+		}
+		v, ok := path[prm.Name]
+		if !ok || v == "" {
+			return "", &api.Error{Code: api.CodeBadRequest, Message: fmt.Sprintf("%s: missing %s", op.Name, prm.Name), Status: 400}
+		}
+		p = strings.ReplaceAll(p, "{"+prm.Name+"}", url.PathEscape(v))
+	}
+	u := c.Server + p
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	return u, nil
+}
+
+// Send performs op and returns the successful response (caller closes the body). body is the
+// request body as is (JSON already encoded or raw bytes); nil for none. Non-2xx becomes *api.Error.
+func (c *Client) Send(ctx context.Context, opName string, path map[string]string, query url.Values, body io.Reader, contentType string) (*http.Response, error) {
+	op, ok := api.OpByName(opName)
+	if !ok {
+		return nil, fmt.Errorf("unknown operation %q", opName)
+	}
+	u, err := c.URL(op, path, query)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, op.Method, u, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	if op.Body == "sse" {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &api.Error{Code: api.CodeInternal, Message: fmt.Sprintf("cannot reach %s: %v", c.Server, err), Next: "pitlane doctor"}
+	}
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		return nil, DecodeError(resp)
+	}
+	return resp, nil
+}
+
+// DecodeError turns a non-2xx response into an *api.Error, synthesizing one when the body is not JSON.
+func DecodeError(resp *http.Response) *api.Error {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var e api.Error
+	if json.Unmarshal(b, &e) != nil || e.Code == "" {
+		e = api.Error{Code: codeForStatus(resp.StatusCode), Message: strings.TrimSpace(string(b))}
+		if e.Message == "" {
+			e.Message = resp.Status
+		}
+	}
+	e.Status = resp.StatusCode
+	return &e
+}
+
+func codeForStatus(st int) string {
+	switch {
+	case st == 401:
+		return api.CodeUnauthorized
+	case st == 403:
+		return api.CodeForbidden
+	case st == 404:
+		return api.CodeNotFound
+	case st == 409:
+		return api.CodeConflict
+	case st >= 500:
+		return api.CodeInternal
+	}
+	return api.CodeBadRequest
+}
+
+// Do performs op. in is JSON-encoded (or, for raw-request ops, an io.Reader or []byte). out receives
+// the JSON result; for raw-response ops it may be *[]byte or io.Writer. A 204 leaves out untouched.
+func (c *Client) Do(ctx context.Context, opName string, path map[string]string, query url.Values, in, out any) error {
+	op, ok := api.OpByName(opName)
+	if !ok {
+		return fmt.Errorf("unknown operation %q", opName)
+	}
+	var body io.Reader
+	ctype := ""
+	switch {
+	case RawRequest(op) && in != nil:
+		ctype = "application/octet-stream"
+		switch v := in.(type) {
+		case io.Reader:
+			body = v
+		case []byte:
+			body = bytes.NewReader(v)
+		default:
+			return fmt.Errorf("%s takes a raw body", opName)
+		}
+	case in != nil:
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body, ctype = bytes.NewReader(b), "application/json"
+	}
+	resp, err := c.Send(ctx, opName, path, query, body, ctype)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil || resp.StatusCode == http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if RawResponse(op) {
+		switch v := out.(type) {
+		case *[]byte:
+			b, err := io.ReadAll(resp.Body)
+			*v = b
+			return err
+		case io.Writer:
+			_, err := io.Copy(v, resp.Body)
+			return err
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil && err != io.EOF {
+		return fmt.Errorf("%s: decoding response: %w", opName, err)
+	}
+	return nil
+}
+
+func idPath(id string) map[string]string { return map[string]string{"id": id} }
+
+// ---- typed helpers ----
+
+func (c *Client) Submit(ctx context.Context, r api.SubmitRequest) (api.SubmitResult, error) {
+	var out api.SubmitResult
+	return out, c.Do(ctx, "jobs.submit", nil, nil, r, &out)
+}
+
+func (c *Client) Job(ctx context.Context, id string) (api.Job, error) {
+	var out api.Job
+	return out, c.Do(ctx, "jobs.get", idPath(id), nil, nil, &out)
+}
+
+// Wait long-polls once for up to waitMs (server max 60000).
+func (c *Client) Wait(ctx context.Context, id string, waitMs int64) (api.Job, error) {
+	var out api.Job
+	q := url.Values{"wait_ms": {strconv.FormatInt(waitMs, 10)}}
+	return out, c.Do(ctx, "jobs.wait", idPath(id), q, nil, &out)
+}
+
+// WaitFinal loops jobs.wait until the job is final.
+func (c *Client) WaitFinal(ctx context.Context, id string) (api.Job, error) {
+	for {
+		j, err := c.Wait(ctx, id, 60000)
+		if err != nil || api.Final(j.State) {
+			return j, err
+		}
+	}
+}
+
+func (c *Client) ListJobs(ctx context.Context, f api.JobFilter) ([]api.Job, error) {
+	q := url.Values{}
+	if len(f.States) > 0 {
+		q.Set("state", strings.Join(f.States, ","))
+	}
+	if f.Project != "" {
+		q.Set("project", f.Project)
+	}
+	for k, v := range f.Labels {
+		q.Add("label", k+"="+v)
+	}
+	if f.Limit > 0 {
+		q.Set("limit", strconv.Itoa(f.Limit))
+	}
+	var out []api.Job
+	return out, c.Do(ctx, "jobs.list", nil, q, nil, &out)
+}
+
+func (c *Client) Cancel(ctx context.Context, id, reason string) (api.CancelResult, error) {
+	var out api.CancelResult
+	return out, c.Do(ctx, "jobs.cancel", idPath(id), nil, api.CancelRequest{Reason: reason}, &out)
+}
+
+func (c *Client) CancelMatching(ctx context.Context, f api.JobFilter, reason string) (api.CancelResult, error) {
+	var out api.CancelResult
+	return out, c.Do(ctx, "jobs.cancel_matching", nil, nil, api.CancelRequest{Reason: reason, Filter: &f}, &out)
+}
+
+func (c *Client) Withdraw(ctx context.Context, id string) (api.Job, error) {
+	var out api.Job
+	return out, c.Do(ctx, "jobs.withdraw", idPath(id), nil, nil, &out)
+}
+
+func (c *Client) Prioritize(ctx context.Context, id string) (api.Job, error) {
+	var out api.Job
+	return out, c.Do(ctx, "jobs.prioritize", idPath(id), nil, nil, &out)
+}
+
+// LogChunk is one logs.get answer: bytes from the offset and the job state from the headers.
+type LogChunk struct {
+	Data    []byte
+	State   string
+	Attempt int
+	Machine string
+	Size    int64 // X-Pitlane-Log-Size: bytes of the log the server holds; -1 if absent
+}
+
+// Log reads the job log from offset, long-polling up to waitMs for new bytes or a state change.
+func (c *Client) Log(ctx context.Context, id string, offset, waitMs int64) (LogChunk, error) {
+	q := url.Values{"offset": {strconv.FormatInt(offset, 10)}}
+	if waitMs > 0 {
+		q.Set("wait_ms", strconv.FormatInt(waitMs, 10))
+	}
+	resp, err := c.Send(ctx, "logs.get", idPath(id), q, nil, "")
+	if err != nil {
+		return LogChunk{}, err
+	}
+	defer resp.Body.Close()
+	ch := LogChunk{State: resp.Header.Get(api.HeaderState), Machine: resp.Header.Get(api.HeaderMachine), Size: -1}
+	ch.Attempt, _ = strconv.Atoi(resp.Header.Get(api.HeaderAttempt))
+	if s := resp.Header.Get(api.HeaderLogSize); s != "" {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			ch.Size = n
+		}
+	}
+	ch.Data, err = io.ReadAll(resp.Body)
+	return ch, err
+}
+
+func (c *Client) Outputs(ctx context.Context, id string) (map[string][]byte, error) {
+	var out map[string][]byte
+	return out, c.Do(ctx, "outputs.get", idPath(id), nil, nil, &out)
+}
+
+func (c *Client) Negotiate(ctx context.Context, project, commit string) (api.NegotiateResult, error) {
+	var out api.NegotiateResult
+	return out, c.Do(ctx, "git.negotiate", map[string]string{"project": project}, nil, api.NegotiateRequest{Commit: commit}, &out)
+}
+
+func (c *Client) Upload(ctx context.Context, project string, bundle io.Reader) (api.UploadResult, error) {
+	var out api.UploadResult
+	return out, c.Do(ctx, "git.upload", map[string]string{"project": project}, nil, bundle, &out)
+}
+
+func (c *Client) Doctor(ctx context.Context) (api.Doctor, error) {
+	var out api.Doctor
+	return out, c.Do(ctx, "doctor", nil, nil, nil, &out)
+}
+
+func (c *Client) Machines(ctx context.Context) ([]api.Machine, error) {
+	var out []api.Machine
+	return out, c.Do(ctx, "machines.list", nil, nil, nil, &out)
+}
+
+func (c *Client) Join(ctx context.Context, r api.JoinRequest) (api.JoinResult, error) {
+	var out api.JoinResult
+	return out, c.Do(ctx, "machines.join", nil, nil, r, &out)
+}
+
+func (c *Client) Settings(ctx context.Context) (api.Settings, error) {
+	var out api.Settings
+	return out, c.Do(ctx, "settings.get", nil, nil, nil, &out)
+}
+
+// Events follows the SSE stream from since, calling fn for each event until ctx ends, the stream
+// closes, or fn returns an error.
+func (c *Client) Events(ctx context.Context, since int64, types []string, fn func(api.Event) error) error {
+	q := url.Values{}
+	if since > 0 {
+		q.Set("since", strconv.FormatInt(since, 10))
+	}
+	if len(types) > 0 {
+		q.Set("types", strings.Join(types, ","))
+	}
+	resp, err := c.Send(ctx, "events.watch", nil, q, nil, "")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return ReadSSE(resp.Body, func(data []byte) error {
+		var ev api.Event
+		if err := json.Unmarshal(data, &ev); err != nil {
+			return fmt.Errorf("event: %w", err)
+		}
+		return fn(ev)
+	})
+}
+
+// ReadSSE calls fn with the data of each server-sent event (multi-line data joined with "\n").
+func ReadSSE(r io.Reader, fn func(data []byte) error) error {
+	br := bufio.NewReaderSize(r, 64<<10)
+	var data []byte
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimRight(line, "\r\n")
+			switch {
+			case len(line) == 0:
+				if data != nil {
+					if ferr := fn(data); ferr != nil {
+						return ferr
+					}
+					data = nil
+				}
+			case bytes.HasPrefix(line, []byte("data:")):
+				v := bytes.TrimPrefix(bytes.TrimPrefix(line, []byte("data:")), []byte(" "))
+				if data != nil {
+					data = append(data, '\n')
+				}
+				data = append(append([]byte{}, data...), v...)
+			}
+		}
+		if err == io.EOF {
+			if data != nil {
+				return fn(data)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}

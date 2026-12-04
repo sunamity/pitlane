@@ -1,0 +1,690 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/docker"
+)
+
+func TestLogBufferPendingAck(t *testing.T) {
+	var b logBuffer
+	b.Write([]byte("hello "))
+	b.Write([]byte("world"))
+	off, p := b.pending(4)
+	if off != 0 || string(p) != "hell" {
+		t.Fatalf("pending = %d %q", off, p)
+	}
+	b.ack(4)
+	off, p = b.pending(100)
+	if off != 4 || string(p) != "o world" {
+		t.Fatalf("after ack: %d %q", off, p)
+	}
+	if b.base != 4 || len(b.data) != 7 {
+		t.Fatalf("accepted bytes are not dropped: base %d len %d", b.base, len(b.data))
+	}
+	b.ack(100) // the server can't hold more than we wrote: clamp
+	if off, p = b.pending(100); off != 11 || len(p) != 0 || b.unsent() != 0 || b.Size() != 11 {
+		t.Fatalf("after full ack: %d %q unsent %d", off, p, b.unsent())
+	}
+	b.Write([]byte("!"))
+	if off, p = b.pending(100); off != 11 || string(p) != "!" {
+		t.Fatalf("after more writes: %d %q", off, p)
+	}
+}
+
+// fakeLog is a machine.log endpoint with knobs, used through a logClient.
+type fakeLog struct {
+	mu        sync.Mutex
+	log       []byte
+	calls     []int64 // offsets posted
+	conflicts int     // answer the next N posts with 409 conflict + accepted
+	lose      int     // pretend the first N bytes ever accepted were lost (server restart)
+	stale     bool
+	cancel    bool
+	capBody   int // accept at most this many bytes per post (0 = all)
+}
+
+func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.LogReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, off)
+	if f.stale {
+		return api.LogReply{}, &api.Error{Code: api.CodeStaleLease, Status: 409}
+	}
+	if f.conflicts > 0 {
+		f.conflicts--
+		return api.LogReply{}, &logConflict{err: &api.Error{Code: api.CodeConflict, Status: 409}, accepted: int64(len(f.log))}
+	}
+	if off > int64(len(f.log)) {
+		return api.LogReply{}, &logConflict{err: &api.Error{Code: api.CodeConflict, Status: 409}, accepted: int64(len(f.log))}
+	}
+	p = p[int64(len(f.log))-off:] // overlap: keep only the new part
+	if f.capBody > 0 && len(p) > f.capBody {
+		p = p[:f.capBody]
+	}
+	f.log = append(f.log, p...)
+	return api.LogReply{Accepted: int64(len(f.log)), Cancel: f.cancel}, nil
+}
+
+func TestUploaderSendsAtOffsetsInChunks(t *testing.T) {
+	f := &fakeLog{}
+	b := &logBuffer{}
+	u := &uploader{c: f, jobID: "j", lease: "l", buf: b, chunk: 4}
+	ctx := context.Background()
+	if err := u.sync(ctx); err != nil { // heartbeat with nothing to send
+		t.Fatal(err)
+	}
+	b.Write([]byte("0123456789"))
+	if err := u.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.log) != "0123456789" {
+		t.Fatalf("server log %q", f.log)
+	}
+	want := []int64{0, 0, 4, 8}
+	if len(f.calls) != len(want) {
+		t.Fatalf("offsets %v want %v", f.calls, want)
+	}
+	for i := range want {
+		if f.calls[i] != want[i] {
+			t.Fatalf("offsets %v want %v", f.calls, want)
+		}
+	}
+	// A server that takes less than sent: the rest goes from its accepted offset.
+	f.capBody = 3
+	b.Write([]byte("abcdefg"))
+	if err := u.flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.log) != "0123456789abcdefg" {
+		t.Fatalf("server log %q", f.log)
+	}
+}
+
+func TestUploaderResendsFromAcceptedOnConflict(t *testing.T) {
+	f := &fakeLog{}
+	b := &logBuffer{}
+	u := &uploader{c: f, jobID: "j", lease: "l", buf: b}
+	ctx := context.Background()
+	b.Write([]byte("first "))
+	if err := u.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The server holds more than we think (it stored a post whose reply we never saw): its 409
+	// carries accepted, and we continue from there instead of sending those bytes twice.
+	f.log = append(f.log, []byte("second ")...)
+	b.Write([]byte("second third"))
+	f.conflicts = 1
+	if err := u.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.log) != "first second third" {
+		t.Fatalf("server log %q", f.log)
+	}
+}
+
+func TestUploaderStaleAndCancel(t *testing.T) {
+	f := &fakeLog{cancel: true}
+	b := &logBuffer{}
+	var cancelled, stale bool
+	u := &uploader{c: f, buf: b, onCancel: func() { cancelled = true }, onStale: func() { stale = true }}
+	if err := u.sync(context.Background()); err != nil || !cancelled {
+		t.Fatalf("cancel flag not seen: %v %v", err, cancelled)
+	}
+	f.stale = true
+	b.Write([]byte("x"))
+	if err := u.sync(context.Background()); !errors.Is(err, errStaleLease) || !stale {
+		t.Fatalf("stale: %v %v", err, stale)
+	}
+	if err := u.flush(context.Background()); !errors.Is(err, errStaleLease) {
+		t.Fatalf("flush on stale: %v", err)
+	}
+}
+
+func TestUploaderLoopHeartbeats(t *testing.T) {
+	f := &fakeLog{}
+	u := &uploader{c: f, buf: &logBuffer{}, interval: 10 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	u.loop(ctx, nil)
+	f.mu.Lock()
+	n := len(f.calls)
+	f.mu.Unlock()
+	if n < 3 {
+		t.Fatalf("only %d heartbeats in 100ms at a 10ms interval", n)
+	}
+}
+
+// manualClock is a fake monotonic clock for the uploader.
+type manualClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *manualClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *manualClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+// failingLog answers every post with err (after blocking until ctx ends, if hang is set).
+type failingLog struct {
+	err   error
+	hang  bool
+	mu    sync.Mutex
+	calls int
+}
+
+func (f *failingLog) Log(ctx context.Context, _, _ string, _ int64, _ []byte) (api.LogReply, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if f.hang {
+		<-ctx.Done()
+		return api.LogReply{}, ctx.Err()
+	}
+	return api.LogReply{}, f.err
+}
+
+func (f *failingLog) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// A machine cut off from the server keeps retrying heartbeats until a full lease TTL has passed
+// since the last successful one; then it stops the job (no report) because the server has
+// requeued it. Measured on the injected clock, so the test does not wait 30 s.
+func TestUploaderStopsAfterLeaseTTLWithoutHeartbeat(t *testing.T) {
+	clk := &manualClock{t: time.Unix(1000, 0)}
+	f := &fakeLog{}
+	stale := make(chan struct{})
+	u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: time.Millisecond, ttl: 30 * time.Second,
+		now: clk.now, onStale: func() { close(stale) }}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); u.loop(ctx, t.Logf) }()
+
+	// Healthy heartbeats for a while: the reference moves along with the clock. Two posts after
+	// each step guarantee one was sent after it.
+	healthy := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.calls) }
+	for i := 0; i < 5; i++ {
+		clk.advance(20 * time.Second)
+		waitCalls(t, healthy, healthy()+2)
+	}
+	// The network goes: every post fails. 29 s later the job still runs.
+	down := &failingLog{err: errors.New("dial tcp: connection refused")}
+	u.mu.Lock()
+	u.c = down
+	u.mu.Unlock()
+	waitCalls(t, down.n, 1)
+	clk.advance(29 * time.Second)
+	waitCalls(t, down.n, down.n()+2)
+	select {
+	case <-stale:
+		t.Fatal("stopped before a full lease TTL without heartbeat")
+	default:
+	}
+	clk.advance(2 * time.Second)
+	select {
+	case <-stale:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still running a full lease TTL after the last successful heartbeat")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not return after stopping the job")
+	}
+}
+
+func waitCalls(t *testing.T, n func() int, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); n() < want; {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls, want %d", n(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A post that hangs (a partition with no reset) must not hold the job past the lease TTL.
+func TestUploaderHangingHeartbeatHonoursTTL(t *testing.T) {
+	f := &failingLog{hang: true}
+	stale := make(chan struct{})
+	u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: 10 * time.Millisecond, ttl: 300 * time.Millisecond,
+		onStale: func() { close(stale) }}
+	start := time.Now()
+	go u.loop(context.Background(), nil)
+	select {
+	case <-stale:
+		if d := time.Since(start); d < 300*time.Millisecond {
+			t.Fatalf("stopped after %s, before the TTL", d)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hanging heartbeat kept the job past the lease TTL")
+	}
+}
+
+// A machine whose token was revoked (machines.remove) or lost its scope stops at once, like a
+// stale lease, and never reports.
+func TestUploaderUnauthorizedIsRevoked(t *testing.T) {
+	for _, code := range []string{api.CodeUnauthorized, api.CodeForbidden, api.CodeStaleLease} {
+		f := &failingLog{err: &api.Error{Code: code, Status: api.StatusOf(code)}}
+		stale := make(chan struct{})
+		var once sync.Once
+		u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: time.Hour, onStale: func() { once.Do(func() { close(stale) }) }}
+		done := make(chan struct{})
+		go func() { defer close(done); u.loop(context.Background(), nil) }()
+		select {
+		case <-stale:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: job not stopped", code)
+		}
+		<-done
+		if n := f.n(); n != 1 {
+			t.Errorf("%s: %d posts, want 1 (no retry)", code, n)
+		}
+		if err := u.flush(context.Background()); !errors.Is(err, errStaleLease) {
+			t.Errorf("%s: flush = %v, want stale (no report)", code, err)
+		}
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	b := newBackoff(time.Second, 30*time.Second)
+	b.rnd = func() float64 { return 0.999999 }
+	var got []time.Duration
+	for i := 0; i < 8; i++ {
+		got = append(got, b.Next().Round(time.Second))
+	}
+	want := []time.Duration{1, 2, 4, 8, 16, 30, 30, 30}
+	for i := range want {
+		if got[i] != want[i]*time.Second {
+			t.Fatalf("delays %v want %v (seconds)", got, want)
+		}
+	}
+	b.rnd = func() float64 { return 0 }
+	if d := b.Next(); d != 15*time.Second {
+		t.Fatalf("jitter floor: %v want half of max", d)
+	}
+	b.Reset()
+	if d := b.Next(); d != 500*time.Millisecond {
+		t.Fatalf("after reset: %v", d)
+	}
+	b = newBackoff(time.Second, 30*time.Second)
+	for i := 0; i < 100; i++ {
+		if d := b.Next(); d < 500*time.Millisecond || d > 30*time.Second {
+			t.Fatalf("delay %v out of bounds", d)
+		}
+	}
+}
+
+func TestCollectOutputs(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, n int) {
+		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte("x"), n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.txt", 400)
+	write("b.txt", 500)
+	write("c.txt", 200) // 400+500+200 > 1000: skipped
+	write("d.txt", 100) // still fits after c is skipped
+	os.Mkdir(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "sub", "nested.txt"), []byte("n"), 0o644)
+	secret := filepath.Join(t.TempDir(), "host-secret")
+	os.WriteFile(secret, []byte("host only"), 0o600)
+	os.Symlink(secret, filepath.Join(dir, "link"))
+
+	outs, notes, err := collectOutputs(dir, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 3 || len(outs["a.txt"]) != 400 || len(outs["b.txt"]) != 500 || len(outs["d.txt"]) != 100 {
+		t.Fatalf("outputs: %v", keys(outs))
+	}
+	joined := strings.Join(notes, "\n")
+	for _, want := range []string{"c.txt skipped: outputs_max", "link skipped", "sub skipped"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("notes %q lack %q", joined, want)
+		}
+	}
+	if _, err := readNoFollow(filepath.Join(dir, "link"), 1000); err == nil {
+		t.Fatal("readNoFollow followed a symlink")
+	}
+	// Default cap when the spec has none.
+	if outs, _, _ := collectOutputs(dir, 0); len(outs) != 4 {
+		t.Fatalf("default cap: %v", keys(outs))
+	}
+}
+
+func keys[V any](m map[string]V) []string { return sortedKeys(m) }
+
+func TestConfigRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "agent.yaml")
+	c := &Config{Server: "http://pitlane.example:7070/", Token: "secret", Name: "m1",
+		Budget: api.Budget{CPUs: 6, Memory: "16GiB"}, Labels: []string{"gpu"}}
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", fi.Mode(), err)
+	}
+	raw, _ := os.ReadFile(path)
+	for _, k := range []string{"server:", "token:", "budget:", "cpus: 6", "memory: 16GiB"} {
+		if !strings.Contains(string(raw), k) {
+			t.Fatalf("yaml lacks %q:\n%s", k, raw)
+		}
+	}
+	got, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Server != "http://pitlane.example:7070" || got.Budget.CPUs != 6 || got.HelperImage != DefaultHelperImage ||
+		!strings.HasSuffix(got.WorkDir, filepath.Join(".pitlane", "agent")) || got.Labels[0] != "gpu" {
+		t.Fatalf("loaded %+v", got)
+	}
+	// A partial config loads (doctor inspects it); Validate and New refuse it.
+	os.WriteFile(path, []byte("server: x\nbudget: {cpus: 0, memory: lots}\n"), 0o600)
+	partial, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("partial config: %v", err)
+	}
+	if _, err := New(partial); err == nil {
+		t.Fatal("New accepted an invalid config")
+	}
+	err = partial.Validate()
+	if err == nil || !strings.Contains(err.Error(), "token is required") || !strings.Contains(err.Error(), "budget.memory") {
+		t.Fatalf("validation: %v", err)
+	}
+}
+
+func TestMachineLabels(t *testing.T) {
+	got := machineLabels([]string{"gpu", "linux"}, "arm64")
+	if strings.Join(got, ",") != "gpu,linux,arm64" {
+		t.Fatalf("labels %v", got)
+	}
+}
+
+func TestMachineClientErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(401)
+			json.NewEncoder(w).Encode(api.Error{Code: api.CodeUnauthorized, Message: "bad token"})
+			return
+		}
+		switch {
+		case r.URL.Path == "/v1/machine/lease":
+			w.WriteHeader(204)
+		case strings.HasSuffix(r.URL.Path, "/attempt/log"):
+			off, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			if off == 7 { // the server's shape: plain error body, accepted in a header
+				w.Header().Set("X-Pitlane-Accepted", "3")
+				w.WriteHeader(409)
+				w.Write([]byte(`{"code":"conflict","message":"gap"}`))
+				return
+			}
+			if off != 0 {
+				w.WriteHeader(409)
+				w.Write([]byte(`{"code":"conflict","message":"gap","accepted":0}`))
+				return
+			}
+			w.WriteHeader(409)
+			w.Write([]byte(`{"code":"stale_lease","message":"moved on"}`))
+		case strings.HasSuffix(r.URL.Path, "/attempt/report"):
+			w.WriteHeader(502)
+			w.Write([]byte("bad gateway"))
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c := newMachineClient(srv.URL, "tok")
+	if l, err := c.Lease(ctx, api.LeaseRequest{WaitMs: 10}); l != nil || err != nil {
+		t.Fatalf("204 lease: %v %v", l, err)
+	}
+	_, err := c.Log(ctx, "j", "l", 5, nil)
+	var lc *logConflict
+	if !errors.As(err, &lc) || lc.accepted != 0 || !isCode(err, api.CodeConflict) {
+		t.Fatalf("conflict: %#v", err)
+	}
+	_, err = c.Log(ctx, "j", "l", 7, nil)
+	if !errors.As(err, &lc) || lc.accepted != 3 {
+		t.Fatalf("conflict with header: %#v", err)
+	}
+	if _, err := c.Log(ctx, "j", "l", 0, nil); !isCode(err, api.CodeStaleLease) || retryable(err) {
+		t.Fatalf("stale: %v", err)
+	}
+	if err := c.Report(ctx, "j", "l", api.Report{}); !retryable(err) || !isCode(err, api.CodeInternal) {
+		t.Fatalf("502: %v", err)
+	}
+	bad := newMachineClient(srv.URL, "nope")
+	if _, err := bad.Lease(ctx, api.LeaseRequest{}); !isCode(err, api.CodeUnauthorized) {
+		t.Fatalf("401: %v", err)
+	}
+}
+
+func TestSanitize(t *testing.T) {
+	if s := sanitize("job/42:a b"); s != "job-42-a-b" {
+		t.Fatal(s)
+	}
+}
+
+func lines(from, to int) string {
+	var sb strings.Builder
+	for i := from; i < to; i++ {
+		fmt.Fprintf(&sb, "line %04d .................................................\n", i)
+	}
+	return sb.String()
+}
+
+var droppedRE = regexp.MustCompile(`\[pitlane\] dropped (\d+) bytes of log\n`)
+
+// The unsent part is capped: the oldest unsent bytes go, one marker says how many, and the newest
+// lines are kept whole.
+func TestLogBufferCapsUnsent(t *testing.T) {
+	b := &logBuffer{max: 1000}
+	all := lines(0, 200)
+	for i := 0; i < 200; i++ {
+		b.Write([]byte(lines(i, i+1)))
+	}
+	if n := b.unsent(); n > 1000 {
+		t.Fatalf("unsent %d > cap", n)
+	}
+	off, p := b.pending(1 << 20)
+	m := droppedRE.FindAllSubmatchIndex(p, -1)
+	if off != 0 || len(m) != 1 || m[0][0] != 0 {
+		t.Fatalf("want one marker at the start, got %q", p)
+	}
+	n, _ := strconv.Atoi(string(p[m[0][2]:m[0][3]]))
+	kept := p[m[0][1]:]
+	if n+len(kept) != len(all) || !strings.HasSuffix(all, string(kept)) || !strings.HasPrefix(string(kept), "line ") {
+		t.Fatalf("dropped %d + kept %d != %d, or kept is not the tail at a line start: %q", n, len(kept), len(all), kept)
+	}
+}
+
+// Bytes in flight (handed to a post, not yet answered) are never dropped, so the server's ack
+// covers exactly what was sent; drops happen after them, and once the marker is sent a new drop
+// gets a new marker.
+func TestLogBufferKeepsInFlight(t *testing.T) {
+	b := &logBuffer{max: 600}
+	b.Write([]byte(lines(0, 5)))
+	off, sent := b.pending(1 << 20)
+	b.Write([]byte(lines(5, 100))) // over the cap while the post is in flight
+	server := append([]byte(nil), sent...)
+	b.ack(off + int64(len(sent)))
+	off, p := b.pending(1 << 20)
+	if off != int64(len(sent)) || !bytes.HasPrefix(p, []byte("[pitlane] dropped ")) {
+		t.Fatalf("after the in-flight chunk: off %d %q", off, p)
+	}
+	server = append(server, p...)
+	b.ack(off + int64(len(p)))
+	b.Write([]byte(lines(100, 200)))
+	off, p = b.pending(1 << 20)
+	server = append(server, p...)
+	if !strings.HasPrefix(string(server), lines(0, 5)) || len(droppedRE.FindAll(server, -1)) != 2 ||
+		!strings.HasSuffix(string(server), lines(199, 200)) {
+		t.Fatalf("server log:\n%s", server)
+	}
+}
+
+// blockingLog holds every post until released, so the test can write while one is in flight.
+type blockingLog struct {
+	fakeLog
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *blockingLog) Log(ctx context.Context, j, l string, off int64, p []byte) (api.LogReply, error) {
+	if len(p) > 0 {
+		select { // only the first post is announced; later ones pass once released
+		case f.entered <- struct{}{}:
+		default:
+		}
+		<-f.release
+	}
+	return f.fakeLog.Log(ctx, j, l, off, p)
+}
+
+func TestLogBufferWriteDuringPost(t *testing.T) {
+	f := &blockingLog{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	b := &logBuffer{max: 800}
+	u := &uploader{c: f, jobID: "j", buf: b}
+	b.Write([]byte(lines(0, 3)))
+	done := make(chan error, 1)
+	go func() { done <- u.sync(context.Background()) }()
+	select {
+	case <-f.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the post never started")
+	}
+	b.Write([]byte(lines(3, 300))) // the job keeps logging while the post hangs
+	close(f.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := u.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := string(f.log)
+	if !strings.HasPrefix(got, lines(0, 3)+"[pitlane] dropped ") || !strings.HasSuffix(got, lines(299, 300)) ||
+		len(droppedRE.FindAllString(got, -1)) != 1 {
+		t.Fatalf("server log:\n%s", got)
+	}
+}
+
+// Source guard (architecture §8): in the agent's code, containers are created only through
+// createContainer (labels and hardening stamped), and Docker selectors are built only in owned
+// (agent name + install id), so every list and remove is filtered by both labels.
+func TestDockerCallSitesAreGuarded(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range pkgs {
+		for fname, f := range pkg.Files {
+			for _, d := range f.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					switch sel.Sel.Name {
+					case "ContainerCreate":
+						if fn.Name.Name != "createContainer" {
+							t.Errorf("%s: %s calls ContainerCreate directly; use createContainer", fname, fn.Name.Name)
+						}
+					case "Select":
+						if x, ok := sel.X.(*ast.Ident); ok && x.Name == "docker" && fn.Name.Name != "owned" {
+							t.Errorf("%s: %s builds a docker.Selector; use a.owned()", fname, fn.Name.Name)
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+}
+
+func TestCreateContainerStampsHardening(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		w.Write([]byte(`{"Id":"c1"}`))
+	}))
+	defer srv.Close()
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "m1", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		DockerHost: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), InstallID: "i1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.createContainer(context.Background(), "", dockerConfigWithLabel(LabelAgent, "spoofed")); err != nil {
+		t.Fatal(err)
+	}
+	hc := got["HostConfig"].(map[string]any)
+	labels := got["Labels"].(map[string]any)
+	if hc["PidsLimit"] != float64(DefaultPidsLimit) || fmt.Sprint(hc["CapDrop"]) != "[ALL]" ||
+		fmt.Sprint(hc["CapAdd"]) != "[CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE]" ||
+		fmt.Sprint(hc["SecurityOpt"]) != "[no-new-privileges]" {
+		t.Fatalf("host config %v", hc)
+	}
+	if labels[LabelAgent] != "m1" || labels[LabelInstall] != "i1" || labels["x"] != "y" {
+		t.Fatalf("labels %v: the agent's own labels must win", labels)
+	}
+}
+
+func dockerConfigWithLabel(k, v string) docker.ContainerConfig {
+	return docker.ContainerConfig{Image: "x", Labels: map[string]string{k: v, "x": "y"}}
+}
+
+func TestStaleVolumes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	vols := []docker.Volume{{Name: "old"}, {Name: "recent"}, {Name: "unknown"}}
+	state := map[string]time.Time{"old": now.Add(-15 * day), "recent": now.Add(-2 * day), "gone": now.Add(-100 * day)}
+	remove, next := staleVolumes(vols, state, now, 14*day)
+	if fmt.Sprint(remove) != "[old]" {
+		t.Fatalf("remove %v", remove)
+	}
+	if !next["recent"].Equal(now.Add(-2*day)) || !next["unknown"].Equal(now) || len(next) != 2 {
+		t.Fatalf("next state %v: unknown volumes start now, deleted ones are forgotten", next)
+	}
+	if remove, _ := staleVolumes(vols, state, now, 0); len(remove) != 0 {
+		t.Fatalf("retention 0 removes nothing: %v", remove)
+	}
+}

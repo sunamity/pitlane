@@ -1,0 +1,33 @@
+# A Python project using a stock image. Apply with:  pitlane project apply examples/projects/python.yaml
+project: api-service
+image: python:3.13-slim
+caches:
+  pip: /root/.cache/pip
+  venv: /opt/venv               # a cached virtualenv; setup only installs what changed
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  VIRTUAL_ENV: /opt/venv
+  PATH: /opt/venv/bin:/usr/local/bin:/usr/bin:/bin
+setup:
+  - test -x /opt/venv/bin/python || python -m venv /opt/venv
+  - pip install -r requirements-dev.txt
+timeout: 30m
+scopes:
+  lint:
+    command: ruff check . && mypy src
+    cost: { cpus: 1, memory: 1GiB }
+  unit:
+    command: pytest -q tests/unit --junitxml="$PITLANE_OUT/junit.xml"
+    cost: { cpus: 2, memory: 2GiB }
+  integration:
+    command: pytest -q tests/integration
+    cost: { cpus: 2, memory: 4GiB }
+    env:
+      DATABASE_URL: postgresql://test:test@postgres:5432/test
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: test, POSTGRES_PASSWORD: test, POSTGRES_DB: test }
+  run:
+    allow_command: true
+    cost: { cpus: 2, memory: 2GiB }
