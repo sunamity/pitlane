@@ -217,6 +217,42 @@ docker login ghcr.io -u <your GitHub user>
 
 The UI is embedded in the binary (`web/dist`, built from `web/` and committed); there is nothing else to deploy, and it loads nothing from other sites. Its Content-Security-Policy allows scripts only from the server. To change the UI, edit `web/src`, then `make ui` and commit `web/dist`; `cd web && PITLANE_DEV_SERVER=http://127.0.0.1:7420 npm run dev` serves it with live reload against a running server.
 
+### The UI through a tunnel, behind Cloudflare Access
+
+To reach the UI from outside the tailnet (a phone, a colleague without Tailscale), put it behind a tunnel with single sign-on. Pitlane serves the UI and `/v1` on a second, loopback-only address for the tunnel, and logs people in from the identity provider's signed assertion. Machines and the CLI keep using the tailnet address.
+
+```yaml
+# serve.yaml
+ui_listen: 127.0.0.1:3391              # loopback only; anything else is refused
+auth:
+  cloudflare_access:
+    team_domain: example.cloudflareaccess.com
+    audience: <AUD tag of the Access application>
+    default_scope: read                # everyone the Access policy lets in; omit to admit only those listed
+    scopes:                            # emails, or groups when the assertion carries a groups claim
+      operate: [alice@example.com]
+      admin: [owner@example.com]
+```
+
+1. **Access application.** In Cloudflare Zero Trust, add a self-hosted application for the UI's hostname (e.g. `pitlane.example.com`) with a policy that admits your people. Copy its Application Audience (AUD) tag into `audience`; `team_domain` is your team's `<team>.cloudflareaccess.com`.
+2. **Tunnel.** On the server host: `cloudflared tunnel login`, `cloudflared tunnel create pitlane`, `cloudflared tunnel route dns pitlane pitlane.example.com`, then point the hostname at `ui_listen` in `/etc/cloudflared/config.yml` and install the service (`sudo cloudflared service install`):
+
+   ```yaml
+   tunnel: <tunnel id>
+   credentials-file: /etc/cloudflared/<tunnel id>.json
+   ingress:
+     - hostname: pitlane.example.com
+       service: http://127.0.0.1:3391
+     - service: http_status:404
+   ```
+3. Restart `pitlane serve` and open `https://pitlane.example.com/`. Access signs you in; the UI shows your email and "via Cloudflare Access" in the user menu, and **Log out** ends the Access session (`/cdn-cgi/access/logout`).
+
+What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorization` cookie) must be an RS256 token signed by one of the team's keys (`https://<team_domain>/cdn-cgi/access/certs`, cached for an hour and refetched for an unknown key id at most every 10 s), for `audience`, issued by `https://<team_domain>`, and within `exp` and `nbf`. The email header Access also sends is never trusted on its own. The person is then a logged-in user named by the email, with the highest scope that lists the email or one of its groups, else `default_scope`; without one they get 403.
+
+- **Same rules as a token login.** A bearer token still wins, and a token login (`POST /v1/session`) works through the tunnel too. Writes need the CSRF token of `GET /v1/session` and must come from the UI's own origin, since the browser sends the assertion on its own.
+- **Only the UI.** `ui_listen` serves the UI and the `/v1` operations people use. Every `/v1` call there needs a login; the installer, downloads, `/healthz`, `/v1/schema`, joining and machine operations are not served on it, so machines cannot use the tunnel.
+- `ui_listen` without `auth` serves the same, with token login only. `auth` also applies on the main address, for a proxy in front of it.
+
 ## 7. Drain, pause, remove
 
 ```sh

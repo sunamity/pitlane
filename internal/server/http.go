@@ -34,7 +34,8 @@ type call struct {
 	r    *http.Request
 	p    store.Principal
 	op   api.Op
-	auth string // "bearer" or "session": how p was authenticated
+	auth string // "bearer", "session" or "proxy": how p was authenticated
+	via  string // the proxy's name, for auth "proxy"
 }
 
 func (c *call) org() string { return c.p.Org }
@@ -54,8 +55,21 @@ const (
 	maxBundle = 4 << 30
 )
 
-// Handler returns the HTTP handler for every operation in api.Ops.
+// Handler returns the HTTP handler for every operation in api.Ops and the web UI.
 func (s *Server) Handler() http.Handler {
+	return s.handler(func(api.Op) bool { return true })
+}
+
+// UIHandler serves ui_listen, the address a tunnel points at: the web UI and the /v1 operations
+// people use. Nothing a request without a login can reach is served except logging in: no
+// installer, downloads, schema or join, and no machine operations.
+func (s *Server) UIHandler() http.Handler {
+	return s.handler(func(op api.Op) bool {
+		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || strings.HasPrefix(op.Name, "session."))
+	})
+}
+
+func (s *Server) handler(serve func(api.Op) bool) http.Handler {
 	handlers := s.handlerMap
 	mux := http.NewServeMux()
 	for _, op := range api.Ops {
@@ -63,13 +77,17 @@ func (s *Server) Handler() http.Handler {
 		if !ok {
 			panic("server: no handler for operation " + op.Name)
 		}
-		mux.Handle(op.Method+" "+op.Path, s.endpoint(op, h))
+		if serve(op) {
+			mux.Handle(op.Method+" "+op.Path, s.endpoint(op, h))
+		}
 	}
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.E(api.CodeNotFound, "GET /v1/schema", "no operation %s %s", r.Method, r.URL.Path))
 	})
-	// Paths of the installer's downloads that name no file are not UI routes.
-	mux.Handle("/dl/", http.NotFoundHandler())
+	// The installer's paths that are not served are not UI routes either.
+	for _, p := range []string{"/dl/", "/install.sh", "/healthz"} {
+		mux.Handle(p, http.NotFoundHandler())
+	}
 	mux.Handle("/", web.Handler())
 	return securityHeaders(mux)
 }
@@ -87,12 +105,12 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 		}()
 		c := &call{w: w, r: r, op: op, p: store.Principal{Org: api.DefaultOrg}}
 		if op.Scope != api.ScopeNone {
-			p, auth, err := s.authenticate(w, r, op)
+			wh, err := s.authenticate(w, r, op)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
-			c.p, c.auth = p, auth
+			c.p, c.auth, c.via = wh.p, wh.auth, wh.via
 		}
 		out, err := h(c)
 		switch {
@@ -110,34 +128,72 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 	})
 }
 
-// authenticate finds the caller: a bearer token, or else the web session cookie. A bearer token
-// always wins and needs nothing more. A cookie-authenticated state-changing request must also
-// come from this origin and carry the session's CSRF token (X-Pitlane-CSRF).
-func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op) (store.Principal, string, error) {
+// authenticate finds the caller: a bearer token, else the web session cookie, else a signed
+// assertion of the authenticating proxy (serve.yaml auth). A bearer token always wins and needs
+// nothing more. A request authenticated by what the browser sends on its own (the session
+// cookie, the proxy's assertion) that changes state must also come from this origin and carry
+// the CSRF token of GET /v1/session (X-Pitlane-CSRF).
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op) (who, error) {
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		secret, ok := strings.CutPrefix(auth, "Bearer ")
 		if !ok || strings.TrimSpace(secret) == "" {
-			return store.Principal{}, "", api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "malformed Authorization header")
+			return who{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "malformed Authorization header")
 		}
 		p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hashSecret(strings.TrimSpace(secret)))
 		if err != nil {
-			return p, "", err
+			return who{}, err
 		}
-		return p, "bearer", authorize(p, op)
+		return who{p: p, auth: "bearer"}, authorize(p, op)
 	}
-	sess, ok, err := s.cookieSession(w, r)
+	wh, err := s.browserCaller(w, r)
 	if err != nil {
-		return store.Principal{}, "", err
-	}
-	if !ok {
-		return store.Principal{}, "", api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
+		return who{}, err
 	}
 	if !safeMethod(r.Method) {
-		if err := s.checkCookieWrite(r, sess, true); err != nil {
-			return store.Principal{}, "", err
+		if err := s.checkCookieWrite(r, wh.csrf, true); err != nil {
+			return who{}, err
 		}
 	}
-	return sess.Principal, "session", authorize(sess.Principal, op)
+	return wh, authorize(wh.p, op)
+}
+
+// who is an authenticated caller.
+type who struct {
+	p    store.Principal
+	auth string // "bearer", "session" or "proxy"
+	csrf string // for session and proxy callers
+	sess *Session
+	via  string // the proxy's name, for auth "proxy"
+}
+
+// browserCaller authenticates a request without a bearer token: by the session cookie, else by
+// the proxy's assertion. A session that is no longer valid gives way to the proxy's assertion.
+func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, error) {
+	sess, hasCookie, sessErr := s.cookieSession(w, r)
+	if hasCookie && sessErr == nil {
+		return who{p: sess.Principal, auth: "session", csrf: sess.CSRF, sess: &sess}, nil
+	}
+	if sessErr != nil && !api.IsCode(sessErr, api.CodeUnauthorized) {
+		return who{}, sessErr
+	}
+	if s.opts.Login != nil {
+		id, ok, err := s.opts.Login.Identify(r)
+		if err != nil {
+			return who{}, api.E(api.CodeUnauthorized, "sign in through "+s.opts.Login.Name()+" again", "%s assertion rejected: %v", s.opts.Login.Name(), err)
+		}
+		if ok {
+			scope := s.opts.Login.Scope(id)
+			if scope == "" {
+				return who{}, api.E(api.CodeForbidden, "ask an admin to add you to auth in serve.yaml", "%s has no access to this server", id.Email)
+			}
+			p := store.Principal{Org: api.DefaultOrg, Name: id.Email, Scopes: []string{scope}}
+			return who{p: p, auth: "proxy", csrf: s.proxyCSRF(id.Email), via: s.opts.Login.Name()}, nil
+		}
+	}
+	if sessErr != nil {
+		return who{}, sessErr
+	}
+	return who{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "missing bearer token")
 }
 
 // authorize is the scope check of every operation.

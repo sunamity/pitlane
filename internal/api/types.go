@@ -57,10 +57,14 @@ type LoginRequest struct {
 
 // SessionInfo is this browser's web session (session.get, session.create).
 type SessionInfo struct {
-	User      string    `json:"user"`   // the token's name
-	Scopes    []string  `json:"scopes"` // the token's scopes
+	User      string    `json:"user"`   // the token's name, or the person's email (Via)
+	Scopes    []string  `json:"scopes"` // the token's scopes, or the scope serve.yaml maps the person to
 	CSRF      string    `json:"csrf"`   // send as X-Pitlane-CSRF on every state-changing request
-	ExpiresAt time.Time `json:"expires_at"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Via names the authenticating proxy (e.g. "Cloudflare Access") when the person was logged
+	// in by it rather than with a token; LogoutURL then ends the proxy's session.
+	Via       string `json:"via,omitempty"`
+	LogoutURL string `json:"logout_url,omitempty"`
 }
 
 // Me is who is calling (session.me).
@@ -69,7 +73,8 @@ type Me struct {
 	Scopes  []string `json:"scopes"`            // token scopes
 	Kind    string   `json:"kind"`              // "token" or "machine"
 	Machine string   `json:"machine,omitempty"` // the machine, for machine tokens
-	Auth    string   `json:"auth"`              // "bearer" or "session" (web UI cookie)
+	Auth    string   `json:"auth"`              // "bearer", "session" (web UI cookie) or "proxy"
+	Via     string   `json:"via,omitempty"`     // the authenticating proxy, for auth "proxy"
 }
 
 // ---- projects (configuration as data) ----

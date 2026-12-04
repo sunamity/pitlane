@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -93,6 +94,15 @@ func (s *Server) Logout(ctx context.Context, id string) error {
 	return s.store.DeleteSession(ctx, api.DefaultOrg, hashSecret(id))
 }
 
+// proxyCSRF is the CSRF token of a person the proxy logged in: keyed by a secret of this server
+// process, so it survives the proxy reissuing its assertion but not a restart (the UI then
+// fetches GET /v1/session again).
+func (s *Server) proxyCSRF(email string) string {
+	m := hmac.New(sha256.New, s.csrfKey)
+	m.Write([]byte("pitlane-proxy-csrf\x00" + strings.ToLower(email)))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
 // csrfToken derives the session's CSRF token from its id. Only the holder of the (HttpOnly)
 // session cookie can learn it, through session.get.
 func csrfToken(id string) string {
@@ -135,13 +145,13 @@ func safeMethod(m string) bool {
 	return m == http.MethodGet || m == http.MethodHead || m == http.MethodOptions
 }
 
-// checkCookieWrite guards a state-changing request authenticated by the session cookie: it must
-// come from this origin (Sec-Fetch-Site / Origin) and carry the session's CSRF token.
-func (s *Server) checkCookieWrite(r *http.Request, sess Session, needCSRF bool) error {
+// checkCookieWrite guards a state-changing request authenticated by what the browser sends on
+// its own: it must come from this origin (Sec-Fetch-Site / Origin) and carry the CSRF token.
+func (s *Server) checkCookieWrite(r *http.Request, csrf string, needCSRF bool) error {
 	if err := s.cop.Check(r); err != nil {
 		return api.E(api.CodeForbidden, "send the request from the web UI's own origin", "cross-origin request refused")
 	}
-	if needCSRF && subtle.ConstantTimeCompare([]byte(r.Header.Get(api.HeaderCSRF)), []byte(sess.CSRF)) != 1 {
+	if needCSRF && subtle.ConstantTimeCompare([]byte(r.Header.Get(api.HeaderCSRF)), []byte(csrf)) != 1 {
 		return api.E(api.CodeForbidden, "send the csrf value of GET /v1/session as "+api.HeaderCSRF, "missing or invalid %s header", api.HeaderCSRF)
 	}
 	return nil
@@ -150,7 +160,10 @@ func (s *Server) checkCookieWrite(r *http.Request, sess Session, needCSRF bool) 
 // ---- session operations ----
 
 func (s *Server) sessionMe(c *call) (any, error) {
-	me := api.Me{Name: c.p.Name, Scopes: c.p.Scopes, Kind: "token", Auth: c.auth}
+	me := api.Me{Name: c.p.Name, Scopes: c.p.Scopes, Kind: "token", Auth: c.auth, Via: c.via}
+	if c.auth == "proxy" {
+		me.Kind = "person"
+	}
 	if c.p.Machine != "" {
 		me.Kind, me.Machine = "machine", c.p.Machine
 	}
@@ -162,19 +175,22 @@ func (s *Server) sessionMe(c *call) (any, error) {
 
 func (s *Server) sessionGet(c *call) (any, error) {
 	c.w.Header().Set("Cache-Control", "no-store")
-	sess, ok, err := s.cookieSession(c.w, c.r)
+	wh, err := s.browserCaller(c.w, c.r)
 	if err != nil {
+		if api.IsCode(err, api.CodeUnauthorized) {
+			return nil, api.E(api.CodeUnauthorized, "log in: POST /v1/session with a token", "not logged in")
+		}
 		return nil, err
 	}
-	if !ok {
-		return nil, api.E(api.CodeUnauthorized, "log in: POST /v1/session with a token", "not logged in")
+	if wh.sess != nil {
+		return wh.sess.info(), nil
 	}
-	return sess.info(), nil
+	return api.SessionInfo{User: wh.p.Name, Scopes: wh.p.Scopes, CSRF: wh.csrf, Via: wh.via, LogoutURL: s.opts.Login.LogoutURL()}, nil
 }
 
 func (s *Server) sessionCreate(c *call) (any, error) {
 	c.w.Header().Set("Cache-Control", "no-store")
-	if err := s.checkCookieWrite(c.r, Session{}, false); err != nil {
+	if err := s.checkCookieWrite(c.r, "", false); err != nil {
 		return nil, err
 	}
 	var req api.LoginRequest
@@ -203,7 +219,7 @@ func (s *Server) sessionDelete(c *call) (any, error) {
 		clearSessionCookie(c.w, c.r)
 		return nil, nil // nothing to end
 	}
-	if err := s.checkCookieWrite(c.r, sess, true); err != nil {
+	if err := s.checkCookieWrite(c.r, sess.CSRF, true); err != nil {
 		return nil, err
 	}
 	if err := s.Logout(c.r.Context(), sess.ID); err != nil {

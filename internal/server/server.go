@@ -19,6 +19,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/gitrelay"
+	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/internal/store/sqlite"
 )
@@ -39,6 +40,8 @@ type Options struct {
 	// ListenAddr is the resolved listen address (IP:port). A tailnet address is the default
 	// public URL; Main leaves it empty for --listen-unsafe.
 	ListenAddr string
+	// Login, when set, logs people in through an authenticating proxy (serve.yaml auth).
+	Login *proxyauth.Login
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
@@ -59,6 +62,8 @@ type Server struct {
 
 	// cop refuses cross-origin state-changing requests authenticated by the session cookie.
 	cop *http.CrossOriginProtection
+	// csrfKey keys the CSRF tokens of people the proxy logs in (proxyCSRF).
+	csrfKey []byte
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -112,7 +117,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
-		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection()}
+		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), csrfKey: make([]byte, 32)}
+	rand.Read(s.csrfKey)
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
 		LogDir:  filepath.Join(opts.DataDir, "logs"),

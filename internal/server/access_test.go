@@ -1,0 +1,178 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/proxyauth"
+	"github.com/sunamity/pitlane/internal/proxyauth/accesstest"
+)
+
+const (
+	accessTeam = "example.cloudflareaccess.com"
+	accessAud  = "test-aud-tag"
+)
+
+// accessHarness is a server that logs people in through Cloudflare Access, with a test issuer
+// and the UI listener's handler on its own test server.
+func accessHarness(t *testing.T) (*harness, *accesstest.Issuer, string) {
+	t.Helper()
+	iss := accesstest.New(t, accessTeam)
+	cfg := proxyauth.CloudflareAccessConfig{TeamDomain: accessTeam, Audience: accessAud, CertsURL: iss.CertsURL(),
+		ScopeMap: proxyauth.ScopeMap{DefaultScope: "read", Scopes: map[string][]string{
+			"operate": {"alice@example.com"}, "admin": {"owner@example.com"}, "submit": {"testers"}}}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarnessWith(t, Options{Login: &proxyauth.Login{Provider: proxyauth.NewCloudflareAccess(cfg, nil, nil), ScopeMap: cfg.ScopeMap}})
+	ui := httptest.NewServer(h.srv.UIHandler())
+	t.Cleanup(ui.Close)
+	return h, iss, ui.URL
+}
+
+func accessBrowser(h *harness, base, assertion string) *browser {
+	return &browser{h: h, base: base, always: map[string]string{proxyauth.CloudflareHeader: assertion}}
+}
+
+func TestCloudflareAccessLogin(t *testing.T) {
+	h, iss, uiURL := accessHarness(t)
+	sign := func(email string, groups ...string) string {
+		return iss.Sign(accesstest.Claims{Email: email, Groups: groups, Aud: accessAud, IssuedAt: time.Now()})
+	}
+
+	// A verified assertion is a logged-in person, on the UI listener and the main one.
+	for _, base := range []string{uiURL, h.ts.URL} {
+		b := accessBrowser(h, base, sign("alice@example.com"))
+		resp, data := b.do("GET", "/v1/me", nil, nil)
+		wantStatus(t, resp, data, 200, `"name":"alice@example.com"`, `"auth":"proxy"`, `"via":"Cloudflare Access"`, `"scopes":["operate"]`)
+		resp, data = b.do("GET", "/v1/session", nil, nil)
+		wantStatus(t, resp, data, 200, `"user":"alice@example.com"`, `"via":"Cloudflare Access"`, `"logout_url":"/cdn-cgi/access/logout"`)
+		var info api.SessionInfo
+		json.Unmarshal(data, &info)
+		b.csrf = info.CSRF
+
+		// Writes need the CSRF token and the same origin, as with a session cookie.
+		resp, data = b.do("POST", "/v1/machines/nope/drain", nil, nil)
+		wantStatus(t, resp, data, 403, "X-Pitlane-CSRF")
+		resp, data = b.do("POST", "/v1/machines/nope/drain", nil, map[string]string{api.HeaderCSRF: b.csrf, "Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"})
+		wantStatus(t, resp, data, 403, "cross-origin")
+		resp, data = b.write("POST", "/v1/machines/nope/drain", nil)
+		wantStatus(t, resp, data, 404) // authorized (operate); the machine does not exist
+		// Scope: operate, not admin.
+		resp, data = b.write("POST", "/v1/tokens", api.TokenRequest{Name: "x", Scopes: []string{"read"}})
+		wantStatus(t, resp, data, 403, "needs scope admin")
+		// A reissued assertion keeps the same CSRF token.
+		b.always[proxyauth.CloudflareHeader] = sign("alice@example.com")
+		resp, data = b.write("POST", "/v1/machines/nope/drain", nil)
+		wantStatus(t, resp, data, 404)
+	}
+
+	// The cookie Access sets in the browser works too.
+	b := &browser{h: h, base: uiURL}
+	resp, data := b.do("GET", "/v1/me", nil, map[string]string{"Cookie": proxyauth.CloudflareCookie + "=" + sign("owner@example.com")})
+	wantStatus(t, resp, data, 200, `"scopes":["admin"]`)
+
+	// Mapping: default read, by group, and no access without a default.
+	resp, data = accessBrowser(h, uiURL, sign("bob@example.com")).do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"scopes":["read"]`)
+	resp, data = accessBrowser(h, uiURL, sign("carol@example.com", "testers")).do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"scopes":["submit"]`)
+	reader := accessBrowser(h, uiURL, sign("bob@example.com"))
+	_, data = reader.do("GET", "/v1/session", nil, nil)
+	var info api.SessionInfo
+	json.Unmarshal(data, &info)
+	reader.csrf = info.CSRF
+	resp, data = reader.write("POST", "/v1/machines/nope/drain", nil)
+	wantStatus(t, resp, data, 403, "needs scope operate")
+
+	// A bad or foreign assertion is refused; the email header alone is never trusted.
+	forged := accesstest.New(t, accessTeam)
+	forged.Kid = iss.Kid
+	for name, hdr := range map[string]map[string]string{
+		"bad signature": {proxyauth.CloudflareHeader: forged.Sign(accesstest.Claims{Email: "owner@example.com", Aud: accessAud, IssuedAt: time.Now()})},
+		"wrong aud":     {proxyauth.CloudflareHeader: iss.Sign(accesstest.Claims{Email: "owner@example.com", Aud: "other", IssuedAt: time.Now()})},
+		"expired":       {proxyauth.CloudflareHeader: iss.Sign(accesstest.Claims{Email: "owner@example.com", Aud: accessAud, IssuedAt: time.Now().Add(-3 * time.Hour)})},
+		"email header":  {"Cf-Access-Authenticated-User-Email": "owner@example.com"},
+	} {
+		resp, data := (&browser{h: h, base: uiURL, always: hdr}).do("GET", "/v1/me", nil, nil)
+		if resp.StatusCode != 401 {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, data)
+		}
+	}
+
+	// A bearer token wins over an assertion.
+	b = accessBrowser(h, uiURL, sign("bob@example.com"))
+	resp, data = b.do("GET", "/v1/me", nil, map[string]string{"Authorization": "Bearer " + h.admin})
+	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"bearer"`)
+	// So does a token session opened through the tunnel.
+	b.cookie = h.login(h.admin).cookie
+	resp, data = b.do("GET", "/v1/me", nil, nil)
+	wantStatus(t, resp, data, 200, `"name":"admin"`, `"auth":"session"`)
+}
+
+func TestUIListener(t *testing.T) {
+	h, _, uiURL := accessHarness(t)
+	anon := &browser{h: h, base: uiURL}
+	// The UI itself loads (its login page); the API wants a login.
+	resp, data := anon.do("GET", "/machines", nil, nil)
+	wantStatus(t, resp, data, 200, "<div id=\"root\">")
+	resp, data = anon.do("GET", "/v1/jobs", nil, nil)
+	wantStatus(t, resp, data, 401)
+	resp, data = anon.do("GET", "/v1/session", nil, nil)
+	wantStatus(t, resp, data, 401)
+	// Logging in with a token works there too.
+	b := h.login(h.admin)
+	b.base = uiURL
+	resp, data = b.do("GET", "/v1/jobs", nil, nil)
+	wantStatus(t, resp, data, 200)
+	// Nothing for machines or anonymous callers: no installer, downloads, schema, health or join.
+	_, mtok := h.joinMachine("m1")
+	for _, c := range []struct{ method, path, token string }{
+		{"GET", "/install.sh", ""}, {"GET", "/dl/SHA256SUMS", ""}, {"GET", "/v1/schema", ""}, {"GET", "/healthz", ""},
+		{"POST", "/v1/machines/join", ""}, {"GET", "/v1/machine", mtok}, {"POST", "/v1/machine/lease", mtok},
+	} {
+		hdr := map[string]string{}
+		if c.token != "" {
+			hdr["Authorization"] = "Bearer " + c.token
+		}
+		resp, data := anon.do(c.method, c.path, nil, hdr)
+		if resp.StatusCode != 404 || strings.Contains(string(data), "<div id=\"root\">") {
+			t.Errorf("%s %s on the UI listener: %d %.80s", c.method, c.path, resp.StatusCode, data)
+		}
+	}
+	// The main listener still serves them.
+	resp, data = h.do("GET", "/v1/schema", "", nil)
+	wantStatus(t, resp, data, 200)
+}
+
+func TestUIListenConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "serve.yaml")
+	for body, ok := range map[string]bool{
+		"ui_listen: 127.0.0.1:3391\n":  true,
+		"ui_listen: '[::1]:3391'\n":    true,
+		"ui_listen: 0.0.0.0:3391\n":    false,
+		"ui_listen: 100.64.0.1:3391\n": false,
+		"ui_listen: 127.0.0.1\n":       false,
+		"ui_listen: localhost:3391\n":  false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    default_scope: read\n    scopes:\n      operate: [alice@example.com]\n": true,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n":                                                                                              false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    default_scope: root\n":                                                  false,
+		"auth:\n  cloudflare_access:\n    team_domain: example.cloudflareaccess.com\n    audience: aud\n    sopes: {}\n":                                                            false,
+	} {
+		os.WriteFile(path, []byte(body), 0o644)
+		cfg, err := LoadConfig(path, true)
+		if (err == nil) != ok {
+			t.Errorf("%q: %v", body, err)
+		}
+		if ok && strings.HasPrefix(body, "auth") && (cfg.Auth.Login() == nil || cfg.Auth.CloudflareAccess.Scopes["operate"][0] != "alice@example.com") {
+			t.Errorf("%q: %+v", body, cfg.Auth)
+		}
+	}
+}

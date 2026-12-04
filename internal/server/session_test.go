@@ -19,6 +19,8 @@ type browser struct {
 	h      *harness
 	cookie string
 	csrf   string
+	base   string            // default the harness's server
+	always map[string]string // headers on every request (e.g. a proxy's assertion)
 }
 
 func (b *browser) do(method, path string, body any, hdr map[string]string) (*http.Response, []byte) {
@@ -28,11 +30,18 @@ func (b *browser) do(method, path string, body any, hdr map[string]string) (*htt
 		data, _ := json.Marshal(body)
 		r = bytes.NewReader(data)
 	}
-	req, _ := http.NewRequest(method, b.h.ts.URL+path, r)
+	base := b.base
+	if base == "" {
+		base = b.h.ts.URL
+	}
+	req, _ := http.NewRequest(method, base+path, r)
 	if b.cookie != "" {
 		req.AddCookie(&http.Cookie{Name: api.SessionCookie, Value: b.cookie})
 	}
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	for k, v := range b.always {
+		req.Header.Set(k, v)
+	}
 	for k, v := range hdr {
 		if v == "" {
 			req.Header.Del(k)

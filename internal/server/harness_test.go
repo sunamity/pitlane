@@ -22,13 +22,19 @@ type harness struct {
 	admin string
 }
 
-func newHarness(t *testing.T) *harness { return newHarnessAt(t, nil) }
+func newHarness(t *testing.T) *harness { return newHarnessWith(t, Options{}) }
 
 // newHarnessAt is newHarness with the server's clock (nil: the real one).
 func newHarnessAt(t *testing.T, now func() time.Time) *harness {
+	return newHarnessWith(t, Options{Now: now})
+}
+
+// newHarnessWith is newHarness with options; DataDir and Logger are filled in.
+func newHarnessWith(t *testing.T, opts Options) *harness {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := New(ctx, Options{DataDir: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: now})
+	opts.DataDir, opts.Logger = t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv, err := New(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

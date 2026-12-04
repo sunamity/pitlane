@@ -72,11 +72,17 @@ func TestServeMain(t *testing.T) {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
+	uln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiAddr := uln.Addr().String()
+	uln.Close()
 
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	cfgPath := filepath.Join(dir, "serve.yaml")
-	os.WriteFile(cfgPath, []byte("listen: 127.0.0.1\nport: "+strconv.Itoa(port)+"\ndata_dir: "+dataDir+"\n"), 0o644)
+	os.WriteFile(cfgPath, []byte("listen: 127.0.0.1\nport: "+strconv.Itoa(port)+"\ndata_dir: "+dataDir+"\nui_listen: "+uiAddr+"\n"), 0o644)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -96,6 +102,15 @@ func TestServeMain(t *testing.T) {
 	secret, err := os.ReadFile(filepath.Join(dataDir, "admin.token"))
 	if err != nil || len(secret) == 0 {
 		t.Fatalf("admin.token: %v", err)
+	}
+
+	// ui_listen serves the UI, not the installer's endpoints.
+	for path, want := range map[string]int{"/": 200, "/healthz": 404} {
+		resp, err := client.Get("http://" + uiAddr + path)
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("ui_listen %s: %v %v", path, resp, err)
+		}
+		resp.Body.Close()
 	}
 
 	// An open long poll must not hold up shutdown.
