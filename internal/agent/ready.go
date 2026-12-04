@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,13 @@ const serviceLogTail = 50
 
 // maxProbe bounds one readiness attempt; the service's timeout bounds them all.
 const maxProbe = 10 * time.Second
+
+// A readiness helper only runs bash, timeout and curl, a few at a time (the tcp helper probes every
+// tcp service of the job): small fixed limits, outside the job's cost.
+const (
+	probeHelperNanoCPUs = 250_000_000 // 0.25 cpus
+	probeHelperMemory   = 64 << 20    // 64 MiB
+)
 
 // startedService is a running service container and when it started.
 type startedService struct {
@@ -50,81 +58,79 @@ case "$code" in 2??) exit 0 ;; esac
 exit 1`
 )
 
+// check is one service's readiness check, ready to probe.
+type check struct {
+	name              string
+	svc               startedService
+	ready             api.Ready // with its defaults
+	timeout, interval time.Duration
+	container         string                   // where the probe runs
+	cmd               func(limit int) []string // the probe for one attempt of at most limit seconds
+}
+
 // waitReady waits until every started service that declares a readiness check passes it. TCP
 // probes run from one helper container on the job network (so they test the service's name);
 // HTTP probes from a helper in the service's network namespace (so localhost is the service);
 // command probes are a docker exec in the service container. The first service that runs out of
-// time ends the wait: its last log lines go into the job log and the error names it.
+// time or exits ends the wait; the error names it (the first by name if several end at once), and
+// the last log lines of each one that ended go into the job log.
 func (j *job) waitReady(ctx context.Context, network string, started map[string]startedService) error {
 	a, spec := j.a, j.l.Spec
-	var names []string
-	for _, name := range sortedKeys(spec.Services) {
-		if spec.Services[name].Ready != nil {
-			names = append(names, name)
-		}
-	}
-	if len(names) == 0 {
-		return nil
-	}
-
 	bg := context.WithoutCancel(ctx)
-	var probers []string
+	var helpers []string
 	defer func() {
-		for _, id := range probers {
+		for _, id := range helpers {
 			a.dk.ContainerRemove(bg, j.sel(), id)
 		}
 	}()
-	prober := func(networkMode string) (string, error) {
+	helper := func(networkMode string) (string, error) {
 		init := true
-		// Created without the job's context: a cancel that cut the request short could leave the
-		// daemon to finish the create after cleanup has looked. The id is always recorded.
-		id, err := a.createContainer(bg, "", docker.ContainerConfig{
+		id, err := a.createContainer(ctx, "", docker.ContainerConfig{
 			Image:      a.cfg.HelperImage,
 			Entrypoint: []string{},
 			Cmd:        []string{"sleep", "infinity"},
 			Labels:     j.labels,
-			HostConfig: docker.HostConfig{NetworkMode: networkMode, Init: &init},
+			HostConfig: docker.HostConfig{NetworkMode: networkMode, Init: &init,
+				NanoCPUs: probeHelperNanoCPUs, Memory: probeHelperMemory},
 		})
 		if err != nil {
 			return "", fmt.Errorf("create readiness helper: %w", err)
 		}
-		probers = append(probers, id)
+		helpers = append(helpers, id)
 		if err := a.dk.ContainerStart(ctx, id); err != nil {
 			return "", fmt.Errorf("start readiness helper: %w", err)
 		}
 		return id, nil
 	}
 
-	type check struct {
-		name      string
-		ready     api.Ready
-		container string                   // where the probe runs
-		cmd       func(limit int) []string // the probe for one attempt of at most limit seconds
-	}
 	var checks []check
-	tcpProber := ""
-	for _, name := range names {
+	tcpHelper := ""
+	for _, name := range sortedKeys(spec.Services) {
+		if spec.Services[name].Ready == nil {
+			continue
+		}
 		r := spec.Services[name].Ready.WithDefaults()
-		c := check{name: name, ready: r}
+		c := check{name: name, svc: started[name], ready: r}
+		c.timeout, c.interval = readyDurations(r)
 		switch {
 		case r.TCP != 0:
-			if tcpProber == "" {
-				id, err := prober(network)
+			if tcpHelper == "" {
+				id, err := helper(network)
 				if err != nil {
 					return err
 				}
-				tcpProber = id
+				tcpHelper = id
 			}
 			host, port := name, strconv.Itoa(r.TCP)
-			c.container = tcpProber
+			c.container = tcpHelper
 			c.cmd = func(limit int) []string {
 				return []string{"timeout", strconv.Itoa(limit), "bash", "-c", probeTCP, host, port}
 			}
 		case r.HTTP != "":
-			id, err := prober("container:" + started[name].id)
+			id, err := helper("container:" + c.svc.id)
 			if err != nil {
-				if !j.serviceRunning(ctx, started[name].id) { // its network namespace is gone
-					j.serviceLog(bg, name, started[name].id)
+				if !j.serviceRunning(ctx, c.svc.id) { // its network namespace is gone
+					j.serviceLog(bg, name, c.svc.id)
 					return &errNotReady{service: name, exited: true}
 				}
 				return fmt.Errorf("service %s: %w", name, err)
@@ -135,10 +141,13 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 				return []string{"bash", "-c", probeHTTP, "probe", strconv.Itoa(limit), u}
 			}
 		default:
-			c.container = started[name].id
+			c.container = c.svc.id
 			c.cmd = func(int) []string { return r.Command }
 		}
 		checks = append(checks, c)
+	}
+	if len(checks) == 0 {
+		return nil
 	}
 
 	// The first failure stops the other checks.
@@ -147,7 +156,7 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 	errs := make(chan error, len(checks))
 	for _, c := range checks {
 		go func() {
-			err := j.awaitReady(wctx, c.name, c.ready, started[c.name], c.container, c.cmd)
+			err := j.awaitReady(wctx, c)
 			if err != nil {
 				stop()
 			}
@@ -167,61 +176,62 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 	if len(notReady) == 0 {
 		return nil
 	}
-	first := notReady[0]
-	for _, nr := range notReady[1:] {
-		if nr.service < first.service {
-			first = nr
-		}
-	}
+	slices.SortFunc(notReady, func(x, y *errNotReady) int { return strings.Compare(x.service, y.service) })
 	for _, nr := range notReady {
 		j.serviceLog(bg, nr.service, started[nr.service].id)
 	}
-	return first
+	return notReady[0]
 }
 
-// awaitReady probes one service every interval until a probe passes, the service's timeout
-// (counted from its start) is over, or the service container has exited.
-func (j *job) awaitReady(ctx context.Context, name string, r api.Ready, svc startedService, container string, cmd func(int) []string) error {
-	since := svc.at
+// readyDurations parses a check's timeout and interval (validated by the server; the defaults
+// otherwise) and holds the interval at api.MinReadyInterval or more.
+func readyDurations(r api.Ready) (timeout, interval time.Duration) {
 	timeout, err := time.ParseDuration(r.Timeout)
 	if err != nil || timeout <= 0 {
 		timeout, _ = time.ParseDuration(api.DefaultReadyTimeout)
 	}
-	interval, err := time.ParseDuration(r.Interval)
-	if err != nil || interval <= 0 {
+	interval, err = time.ParseDuration(r.Interval)
+	if err != nil {
 		interval, _ = time.ParseDuration(api.DefaultReadyInterval)
 	}
-	deadline := since.Add(timeout)
+	return timeout, max(interval, api.MinReadyInterval)
+}
+
+// awaitReady probes one service every interval until a probe passes, the service's timeout
+// (counted from its start) is over, or the service container has exited.
+func (j *job) awaitReady(ctx context.Context, c check) error {
+	// One wait per service instead of an inspect after every failed probe; it also ends the
+	// pause between probes as soon as the service exits.
+	exited := make(chan struct{})
+	go func() {
+		if _, err := j.a.dk.ContainerWait(ctx, c.svc.id); err == nil {
+			close(exited)
+		}
+	}()
+	deadline := c.svc.at.Add(c.timeout)
 	for {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return &errNotReady{service: name, timeout: r.Timeout}
+			return &errNotReady{service: c.name, timeout: c.ready.Timeout}
 		}
 		limit := min(left, maxProbe)
 		secs := max(1, int((limit+time.Second-1)/time.Second))
 		pctx, cancel := context.WithTimeout(ctx, limit+time.Second) // the helper's own timeout ends it first
-		code, err := j.a.dk.ContainerExec(pctx, j.sel(), container, cmd(secs))
+		code, err := j.a.dk.ContainerExec(pctx, j.sel(), c.container, c.cmd(secs))
 		cancel()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err == nil && code == 0 {
-			j.logf("service %s ready in %s", name, time.Since(since).Round(100*time.Millisecond))
+			j.logf("service %s ready in %s", c.name, time.Since(c.svc.at).Round(100*time.Millisecond))
 			return nil
 		}
-		if !j.serviceRunning(ctx, svc.id) {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return &errNotReady{service: name, timeout: r.Timeout, exited: true}
-		}
-		wait := min(interval, time.Until(deadline))
-		if wait > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
-			}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exited:
+			return &errNotReady{service: c.name, exited: true}
+		case <-time.After(min(c.interval, time.Until(deadline))):
 		}
 	}
 }
@@ -260,6 +270,29 @@ func (j *job) serviceRunning(ctx context.Context, id string) bool {
 		}
 	}
 	return false
+}
+
+// checkHelperImage warns, once per agent, when the helper image lacks a program the readiness
+// probes run (bash and timeout for tcp, curl for http), e.g. a custom helper_image. It needs the
+// image present (it never pulls) and never fails anything.
+func (a *Agent) checkHelperImage(ctx context.Context) {
+	a.helperChecked.Do(func() {
+		img := a.cfg.HelperImage
+		out, code, err := a.runCapture(ctx, docker.ContainerConfig{
+			Image:      img,
+			Entrypoint: []string{},
+			Cmd:        []string{"sh", "-c", `for p in bash timeout curl; do command -v "$p" >/dev/null || echo "$p"; done`},
+		})
+		missing := strings.Fields(out)
+		switch {
+		case err != nil || code != 0:
+			a.logf("warning: cannot check helper image %s for bash, timeout and curl (exit %d, %v): services' tcp and http readiness checks need them",
+				img, code, err)
+		case len(missing) > 0:
+			a.logf("warning: helper image %s lacks %s: services' tcp readiness checks need bash and timeout, http checks need bash and curl",
+				img, strings.Join(missing, ", "))
+		}
+	})
 }
 
 // sel selects this job's Docker objects.

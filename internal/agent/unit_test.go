@@ -694,3 +694,19 @@ func TestStaleVolumes(t *testing.T) {
 		t.Fatalf("retention 0 removes nothing: %v", remove)
 	}
 }
+
+func TestReadyDurations(t *testing.T) {
+	for _, tc := range []struct {
+		r                 api.Ready
+		timeout, interval time.Duration
+	}{
+		{api.Ready{}, 60 * time.Second, time.Second},
+		{api.Ready{Timeout: "5s", Interval: "250ms"}, 5 * time.Second, 250 * time.Millisecond},
+		{api.Ready{Timeout: "5s", Interval: "1ms"}, 5 * time.Second, api.MinReadyInterval},
+		{api.Ready{Timeout: "-1s", Interval: "soon"}, 60 * time.Second, time.Second},
+	} {
+		if to, iv := readyDurations(tc.r); to != tc.timeout || iv != tc.interval {
+			t.Errorf("%+v: %s %s, want %s %s", tc.r, to, iv, tc.timeout, tc.interval)
+		}
+	}
+}

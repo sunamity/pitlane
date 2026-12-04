@@ -114,6 +114,8 @@ type Agent struct {
 
 	lastPrune time.Time  // last volume prune (guarded by mu)
 	volMu     sync.Mutex // serialises the volume state file
+
+	helperChecked sync.Once // checkHelperImage ran
 }
 
 // runningJob is one attempt this agent holds.
@@ -185,6 +187,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.sweep(ctx)
 	a.pruneVolumes(ctx, time.Now()) // no job runs yet
+	if ok, _ := a.dk.ImageExists(ctx, a.cfg.HelperImage); ok {
+		a.checkHelperImage(ctx) // otherwise after the first job pulls it
+	}
 	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)
 

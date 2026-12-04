@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -952,6 +953,40 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 	p := h.fs.project
 	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != "pitlane-cache-"+p+"-db-data,pitlane-cache-"+p+"-runtime-cache,pitlane-git-"+p {
 		t.Errorf("leftovers: containers %+v, %d networks, volumes %v", cs, len(ns), vnames)
+	}
+}
+
+// A helper image without the readiness probes' programs gets one clear warning, once.
+func TestCheckHelperImageWarnsOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	dk, err := docker.New("")
+	if err != nil || dk.Ping(ctx) != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	const img = "alpine:3.20" // busybox has timeout, but no bash and no curl
+	if _, err := dk.EnsureImage(ctx, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	suffix := randHex(4)
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "pt-helpercheck-" + suffix, Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		HelperImage: img, WorkDir: t.TempDir(), InstallID: "inst-" + suffix})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.extra = map[string]string{testLabel: "1"}
+	var buf bytes.Buffer
+	a.logger = log.New(&buf, "", 0)
+	a.checkHelperImage(ctx)
+	a.checkHelperImage(ctx)
+	if got := buf.String(); strings.Count(got, "warning:") != 1 || !strings.Contains(got, "lacks bash, curl:") {
+		t.Errorf("log: %q", got)
+	}
+	if cs, _ := dk.ContainerList(ctx, a.owned()); len(cs) != 0 {
+		t.Errorf("the check left %d container(s)", len(cs))
 	}
 }
 

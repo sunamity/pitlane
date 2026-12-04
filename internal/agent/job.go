@@ -201,6 +201,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 			return j.fail(ctx, err)
 		}
 	}
+	a.checkHelperImage(ctx)
 	uid, err := j.imageUID(ctx, spec.Image)
 	if err != nil {
 		j.logf("warning: cannot resolve the image user (%v); the workspace stays owned by root", err)
@@ -208,13 +209,19 @@ func (j *job) execute(ctx context.Context) *api.Report {
 
 	mirrorVol := "pitlane-git-" + sanitize(l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
-	j.persistent = append(j.persistent, mirrorVol)
+	var cacheVols []string // the job's and its services' caches
 	for _, name := range cacheNames(spec) {
-		j.persistent = append(j.persistent, j.cacheVolume(name))
+		cacheVols = append(cacheVols, j.cacheVolume(name))
 	}
+	j.persistent = append([]string{mirrorVol}, cacheVols...)
 	a.touchVolumes(j.persistent...) // used now (and again when the job ends)
 	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
 		return j.fail(ctx, err)
+	}
+	for _, vol := range cacheVols {
+		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
+			return j.fail(ctx, err)
+		}
 	}
 	if err := j.volume(ctx, wsVol, nil, true); err != nil {
 		return j.fail(ctx, err)
@@ -224,11 +231,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		{Type: "volume", Source: mirrorVol, Target: pathMirror, ReadOnly: true},
 		{Type: "bind", Source: outDir, Target: pathOut},
 	}
-	cacheMounts, err := j.cacheMounts(ctx, spec.Caches)
-	if err != nil {
-		return j.fail(ctx, err)
-	}
-	mounts = append(mounts, cacheMounts...)
+	mounts = append(mounts, j.cacheMounts(spec.Caches)...)
 
 	if err := j.checkout(ctx, mirrorVol, wsVol, uid); err != nil {
 		return j.fail(ctx, err)
@@ -651,17 +654,13 @@ func cacheNames(spec api.JobSpec) []string {
 	return sortedKeys(set)
 }
 
-// cacheMounts creates the cache volumes (name -> path) and returns their mounts.
-func (j *job) cacheMounts(ctx context.Context, caches map[string]string) ([]docker.Mount, error) {
+// cacheMounts mounts the caches (name -> path); execute created their volumes.
+func (j *job) cacheMounts(caches map[string]string) []docker.Mount {
 	var mounts []docker.Mount
 	for _, name := range sortedKeys(caches) {
-		vol := j.cacheVolume(name)
-		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
-			return nil, err
-		}
-		mounts = append(mounts, docker.Mount{Type: "volume", Source: vol, Target: caches[name]})
+		mounts = append(mounts, docker.Mount{Type: "volume", Source: j.cacheVolume(name), Target: caches[name]})
 	}
-	return mounts, nil
+	return mounts
 }
 
 // startServices creates the job's network, starts each service on it (reachable by its name), and
@@ -681,10 +680,6 @@ func (j *job) startServices(ctx context.Context, network string) error {
 	started := map[string]startedService{}
 	for _, name := range sortedKeys(spec.Services) {
 		svc := spec.Services[name]
-		mounts, err := j.cacheMounts(ctx, svc.Caches)
-		if err != nil {
-			return fmt.Errorf("service %s: %w", name, err)
-		}
 		var env []string
 		for _, k := range sortedKeys(svc.Env) {
 			env = append(env, k+"="+svc.Env[k])
@@ -700,7 +695,7 @@ func (j *job) startServices(ctx context.Context, network string) error {
 			Cmd:    svc.Command,
 			Env:    env,
 			Labels: j.labels,
-			HostConfig: docker.HostConfig{NetworkMode: network, Mounts: mounts,
+			HostConfig: docker.HostConfig{NetworkMode: network, Mounts: j.cacheMounts(svc.Caches),
 				NanoCPUs: int64(cost.CPUs * 1e9), Memory: hard, MemoryReservation: j.softMem(mem)},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
@@ -790,7 +785,7 @@ func (j *job) cleanup(ctx context.Context) {
 	if len(j.persistent) > 0 {
 		j.a.touchVolumes(j.persistent...)
 	}
-	j.a.removeLabelled(ctx, j.a.owned().With(LabelJob, j.l.JobID), func(map[string]string) bool { return true })
+	j.a.removeLabelled(ctx, j.sel(), func(map[string]string) bool { return true })
 	j.a.removeDir(ctx, j.dir)
 }
 
