@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -105,6 +106,7 @@ type sim struct {
 	machines []*simMachine
 	jobs     []*simJob
 	samples  map[string][]Sample
+	est      map[string]*Estimate // per type, learned from samples (cleared when they change)
 	limits   map[string]int
 	res      simResult
 	served   map[string]float64   // CPU-seconds by requester while a and b both wait
@@ -158,11 +160,18 @@ func (s *sim) estimate(typ *simType) *Estimate {
 	if !s.cfg.learn {
 		return nil
 	}
-	e := Learn(s.samples[typ.name], 1.2)
-	if !e.Usable() {
-		return nil
+	if e, ok := s.est[typ.name]; ok {
+		return e
 	}
-	return &e
+	var out *Estimate
+	if e := Learn(s.samples[typ.name], 1.2); e.Usable() {
+		out = &e
+	}
+	if s.est == nil {
+		s.est = map[string]*Estimate{}
+	}
+	s.est[typ.name] = out
+	return out
 }
 
 // rate is how fast jobs on m progress: 1, or less when their true CPU demand exceeds the budget.
@@ -323,6 +332,7 @@ func (s *sim) run() simResult {
 				s.charge(j)
 				j.running, j.done, j.end = false, true, s.now
 				s.samples[j.typ.name] = append(s.samples[j.typ.name], Sample{PeakMem: j.peak, AvgCPUs: j.cpu, Duration: s.now.Sub(j.start)})
+				delete(s.est, j.typ.name)
 				if n := len(s.samples[j.typ.name]); n > 20 {
 					s.samples[j.typ.name] = s.samples[j.typ.name][n-20:]
 				}
@@ -756,4 +766,35 @@ func TestSimulatorNoStarvationWithoutReservation(t *testing.T) {
 	if wait > 5*time.Minute {
 		t.Errorf("big job waited %s, want <= 5m (the small jobs running when it arrived)", wait)
 	}
+}
+
+// The packing score's age and order terms, ablated: set PITLANE_ABLATION=1 to print the mean of
+// 5 seeds of the mixed workload with each term off (slow; not part of the normal run).
+func TestSimulatorPackingAblation(t *testing.T) {
+	if os.Getenv("PITLANE_ABLATION") == "" {
+		t.Skip("set PITLANE_ABLATION=1")
+	}
+	defer func(a, o float64) { weightAge, weightOrder = a, o }(weightAge, weightOrder)
+	variants := []struct {
+		name       string
+		age, order float64
+	}{{"age 0.3, order 0.2", 0.3, 0.2}, {"order 0", 0.3, 0}, {"age 0", 0, 0.2}, {"both 0", 0, 0}}
+	var table strings.Builder
+	fmt.Fprintf(&table, "\n%-20s %9s %9s %9s %9s\n", "packing score", "makespan", "mean wait", "max wait", "urgent")
+	for _, v := range variants {
+		weightAge, weightOrder = v.age, v.order
+		var r simResult
+		for _, seed := range []uint64{1, 2, 3, 4, 5} {
+			s := newSim(t, configSmart, simMachines(), mixedWorkload(seed), map[string]int{"full": 1})
+			history(s)
+			x := s.run()
+			r.makespan += x.makespan / 5
+			r.meanWait += x.meanWait / 5
+			r.maxWait = max(r.maxWait, x.maxWait)
+			r.p95Wait += x.waitByPrio[5] / 5
+		}
+		fmt.Fprintf(&table, "%-20s %9s %9s %9s %9s\n", v.name, r.makespan.Round(time.Second), r.meanWait.Round(time.Second),
+			r.maxWait, r.p95Wait.Round(time.Second))
+	}
+	t.Log(table.String())
 }

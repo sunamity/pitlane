@@ -419,13 +419,14 @@ func (s *State) allowed(m *Machine, j Job, i int) string {
 	return sh.Head.ID
 }
 
-// Weights of the packing score.
-const (
+// Weights of the packing score (variables only so the simulator can ablate them).
+var (
 	weightAge   = 0.3
 	weightOrder = 0.2
 	weightWarm  = 0.15
-	ageScale    = 2 * time.Minute
 )
+
+const ageScale = 2 * time.Minute
 
 // score rates job j (candidate i of n, in serving order) for machine m. Fit is how well the job
 // fills the free capacity, best-fit over CPU and memory normalised by capacity: the projection
