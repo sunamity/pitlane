@@ -144,14 +144,30 @@ Recipes in the guide (generic, no product names):
 - Job containers run the project's code with the project's privileges. A machine should only join a server whose projects it trusts. Containers get no host socket, and service containers are reachable only from the job's network.
 - No secrets in configs: secrets a job needs are references to `secrets` on the server, delivered only to the leased job. This lands after v0.1; v0.1 jobs get no secrets.
 
-## 9. Design constraints
+## 9. Web UI
+
+`pitlane serve` also serves a web UI at `/` on the same address. The UI is rendered on the server from Go templates, with htmx for interactions and the event stream for live updates. Assets are embedded in the binary, so there is no separate deployment and no JavaScript build step.
+
+- **Same contract.** The UI calls the same operations as the CLI and MCP, through the server's own handlers. It has no private endpoints, so anything it can do, an agent can do too.
+- **Login.** You paste a token once and get an httpOnly session cookie. Which actions the UI offers follows the token's scope.
+- **Views:**
+  - **Queue:** live, with filters by state, project and label; cancel and prioritize.
+  - **Job:** live log, attempts, machine, labels, exit code and outputs.
+  - **Machines:** capacity, labels and running jobs; drain, pause and resume; invite, which shows the one-line join command.
+  - **Projects:** current config, version history with diffs, and apply with a dry-run preview.
+  - **Settings and tokens.**
+  - **Events and usage.**
+
+It ships in its own PR, right after v0.1.
+
+## 10. Design constraints
 
 - **Orgs in the data model.** Every job, project, machine, token and event belongs to an `org`. A server has one implicit org today.
 - **A store interface.** The scheduler talks to a `Store` interface; SQLite is the implementation. The tests are written against the interface.
 - **Agents connect out.** Agents only make outbound HTTPS requests (long-poll leases, log uploads) and never accept connections, so they work behind NAT and firewalls. The tailnet-only bind is a server-side setting on top.
 - **Usage report.** The server keeps per-job resource usage (run time × cost, log and output bytes) for `usage.report`.
 
-## 10. Delivery plan
+## 11. Delivery plan
 
 **v0.1 (first PR):**
 - `serve`, `agent`, CLI and `mcp`, with jobs, labels, dedupe, priority, cost/labels/class-limit scheduling, fenced leases, git bundles, fresh container per job, services, caches and outputs.
@@ -160,9 +176,11 @@ Recipes in the guide (generic, no product names):
 
 **v0.2:** supersede keys, runs, webhooks, the conformance kit, server-side secrets, and battery and power policy.
 
-**Later:** a shared build cache over the tailnet, a read-only web view, and a cleaned-up history for the open-source release.
+**Right after v0.1:** the web UI (§9), in its own PR.
 
-## 11. Open questions
+**Later:** a shared build cache over the tailnet, and a cleaned-up history for the open-source release.
+
+## 12. Open questions
 
 1. **Container runtime on macOS.** OrbStack and Docker Desktop both expose a Docker socket; the agent talks to it through the Docker Engine API, with no CLI dependency. Is Podman support needed?
 2. **Services vs. in-image daemons.** Some stacks start their own databases inside the test container (e.g. a native Postgres runtime). Both work: `services` for sidecar images, or the image itself.
