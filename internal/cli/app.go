@@ -181,7 +181,8 @@ const exitCodesHelp = `Exit codes of pitlane run, submit and wait:
           --race-cmd won, --decline-on-requeue) or the job was withdrawn
   4       lost: the job's lease expired more often than max_attempts
   130     cancelled, or interrupted with Ctrl-C/SIGTERM (the job is cancelled,
-          or withdrawn if it was still queued)
+          or withdrawn if it was still queued; a job the submission joined is
+          left running for its other submitters: result "error detached")
 
 A job's own exit code can collide with 2, 3, 4 or 130. Hand-off callers should
 read --result-file instead, which holds exactly one line:
@@ -191,7 +192,9 @@ read --result-file instead, which holds exactly one line:
                       race, requeued, withdrawn)
   lost                the lease expired too often
   cancelled           cancelled (by anyone, or by a signal to pitlane)
-  error <reason>      pitlane or the machine failed (upload, server, job error)
+  error <reason>      pitlane or the machine failed (upload, server, job error);
+                      "error detached": a signal stopped following a job this
+                      submission joined, which keeps running (exit 130)
 
 Other commands: 0 success, 1 doctor found failing checks, 2 error.
 `

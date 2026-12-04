@@ -129,7 +129,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	o := followOpts{Sink: a.Stdout, Quiet: cf.c.json}
+	o := followOpts{Sink: a.Stdout, Quiet: cf.c.json, Joined: res.Joined}
 	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
 	if *detach {
 		if cf.c.json {
@@ -287,7 +287,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 		return done(errOutcome(err, nil))
 	}
 	o := followOpts{Handoff: *handoff, ClaimTimeout: *claimTimeout, RaceCmd: *raceCmd,
-		DeclineOnRequeue: *declineRequeue, OnStart: *onStart, Quiet: cf.c.json}
+		DeclineOnRequeue: *declineRequeue, OnStart: *onStart, Quiet: cf.c.json, Joined: res.Joined}
 	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
 	if *detach {
 		if cf.c.json {

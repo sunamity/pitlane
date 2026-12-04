@@ -46,6 +46,9 @@ type Fake struct {
 	Errors map[string]*api.Error
 
 	OnSubmit    func(r api.SubmitRequest, j *api.Job) *api.Error // may refuse (e.g. no_idle_machine)
+	// Join, when it names an existing job, makes jobs.submit join it (joined: true) instead of
+	// creating a job, as the server does for a matching dedupe key.
+	Join string
 	OnWithdraw  func(j *api.Job) *api.Error                      // called before the default withdraw
 	OnNegotiate func(project string, r api.NegotiateRequest) api.NegotiateResult
 	OnUpload    func(project string, bundle []byte) (api.UploadResult, *api.Error)
@@ -228,6 +231,10 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 		var req api.SubmitRequest
 		if err := json.Unmarshal(body, &req); err != nil {
 			writeErr(w, api.E(api.CodeBadRequest, "", "%v", err))
+			return
+		}
+		if existing := f.Jobs[f.Join]; existing != nil {
+			writeJSON(w, 200, api.SubmitResult{Job: *existing, Joined: true})
 			return
 		}
 		f.seq++

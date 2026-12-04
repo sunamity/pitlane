@@ -376,3 +376,78 @@ func TestWriteOutputsConfined(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A submission that joined someone else's job only detaches on a signal: the shared job is never
+// cancelled or withdrawn, and the result says so.
+func TestSubmitInterruptJoinedDetaches(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		s := newSubmit(t)
+		state := api.StateQueued
+		if running {
+			state = api.StateRunning
+		}
+		other := s.f.AddJob(api.Job{Project: "p", Scope: "full", Commit: sha, State: state, Machine: "m1"})
+		s.f.Join = other
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			waitFor(t, "submit", func() bool { return len(s.f.CallsOf("jobs.submit")) > 0 })
+			time.Sleep(60 * time.Millisecond)
+			cancel()
+		}()
+		code := s.ta.Run(ctx, []string{"submit", "--project", "p", "--scope", "full", "--commit", sha,
+			"--result-file", s.resultFile, "--log", s.logFile})
+		if code != ExitCancelled || s.result(t) != "error detached" {
+			t.Fatalf("running=%v: code %d result %q", running, code, s.result(t))
+		}
+		if len(s.f.CallsOf("jobs.cancel")) != 0 || len(s.f.CallsOf("jobs.withdraw")) != 0 || s.f.Get(other).State != state {
+			t.Fatalf("running=%v: the joined job was touched: %s", running, s.f.Get(other).State)
+		}
+	}
+}
+
+// pitlane run joins the same way.
+func TestRunInterruptJoinedDetaches(t *testing.T) {
+	s := newSubmit(t)
+	other := s.f.AddJob(api.Job{Project: "p", Scope: "full", Commit: sha, State: api.StateRunning, Machine: "m1"})
+	s.f.Join = other
+	s.f.OnNegotiate = func(string, api.NegotiateRequest) api.NegotiateResult { return api.NegotiateResult{Present: true} }
+	repo := s.ta.home // the app's work dir
+	gitRun(t, repo, "init", "-q")
+	os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a"), 0o644)
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-q", "-m", "init")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		waitFor(t, "submit", func() bool { return len(s.f.CallsOf("jobs.submit")) > 0 })
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+	}()
+	if code := s.ta.Run(ctx, []string{"run", "--project", "p", "--scope", "full"}); code != ExitCancelled {
+		t.Fatalf("code %d stderr %s", code, s.ta.errb.String())
+	}
+	if len(s.f.CallsOf("jobs.cancel")) != 0 || s.f.Get(other).State != api.StateRunning {
+		t.Fatal("pitlane run cancelled a job it had joined")
+	}
+}
+
+func TestWriteResultAtomic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result")
+	os.WriteFile(path+".tmp", []byte("someone else's temp file\n"), 0o600)
+	code := 3
+	if err := writeResult(path, outcome{Kind: "exit", Code: &code}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	fi, _ := os.Stat(path)
+	if string(b) != "exit 3\n" || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("result %q mode %v", b, fi.Mode().Perm())
+	}
+	if other, _ := os.ReadFile(path + ".tmp"); string(other) != "someone else's temp file\n" {
+		t.Fatal("writeResult used the fixed .tmp name")
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 2 {
+		t.Fatalf("temp files left: %d entries", len(ents))
+	}
+}

@@ -89,6 +89,9 @@ type followOpts struct {
 	OnStart          string
 	Quiet            bool // no status lines on stderr
 	Observe          bool // only watch: never withdraw or cancel the job (pitlane wait)
+	// Joined: the submission joined someone else's identical job. A signal then only detaches
+	// (result "error detached", exit 130); the shared job is never cancelled or withdrawn.
+	Joined bool
 }
 
 func (a *App) status(o followOpts, format string, args ...any) {
@@ -267,8 +270,13 @@ func (o followOpts) pollWait(a *App, state string) time.Duration {
 	return w
 }
 
-// interrupt withdraws (hand-off, queued) or cancels the job after a signal.
+// interrupt withdraws (hand-off, queued) or cancels the job after a signal. A joined job belongs
+// to someone else too: the signal only detaches from it.
 func (a *App) interrupt(c *client.Client, id, state string, o followOpts) outcome {
+	if o.Joined {
+		a.status(o, "interrupted: detached from job %s, which this submission joined; it keeps running for its other submitters", id)
+		return outcome{Kind: "error", Exit: ExitCancelled, Reason: "detached"}
+	}
 	if !o.Observe {
 		a.stop(c, id, state, o, "interrupted")
 	}
@@ -276,8 +284,9 @@ func (a *App) interrupt(c *client.Client, id, state string, o followOpts) outcom
 }
 
 // abandon stops a job we are giving up on, so an `error` result never leaves it queued or running.
+// A joined job is never stopped: others are waiting for it.
 func (a *App) abandon(c *client.Client, id, state string, o followOpts) {
-	if !o.Observe && !api.Final(state) {
+	if !o.Observe && !o.Joined && !api.Final(state) {
 		a.stop(c, id, state, o, "client gave up")
 	}
 }
@@ -300,16 +309,31 @@ func (a *App) stop(c *client.Client, id, state string, o followOpts, why string)
 	}
 }
 
-// writeResult writes the result line atomically (temp file + rename).
+// writeResult writes the result line atomically: a unique temp file in the same directory,
+// renamed over path, so concurrent writers never share a temp file.
 func writeResult(path string, o outcome) error {
 	if path == "" {
 		return nil
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(o.Line()+"\n"), 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	_, err = f.WriteString(o.Line() + "\n")
+	if err == nil {
+		err = f.Chmod(0o644) // CreateTemp makes 0600; keep the result file readable as before
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // writeOutputs saves output files under dir, refusing names that leave it.

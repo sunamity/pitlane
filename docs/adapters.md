@@ -178,7 +178,7 @@ What the flags do (each of `--if-idle`, `--claim-timeout`, `--race-cmd`, `--decl
 | `--on-start CMD` | Runs once when a machine starts the job, with `PITLANE_JOB_ID` and `PITLANE_MACHINE` set. Use it to mirror "running remotely" into the queue's record. |
 | `--log FILE` | Appends the job log (including `[pitlane] …` lines) to FILE as it streams. |
 | `--out-dir DIR` | On finish, writes the files the job put in `$PITLANE_OUT`. |
-| `--result-file FILE` | On finish, writes exactly one line: `exit <n>`, `declined <reason>` (reason: `no_idle_machine`, `no_capacity`, `claim_timeout`, `race`, `requeued`, `withdrawn`), `lost`, `cancelled` or `error <reason>`. |
+| `--result-file FILE` | On finish, writes exactly one line: `exit <n>`, `declined <reason>` (reason: `no_idle_machine`, `no_capacity`, `claim_timeout`, `race`, `requeued`, `withdrawn`), `lost`, `cancelled` or `error <reason>`. `error detached` (exit 130): a signal stopped a submission that had joined someone else's identical job; that job keeps running for them and was not cancelled. |
 | `--commit SHA` | Instead of `--snapshot`, if the queue already pinned a commit. |
 
 Withdrawing can lose a race: a machine may claim the job at the same moment. Then withdraw returns `not_queued` and `submit` keeps following the job to its end. The result file then says `exit <n>`, and you must not also run the job locally.
