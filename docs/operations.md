@@ -68,7 +68,7 @@ sudo GH_TOKEN="$(gh auth token)" pitlane release fetch      # this binary's vers
 sudo pitlane doctor                                         # "downloads: installer binaries in …"
 ```
 
-`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `pitlane-base-linux-{amd64,arm64}.tar`, `install.sh`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature of `SHA256SUMS` with the release key built into the binary and each file against `SHA256SUMS`, and only then moves them into `downloads_dir` (readable by the `pitlane` user). An unsigned or badly signed release is refused. `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those nine release files into `downloads_dir` yourself. Only these nine names are served: no listing, no other file of the data directory. The two base image tars take about 400 MiB.
+`release fetch` downloads `pitlane-{darwin,linux}-{arm64,amd64}`, `pitlane-base-linux-{amd64,arm64}.tar`, `install.sh`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature of `SHA256SUMS` with the release key built into the binary and each file against `SHA256SUMS`, and only then moves them into `downloads_dir` (readable by the `pitlane` user). An unsigned or badly signed release is refused. `GET /install.sh` then serves that release's installer, which matches the binaries next to it; without one it serves the installer built into the server binary. Without `gh`, copy those nine release files into `downloads_dir` yourself. Only these nine names are served: no listing, no other file of the data directory. The two base image tars take about 150 MiB.
 
 ### Trust
 
