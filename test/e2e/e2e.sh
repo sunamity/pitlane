@@ -28,6 +28,7 @@ AGENT_CFG=$E2E_HOME/.config/pitlane/agent.yaml
 MARKER=snap-$RANDOM-$$
 SERVER_PID=
 AGENT_PID=
+TERM_PID=
 mkdir -p "$TMP/bin" "$E2E_HOME" "$LOGS"
 
 # Every pitlane call sees only the temp HOME and never the caller's PITLANE_SERVER/PITLANE_TOKEN.
@@ -64,7 +65,8 @@ expect() {
 
 # contains NAME TEXT: the output (stdout or stderr) of step NAME contains TEXT.
 contains() {
-  cat "$LOGS/$1.out" "$LOGS/$1.err" 2>/dev/null | grep -qF -- "$2" || {
+  # grep the files directly: `cat | grep -q` fails under pipefail when grep exits early (SIGPIPE)
+  grep -qsF -- "$2" "$LOGS/$1.out" "$LOGS/$1.err" || {
     cat "$LOGS/$1.out" "$LOGS/$1.err" >&2
     die "$1: output lacks '$2'"
   }
@@ -107,7 +109,7 @@ sys.exit(0 if any(m.get("name") == sys.argv[1] and m.get("online") for m in ms) 
 no_job_leftovers() {
   [[ -z $(docker ps -aq --filter "label=dev.pitlane.agent=$MACHINE" --filter label=dev.pitlane.job) ]] &&
     [[ -z $(docker network ls -q --filter "label=dev.pitlane.agent=$MACHINE") ]] &&
-    ! docker volume ls -q --filter "label=dev.pitlane.agent=$MACHINE" | grep -q '^pitlane-ws-'
+    [[ -z $(docker volume ls -q --filter "label=dev.pitlane.agent=$MACHINE" | grep '^pitlane-ws-' || true) ]]
 }
 
 stop() { # stop PID: SIGTERM, then SIGKILL after 20 s
@@ -131,6 +133,7 @@ cleanup() {
       tail -n 100 "$LOGS/$f.log" >&2
     done
   fi
+  stop "$TERM_PID"
   stop "$AGENT_PID"
   stop "$SERVER_PID"
   local label=label=dev.pitlane.agent=$MACHINE
@@ -273,24 +276,41 @@ ok "jobs --label filter and exit_code"
 expect 0 events pl events --json
 contains events job.finished
 
-INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}'
-printf '%s\n' "$INIT" \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"jobs_list","arguments":{"label":"e2e-case=fail"}}}' |
-  pl mcp >"$LOGS/mcp.out" 2>"$LOGS/mcp.err" || die "pitlane mcp exited non-zero: $(cat "$LOGS/mcp.err")"
-python3 -c 'import json, sys
-by_id = {}
-for line in open(sys.argv[1]):
-    if line.strip():
+# Drive `pitlane mcp` like a real client: keep stdin open until each response has arrived.
+timeout 60 python3 - "$PL" "$E2E_HOME" >"$LOGS/mcp.out" 2>&1 <<'EOF' || die "MCP handshake: $(cat "$LOGS/mcp.out")"
+import json, os, subprocess, sys
+
+env = {k: v for k, v in os.environ.items() if k not in ("PITLANE_SERVER", "PITLANE_TOKEN")}
+env.update(HOME=sys.argv[2], XDG_CONFIG_HOME=sys.argv[2] + "/.config")
+p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True)
+
+def send(msg):
+    p.stdin.write(json.dumps(msg) + "\n")
+    p.stdin.flush()
+
+def call(id, method, params):
+    send({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    for line in p.stdout:
         m = json.loads(line)
-        by_id[m.get("id")] = m
-assert by_id[1]["result"]["protocolVersion"], "initialize: no protocolVersion"
-names = {t["name"] for t in by_id[2]["result"]["tools"]}
+        if m.get("id") == id:
+            print(line.strip())
+            assert "result" in m, "%s: %s" % (method, m)
+            return m["result"]
+    sys.exit("%s: no response" % method)
+
+init = call(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "e2e", "version": "0"}})
+assert init.get("protocolVersion"), "initialize: no protocolVersion"
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+names = {t["name"] for t in call(2, "tools/list", {})["tools"]}
 missing = {"jobs_submit", "jobs_wait", "logs_get", "jobs_run"} - names
 assert not missing, "tools/list lacks %s" % missing
-assert not by_id[3]["result"].get("isError"), "tools/call jobs_list: %s" % by_id[3]["result"]
-' "$LOGS/mcp.out" || die "MCP handshake; output in $LOGS/mcp.out"
+res = call(3, "tools/call", {"name": "jobs_list", "arguments": {"label": "e2e-case=fail"}})
+assert not res.get("isError"), "tools/call jobs_list: %s" % res
+assert "e2e-case" in json.dumps(res), "tools/call jobs_list: job not found: %s" % res
+p.stdin.close()
+assert p.wait(timeout=10) == 0, "pitlane mcp exit code %s" % p.returncode
+EOF
 ok "mcp: initialize, tools/list (jobs_submit…), tools/call"
 
 pl doctor --json >"$LOGS/doctor.out" 2>&1 || echo "  note: doctor reported failing checks (not fatal here)"

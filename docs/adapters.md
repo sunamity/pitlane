@@ -66,17 +66,21 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 - There is no server-side label filter. Every job event carries the job's `labels`; filter on them client-side.
 - `GET /v1/events/list?since=&types=&limit=` returns the same events as a JSON page. It is also the audit log: events with an `actor` (token name) were caused by that token.
 
-| Type | Emitted when | Usual `data` |
+| Type | Emitted when | `data` (v0.1) |
 | --- | --- | --- |
-| `job.queued` | a job is accepted (not when joined) | `state`, `priority` |
-| `job.started` | a machine leased it | `attempt`, `machine` |
-| `job.requeued` | a lease expired or its machine was removed | `attempt`, `reason` |
-| `job.finished` | any final state | `state`, `exit_code`, `reason`, `attempt` |
-| `job.cancel_requested` | cancel on a running job (the machine stops it next heartbeat) | `reason` |
+| `job.queued` | a job is accepted (not when joined) | `state`, `scope`, `commit` |
+| `job.started` | a machine leased it (the event's `machine` names it) | `state`, `attempt` |
+| `job.requeued` | a lease expired or its machine was removed | `state`, `attempt`, `reason` |
+| `job.finished` | any final state | `state`, `attempt`, `reason`, `exit_code` (when there is one) |
+| `job.cancel_requested` | cancel on a running job (the machine stops it at its next heartbeat) | `reason` |
 | `job.prioritized` | moved to the front | `priority` |
-| `machine.joined`, `machine.state`, `machine.removed` | machine lifecycle (`state`: active, draining, paused) | `state` |
-| `project.applied` | new project version | `version` |
-| `settings.changed`, `token.created`, `token.revoked` | admin writes | |
+| `machine.invited` | a join code was created (never the code itself) | `expires_at`, `labels` |
+| `machine.joined` | a machine joined | `budget`, `labels`, `platform`, `version` |
+| `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
+| `machine.removed` | a machine was forgotten | |
+| `project.applied` | a new project version | `version` |
+| `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts` |
+| `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
 
 Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.
 
@@ -201,7 +205,7 @@ Goal: coding agents in some runtime request test runs, and each result goes back
 ### (c) Status checks and dashboards
 
 1. Backfill: `GET /v1/jobs?state=queued,running` and `GET /v1/machines`.
-2. Stream: `GET /v1/events` from the last seq you stored, or from your backfill time. Apply each event to your view keyed by `job_id`, ignoring events whose `seq` is not newer than the last one applied to that job. Updates are then idempotent and replays are harmless.
+2. Stream: `GET /v1/events?since=<seq>` from the last seq you stored (`since` is a sequence number, not a time; with nothing stored, start at 0 and let replayed events update the backfill). Apply each event to your view keyed by `job_id`, ignoring events whose `seq` is not newer than the last one applied to that job. Updates are then idempotent and replays are harmless.
 3. For commit status checks, map `job.started` → pending, `passed` → success, `failed`/`error`/`lost` → failure, `cancelled`/`withdrawn` → cancelled. Key the check by `project`, `scope` and `commit` (or labels `branch` and `pr`).
 4. Capacity panels: `machines.list` gives `free_cpus`, `free_memory`, `state`, `online`, `waiting` and `jobs` per machine. `settings.get` gives the class limits.
 
