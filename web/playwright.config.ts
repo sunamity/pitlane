@@ -7,7 +7,9 @@ export default defineConfig({
   expect: { timeout: 20_000 },
   fullyParallel: false,
   workers: 1,
-  retries: 0,
+  // One retry on CI: Chromium on a runner can fail a navigation when Docker changes the host's
+  // networks (net::ERR_NETWORK_CHANGED); e2e/fixtures.ts also retries such a navigation once.
+  retries: process.env.CI ? 1 : 0,
   reporter: [["list"]],
   use: {
     baseURL: process.env.PITLANE_E2E_URL,

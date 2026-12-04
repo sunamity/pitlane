@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process"
 import { writeFileSync } from "node:fs"
-import { expect, test, type Page } from "@playwright/test"
+import type { Page } from "@playwright/test"
 import { AccessTeam } from "./access"
+import { expect, hardened, test } from "./fixtures"
 
 const env = (k: string) => {
   const v = process.env[k]
@@ -176,27 +177,42 @@ test("Cloudflare Access logs people in on ui_listen; the API needs a login there
     const ui = env("PITLANE_E2E_UI_URL")
     // Without an assertion: the UI's login page, and 401 from the API; no installer on this port.
     const anon = await browser.newContext({ baseURL: ui })
-    const p0 = await anon.newPage()
+    const p0 = hardened(await anon.newPage())
     await p0.goto("/")
     await expect(p0).toHaveURL(/\/login/)
     expect((await p0.request.get("/v1/jobs")).status()).toBe(401)
     expect((await p0.request.get("/install.sh")).status()).toBe(404)
     await anon.close()
 
+    // The main listener ignores the assertion: Access logs people in on ui_listen only.
+    const main = await browser.newContext({ extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("operator@example.com") } })
+    expect((await main.request.get(`${env("PITLANE_E2E_URL")}/v1/me`)).status()).toBe(401)
+    await main.close()
+
     // With one (as the proxy adds it to every request): logged in as the person, read only.
     const ctx = await browser.newContext({ baseURL: ui, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("viewer@example.com") } })
-    const page = await ctx.newPage()
+    const page = hardened(await ctx.newPage())
     await page.goto("/")
     await expect(page).not.toHaveURL(/\/login/)
     await expect(page.getByRole("link", { name: "Queue" })).toBeVisible()
     await page.getByRole("button", { name: /viewer@example\.com/ }).click()
-    await expect(page.locator("[data-via]")).toContainText("via Cloudflare Access")
+    await expect(page.locator("[data-via]")).toContainText("signed in via Cloudflare Access")
     await expect(page.locator("[data-via]")).toContainText("read")
     await page.keyboard.press("Escape")
     const me = await (await page.request.get("/v1/me")).json()
     expect(me).toMatchObject({ name: "viewer@example.com", auth: "proxy", via: "Cloudflare Access", scopes: ["read"] })
     await page.goto("/machines")
     await expect(page.getByRole("button", { name: "Add machine" })).toHaveCount(0)
+
+    // Read sees env keys, never their values: in the API and on the project page.
+    const project = await (await page.request.get("/v1/projects/web-e2e")).json()
+    expect(project.spec.env).toEqual({ E2E_SECRET: "••••" })
+    await page.goto("/projects/web-e2e")
+    await expect(page.getByText("E2E_SECRET").first()).toBeVisible()
+    await expect(page.locator("body")).not.toContainText("e2e-secret-value")
+    // An admin token sees the value.
+    const adminView = await (await page.request.get("/v1/projects/web-e2e", { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
+    expect(adminView.spec.env).toEqual({ E2E_SECRET: "e2e-secret-value" })
     await ctx.close()
 
     // A forged assertion is refused.
@@ -204,6 +220,49 @@ test("Cloudflare Access logs people in on ui_listen; the API needs a login there
     const bad = await browser.newContext({ baseURL: ui, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": forged.assertion("operator@example.com") } })
     expect((await bad.request.get("/v1/me")).status()).toBe(401)
     await bad.close()
+  } finally {
+    await team.close()
+  }
+})
+
+test("ui_listen: a Secure __Host- session cookie, Access beats a token session, invites need public_url", async ({ browser }) => {
+  const team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"))
+  await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
+  try {
+    const ui = env("PITLANE_E2E_UI_URL")
+    const ctx = await browser.newContext({ baseURL: ui })
+    const page = hardened(await ctx.newPage())
+    // The tunnel terminates TLS in front of ui_listen: the cookie is always Secure, host-bound.
+    const res = await page.request.post("/v1/session", { data: { token: env("PITLANE_E2E_ADMIN") } })
+    expect(res.status()).toBe(200)
+    const set = res.headersArray().filter((h) => h.name.toLowerCase() === "set-cookie").map((h) => h.value)
+    expect(set).toHaveLength(1)
+    expect(set[0]).toMatch(/^__Host-pitlane_session=pls_/)
+    expect(set[0]).toContain("Secure")
+    expect(set[0]).toContain("HttpOnly")
+    expect(set[0]).toContain("Path=/")
+    expect(set[0]).not.toContain("Domain")
+
+    // A token login in the browser on ui_listen works with that cookie.
+    await page.goto("/login")
+    await page.getByPlaceholder("plt_…").fill(env("PITLANE_E2E_ADMIN"))
+    await page.getByRole("button", { name: "Log in" }).click()
+    await expect(page).toHaveURL(new RegExp(`^${ui}/$`))
+    expect((await ctx.cookies()).map((c) => c.name)).toContain("__Host-pitlane_session")
+
+    // An admin adding a machine through the tunnel without public_url: refused, with what to set.
+    await page.goto("/machines")
+    await page.getByRole("button", { name: "Add machine" }).click()
+    await page.getByRole("button", { name: "Create join code" }).click()
+    await expect(page.getByRole("dialog").locator("[data-invite-error]")).toContainText("set public_url in serve.yaml so machines know the server's tailnet address")
+    await page.keyboard.press("Escape")
+
+    // A shared browser: the token session is still there, but Access signs someone else in.
+    await ctx.setExtraHTTPHeaders({ "Cf-Access-Jwt-Assertion": team.assertion("viewer@example.com") })
+    await page.goto("/")
+    await page.getByRole("button", { name: /viewer@example\.com/ }).click()
+    await expect(page.locator("[data-via]")).toContainText("signed in via Cloudflare Access")
+    await ctx.close()
   } finally {
     await team.close()
   }

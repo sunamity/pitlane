@@ -2,6 +2,9 @@
 project: web-e2e
 image: __IMAGE__
 timeout: 10m
+# A secret: read logins see the key, never the value.
+env:
+  E2E_SECRET: e2e-secret-value
 scopes:
   stream:
     command: ./stream.sh

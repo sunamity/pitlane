@@ -112,7 +112,8 @@ auth:
     certs_url: http://127.0.0.1:$JWKS_PORT/cdn-cgi/access/certs
     default_scope: read
     scopes:
-      operate: [operator@example.com]
+      operate:
+        emails: [operator@example.com]
 EOF
 "${PLENV[@]}" "$PL" serve --config "$TMP/serve.yaml" >"$LOGS/server.log" 2>&1 &
 SERVER_PID=$!

@@ -173,7 +173,7 @@ export function AppSidebar({ live }: { live: LiveState }) {
                   <div className="truncate text-sm font-medium" data-user>{session.user}</div>
                   {session.via ? (
                     <div className="text-2xs text-muted-foreground" data-via>
-                      via {session.via} · scope {(session.scopes ?? []).join(", ")}
+                      signed in via {session.via} · scope {(session.scopes ?? []).join(", ")}
                     </div>
                   ) : (
                     <div className="text-2xs text-muted-foreground">Token scope: {(session.scopes ?? []).join(", ")}</div>
