@@ -302,14 +302,17 @@ func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error
 	return t.emit(ctx, jobEvent(api.EvJobPreempted, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
 }
 
+// minUsageSamples is how many stats samples a run needs to feed its profile.
+const minUsageSamples = 3
+
 // recordUsage stores what an attempt measured; runs with samples feed the scope's profile.
 func (t *txn) recordUsage(ctx context.Context, id string, u *api.JobUsage) error {
 	if u == nil {
 		return nil
 	}
 	n := u.Samples
-	if u.DurationMs <= 0 || u.PeakMemory <= 0 {
-		n = 0 // nothing usable was measured
+	if n < minUsageSamples || u.DurationMs <= 0 || u.PeakMemory <= 0 {
+		n = 0 // too little was measured: a run of a second or two shows no real peak
 	}
 	_, err := t.ExecContext(ctx, `UPDATE jobs SET usage = ?, u_samples = ?, u_peak = ?, u_cpu = ?, u_ms = ? WHERE id = ?`,
 		toJSON(u), n, u.PeakMemory, u.AvgCPUs, u.DurationMs, id)

@@ -19,6 +19,7 @@ import (
 
 var (
 	errCancelled = errors.New("cancelled")
+	errPreempted = errors.New("preempted for a higher-priority job")
 	errStale     = errors.New("lease taken away (stale_lease)")
 )
 
@@ -44,7 +45,8 @@ type job struct {
 	start  time.Time
 	cancel context.CancelCauseFunc
 
-	persistent []string // mirror and cache volumes this job uses
+	persistent []string          // mirror and cache volumes this job uses
+	services   map[string]string // service name -> container id
 }
 
 // logf writes an agent line into the job's log.
@@ -78,9 +80,10 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	}
 	up := &uploader{
 		c: a.mc, jobID: l.JobID, lease: l.LeaseID, buf: j.log, interval: interval,
-		ttl:      time.Duration(l.LeaseTTLMs) * time.Millisecond,
-		onCancel: func() { cancel(errCancelled) },
-		onStale:  func() { cancel(errStale) },
+		ttl:       time.Duration(l.LeaseTTLMs) * time.Millisecond,
+		onCancel:  func() { cancel(errCancelled) },
+		onPreempt: func() { cancel(errPreempted) },
+		onStale:   func() { cancel(errStale) },
 	}
 	up.start() // the lease was granted just now: its TTL runs from here
 	upCtx, stopUp := context.WithCancel(context.Background())
@@ -155,6 +158,10 @@ func (j *job) fail(ctx context.Context, err error) *api.Report {
 	if errors.Is(context.Cause(ctx), errCancelled) {
 		j.logf("cancelled")
 		return &api.Report{State: api.StateCancelled, Reason: "cancelled"}
+	}
+	if errors.Is(context.Cause(ctx), errPreempted) {
+		j.logf("preempted before the command ran")
+		return &api.Report{State: api.StatePreempted, Reason: "preempted"}
 	}
 	if ctx.Err() != nil { // stale lease or shutdown: no report is sent
 		return &api.Report{State: api.StateError, Reason: context.Cause(ctx).Error()}
@@ -262,6 +269,23 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	started := time.Now()
 	j.logf("running: %s", oneLine(spec.Command))
 
+	// Measure what the job uses while it runs (job container and services).
+	containers := map[string]string{"": id}
+	for name, sid := range j.services {
+		containers[name] = sid
+	}
+	smp := newSampler(a.dk, containers)
+	a.setSampler(j.l.JobID, smp)
+	defer a.setSampler(j.l.JobID, nil)
+	every := a.statsEvery
+	if every <= 0 {
+		every = statsEvery
+	}
+	statsCtx, stopStats := context.WithCancel(bg)
+	statsDone := make(chan struct{})
+	go func() { defer close(statsDone); smp.run(statsCtx, every) }()
+	defer func() { stopStats(); <-statsDone }()
+
 	logsCtx, stopLogs := context.WithCancel(bg)
 	defer stopLogs()
 	logsDone := make(chan struct{})
@@ -303,6 +327,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 		a.dk.ContainerStop(bg, id, stopGrace)
 		res = <-waitCh
 	case <-ctx.Done():
+		stopStats()
 		if errors.Is(context.Cause(ctx), errStale) {
 			a.dk.ContainerKill(bg, id, "KILL")
 		} else {
@@ -320,16 +345,22 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	if res.err != nil && !timedOut && ctx.Err() == nil {
 		return j.fail(ctx, fmt.Errorf("wait for job container: %w", res.err))
 	}
+	stopStats()
+	<-statsDone
 	code := res.code
-	dur := time.Since(started).Round(100 * time.Millisecond)
+	elapsed := time.Since(started)
+	dur := elapsed.Round(100 * time.Millisecond)
 
 	rep := &api.Report{}
 	switch {
-	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled):
+	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled) && !errors.Is(context.Cause(ctx), errPreempted):
 		return j.fail(ctx, context.Cause(ctx)) // stale or shutdown: not reported
 	case errors.Is(context.Cause(ctx), errCancelled):
 		j.logf("cancelled after %s (exit code %d)", dur, code)
 		rep.State, rep.Reason = api.StateCancelled, "cancelled"
+	case errors.Is(context.Cause(ctx), errPreempted):
+		j.logf("preempted after %s for a higher-priority job; the server requeues it", dur)
+		rep.State, rep.Reason = api.StatePreempted, "preempted"
 	case timedOut:
 		code = timeoutExit
 		j.logf("timeout after %s; stopped", time.Duration(spec.TimeoutSec)*time.Second)
@@ -342,6 +373,14 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 		rep.State = api.StateFailed
 	}
 	rep.ExitCode = &code
+	rep.Usage = smp.result(elapsed)
+	if u := rep.Usage; u != nil {
+		j.logf("measured: peak memory %s, %.2f cpus on average (p95 %.2f), %d samples", api.FormatSize(u.PeakMemory), u.AvgCPUs, u.P95CPUs, u.Samples)
+	}
+	if rep.State == api.StatePreempted {
+		rep.ExitCode = nil
+		return rep // no outputs: the job runs again
+	}
 
 	outs, notes, err := collectOutputs(outDir, spec.OutputsMax)
 	if err != nil {
@@ -602,6 +641,10 @@ func (j *job) startServices(ctx context.Context, network string) error {
 		if err := a.dk.ContainerStart(ctx, id); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
+		if j.services == nil {
+			j.services = map[string]string{}
+		}
+		j.services[name] = id
 		j.logf("service %s up (%s)", name, svc.Image)
 	}
 	return nil

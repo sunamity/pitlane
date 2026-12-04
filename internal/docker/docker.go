@@ -375,6 +375,41 @@ type ContainerConfig struct {
 	Networking *NetworkingConfig `json:"NetworkingConfig,omitempty"`
 }
 
+// Stats is the subset of GET /containers/{id}/stats the agent uses.
+type Stats struct {
+	Read     time.Time `json:"read"`
+	CPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"` // ns of CPU time since the container started
+		} `json:"cpu_usage"`
+	} `json:"cpu_stats"`
+	MemoryStats struct {
+		Usage uint64            `json:"usage"`
+		Stats map[string]uint64 `json:"stats"`
+	} `json:"memory_stats"`
+}
+
+// Memory is the container's working set: usage minus inactive file cache, as `docker stats`
+// shows it (cgroup v2 inactive_file, v1 total_inactive_file).
+func (s Stats) Memory() int64 {
+	cache, ok := s.MemoryStats.Stats["inactive_file"]
+	if !ok {
+		cache = s.MemoryStats.Stats["total_inactive_file"]
+	}
+	if cache > s.MemoryStats.Usage {
+		return 0
+	}
+	return int64(s.MemoryStats.Usage - cache)
+}
+
+// ContainerStats reads one stats sample without waiting for a second one (one-shot); CPU use
+// is the difference between two samples' TotalUsage.
+func (c *Client) ContainerStats(ctx context.Context, id string) (Stats, error) {
+	var st Stats
+	err := c.call(ctx, "GET", "/containers/"+id+"/stats", url.Values{"stream": {"false"}, "one-shot": {"true"}}, nil, &st)
+	return st, err
+}
+
 // ContainerCreate creates a container (name may be empty) and returns its id.
 func (c *Client) ContainerCreate(ctx context.Context, name string, cfg ContainerConfig) (string, error) {
 	q := url.Values{}

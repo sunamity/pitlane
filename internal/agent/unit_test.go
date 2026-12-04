@@ -59,6 +59,7 @@ type fakeLog struct {
 	lose      int     // pretend the first N bytes ever accepted were lost (server restart)
 	stale     bool
 	cancel    bool
+	preempt   bool
 	capBody   int // accept at most this many bytes per post (0 = all)
 }
 
@@ -81,7 +82,7 @@ func (f *fakeLog) Log(_ context.Context, _, _ string, off int64, p []byte) (api.
 		p = p[:f.capBody]
 	}
 	f.log = append(f.log, p...)
-	return api.LogReply{Accepted: int64(len(f.log)), Cancel: f.cancel}, nil
+	return api.LogReply{Accepted: int64(len(f.log)), Cancel: f.cancel, Preempt: f.preempt}, nil
 }
 
 func TestUploaderSendsAtOffsetsInChunks(t *testing.T) {

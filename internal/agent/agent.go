@@ -94,14 +94,15 @@ func Main(ctx context.Context, args []string) error {
 type Agent struct {
 	Grace time.Duration // how long running jobs may finish after Run's ctx ends
 
-	cfg       *Config
-	dk        *docker.Client
-	mc        *machineClient
-	labels    []string
-	budgetMem int64
-	logger    *log.Logger
-	extra     map[string]string // extra labels on everything created (tests)
-	heartbeat time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
+	cfg        *Config
+	dk         *docker.Client
+	mc         *machineClient
+	labels     []string
+	budgetMem  int64
+	logger     *log.Logger
+	extra      map[string]string // extra labels on everything created (tests)
+	heartbeat  time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
+	statsEvery time.Duration     // container stats interval (0: statsEvery; tests shorten it)
 
 	mu       sync.Mutex
 	running  map[string]*runningJob
@@ -117,6 +118,7 @@ type Agent struct {
 
 // runningJob is one attempt this agent holds.
 type runningJob struct {
+	usage  *sampler // set while its command runs
 	lease  *api.Lease
 	cancel context.CancelCauseFunc
 	done   chan struct{} // closed once the attempt is cleaned up
@@ -265,6 +267,7 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			Running: a.runningIDs(),
 			WaitMs:  leaseWait.Milliseconds(),
 			Version: Version,
+			MemUsed: a.memInUse(),
 		}
 		l, err := a.mc.Lease(ctx, req)
 		if err != nil {
@@ -299,18 +302,50 @@ func (a *Agent) signal() {
 	}
 }
 
-// hasCapacity reports whether running jobs (with their services) leave some cpu and memory unused.
+// hasCapacity reports whether running jobs leave some CPU and memory unused, counted as the
+// server schedules them: the scheduling cost each lease carries (learned from measured runs,
+// often less than declared) against the budget, CPU times the server's overcommit. A lease from
+// an older server carries neither: the declared cost with its services, no overcommit.
 func (a *Agent) hasCapacity() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var cpus float64
 	var mem int64
+	over := 1.0
 	for _, rj := range a.running {
-		c, m := rj.lease.Spec.Total() // the job and its services, as the server counts them
-		cpus += c
-		mem += m
+		if sc := rj.lease.SchedCost; sc != nil {
+			cpus += sc.CPUs
+			mem += sc.Memory
+		} else {
+			c, m := rj.lease.Spec.Total()
+			cpus += c
+			mem += m
+		}
+		over = max(over, rj.lease.CPUOvercommit)
 	}
-	return cpus < a.cfg.Budget.CPUs && mem < a.budgetMem
+	return cpus < a.cfg.Budget.CPUs*over && mem < a.budgetMem
+}
+
+// memInUse is the memory the running jobs' containers use, from their latest stats samples.
+func (a *Agent) memInUse() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var n int64
+	for _, rj := range a.running {
+		if rj.usage != nil {
+			n += rj.usage.inUse()
+		}
+	}
+	return n
+}
+
+// setSampler attaches a job's usage sampler (nil detaches it).
+func (a *Agent) setSampler(jobID string, s *sampler) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if rj := a.running[jobID]; rj != nil && rj.lease != nil {
+		rj.usage = s
+	}
 }
 
 func (a *Agent) runningIDs() []string {

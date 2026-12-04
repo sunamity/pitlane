@@ -152,16 +152,17 @@ type logClient interface {
 // from the moment the last successful post was sent, never later than the server extended the
 // lease, on the monotonic clock.
 type uploader struct {
-	c        logClient
-	jobID    string
-	lease    string
-	buf      *logBuffer
-	interval time.Duration
-	chunk    int
-	ttl      time.Duration    // lease TTL (0: defaultLeaseTTL)
-	now      func() time.Time // clock (nil: time.Now); tests inject a fake one
-	onCancel func()           // the server asked to stop the job
-	onStale  func()           // the lease moved on or was lost: kill, no report
+	c         logClient
+	jobID     string
+	lease     string
+	buf       *logBuffer
+	interval  time.Duration
+	chunk     int
+	ttl       time.Duration    // lease TTL (0: defaultLeaseTTL)
+	now       func() time.Time // clock (nil: time.Now); tests inject a fake one
+	onCancel  func()           // the server asked to stop the job
+	onPreempt func()           // the server asked to stop the job for a higher-priority one
+	onStale   func()           // the lease moved on or was lost: kill, no report
 
 	mu sync.Mutex // serialises sync calls (ticker and final flush)
 
@@ -263,6 +264,9 @@ func (u *uploader) sync(ctx context.Context) error {
 		u.buf.ack(reply.Accepted)
 		if reply.Cancel && u.onCancel != nil {
 			u.onCancel()
+		}
+		if reply.Preempt && !reply.Cancel && u.onPreempt != nil {
+			u.onPreempt()
 		}
 		if len(p) == 0 {
 			return nil

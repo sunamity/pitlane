@@ -30,15 +30,17 @@ const testLabel = "dev.pitlane.test"
 // ---- fake server: machine.lease / log / bundle / report against a local git repo ----
 
 type fakeJob struct {
-	lease      api.Lease
-	log        []byte
-	cancel     bool
-	stale      bool
-	cancelWhen string // set cancel once the log contains this
-	staleWhen  string // make the lease stale once the log contains this
-	report     *api.Report
-	reported   chan struct{}
-	logPosts   int
+	lease       api.Lease
+	log         []byte
+	cancel      bool
+	stale       bool
+	cancelWhen  string // set cancel once the log contains this
+	preemptWhen string // ask for a preemption once the log contains this
+	preempt     bool
+	staleWhen   string // make the lease stale once the log contains this
+	report      *api.Report
+	reported    chan struct{}
+	logPosts    int
 }
 
 type fakeServer struct {
@@ -52,6 +54,7 @@ type fakeServer struct {
 	bundles  []int // status of each bundle answer (200 or 204)
 	lastReq  api.LeaseRequest
 	leaseReq int
+	maxMem   int64 // the most memory in use a lease poll reported
 }
 
 func (f *fakeServer) job(id string) *fakeJob {
@@ -121,6 +124,7 @@ func (f *fakeServer) handler() http.Handler {
 		}
 		f.mu.Lock()
 		f.lastReq, f.leaseReq = req, f.leaseReq+1
+		f.maxMem = max(f.maxMem, req.MemUsed)
 		f.mu.Unlock()
 		select {
 		case l := <-f.queue:
@@ -156,7 +160,10 @@ func (f *fakeServer) handler() http.Handler {
 		if j.staleWhen != "" && bytes.Contains(j.log, []byte(j.staleWhen)) {
 			j.stale = true // from the next call on
 		}
-		json.NewEncoder(w).Encode(api.LogReply{Accepted: int64(len(j.log)), Cancel: j.cancel})
+		if j.preemptWhen != "" && bytes.Contains(j.log, []byte(j.preemptWhen)) {
+			j.preempt = true
+		}
+		json.NewEncoder(w).Encode(api.LogReply{Accepted: int64(len(j.log)), Cancel: j.cancel, Preempt: j.preempt})
 	}))
 	mux.HandleFunc("GET /v1/jobs/{id}/attempt/bundle", auth(func(w http.ResponseWriter, r *http.Request) {
 		j := leased(w, r)
@@ -379,6 +386,7 @@ func TestAgentRunsJobsInDocker(t *testing.T) {
 	}
 	a.extra = map[string]string{testLabel: "1"}
 	a.heartbeat = 200 * time.Millisecond
+	a.statsEvery = 500 * time.Millisecond
 	a.Grace = 2 * time.Second
 	runCtx, stopAgent := context.WithCancel(ctx)
 	defer stopAgent()
@@ -496,6 +504,47 @@ if mknod /tmp/null c 1 3 2>/dev/null; then echo mknod-ok; else echo mknod-refuse
 		if !strings.Contains(logH, want) {
 			t.Errorf("H: log lacks %q:\n%s", want, logH)
 		}
+	}
+
+	// U: the agent measures what the job uses (stats sampled every 500ms here): 50 MB in
+	// /dev/shm (charged to the container's memory) and one core burned for 6 s. While it runs,
+	// a lease poll reports the memory in use.
+	jobU := fs.add("job-u", api.JobSpec{Image: "alpine:3.20", Command: `head -c 50000000 /dev/zero > /dev/shm/fill
+echo burning
+timeout 6 sh -c 'while :; do :; done'
+rm /dev/shm/fill
+echo burned`, Cost: api.Cost{CPUs: 1, Memory: "256MiB"}, TimeoutSec: 120}, commit, nil)
+	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(logOf(jobU), "burning"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("U never started:\n%s", logOf(jobU))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(1500 * time.Millisecond) // a few samples with the file in place
+	jobV := fs.add("job-v", api.JobSpec{Image: "alpine:3.20", Command: "echo v", Cost: small, TimeoutSec: 60}, commit, nil)
+	waitReport(jobV)
+	repU := waitReport(jobU)
+	if u := repU.Usage; repU.State != api.StatePassed || u == nil || u.Samples < 6 || u.PeakMemory < 40e6 || u.AvgCPUs < 0.4 ||
+		u.P95CPUs < 0.8 || u.DurationMs < 6000 {
+		t.Errorf("U: report %+v usage %+v\n%s", repU, repU.Usage, logOf(jobU))
+	}
+	if !strings.Contains(logOf(jobU), "[pitlane] measured: peak memory") {
+		t.Errorf("U: no measurement line:\n%s", logOf(jobU))
+	}
+	fs.mu.Lock()
+	maxMem := fs.maxMem
+	fs.mu.Unlock()
+	if maxMem < 40e6 {
+		t.Errorf("lease polls reported at most %d bytes in use while U held 50 MB", maxMem)
+	}
+
+	// P: preempted by the server while running: stopped, reported as preempted, no outputs.
+	jobP := fs.add("job-p", api.JobSpec{Image: "alpine:3.20", Command: `echo out > "$PITLANE_OUT/p.txt"; echo started-p; sleep 300`,
+		Cost: small, TimeoutSec: 600}, commit, func(j *fakeJob) { j.preemptWhen = "started-p" })
+	repP := waitReport(jobP)
+	if repP.State != api.StatePreempted || repP.ExitCode != nil || len(repP.Outputs) != 0 ||
+		!strings.Contains(logOf(jobP), "preempted after") {
+		t.Errorf("P: report %+v\n%s", repP, logOf(jobP))
 	}
 
 	// C: its containers disappear without a report.
