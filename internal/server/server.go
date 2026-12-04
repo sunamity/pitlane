@@ -38,6 +38,43 @@ type Server struct {
 
 	mu      sync.Mutex
 	waiting map[string]int // "org/machine" -> open lease polls
+
+	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
+	gitSlots   chan struct{}
+	uploadWait time.Duration // uploadSlotWait; tests shorten it
+}
+
+// Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
+// no slot within uploadSlotWait is refused with `busy` (the CLI retries); a machine's bundle
+// download waits for a slot, since the machine can do nothing else with its lease meanwhile.
+const (
+	gitConcurrency = 4
+	uploadSlotWait = 5 * time.Second
+)
+
+// gitSlot takes a slot, waiting at most wait (forever if wait < 0) or until ctx ends. It returns
+// the release function, or a `busy` error.
+func (s *Server) gitSlot(ctx context.Context, wait time.Duration) (func(), error) {
+	release := func() { <-s.gitSlots }
+	select {
+	case s.gitSlots <- struct{}{}:
+		return release, nil
+	default:
+	}
+	var timeout <-chan time.Time
+	if wait >= 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case s.gitSlots <- struct{}{}:
+		return release, nil
+	case <-timeout:
+		return nil, api.E(api.CodeBusy, "retry", "the server is busy with %d git uploads and bundles; retry in a few seconds", gitConcurrency)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // New opens the data directory (creating it and the SQLite database if needed).
@@ -63,7 +100,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		st.Close()
 		return nil, err
 	}
-	return &Server{opts: opts, store: st, relay: relay, log: opts.Logger, waiting: map[string]int{}}, nil
+	return &Server{opts: opts, store: st, relay: relay, log: opts.Logger, waiting: map[string]int{},
+		gitSlots: make(chan struct{}, gitConcurrency), uploadWait: uploadSlotWait}, nil
 }
 
 // Close closes the store. Stop Run and the HTTP server first.

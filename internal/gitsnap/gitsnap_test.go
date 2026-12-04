@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -230,5 +231,36 @@ func TestUploadUnconfirmed(t *testing.T) {
 	_, err := Upload(context.Background(), l, "p", dir, run(t, dir, "rev-parse", "HEAD"))
 	if !api.IsCode(err, api.CodeCommitMissing) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// busyRelay answers the first uploads with `busy`, as a server at its upload limit does.
+type busyRelay struct {
+	fakeRelay
+	busy  int
+	tries int
+}
+
+func (b *busyRelay) Upload(ctx context.Context, project string, r io.Reader) (api.UploadResult, error) {
+	b.tries++
+	if b.busy > 0 {
+		b.busy--
+		io.Copy(io.Discard, r) // the whole body was read: a retry must resend it from the start
+		return api.UploadResult{}, api.E(api.CodeBusy, "retry", "too many uploads")
+	}
+	return b.fakeRelay.Upload(ctx, project, r)
+}
+
+func TestUploadRetriesBusy(t *testing.T) {
+	old := UploadRetryDelay
+	UploadRetryDelay = time.Millisecond
+	defer func() { UploadRetryDelay = old }()
+	dir := newRepo(t)
+	mirror := t.TempDir()
+	run(t, mirror, "init", "-q", "--bare")
+	b := &busyRelay{fakeRelay: fakeRelay{t: t, mirror: mirror}, busy: 2}
+	head := run(t, dir, "rev-parse", "HEAD")
+	if sent, err := Upload(context.Background(), b, "p", dir, head); err != nil || !sent || b.tries != 3 {
+		t.Fatalf("sent=%v err=%v tries=%d", sent, err, b.tries)
 	}
 }

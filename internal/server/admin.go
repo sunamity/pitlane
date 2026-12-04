@@ -95,6 +95,12 @@ func (s *Server) gitUpload(c *call) (any, error) {
 	if _, err := s.store.Project(c.r.Context(), c.org(), project); err != nil {
 		return nil, err
 	}
+	// The slot covers reading the body too: that is where the disk and time go.
+	release, err := s.gitSlot(c.r.Context(), s.uploadWait)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	commits, err := s.relay.Upload(c.r.Context(), c.org(), project, http.MaxBytesReader(c.w, c.r.Body, maxBundle))
 	if err != nil {
 		return nil, err

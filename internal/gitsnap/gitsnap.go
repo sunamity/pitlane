@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -118,6 +119,12 @@ type Uploader interface {
 	Upload(ctx context.Context, project string, bundle io.Reader) (api.UploadResult, error)
 }
 
+// UploadRetryDelay is the first wait before retrying an upload the server answered `busy` (it
+// doubles up to 10 s, for uploadRetries tries: about two minutes). A variable for tests.
+var UploadRetryDelay = time.Second
+
+const uploadRetries = 15
+
 // Upload makes sure the server's mirror of project has commit (from the repository at dir). It
 // returns whether a bundle was sent.
 func Upload(ctx context.Context, u Uploader, project, dir, commit string) (bool, error) {
@@ -162,7 +169,23 @@ func Upload(ctx context.Context, u Uploader, project, dir, commit string) (bool,
 		return false, err
 	}
 	defer f.Close()
-	res, err := u.Upload(ctx, project, f)
+	var res api.UploadResult
+	// The server limits concurrent uploads; a `busy` answer means try again shortly.
+	for wait, tries := UploadRetryDelay, 0; ; tries++ {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		res, err = u.Upload(ctx, project, f)
+		if !api.IsCode(err, api.CodeBusy) || tries >= uploadRetries {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return true, err
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, 10*time.Second)
+	}
 	if err != nil {
 		return true, err
 	}

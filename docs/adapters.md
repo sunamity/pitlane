@@ -105,6 +105,7 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `conflict` | 409 | A concurrent change; re-read and retry. |
 | `commit_missing` | 412 | Upload first → `git.negotiate` + `git.upload` (the CLI's `--snapshot` / `--commit` do it). |
 | `no_capacity` | 422 | No online machine could ever fit this cost or these labels → `machines.list`. |
+| `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. |
 | `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
 
 ### CLI

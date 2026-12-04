@@ -142,7 +142,12 @@ func (s *Server) machineBundle(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	release, err := s.gitSlot(ctx, -1) // the machine waits; its heartbeats keep the lease
+	if err != nil {
+		return nil, err
+	}
 	b, err := s.relay.Bundle(ctx, c.org(), j.Project, j.Commit, "refs/pitlane/job/"+lease, haves)
+	release() // the bundle is built: sending the file needs no slot
 	if err != nil || b == nil {
 		return nil, err
 	}
