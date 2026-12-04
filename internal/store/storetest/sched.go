@@ -137,7 +137,7 @@ func testMemoryPressure(t *testing.T, e *env) {
 	e.submit("unit") // 4 GiB
 	a := e.claim(m)
 	queued := e.submit("unit")
-	_, err := e.s.AppendLog(e.ctx, org, m, a.JobID, a.LeaseID, 0, nil, 13*gib)
+	_, err := e.s.AppendLog(e.ctx, org, m, a.JobID, a.LeaseID, 0, nil, 13*gib, "")
 	e.must(err)
 	if l := e.claim(m); l != nil {
 		t.Fatalf("13 GiB in use + 4 GiB exceeds 16 GiB: %+v", l)
@@ -151,7 +151,7 @@ func testMemoryPressure(t *testing.T, e *env) {
 		t.Fatal("the job that used 13 GiB ended: room again")
 	}
 	e.submit("unit")
-	_, err = e.s.AppendLog(e.ctx, org, m, b.JobID, b.LeaseID, 0, nil, gib)
+	_, err = e.s.AppendLog(e.ctx, org, m, b.JobID, b.LeaseID, 0, nil, gib, "")
 	e.must(err)
 	if l := e.claim(m); l == nil {
 		t.Fatal("below its scheduled memory the schedule counts: 4 + 4 GiB fit")
@@ -191,7 +191,7 @@ func testPreemption(t *testing.T, e *env) {
 	for range 5 { // heartbeats keep both leases
 		e.clock.Advance(25 * time.Second)
 		for _, l := range []*api.Lease{lOld, lYoung} {
-			_, err := e.s.AppendLog(e.ctx, org, m, l.JobID, l.LeaseID, 0, nil, 0)
+			_, err := e.s.AppendLog(e.ctx, org, m, l.JobID, l.LeaseID, 0, nil, 0, "")
 			e.must(err)
 		}
 	}
@@ -207,7 +207,7 @@ func testPreemption(t *testing.T, e *env) {
 	if j := e.job(old.ID); j.PreemptReq {
 		t.Fatal("the older job keeps running")
 	}
-	reply, err := e.s.AppendLog(e.ctx, org, m, young.ID, lYoung.LeaseID, 0, nil, 0)
+	reply, err := e.s.AppendLog(e.ctx, org, m, young.ID, lYoung.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	if !reply.Preempt || reply.Cancel {
 		t.Fatalf("heartbeat carries the preempt flag: %+v", reply)
@@ -236,16 +236,16 @@ func testPreemption(t *testing.T, e *env) {
 	}
 	e.submit("unit", prio(5))
 	e.clock.Advance(3 * time.Minute)
-	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0)
+	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	if n, _ := e.s.Preempt(e.ctx, org); n != 1 {
 		t.Fatalf("second preemption: %d", n)
 	}
-	if r, err := e.s.AppendLog(e.ctx, org, m, young.ID, l.LeaseID, 0, nil, 0); err != nil || !r.Preempt {
+	if r, err := e.s.AppendLog(e.ctx, org, m, young.ID, l.LeaseID, 0, nil, 0, ""); err != nil || !r.Preempt {
 		t.Fatalf("delivered: %+v %v", r, err)
 	}
 	e.clock.Advance(20 * time.Second)
-	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0)
+	_, err = e.s.AppendLog(e.ctx, org, m, urgent.ID, lUrgent.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	e.clock.Advance(15 * time.Second)
 	_, err = e.s.Reap(e.ctx, org)
@@ -267,14 +267,14 @@ func testPreemptCancel(t *testing.T, e *env) {
 	l := e.claim(m)
 	e.submit("unit", prio(5))
 	e.clock.Advance(3 * time.Minute)
-	_, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil, 0)
+	_, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	if n, _ := e.s.Preempt(e.ctx, org); n != 1 {
 		t.Fatal("preempt")
 	}
 	_, err = e.s.Cancel(e.ctx, org, v.ID, "", "ops", false)
 	e.must(err)
-	reply, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil, 0)
+	reply, err := e.s.AppendLog(e.ctx, org, m, v.ID, l.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	if !reply.Cancel || reply.Preempt {
 		t.Fatalf("cancel wins: %+v", reply)
@@ -369,19 +369,19 @@ func testSchedChanges(t *testing.T, e *env) {
 		t.Fatal("claim is a scheduling change")
 	}
 	ch = e.s.SchedChanges()
-	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("hello\n"), 3*gib)
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("hello\n"), 3*gib, "")
 	e.must(err)
 	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, Version: "test"}))
 	if fired(ch) {
 		t.Fatal("log bytes, memory under the schedule and an unchanged touch are not scheduling changes")
 	}
-	_, err = e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 6, nil, 5*gib)
+	_, err = e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 6, nil, 5*gib, "")
 	e.must(err)
 	if !fired(ch) {
 		t.Fatal("memory above the schedule (4 GiB) is a scheduling change")
 	}
 	ch = e.s.SchedChanges()
-	_, err = e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 6, nil, 4*gib)
+	_, err = e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 6, nil, 4*gib, "")
 	e.must(err)
 	if fired(ch) {
 		t.Fatal("memory falling is not a scheduling change")
@@ -409,7 +409,7 @@ func testStopRequest(t *testing.T, e *env) {
 	e.clock.Advance(3 * time.Minute)
 	beat := func() api.LogReply {
 		t.Helper()
-		r, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0)
+		r, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0, "")
 		e.must(err)
 		return r
 	}
@@ -456,7 +456,7 @@ func testReapUndeliveredPreempt(t *testing.T, e *env) {
 	lv := e.claim(m)
 	urgent := e.submit("unit", prio(5))
 	e.clock.Advance(3 * time.Minute)
-	if _, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0); err != nil {
+	if _, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := e.s.Preempt(e.ctx, org); n != 1 || !e.job(v.ID).PreemptReq {
@@ -605,7 +605,7 @@ func testPreemptAfterOffline(t *testing.T, e *env) {
 	beat := func(d time.Duration) {
 		t.Helper()
 		e.clock.Advance(d)
-		_, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0)
+		_, err := e.s.AppendLog(e.ctx, org, m, v.ID, lv.LeaseID, 0, nil, 0, "")
 		e.must(err)
 	}
 	beat(time.Minute)

@@ -55,15 +55,16 @@ func TestSchedulingCommands(t *testing.T) {
 	f.Canned["settings.put"] = api.Settings{}
 	expect(0, "settings", "set", "--cpu-overcommit", "1", "--pack-window", "1", "--preempt-after", "0", "--backfill", "off",
 		"--profile-window", "-1", "--hold-max", "5s", "--fair-halflife", "30m", "--memory-headroom", "1.5", "--starve-after", "5m",
-		"--memory-limit-factor", "0")
+		"--memory-limit-factor", "0", "--join-requests", "off")
 	var put api.Settings
 	json.Unmarshal(f.CallsOf("settings.put")[0].Body, &put)
 	if put.CPUOvercommit != 1 || put.PackWindow != 1 || put.PreemptAfter != "0" || put.Backfill != "off" || put.ProfileWindow != -1 ||
 		put.HoldMax != "5s" || put.FairHalflife != "30m" || put.MemoryHeadroom != 1.5 || put.LeaseTTL != "30s" || put.StarveAfter != "5m" ||
-		put.MemoryLimitFactor == nil || *put.MemoryLimitFactor != 0 {
+		put.MemoryLimitFactor == nil || *put.MemoryLimitFactor != 0 || put.JoinRequests != "off" {
 		t.Fatalf("settings.put %+v", put)
 	}
 	expect(ExitUsage, "settings", "--pack-window", "2")
+	expect(ExitUsage, "settings", "--join-requests", "off")
 	expect(ExitUsage, "settings", "set", "--memory-limit-factor", "lots")
 }
 

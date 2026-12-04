@@ -84,6 +84,33 @@ function CostTable({ job: j }: { job: Job }) {
   )
 }
 
+/**
+ * What a running attempt does before its command, from the phase its machine reports with each
+ * heartbeat: setting up (images, checkout), or starting its services and waiting for their
+ * readiness checks. Only shown in those two phases; the page cannot tell which services already
+ * passed their check, so it names every one that has a check.
+ */
+function SetupLine({ job: j }: { job: Job }) {
+  if (j.phase === "setup") return <span data-setup>Setting up · the command has not started</span>
+  const checked = Object.entries(j.spec.services ?? {})
+    .filter(([, s]) => s.ready)
+    .map(([name]) => name)
+    .sort()
+  if (!checked.length) return <span data-setup>Starting services</span>
+  return (
+    <span data-setup>
+      Waiting for {checked.length === 1 ? "service" : "services"}{" "}
+      {checked.map((n, i) => (
+        <React.Fragment key={n}>
+          {i > 0 && ", "}
+          <b className="font-mono text-xs font-medium text-foreground">{n}</b>
+        </React.Fragment>
+      ))}{" "}
+      to be ready
+    </span>
+  )
+}
+
 function Summary({ job: j, now }: { job: Job; now: number }) {
   const jobs = useQuery({ ...q.jobs({ states: ["queued"], limit: 400 }), enabled: j.state === "queued" })
   const position = React.useMemo(() => byPredictedStart(jobs.data ?? []).findIndex((x) => x.id === j.id) + 1, [jobs.data, j.id])
@@ -94,6 +121,7 @@ function Summary({ job: j, now }: { job: Job; now: number }) {
       parts.push(<>Running for <b className="font-medium text-foreground tabular">{formatDuration(dur!)}</b> on <b className="font-medium text-foreground">{j.machine}</b></>)
       if (j.cancel_requested) parts.push(<span className="text-st-failed">Stopping</span>)
       else if (j.preempt_requested) parts.push(<span className="text-st-lost">Being preempted for a higher-priority job</span>)
+      else if (j.phase === "setup" || j.phase === "services") parts.push(<SetupLine job={j} />)
       break
     case "queued": {
       const pos = position
@@ -373,6 +401,11 @@ function eventText(e: PitlaneEvent): { title: React.ReactNode; note?: string; to
       return { title: <>Cancel requested{e.actor && <> by {e.actor}</>}</>, tone: "muted" }
     case "job.prioritized":
       return { title: <>Moved to front{e.actor && <> by {e.actor}</>}</>, tone: "muted" }
+    case "job.phase":
+      return {
+        title: d.phase === "services" ? <>Starting services</> : d.phase === "running" ? <>Command started</> : <>Setting up</>,
+        tone: "live",
+      }
     case "job.preempted":
       return { title: <>Preempted on {e.machine} and requeued</>, note: d.reason ? String(d.reason) : undefined, tone: "warn" }
     case "job.finished": {

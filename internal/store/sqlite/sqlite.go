@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -35,6 +36,8 @@ type Store struct {
 	waiting     store.WaitingFunc
 	notify      *store.Notifier // every change
 	schedNotify *store.Notifier // scheduling changes
+
+	writes atomic.Int64 // write transactions begun, for tests of what does not take the write lock
 
 	mu    sync.Mutex
 	gen   uint64                 // scheduling changes so far; cached snapshots are valid for one
@@ -78,6 +81,12 @@ CREATE TABLE IF NOT EXISTS machines (
 CREATE TABLE IF NOT EXISTS invites (
 	hash TEXT PRIMARY KEY, org TEXT NOT NULL, expires_at INTEGER NOT NULL, labels TEXT NOT NULL,
 	created_by TEXT NOT NULL, used_at INTEGER);
+CREATE TABLE IF NOT EXISTS join_requests (
+	id TEXT PRIMARY KEY, org TEXT NOT NULL, verify TEXT NOT NULL, secret_hash TEXT NOT NULL, state TEXT NOT NULL,
+	name TEXT NOT NULL, cpus REAL NOT NULL, memory TEXT NOT NULL, labels TEXT NOT NULL, platform TEXT NOT NULL,
+	version TEXT NOT NULL, install_id TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL, decided_by TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS join_requests_org ON join_requests (org, state);
 CREATE TABLE IF NOT EXISTS events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT, org TEXT NOT NULL, type TEXT NOT NULL, at INTEGER NOT NULL,
 	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,
@@ -167,11 +176,14 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Killed for memory below its declared limit and requeued: not counted against
 	// max_attempts, and from then on scheduled at its declared memory.
 	{"jobs", "oom_retries", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Join requests: the hash of the token the machine made (tables of pre-release builds lack it).
+	{"join_requests", "token_hash", "TEXT NOT NULL DEFAULT ''", ""},
 	// Job title and description (SubmitRequest).
 	{"jobs", "title", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "description", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "branch", "TEXT NOT NULL DEFAULT ''", ""}, // SubmitRequest.Branch
 	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
+	{"jobs", "phase", "TEXT NOT NULL DEFAULT ''", ""},  // what the running attempt does (api.Phase*)
 	{"jobs", "image", "TEXT NOT NULL DEFAULT ''", ""},  // api.JobImage of the last report
 }
 
@@ -256,6 +268,7 @@ type txn struct {
 }
 
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
+	s.writes.Add(1)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -317,12 +330,19 @@ func fromJSON[T any](s string) T {
 	return v
 }
 
+func emptyIfNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 var idEncoding = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
 
 // newID returns prefix + 16 random base32 characters.
 func newID(prefix string) string {
 	b := make([]byte, 10)
-	rand.Read(b)
+	rand.Read(b) // never returns an error: crypto/rand crashes the program instead (Go 1.24+)
 	return prefix + idEncoding.EncodeToString(b)
 }
 

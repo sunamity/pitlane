@@ -43,15 +43,22 @@ const (
 	CodeBusy            = "busy"           // the server is at its limit for this kind of work; retry shortly
 	CodeImageBuilding   = "image_building" // another machine builds this image; wait for it (GET with wait_ms)
 	CodeTooLarge        = "too_large"      // the upload is over its size limit
+	// Approve-on-join.
+	CodeJoinRequestsOff = "join_requests_disabled" // settings join_requests is off: use an invite
+	CodeJoinRejected    = "join_rejected"          // an admin rejected the join request
+	CodeJoinExpired     = "join_expired"           // the join request expired or was replaced
+	CodeSuperseded      = "superseded"             // a newer long poll of the same join request took over
 	CodeInternal        = "internal"
 )
 
 var statusOf = map[string]int{
 	CodeBadRequest: 400, CodeInvalidSpec: 400, CodeCommandRefused: 400, CodeUnknownScope: 400,
 	CodeUnauthorized: 401, CodeInviteInvalid: 401,
-	CodeForbidden: 403,
-	CodeNotFound:  404, CodeUnknownProject: 404,
-	CodeStaleLease: 409, CodeNotQueued: 409, CodeNotWithdrawable: 409, CodeConflict: 409, CodeNoIdleMachine: 409, CodeImageBuilding: 409,
+	CodeForbidden: 403, CodeJoinRequestsOff: 403, CodeJoinRejected: 403,
+	CodeNotFound: 404, CodeUnknownProject: 404,
+	CodeStaleLease: 409, CodeNotQueued: 409, CodeNotWithdrawable: 409, CodeConflict: 409, CodeNoIdleMachine: 409, CodeSuperseded: 409,
+	CodeImageBuilding: 409,
+	CodeJoinExpired:   410,
 	CodeCommitMissing: 412, CodeTooLarge: 413, CodeNoCapacity: 422, CodeBusy: 429,
 	CodeInternal: 500,
 }

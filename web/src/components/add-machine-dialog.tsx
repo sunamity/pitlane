@@ -11,7 +11,7 @@ import { ApiError } from "@/lib/api/http"
 import { formatDateTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
-function Field({ label, hint, children, className }: { label: string; hint?: string; children: React.ReactNode; className?: string }) {
+export function Field({ label, hint, children, className }: { label: string; hint?: string; children: React.ReactNode; className?: string }) {
   return (
     <label className={cn("grid content-start gap-1.5", className)}>
       <span className="text-xs font-medium text-foreground/90">{label}</span>
@@ -51,6 +51,9 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
           <DialogTitle className="text-base">Add a machine</DialogTitle>
           <DialogDescription className="text-sm">
             Create a one-time join code, then run the command on the machine. It pulls jobs that fit the budget you give it.
+            <span data-invite-no-code className="mt-1 block text-xs">
+              No code? Or run the installer with only <code className="font-mono text-2xs">--server</code> and approve it here, under Pending, with the verification code it shows (its digits appear only on the machine).
+            </span>
           </DialogDescription>
         </DialogHeader>
         <div className="flex min-w-0 flex-col gap-4 px-5 py-4">
@@ -158,7 +161,7 @@ function breakCommand(cmd: string): string {
   return cmd.replace(" | ", " \\\n  | ").replace(" sh -s -- ", " sh -s -- \\\n    ")
 }
 
-function labelList(s: string) {
+export function labelList(s: string) {
   return s
     .split(/[,\s]+/)
     .map((x) => x.trim())

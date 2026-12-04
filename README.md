@@ -46,7 +46,7 @@ curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=<co
 pitlane machines
 ```
 
-The installer asks before installing what is missing (Tailscale, OrbStack or Docker), downloads pitlane from the server, joins and starts the agent service. A machine in another tailnet first accepts a Tailscale share of the server machine. See [docs/operations.md](docs/operations.md#4-network-one-tailnet-or-a-shared-node).
+Without `PITLANE_JOIN_CODE` the machine asks to join instead and shows a verification code; approve it with `pitlane machine approve <code>` (see [Join with approval](docs/operations.md#join-with-approval)). The installer asks before installing what is missing (Tailscale, OrbStack or Docker), downloads pitlane from the server, joins and starts the agent service. A machine in another tailnet first accepts a Tailscale share of the server machine. See [docs/operations.md](docs/operations.md#4-network-one-tailnet-or-a-shared-node).
 
 **4. Run tests** from any checkout of the project, dirty work tree included:
 

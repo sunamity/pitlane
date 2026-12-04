@@ -17,7 +17,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 
 ### HTTP
 
-- Every request except `/healthz` and `POST /v1/machines/join` sends `Authorization: Bearer <token>`. Scopes, each implying the ones before it: `read` (view only), `submit`, `operate`, `admin`.
+- Every request except `/healthz`, `POST /v1/machines/join` and the join request calls (`POST /v1/machines/requests`, and `GET /v1/machines/requests/{id}` with the request secret in `X-Pitlane-Request-Secret`) sends `Authorization: Bearer <token>`. Scopes, each implying the ones before it: `read` (view only), `submit`, `operate`, `admin`.
 - JSON in, JSON out. A few endpoints are raw: `logs.get` (log bytes), `git.upload` (a git bundle), `events.watch` (SSE).
 - Writes accept an optional `request_id`. A retry with the same token and `request_id` returns the first result instead of acting twice. Always set it when you retry.
 - `jobs.wait` and `logs.get` long-poll with `wait_ms` (max 60000). Loop on them; never sleep-poll `jobs.get`.
@@ -37,7 +37,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
 | `agents.list` | `GET /v1/agents?hours=24` | read |
-| `machines.list`, `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
+| `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` (by verification code only) / `machines.reject` / `machines.reject_source` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
 
@@ -77,7 +77,10 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `job.finished` | any final state | `state`, `attempt`, `reason`, `exit_code` (when there is one) |
 | `job.cancel_requested` | cancel on a running job (the machine stops it at its next heartbeat) | `reason` |
 | `job.prioritized` | moved to the front | `priority` |
+| `job.phase` | a running attempt moved on: `setup` (images, checkout), `services` (starting services, waiting for their readiness checks), `running` (the command) | `phase`, `attempt` |
 | `machine.invited` | a join code was created (never the code itself) | `expires_at`, `labels` |
+| `machine.requested` | a machine without a code asked to join (no actor) | `request`, `verify`, `name`, `platform`, `source` |
+| `machine.approved`, `machine.rejected` | an admin decided a join request (`machine.joined` follows an approval once the machine collects its token) | `request`, `verify` (digits hidden: `KITE-····`), `name`, `platform`, `source` (`verify` and `source` are `••••` below admin) |
 | `machine.joined` | a machine joined | `budget`, `labels`, `platform`, `version` |
 | `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
 | `machine.removed` | a machine was forgotten | |
@@ -101,6 +104,10 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `unauthorized` | 401 | Missing or revoked token. |
 | `invite_invalid` | 401 | Join code unknown, used or expired → `machines.invite`. |
 | `forbidden` | 403 | The token lacks the scope. Don't retry. |
+| `join_requests_disabled` | 403 | The server takes no join requests (`join_requests: off`). Ask an admin for an invite. |
+| `join_rejected` | 403 | An admin rejected the join request. |
+| `join_expired` | 410 | The join request is unknown, expired or replaced by a newer one (also for a wrong secret), or the machine it created was removed. Ask to join again. |
+| `superseded` | 409 | A newer poll of the same join request took over (at most 2 at once). Poll from one place. |
 | `not_found` / `unknown_project` | 404 | Wrong id or name → `jobs.list` / `projects.list`. |
 | `stale_lease` | 409 | Machine protocol only: the lease moved on. |
 | `not_queued` | 409 | Withdraw or prioritize lost the race: a machine already claimed the job. Follow it instead. |
@@ -111,7 +118,7 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `no_capacity` | 422 | No online machine could ever fit this cost or these labels → `machines.list`. |
 | `image_building` | 409 | Machine protocol only: another machine builds this image; wait with `GET /v1/images/{key}/{platform}?wait_ms=`. |
 | `too_large` | 413 | An image upload over `image_max`. |
-| `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. |
+| `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. `machines.request`: this address asked too often (3 at once, then 5 an hour), has 2 requests pending, or 20 are pending overall; `machines.request_status`: 100 join request polls are open. `next` says what to do. |
 | `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
 
 ### CLI

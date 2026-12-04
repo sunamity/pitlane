@@ -28,7 +28,7 @@ Key facts for agents:
 
 ## Examples
 
-- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, services, scopes, an `allow_command` run scope), and one whose image the machines build from the repository (`build:`, no registry)
+- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, services with readiness checks, scopes, an `allow_command` run scope), and one whose image the machines build from the repository (`build:`, no registry)
 - [examples/images/node/Dockerfile](examples/images/node/Dockerfile): a project image FROM any base
 
 ## Key commands
@@ -37,7 +37,7 @@ Key facts for agents:
 - `pitlane run [--project P] [--scope S] [--label k=v] [--detach] [-- cmd...]`
 - `pitlane submit --project P --scope S --snapshot --repo DIR [--handoff --if-idle --claim-timeout D --race-cmd CMD --decline-on-requeue --on-start CMD] [--log F --out-dir D --result-file F]`
 - `pitlane wait JOB`, `pitlane logs JOB -f`, `pitlane jobs --label k=v --json`, `pitlane cancel JOB | --label k=v`, `pitlane outputs JOB --out-dir D`
-- `pitlane machines`, `pitlane machine invite|join|leave|drain|pause|resume|remove`
-- New machine: `pitlane machine invite` prints `curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>` (secrets in the environment, never argv); the installer verifies the release signature of SHA256SUMS; the server serves binaries fetched with `pitlane release fetch`
+- `pitlane machines`, `pitlane machine invite|join|requests|approve|reject|leave|drain|pause|resume|remove`
+- New machine: `pitlane machine invite` prints `curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>` (secrets in the environment, never argv); the installer verifies the release signature of SHA256SUMS; the server serves binaries fetched with `pitlane release fetch`. Without a code the machine asks to join and shows a verification code; an admin runs `pitlane machine approve <code>` (setting `join_requests: on|off`)
 - `pitlane project apply FILE [--dry-run]`, `pitlane project get|history|rollback`, `pitlane settings`
 - `pitlane token create NAME --scope submit|operate|admin`, `pitlane tokens`, `pitlane events -f`, `pitlane doctor`, `pitlane schema`, `pitlane mcp`

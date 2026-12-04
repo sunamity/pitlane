@@ -26,12 +26,13 @@ var Version = "dev"
 
 // Labels on every container, network and volume the agent creates.
 const (
-	LabelAgent   = docker.LabelAgent
-	LabelInstall = docker.LabelInstall
-	LabelJob     = "dev.pitlane.job"
-	LabelProject = "dev.pitlane.project"
-	LabelMirror  = "dev.pitlane.mirror"
-	LabelCache   = "dev.pitlane.cache"
+	LabelAgent     = docker.LabelAgent
+	LabelInstall   = docker.LabelInstall
+	LabelJob       = "dev.pitlane.job"
+	LabelProject   = "dev.pitlane.project"
+	LabelMirror    = "dev.pitlane.mirror"
+	LabelCache     = "dev.pitlane.cache"      // a shared cache volume (kept, pruned when unused)
+	LabelCacheName = "dev.pitlane.cache.name" // a cache volume's name in the project's spec
 )
 
 const leaseWait = 30 * time.Second
@@ -117,6 +118,8 @@ type Agent struct {
 
 	lastPrune time.Time  // last volume prune (guarded by mu)
 	volMu     sync.Mutex // serialises the volume state file
+
+	helperChecked sync.Once // checkHelperImage ran
 }
 
 // runningJob is one attempt this agent holds.
@@ -196,6 +199,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.sweep(ctx)
 	a.pruneVolumes(ctx, time.Now()) // no job runs yet
+	if ok, _ := a.dk.ImageExists(ctx, a.cfg.HelperImage); ok {
+		a.checkHelperImage(ctx) // otherwise after the first job pulls it
+	}
 	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)
 

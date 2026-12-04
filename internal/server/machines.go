@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -183,6 +186,107 @@ func (s *Server) machinesJoin(c *call) (any, error) {
 	return api.JoinResult{Machine: m, Token: token}, nil
 }
 
+// maxAsk caps the body of an unauthenticated join request.
+const maxAsk = 16 << 10
+
+// machinesRequest records a join request from a machine without a code (no token). Like every
+// public operation but logging in, it is served on the main listener only: UIHandler does not
+// route it (nor machines.request_status), so a request through the tunnel gets not_found.
+//
+// Each source address has a token bucket, taken before the body is read or the store is asked,
+// so a flood from one address costs neither. The store applies the per-hour and pending limits.
+func (s *Server) machinesRequest(c *call) (any, error) {
+	source := sourceAddr(c.r)
+	if !s.joinBuckets.take(bucketKey(source), s.now()) {
+		return nil, api.E(api.CodeBusy, "retry in a few minutes, or ask an admin for an invite (pitlane machine invite)",
+			"%s asked to join too often: at most %d at once, then %d an hour", source, joinBurst, int(time.Hour/joinRefill))
+	}
+	var req api.JoinAsk
+	if err := decode(c, &req, maxAsk); err != nil {
+		return nil, err
+	}
+	secret := newSecret("plr_")
+	r, err := s.store.RequestJoin(c.r.Context(), c.org(), req, source, hashSecret(secret))
+	if err != nil {
+		return nil, err
+	}
+	s.log.Info("join request", "verify", api.MaskVerify(r.Verify), "name", r.Name, "platform", r.Platform, "source", r.Source)
+	return api.JoinAskResult{ID: r.ID, Secret: secret, Verify: r.Verify, ExpiresAt: r.ExpiresAt}, nil
+}
+
+// sourceAddr is the address a request came from: the peer, never a forwarded-for header.
+func sourceAddr(r *http.Request) string {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	return r.RemoteAddr
+}
+
+// machinesRequestStatus long-polls a join request until it is decided. The poll that first sees
+// the approval creates the machine, with the token the machine made itself; later polls answer
+// joined again, so an answer lost on the way costs nothing. Open polls are bounded server-wide
+// (pollSlots) and per request (joinPolls: a newer poll ends the oldest).
+func (s *Server) machinesRequestStatus(c *call) (any, error) {
+	secret := strings.TrimSpace(c.r.Header.Get(api.HeaderRequestSecret))
+	if secret == "" {
+		return nil, api.E(api.CodeUnauthorized, "send the request secret in "+api.HeaderRequestSecret, "missing join request secret")
+	}
+	select {
+	case s.pollSlots <- struct{}{}:
+		defer func() { <-s.pollSlots }()
+	default:
+		return nil, api.E(api.CodeBusy, "retry in a few seconds", "the server has %d join request polls open", cap(s.pollSlots))
+	}
+	wait, err := waitParam(c)
+	if err != nil {
+		return nil, err
+	}
+	id, secretHash := c.r.PathValue("id"), hashSecret(secret)
+	ctx, done := s.joinPolls.add(c.r.Context(), id+" "+secretHash)
+	defer done()
+	var out api.JoinRequestStatus
+	err = s.poll(ctx, wait, func() (bool, error) {
+		st, err := s.store.CollectJoin(ctx, c.org(), id, secretHash)
+		out = st
+		return st.State != api.RequestPending, err
+	})
+	if errors.Is(context.Cause(ctx), errSuperseded) {
+		return nil, api.E(api.CodeSuperseded, "poll a join request from one place at a time", "a newer poll of join request %s took over", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Server) machinesRequests(c *call) (any, error) {
+	return s.store.JoinRequests(c.r.Context(), c.org())
+}
+
+func (s *Server) machinesApprove(c *call) (any, error) {
+	var req api.ApproveRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	return s.store.ApproveJoin(c.r.Context(), c.org(), c.r.PathValue("code"), req, c.p.Name)
+}
+
+func (s *Server) machinesRejectSource(c *call) (any, error) {
+	var req api.RejectSourceRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		return nil, api.E(api.CodeBadRequest, "machines.requests", "source is required: the address shown on the requests")
+	}
+	return s.store.RejectJoinSource(c.r.Context(), c.org(), source, c.p.Name)
+}
+
+func (s *Server) machinesReject(c *call) (any, error) {
+	return s.store.RejectJoin(c.r.Context(), c.org(), c.r.PathValue("ref"), c.p.Name)
+}
+
 func (s *Server) machineState(state string) handler {
 	return func(c *call) (any, error) {
 		return s.store.SetMachineState(c.r.Context(), c.org(), c.r.PathValue("name"), state, c.p.Name)
@@ -248,7 +352,11 @@ func (s *Server) machineLog(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data, max(mem, 0))
+	phase := c.r.URL.Query().Get("phase")
+	if phase != "" && !slices.Contains(api.Phases, phase) {
+		return nil, api.E(api.CodeBadRequest, "", "phase %q must be one of %s", phase, strings.Join(api.Phases, ", "))
+	}
+	reply, err := s.store.AppendLog(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), offset, data, max(mem, 0), phase)
 	if api.IsCode(err, api.CodeConflict) {
 		c.w.Header().Set(api.HeaderAccepted, strconv.FormatInt(reply.Accepted, 10))
 	}

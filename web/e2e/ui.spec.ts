@@ -1,5 +1,8 @@
-import { execFileSync } from "node:child_process"
-import { writeFileSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { Page } from "@playwright/test"
 import { AccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
@@ -30,9 +33,9 @@ function pl(args: string[], extra: Record<string, string> = {}): string {
 
 /** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
  * work tree changed just before, so it is a new job rather than joining an identical active one. */
-function submit(title: string, description: string, extraEnv: Record<string, string> = {}): string {
+function submit(title: string, description: string, extraEnv: Record<string, string> = {}, scope = "stream"): string {
   writeFileSync(`${env("PITLANE_E2E_REPO")}/submission.txt`, `${title} ${Date.now()} ${Math.random()}\n`)
-  const out = pl(["run", "--project", "web-e2e", "--scope", "stream", "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
+  const out = pl(["run", "--project", env("PITLANE_E2E_PROJECT"), "--scope", scope, "--title", title, "--description", description, "--label", "requester=e2e", "--detach"], extraEnv)
   const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
   if (!id) throw new Error(`no job id in: ${out}`)
   return id
@@ -111,6 +114,27 @@ test("the queue says why a job waits and when it is predicted to start", async (
   await expect(page.locator("[data-cost-table]")).toContainText("Declared")
   await expect(page.locator("[data-cost-table]")).toContainText("Scheduled")
   for (const i of ids) pl(["cancel", i])
+})
+
+test("a job waits for its service's readiness check; the spec shows ready and caches", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  const id = submit("E2E: waits for a service", "Its db is ready after 8 seconds.", {}, "services")
+  await page.goto(`/jobs/${id}`)
+  const setup = page.locator("[data-setup]")
+  await expect(setup).toContainText("Waiting for service db to be ready", { timeout: 60_000 })
+  // Gone once the service is ready and the command runs.
+  await expect(setup).toHaveCount(0, { timeout: 60_000 })
+  await page.getByText("Frozen spec").click()
+  const spec = page.locator("pre").filter({ hasText: "ready:" })
+  for (const want of [/command:\s+- test/, /interval: "?200ms/, /timeout: "?60s/, /db-data:\s*path: \/data\s*per_job: true/, "scope-cache: /root/.cache/e2e"]) await expect(spec).toContainText(want)
+  pl(["cancel", id])
+  // The project page names the readiness check next to the service.
+  await page.goto(`/projects/${env("PITLANE_E2E_PROJECT")}`)
+  const row = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "services", exact: true }) })
+  await expect(row).toContainText("db")
+  await expect(row).toContainText("command test")
+  const yaml = page.locator("pre").filter({ hasText: "scope-cache" })
+  for (const want of ["ready:", "scope-cache: /root/.cache/e2e", /db-data:\s*path: \/data\s*per_job: true/]) await expect(yaml).toContainText(want)
 })
 
 test("the Agents page shows a session submitted with PITLANE_SESSION and PITLANE_AGENT", async ({ page }) => {
@@ -243,13 +267,13 @@ test("Cloudflare Access logs people in on ui_listen; the API needs a login there
     await expect(page.getByRole("button", { name: "Add machine" })).toHaveCount(0)
 
     // Read sees env keys, never their values: in the API and on the project page.
-    const project = await (await page.request.get("/v1/projects/web-e2e")).json()
+    const project = await (await page.request.get(`/v1/projects/${env("PITLANE_E2E_PROJECT")}`)).json()
     expect(project.spec.env).toEqual({ E2E_SECRET: "••••" })
-    await page.goto("/projects/web-e2e")
+    await page.goto(`/projects/${env("PITLANE_E2E_PROJECT")}`)
     await expect(page.getByText("E2E_SECRET").first()).toBeVisible()
     await expect(page.locator("body")).not.toContainText("e2e-secret-value")
     // An admin token sees the value.
-    const adminView = await (await page.request.get("/v1/projects/web-e2e", { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
+    const adminView = await (await page.request.get(`/v1/projects/${env("PITLANE_E2E_PROJECT")}`, { headers: { Authorization: `Bearer ${env("PITLANE_E2E_ADMIN")}` } })).json()
     expect(adminView.spec.env).toEqual({ E2E_SECRET: "e2e-secret-value" })
     await ctx.close()
 
@@ -340,6 +364,91 @@ test("a description cannot run script; the keyboard drives the queue", async ({ 
   await page.keyboard.press("m")
   await expect(page).toHaveURL(/\/machines$/)
   pl(["cancel", id])
+})
+
+test("a machine without a join code asks to join; the admin approves it under Pending", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  await page.goto("/machines")
+  await page.getByRole("button", { name: "Add machine" }).click()
+  await expect(page.getByRole("dialog").locator("[data-invite-no-code]")).toContainText("run the installer with only --server and approve it here")
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("heading", { name: /^Pending/ })).toHaveCount(0)
+
+  // A second machine (its own HOME, no agent) joins without a code, as the installer does.
+  const name = `req-${Date.now()}`
+  const home = mkdtempSync(join(tmpdir(), "pitlane-req-"))
+  const child = spawn(
+    env("PITLANE_E2E_BIN"),
+    ["machine", "join", "--server", env("PITLANE_E2E_URL"), "--name", name, "--cpus", "1", "--memory", "1GiB", "--label", "asked", "--no-service", "--helper-image", env("PITLANE_E2E_IMAGE"), "--wait", "3m"],
+    { env: { ...process.env, HOME: home, XDG_CONFIG_HOME: `${home}/.config`, PITLANE_SERVER: "", PITLANE_TOKEN: "", PITLANE_JOIN_CODE: "" } },
+  )
+  let out = ""
+  child.stdout.on("data", (d) => (out += String(d)))
+  child.stderr.on("data", (d) => (out += String(d)))
+  const exited = new Promise<number>((resolve) => child.on("exit", (code) => resolve(code ?? -1)))
+  try {
+    const code = () => /verification code ([A-Z]+-\d{4})/.exec(out)?.[1] ?? ""
+    await expect.poll(code, { timeout: 30_000 }).not.toBe("")
+    const [word, digits] = code().split("-")
+    const masked = (c: string) => `${c.split("-")[0]}-····` // what admins see: the digits only on the machine
+
+    // It shows up live, with the code the machine printed, and the admin approves with a label.
+    const row = page.locator(`[data-join-request="${masked(code())}"]`)
+    await expect(row).toContainText(name)
+    await expect(row).toContainText("127.0.0.1")
+    await expect(row.getByLabel(`Verification code ${masked(code())}`)).toBeVisible()
+    await expect(page.locator("body")).not.toContainText(code())
+    await expect(row.locator("[data-source]")).toContainText("127.0.0.1")
+
+    // A second request for the name of a machine that exists is flagged.
+    const clash = await page.request.post("/v1/machines/requests", {
+      data: {
+        name: env("PITLANE_E2E_MACHINE"),
+        budget: { cpus: 1, memory: "1GiB" },
+        platform: "linux/amd64",
+        version: "dev",
+        token_hash: createHash("sha256").update(`plm_${Math.random()}`).digest("hex"),
+      },
+    })
+    expect(clash.status(), await clash.text()).toBe(200)
+    const clashCode = (await clash.json()).verify as string
+    const clashRow = page.locator(`[data-join-request="${masked(clashCode)}"]`)
+    await expect(clashRow.locator("[data-name-clash]")).toHaveText("name already in use")
+
+    // Approving needs the digits the machine shows: wrong ones are refused by the server.
+    await row.getByRole("button", { name: "Approve…" }).click()
+    const dialog = page.getByRole("dialog")
+    await expect(dialog).toContainText(`Approve ${name}`)
+    const approve = dialog.getByRole("button", { name: "Approve", exact: true })
+    await expect(approve).toBeDisabled()
+    await dialog.getByLabel(`Digits after ${word}-`).fill(digits === "0000" ? "0001" : "0000")
+    await approve.click()
+    await expect(dialog.getByRole("alert")).toContainText("Check the code on the machine")
+    await dialog.getByLabel(`Digits after ${word}-`).fill(digits)
+    await dialog.getByLabel("Labels").fill("approved")
+    await approve.click()
+
+    // The machine picks up its token, writes its config, and appears in the list.
+    expect(await Promise.race([exited, new Promise<number>((r) => setTimeout(() => r(-2), 90_000))]), out).toBe(0)
+    await expect(row).toHaveCount(0)
+    await expect(page.getByText(name, { exact: true })).toBeVisible()
+    expect(readFileSync(`${home}/.config/pitlane/agent.yaml`, "utf8")).toContain("- approved")
+
+    // Reject all from the address: the undecided request goes; the joined machine stays.
+    await clashRow.getByRole("button", { name: `More for ${masked(clashCode)}` }).click()
+    await page.getByRole("menuitem", { name: /Reject all from 127\.0\.0\.1/ }).click()
+    await expect(clashRow).toHaveCount(0)
+    await expect(page.getByRole("heading", { name: /^Pending/ })).toHaveCount(0)
+    await expect(page.getByText(name, { exact: true })).toBeVisible()
+  } finally {
+    child.kill()
+    try {
+      pl(["machine", "remove", name])
+    } catch {
+      // not joined
+    }
+    rmSync(home, { recursive: true, force: true })
+  }
 })
 
 test("a submit token sees no admin actions, and the server refuses them", async ({ page }) => {

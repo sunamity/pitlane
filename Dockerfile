@@ -7,7 +7,8 @@
 #
 # It is three things at once:
 #   - the helper image: the machine agent runs short-lived `pitlane helper haves|checkout|chown`
-#     containers from it to fill the per-project git mirror and the job workspace volumes;
+#     containers from it to fill the per-project git mirror and the job workspace volumes, and
+#     probes services' tcp and http readiness from it with bash, timeout and curl;
 #   - the base of project images built from the repository (ARG PITLANE_BASE / FROM ${PITLANE_BASE});
 #   - a ready-made project image for scripts that need nothing beyond bash, git and curl.
 #

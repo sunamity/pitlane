@@ -1,6 +1,14 @@
 package api
 
-import "regexp"
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
+	"regexp"
+	"strings"
+	"time"
+)
 
 // HeaderAccepted carries LogReply.Accepted on a 409 conflict from machine.log (offset beyond what
 // the server holds), so the agent can resend from that offset. An empty heartbeat at offset 0 also
@@ -43,3 +51,122 @@ var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+
 // IsReleaseVersion reports whether v is a release tag (v1.2.3, v1.2.3-rc.1) rather than a
 // development build ("dev", a commit hash).
 func IsReleaseVersion(v string) bool { return releaseVersion.MatchString(v) }
+
+// Approve-on-join: a machine without a join code asks to join (machines.request, no token), shows
+// a verification code, and long-polls its request (machines.request_status) with the request
+// secret in HeaderRequestSecret. An admin approves (machines.approve) or rejects it. The first
+// poll after the approval creates the machine and receives its token, once.
+
+// HeaderRequestSecret carries the secret of a join request on machines.request_status.
+const HeaderRequestSecret = "X-Pitlane-Request-Secret"
+
+// Join request events. machine.requested has no actor (no token made the request); its data
+// carries the verification code, name, platform and source address.
+const (
+	EvMachineRequested = "machine.requested"
+	EvMachineApproved  = "machine.approved"
+	EvMachineRejected  = "machine.rejected"
+)
+
+// Join request states. A pending request past its expiry reads as expired; a request whose
+// machine took its token is joined; replaced is a pending request the same machine asked again for.
+const (
+	RequestPending  = "pending"
+	RequestApproved = "approved"
+	RequestJoined   = "joined"
+	RequestRejected = "rejected"
+	RequestExpired  = "expired"
+	RequestReplaced = "replaced"
+)
+
+// JoinAsk asks to join without a code (machines.request, no auth).
+type JoinAsk struct {
+	Name     string   `json:"name"`
+	Budget   Budget   `json:"budget"`
+	Labels   []string `json:"labels,omitempty"`
+	Platform string   `json:"platform"`
+	Version  string   `json:"version"`
+	// InstallID is the agent install's id (agent.yaml install_id). A new request from the same
+	// address with the same name or install id replaces its pending one.
+	InstallID string `json:"install_id,omitempty"`
+	// TokenHash is HashSecret of the machine token the machine made for itself (NewSecret("plm_"),
+	// as the server makes machine tokens). The approved machine gets exactly that token, so the server never
+	// sees it and a lost answer loses nothing.
+	TokenHash string `json:"token_hash"`
+}
+
+// JoinAskResult is machines.request's answer. Secret is shown only here: it lets the machine
+// poll this request, nothing else. ExpiresAt is when an undecided request lapses, for clients that
+// wait that long or say so.
+type JoinAskResult struct {
+	ID        string    `json:"id"`
+	Secret    string    `json:"secret"`
+	Verify    string    `json:"verify"` // e.g. KITE-4821, shown on the machine; admins see KITE-····
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// MachineRequest is a join request as admins see it (machines.requests).
+type MachineRequest struct {
+	ID        string    `json:"id"`
+	Verify    string    `json:"verify"` // with its digits hidden (MaskVerify), except in the approver's own answer
+	State     string    `json:"state"`  // pending | approved | joined | rejected | expired | replaced
+	Name      string    `json:"name"`   // the name it will join under (an approval may change it)
+	Budget    Budget    `json:"budget"`
+	Labels    []string  `json:"labels"`
+	Platform  string    `json:"platform"`
+	Version   string    `json:"version"`
+	InstallID string    `json:"install_id,omitempty"`
+	Source    string    `json:"source"` // the address the request came from
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	DecidedBy string    `json:"decided_by,omitempty"` // the admin token that approved or rejected it
+}
+
+// ApproveRequest approves a join request. Zero fields keep what the machine asked for; labels,
+// when given, replace its labels.
+type ApproveRequest struct {
+	Name   string   `json:"name,omitempty"`
+	Budget Budget   `json:"budget,omitempty"`
+	Labels []string `json:"labels,omitempty"`
+}
+
+// JoinRequestStatus is machines.request_status's answer: pending, or joined with the machine
+// record, answered again to the secret's holder until the request expires (the machine already
+// holds its token). A rejected or expired request is an error (join_rejected, join_expired).
+type JoinRequestStatus struct {
+	State   string   `json:"state"` // pending | joined
+	Verify  string   `json:"verify"`
+	Machine *Machine `json:"machine,omitempty"`
+}
+
+// VerifyMask hides the digits of a verification code wherever admins and their agents read it
+// (KITE-····): only the joining machine shows them, so approving needs them from a person there.
+const VerifyMask = "····"
+
+// MaskVerify returns code with its digits hidden.
+func MaskVerify(code string) string {
+	if i := strings.LastIndexByte(code, '-'); i >= 0 {
+		return code[:i+1] + VerifyMask
+	}
+	return VerifyMask
+}
+
+// RejectSourceRequest rejects every undecided join request from one source address.
+type RejectSourceRequest struct {
+	Source string `json:"source"`
+}
+
+var secretEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// NewSecret returns prefix + 160 random bits (32 base32 characters): tokens, codes and secrets.
+func NewSecret(prefix string) string {
+	b := make([]byte, 20)
+	rand.Read(b) // never returns an error: crypto/rand crashes the program instead (Go 1.24+)
+	return prefix + secretEncoding.EncodeToString(b)
+}
+
+// HashSecret is how a secret is stored and compared: hex SHA-256.
+func HashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}

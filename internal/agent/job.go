@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -48,6 +52,7 @@ type job struct {
 	start  time.Time
 	cancel context.CancelCauseFunc
 
+	phase      atomic.Value      // string: what the attempt is doing now (api.Phase*), sent with each heartbeat
 	persistent []string          // mirror and cache volumes this job uses
 	services   map[string]string // service name -> container id
 	limits     []memLimit        // each container's memory limits, the job container first
@@ -83,6 +88,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	}
 	j.labels[LabelJob] = l.JobID
 	j.labels[LabelProject] = l.Project
+	j.phase.Store(api.PhaseSetup)
 
 	interval := time.Duration(l.HeartbeatMs) * time.Millisecond
 	if a.heartbeat > 0 {
@@ -98,6 +104,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 		onPreempt: func() { cancel(errPreempted) },
 		onStale:   func() { cancel(errStale) },
 		mem:       func() int64 { return a.memInUse(l.JobID) },
+		phase:     func() string { return j.phase.Load().(string) },
 	}
 	up.start() // the lease was granted just now: its TTL runs from here
 	upCtx, stopUp := context.WithCancel(context.Background())
@@ -214,19 +221,40 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		}
 		owned = true
 	}
+	a.checkHelperImage(ctx) // the helper image runs services' readiness probes too
 	if owned {
 		uid = j.workspaceOwner(ctx, image)
 	}
 
-	mirrorVol := "pitlane-git-" + sanitize(l.Project)
+	mirrorVol := volumeName("pitlane-git-", j.org(), l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
-	j.persistent = append(j.persistent, mirrorVol)
-	for _, name := range sortedKeys(spec.Caches) {
-		j.persistent = append(j.persistent, "pitlane-cache-"+sanitize(l.Project)+"-"+sanitize(name))
+	// A shared cache is kept (and pruned when unused); a per-job one carries the job's label, so
+	// cleanup removes it with the workspace.
+	type cacheVol struct {
+		name, vol string
+		perJob    bool
+	}
+	var cacheVols []cacheVol
+	j.persistent = []string{mirrorVol}
+	for name, c := range jobCacheSet(spec) {
+		cv := cacheVol{name, j.cacheVolume(name, c.PerJob), c.PerJob}
+		cacheVols = append(cacheVols, cv)
+		if !c.PerJob {
+			j.persistent = append(j.persistent, cv.vol)
+		}
 	}
 	a.touchVolumes(j.persistent...) // used now (and again when the job ends)
 	if err := j.volume(ctx, mirrorVol, map[string]string{LabelMirror: "1"}, false); err != nil {
 		return j.fail(ctx, err)
+	}
+	for _, cv := range cacheVols {
+		labels := map[string]string{LabelCacheName: cv.name}
+		if !cv.perJob {
+			labels[LabelCache] = "1"
+		}
+		if err := j.volume(ctx, cv.vol, labels, cv.perJob); err != nil {
+			return j.fail(ctx, err)
+		}
 	}
 	if err := j.volume(ctx, wsVol, nil, true); err != nil {
 		return j.fail(ctx, err)
@@ -236,13 +264,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		{Type: "volume", Source: mirrorVol, Target: pathMirror, ReadOnly: true},
 		{Type: "bind", Source: outDir, Target: pathOut},
 	}
-	for _, name := range sortedKeys(spec.Caches) {
-		vol := "pitlane-cache-" + sanitize(l.Project) + "-" + sanitize(name)
-		if err := j.volume(ctx, vol, map[string]string{LabelCache: "1"}, false); err != nil {
-			return j.fail(ctx, err)
-		}
-		mounts = append(mounts, docker.Mount{Type: "volume", Source: vol, Target: spec.Caches[name]})
-	}
+	mounts = append(mounts, j.cacheMounts(spec.Caches)...)
 
 	if err := j.checkout(ctx, mirrorVol, wsVol, uid); err != nil {
 		return j.fail(ctx, err)
@@ -265,8 +287,12 @@ func (j *job) execute(ctx context.Context) *api.Report {
 
 	network := ""
 	if len(spec.Services) > 0 {
+		j.phase.Store(api.PhaseServices)
 		network = "pitlane-" + sanitize(l.JobID)
 		if err := j.startServices(ctx, network, wsVol); err != nil {
+			if rep := j.serviceOOM(ctx, err); rep != nil {
+				return rep
+			}
 			return j.fail(ctx, err)
 		}
 	}
@@ -309,6 +335,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	if err := a.dk.ContainerStart(ctx, id); err != nil {
 		return j.fail(ctx, fmt.Errorf("start job container: %w", err))
 	}
+	j.phase.Store(api.PhaseRunning)
 	started := time.Now()
 	j.logf("running: %s", oneLine(spec.Command))
 
@@ -413,7 +440,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	default:
 		j.logf("exit code %d (%s)", code, dur)
 		rep.State = api.StateFailed
-		if k, ok := j.oomKilled(bg); ok {
+		if k, ok := j.oomKilled(bg, code); ok {
 			who := ""
 			if k.who != "" {
 				who = k.who + ": "
@@ -678,12 +705,60 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 	return nil
 }
 
-// startServices creates the job's network and starts each service on it, reachable by its name.
+// org is the job's org (DefaultOrg from servers that do not say).
+func (j *job) org() string { return cmp.Or(j.l.Org, api.DefaultOrg) }
+
+// volumeName is prefix plus a hash of parts: unambiguous whatever characters the parts hold
+// ("a-b"+"c" and "a"+"b-c" differ), and of a fixed length.
+func volumeName(prefix string, parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return prefix + hex.EncodeToString(sum[:8])
+}
+
+// cacheVolume is the volume of the job's cache name. Job and service caches share one namespace
+// per project: the same name is the same volume, shared by the project's jobs, or, per job, by
+// the job and its services only.
+func (j *job) cacheVolume(name string, perJob bool) string {
+	if perJob {
+		return volumeName("pitlane-cache-", j.org(), j.l.Project, name, j.l.JobID)
+	}
+	return volumeName("pitlane-cache-", j.org(), j.l.Project, name)
+}
+
+// jobCacheSet is every cache the job and its services mount, by name (the server checked that a
+// name is per-job everywhere in the job or nowhere).
+func jobCacheSet(spec api.JobSpec) map[string]api.Cache {
+	set := maps.Clone(spec.Caches)
+	if set == nil {
+		set = map[string]api.Cache{}
+	}
+	for _, svc := range spec.Services {
+		maps.Copy(set, svc.Caches)
+	}
+	return set
+}
+
+// cacheMounts mounts the caches (name -> path); execute created their volumes.
+func (j *job) cacheMounts(caches map[string]api.Cache) []docker.Mount {
+	var mounts []docker.Mount
+	for _, name := range sortedKeys(caches) {
+		c := caches[name]
+		mounts = append(mounts, docker.Mount{Type: "volume", Source: j.cacheVolume(name, c.PerJob), Target: c.Path})
+	}
+	return mounts
+}
+
+// startServices creates the job's network, starts each service on it (reachable by its name), and
+// waits until every service with a readiness check passes it. A service built from the
+// repository gets its image like the job's (ensureBuilt), from the workspace volume wsVol.
 func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 	a, spec := j.a, j.l.Spec
 	if _, err := a.dk.NetworkCreate(ctx, network, j.labels); err != nil {
 		return fmt.Errorf("create network %s: %w", network, err)
 	}
+	// Pull (or build) first, so the services start close together and each readiness timeout
+	// measures the service, not the other services' pulls.
+	built := map[string]string{} // service -> the tag of its built image
 	for _, name := range sortedKeys(spec.Services) {
 		svc := spec.Services[name]
 		if svc.ImageBuild != nil {
@@ -691,9 +766,16 @@ func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 			if err != nil {
 				return fmt.Errorf("service %s: %w", name, err)
 			}
-			svc.Image = im.Tag
+			built[name] = im.Tag
 		} else if err := j.ensureImage(ctx, svc.Image); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
+		}
+	}
+	started := map[string]startedService{}
+	for _, name := range sortedKeys(spec.Services) {
+		svc := spec.Services[name]
+		if tag := built[name]; tag != "" {
+			svc.Image = tag
 		}
 		var env []string
 		for _, k := range sortedKeys(svc.Env) {
@@ -710,7 +792,7 @@ func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 			Cmd:    svc.Command,
 			Env:    env,
 			Labels: j.labels,
-			HostConfig: docker.HostConfig{NetworkMode: network,
+			HostConfig: docker.HostConfig{NetworkMode: network, Mounts: j.cacheMounts(svc.Caches),
 				NanoCPUs: int64(cost.CPUs * 1e9), Memory: hard, MemoryReservation: j.softMem(mem)},
 			Networking: &docker.NetworkingConfig{EndpointsConfig: map[string]docker.EndpointSettings{
 				network: {Aliases: []string{name}},
@@ -727,9 +809,10 @@ func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 		}
 		j.services[name] = id
 		j.limits = append(j.limits, memLimit{who: "service " + name, id: id, hard: hard, declared: mem})
+		started[name] = startedService{id: id, at: time.Now()}
 		j.logf("service %s up (%s)", name, svc.Image)
 	}
-	return nil
+	return j.waitReady(ctx, network, started)
 }
 
 // softMem is the soft memory reservation of a container whose declared limit is limit: its
@@ -760,17 +843,69 @@ func (j *job) hardMem(declared int64) int64 {
 	return min(declared, int64(float64(sc.Memory)*max(f, 1)))
 }
 
-// oomKilled reports the first of the job's containers (the job container first) the kernel
-// killed a process of for memory, if any.
-func (j *job) oomKilled(ctx context.Context) (memLimit, bool) {
-	for _, k := range j.limits {
-		st, err := j.a.dk.ContainerInspectState(ctx, k.id)
-		if err != nil {
-			j.logf("inspect %s: %v", cmp.Or(k.who, "job container"), err)
-			continue
+// serviceOOM is the report of a job whose services exited before they were ready because the
+// kernel killed one for memory: below its declared limit, the server runs the job again at its
+// declared memory (oom), as for a job container killed there; at its declared limit, the job
+// ends in error, the reason saying so. nil when no service was killed for memory.
+func (j *job) serviceOOM(ctx context.Context, err error) *api.Report {
+	var nrs errServices
+	if !errors.As(err, &nrs) || ctx.Err() != nil {
+		return nil
+	}
+	// One pass over every container (only services run yet), re-checked for a moment when a
+	// service that exited was SIGKILLed.
+	code, exited := 0, false
+	for _, nr := range nrs {
+		if nr.exited {
+			if !exited || nr.exitCode == oomExit {
+				code = nr.exitCode
+			}
+			exited = true
 		}
-		if st.OOMKilled {
-			return k, true
+	}
+	if !exited {
+		return nil
+	}
+	k, ok := j.oomKilled(ctx, code)
+	switch {
+	case !ok:
+		return nil
+	case k.hard >= k.declared:
+		j.logf("%s: out of memory at %s, its declared limit", k.who, api.FormatMem(k.hard))
+		return &api.Report{State: api.StateError, Reason: k.who + " out of memory"}
+	}
+	j.logf("%s: out of memory at %s; retrying with %s", k.who, api.FormatMem(k.hard), api.FormatMem(k.declared))
+	return &api.Report{State: api.StateOOM, Reason: "out of memory"}
+}
+
+// oomKilled reports the first of the job's containers (the job container first) the kernel
+// killed a process of for memory, if any. The runtime records an OOM kill from an event that can
+// arrive just after the container exits, so a SIGKILL exit (137) is checked again for a moment
+// before it counts as an ordinary failure.
+func (j *job) oomKilled(ctx context.Context, code int) (memLimit, bool) {
+	tries := 1
+	if code == oomExit {
+		tries = 10
+	}
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return memLimit{}, false
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		for _, k := range j.limits {
+			st, err := j.a.dk.ContainerInspectState(ctx, k.id)
+			if err != nil {
+				if i == 0 {
+					j.logf("inspect %s: %v", cmp.Or(k.who, "job container"), err)
+				}
+				continue
+			}
+			if st.OOMKilled {
+				return k, true
+			}
 		}
 	}
 	return memLimit{}, false
@@ -782,7 +917,7 @@ func (j *job) cleanup(ctx context.Context) {
 	if len(j.persistent) > 0 {
 		j.a.touchVolumes(j.persistent...)
 	}
-	j.a.removeLabelled(ctx, j.a.owned().With(LabelJob, j.l.JobID), func(map[string]string) bool { return true })
+	j.a.removeLabelled(ctx, j.sel(), func(map[string]string) bool { return true })
 	j.a.removeDir(ctx, j.dir)
 }
 

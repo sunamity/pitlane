@@ -20,10 +20,16 @@ type sseEvent struct {
 // openStream starts an SSE request and returns a channel of events and comments.
 func openStream(t *testing.T, h *harness, query, lastID string) (<-chan sseEvent, <-chan string) {
 	t.Helper()
+	return openStreamAs(t, h, h.admin, query, lastID)
+}
+
+// openStreamAs is openStream with the given token.
+func openStreamAs(t *testing.T, h *harness, token, query, lastID string) (<-chan sseEvent, <-chan string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	req, _ := http.NewRequestWithContext(ctx, "GET", h.ts.URL+"/v1/events"+query, nil)
-	req.Header.Set("Authorization", "Bearer "+h.admin)
+	req.Header.Set("Authorization", "Bearer "+token)
 	if lastID != "" {
 		req.Header.Set("Last-Event-ID", lastID)
 	}

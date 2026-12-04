@@ -11,6 +11,8 @@ export const q = {
     queryOptions({ queryKey: ["stats", f], queryFn: () => api.jobsStats(f) }),
   outputs: (id: string) => queryOptions({ queryKey: ["outputs", id], queryFn: () => api.outputsGet(id) }),
   machines: () => queryOptions({ queryKey: ["machines"], queryFn: api.machinesList }),
+  // Under "machines", so every machine.* event (requested, approved, rejected, joined) refreshes it.
+  machineRequests: () => queryOptions({ queryKey: ["machines", "requests"], queryFn: api.machinesRequests }),
   projects: () => queryOptions({ queryKey: ["projects"], queryFn: api.projectsList }),
   project: (name: string) => queryOptions({ queryKey: ["projects", name], queryFn: () => api.projectsGet(name) }),
   history: (name: string) => queryOptions({ queryKey: ["projects", name, "history"], queryFn: () => api.projectsHistory(name) }),
