@@ -1,4 +1,5 @@
 import * as React from "react"
+import { jobLabel } from "@/components/job-name"
 import { useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import {
@@ -25,7 +26,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Kbd } from "@/components/ui/kbd"
 import { useCopy } from "@/components/bits"
 import { q } from "@/lib/api/queries"
-import type { Job } from "@/lib/api/types"
+import { isActive, type Job } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
@@ -88,9 +89,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   // An id that is not among the loaded jobs (older, or filtered out) is looked up directly.
   const lookup = useQuery({ ...q.job(search.trim()), enabled: open && idLike && !all.some((j) => j.id === search.trim()) && search.trim().length === 17, retry: false })
   const exact = all.find((j) => j.id === search.trim()) ?? lookup.data
-  const active = all.filter((j) => j.state === "running" || j.state === "queued").slice(0, search ? 50 : 4)
-  const recent = all.filter((j) => j.state !== "running" && j.state !== "queued").slice(0, search ? 50 : 3)
-  const cancellable = search ? all.filter((j) => (j.state === "running" || j.state === "queued") && canCancel(j)) : []
+  const active = all.filter((j) => isActive(j.state)).slice(0, search ? 50 : 4)
+  const recent = all.filter((j) => !isActive(j.state)).slice(0, search ? 50 : 3)
+  const cancellable = search ? all.filter((j) => isActive(j.state) && canCancel(j)) : []
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -170,7 +171,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               )}
               {cancellable.map((j) => (
                 <Item key={`cancel-${j.id}`} value={`cancel ${jobValue(j)}`} onSelect={() => run(() => requestCancel(j))}>
-                  <BanIcon /> <span className="truncate">Cancel {j.title ?? `${j.project}/${j.scope}`}</span>
+                  <BanIcon /> <span className="truncate">Cancel {jobLabel(j)}</span>
                   <span className="ml-auto font-mono text-2xs text-muted-foreground">{j.id}</span>
                 </Item>
               ))}

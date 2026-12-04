@@ -94,9 +94,8 @@ func (s *Server) Logout(ctx context.Context, id string) error {
 	return s.store.DeleteSession(ctx, api.DefaultOrg, hashSecret(id))
 }
 
-// proxyCSRF is the CSRF token of a person the proxy logged in: keyed by a secret of this server
-// process, so it survives the proxy reissuing its assertion but not a restart (the UI then
-// fetches GET /v1/session again).
+// proxyCSRF is the CSRF token of a person the proxy logged in: keyed by the server's CSRF key
+// (csrf.key in the data dir), so it survives the proxy reissuing its assertion and restarts.
 func (s *Server) proxyCSRF(email string) string {
 	m := hmac.New(sha256.New, s.csrfKey)
 	m.Write([]byte("pitlane-proxy-csrf\x00" + strings.ToLower(email)))
@@ -119,25 +118,25 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: api.SessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
 }
 
-// cookieSession returns the request's web session, re-sending the cookie when its expiry slid
-// and clearing it when it is no longer valid. ok is false when the request has no session cookie.
-func (s *Server) cookieSession(w http.ResponseWriter, r *http.Request) (sess Session, ok bool, err error) {
+// cookieSession returns the request's web session (nil without a session cookie), re-sending
+// the cookie when its expiry slid and clearing it when it is no longer valid.
+func (s *Server) cookieSession(w http.ResponseWriter, r *http.Request) (*Session, error) {
 	c, err := r.Cookie(api.SessionCookie)
 	if err != nil || c.Value == "" {
-		return Session{}, false, nil
+		return nil, nil
 	}
-	sess, err = s.Session(r.Context(), c.Value)
+	sess, err := s.Session(r.Context(), c.Value)
 	if err != nil {
 		if api.IsCode(err, api.CodeUnauthorized) {
 			clearSessionCookie(w, r)
-			return Session{}, true, api.E(api.CodeUnauthorized, "log in again (POST /v1/session)", "the session is unknown, expired or its token was revoked")
+			return nil, api.E(api.CodeUnauthorized, "log in again (POST /v1/session)", "the session is unknown, expired or its token was revoked")
 		}
-		return Session{}, true, err
+		return nil, err
 	}
 	if sess.Extended {
 		setSessionCookie(w, r, sess)
 	}
-	return sess, true, nil
+	return &sess, nil
 }
 
 // safeMethod reports whether a request method never changes state.
@@ -147,12 +146,20 @@ func safeMethod(m string) bool {
 
 // checkCookieWrite guards a state-changing request authenticated by what the browser sends on
 // its own: it must come from this origin (Sec-Fetch-Site / Origin) and carry the CSRF token.
-func (s *Server) checkCookieWrite(r *http.Request, csrf string, needCSRF bool) error {
-	if err := s.cop.Check(r); err != nil {
-		return api.E(api.CodeForbidden, "send the request from the web UI's own origin", "cross-origin request refused")
+func (s *Server) checkCookieWrite(r *http.Request, csrf string) error {
+	if err := s.sameOrigin(r); err != nil {
+		return err
 	}
-	if needCSRF && subtle.ConstantTimeCompare([]byte(r.Header.Get(api.HeaderCSRF)), []byte(csrf)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get(api.HeaderCSRF)), []byte(csrf)) != 1 {
 		return api.E(api.CodeForbidden, "send the csrf value of GET /v1/session as "+api.HeaderCSRF, "missing or invalid %s header", api.HeaderCSRF)
+	}
+	return nil
+}
+
+// sameOrigin refuses a cross-origin state-changing request (Sec-Fetch-Site / Origin).
+func (s *Server) sameOrigin(r *http.Request) error {
+	if s.cop.Check(r) != nil {
+		return api.E(api.CodeForbidden, "send the request from the web UI's own origin", "cross-origin request refused")
 	}
 	return nil
 }
@@ -190,7 +197,7 @@ func (s *Server) sessionGet(c *call) (any, error) {
 
 func (s *Server) sessionCreate(c *call) (any, error) {
 	c.w.Header().Set("Cache-Control", "no-store")
-	if err := s.checkCookieWrite(c.r, "", false); err != nil {
+	if err := s.sameOrigin(c.r); err != nil {
 		return nil, err
 	}
 	var req api.LoginRequest
@@ -214,12 +221,12 @@ func (s *Server) sessionCreate(c *call) (any, error) {
 
 func (s *Server) sessionDelete(c *call) (any, error) {
 	c.w.Header().Set("Cache-Control", "no-store")
-	sess, ok, err := s.cookieSession(c.w, c.r)
-	if err != nil || !ok {
+	sess, err := s.cookieSession(c.w, c.r)
+	if err != nil || sess == nil {
 		clearSessionCookie(c.w, c.r)
 		return nil, nil // nothing to end
 	}
-	if err := s.checkCookieWrite(c.r, sess.CSRF, true); err != nil {
+	if err := s.checkCookieWrite(c.r, sess.CSRF); err != nil {
 		return nil, err
 	}
 	if err := s.Logout(c.r.Context(), sess.ID); err != nil {

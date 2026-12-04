@@ -1,22 +1,25 @@
 // One event stream per tab (GET /v1/events, authenticated by the session cookie). Events only
 // invalidate TanStack Query caches; the pages re-read the API. Invalidations are batched.
 import * as React from "react"
-import { useQueryClient, type QueryClient } from "@tanstack/react-query"
+import { useQueryClient } from "@tanstack/react-query"
 import * as api from "@/lib/api/client"
 import { EVENT_TYPES, type PitlaneEvent } from "@/lib/api/types"
 
 function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
   const t = String(ev.type)
   if (t.startsWith("job.")) {
-    const keys: (readonly unknown[])[] = [["jobs"], ["stats"], ["machines"], ["events"], ["agents"]]
+    const keys: (readonly unknown[])[] = [["jobs"], ["stats"], ["events"]]
     if (ev.job_id) keys.push(["job", ev.job_id])
+    // Machines change when a job takes or frees room; agent sessions when a job comes or goes.
+    if (["job.started", "job.finished", "job.requeued", "job.preempted"].includes(t)) keys.push(["machines"])
+    if (["job.queued", "job.started", "job.finished", "job.requeued"].includes(t)) keys.push(["agents"])
     if (t === "job.finished") keys.push(["profiles"])
     return keys
   }
   if (t.startsWith("machine.")) return [["machines"], ["events"], ["jobs"]]
   if (t === "project.applied") return [["projects"], ["events"]]
   if (t === "settings.changed") return [["settings"], ["events"], ["jobs"], ["profiles"]]
-  if (t.startsWith("token.")) return [["tokens"], ["events"], ["me"]]
+  if (t.startsWith("token.")) return [["tokens"], ["events"], ["session"]]
   return [["events"]]
 }
 
@@ -63,8 +66,4 @@ export function useLiveEvents(): LiveState {
     }
   }, [qc])
   return state
-}
-
-export function invalidateAll(qc: QueryClient) {
-  void qc.invalidateQueries()
 }

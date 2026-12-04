@@ -143,10 +143,6 @@ export function CommitChip({ sha, className }: { sha: string; className?: string
   )
 }
 
-export function MonoId({ id, className }: { id: string; className?: string }) {
-  return <span className={cn("font-mono text-xs text-muted-foreground", className)}>{id}</span>
-}
-
 /** A dot for live things, using the accent. */
 export function LiveDot({ className }: { className?: string }) {
   return (

@@ -1,7 +1,7 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { GaugeIcon } from "lucide-react"
-import { LoadError } from "@/components/load-error"
+import { EmptyState, LoadError } from "@/components/load-error"
 import { Page } from "@/components/shell"
 import { DataTable, PageTitle } from "@/components/simple-table"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -43,11 +43,11 @@ function Row({ p, window }: { p: Profile; window?: number }) {
           <TooltipTrigger asChild>
             <span>
               {e.samples}
-              {window && window > 0 && <span className="text-muted-foreground"> / {window}</span>}
+              {(window ?? 0) > 0 && <span className="text-muted-foreground"> / {window}</span>}
             </span>
           </TooltipTrigger>
           <TooltipContent>
-            {e.samples} successful {e.samples === 1 ? "run" : "runs"} with measurements{window && window > 0 ? `; the estimate uses the last ${window} (profile_window)` : ""}
+            {e.samples} successful {e.samples === 1 ? "run" : "runs"} with measurements{(window ?? 0) > 0 ? `; the estimate uses the last ${window} (profile_window)` : ""}
           </TooltipContent>
         </Tooltip>
       </td>
@@ -118,13 +118,11 @@ export function ProfilesPage() {
         ) : profiles.isPending ? (
           <Skeleton className="h-40 w-full rounded-lg" />
         ) : shown.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-6 py-16 text-center">
-            <GaugeIcon className="size-6 text-faint" />
-            <p className="text-sm font-medium">Nothing measured yet</p>
+          <EmptyState icon={GaugeIcon} title="Nothing measured yet">
             <p className="max-w-md text-sm text-muted-foreground">
               Machines measure each job&apos;s CPU and memory while it runs. A scope gets a profile after its first successful run that lasted a few seconds.
             </p>
-          </div>
+          </EmptyState>
         ) : (
           <DataTable
             head={[

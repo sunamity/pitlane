@@ -224,20 +224,6 @@ export interface JobFilter {
   limit?: number
 }
 
-export interface SubmitRequest {
-  project: string
-  scope: string
-  commit: string
-  command?: string
-  labels?: Record<string, string>
-  title?: string
-  description?: string
-  priority?: number
-}
-
-export const TITLE_MAX = 120
-export const DESCRIPTION_MAX = 8 * 1024
-
 export interface CancelResult {
   cancelled: string[] | null
   stopping: string[] | null

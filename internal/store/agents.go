@@ -45,14 +45,9 @@ func GroupAgents(rows []AgentRow) []api.AgentSession {
 			byKey[key] = g
 			order = append(order, g)
 		}
-		for _, f := range []struct {
-			to    *string
-			label string
-		}{{&g.Agent, api.LabelAgent}, {&g.Session, api.LabelSession}, {&g.SessionTitle, api.LabelSessionTitle}, {&g.Model, api.LabelModel}, {&g.Link, api.LabelLink}} {
-			if *f.to == "" {
-				*f.to = r.Labels[f.label]
-			}
-		}
+		l := r.Labels
+		g.Agent, g.Session, g.SessionTitle = cmp.Or(g.Agent, l[api.LabelAgent]), cmp.Or(g.Session, l[api.LabelSession]), cmp.Or(g.SessionTitle, l[api.LabelSessionTitle])
+		g.Model, g.Link = cmp.Or(g.Model, l[api.LabelModel]), cmp.Or(g.Link, l[api.LabelLink])
 		if t := r.lastActivity(); t.After(g.LastActivity) {
 			g.LastActivity = t
 		}

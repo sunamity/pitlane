@@ -1,7 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -30,7 +33,7 @@ func accessHarness(t *testing.T) (*harness, *accesstest.Issuer, string) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	h := newHarnessWith(t, Options{Login: &proxyauth.Login{Provider: proxyauth.NewCloudflareAccess(cfg, nil, nil), ScopeMap: cfg.ScopeMap}})
+	h := newHarnessWith(t, Options{Login: cfg.Login(nil)})
 	ui := httptest.NewServer(h.srv.UIHandler())
 	t.Cleanup(ui.Close)
 	return h, iss, ui.URL
@@ -175,4 +178,37 @@ func TestUIListenConfig(t *testing.T) {
 			t.Errorf("%q: %+v", body, cfg.Auth)
 		}
 	}
+}
+
+// The CSRF key is kept in the data dir: a proxy login's CSRF token survives a restart.
+func TestCSRFKeyPersists(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *Server {
+		s, err := New(context.Background(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	a := open().proxyCSRF("alice@example.com")
+	if b := open().proxyCSRF("alice@example.com"); a != b || a == "" {
+		t.Fatalf("csrf %q then %q", a, b)
+	}
+	if st, err := os.Stat(filepath.Join(dir, "csrf.key")); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("csrf.key: %v %v", st, err)
+	}
+}
+
+// The budget of an invite goes into its commands, quoted.
+func TestInviteBudget(t *testing.T) {
+	h := newHarness(t)
+	var inv api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{CPUs: 4, Memory: "8GiB"}, &inv)
+	for _, cmd := range []string{inv.InstallCommand, inv.JoinCommand} {
+		if !strings.HasSuffix(cmd, " --cpus 4 --memory 8GiB") {
+			t.Fatalf("command %q", cmd)
+		}
+	}
+	h.fail("POST", "/v1/machines/invites", h.admin, api.InviteRequest{Memory: "lots; rm -rf /"}, api.CodeBadRequest)
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -117,8 +118,12 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
-		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), csrfKey: make([]byte, 32)}
-	rand.Read(s.csrfKey)
+		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection()}
+	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
+	if err != nil {
+		return nil, fmt.Errorf("the CSRF key: %w", err)
+	}
+	s.csrfKey = key
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
 		LogDir:  filepath.Join(opts.DataDir, "logs"),
@@ -139,6 +144,18 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 }
 
 func (s *Server) now() time.Time { return s.opts.Now() }
+
+// loadOrCreateKey reads a 32-byte secret from path, creating it (mode 0600) when missing.
+func loadOrCreateKey(path string) ([]byte, error) {
+	if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+		return b, nil
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	b := make([]byte, 32)
+	rand.Read(b)
+	return b, os.WriteFile(path, b, 0o600)
+}
 
 // Close closes the store. Stop Run and the HTTP server first.
 func (s *Server) Close() error { return s.store.Close() }

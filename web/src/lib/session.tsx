@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate, useRouterState } from "@tanstack/react-router"
 import * as api from "@/lib/api/client"
 import { ApiError, onUnauthorized, setCsrf } from "@/lib/api/http"
-import { q } from "@/lib/api/queries"
 import { scopeAllows, type Job, type SessionInfo } from "@/lib/api/types"
 
 interface SessionCtx {
@@ -45,9 +44,8 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const href = useRouterState({ select: (s) => s.location.href })
+  // session.get is the server's view of this browser's caller: who, with what scopes, via what.
   const { data, isPending, error } = useQuery(sessionQuery)
-  // What the token may do comes from session.me (GET /v1/me), the server's own view of the caller.
-  const me = useQuery({ ...q.me(), enabled: !!data })
 
   React.useEffect(
     () =>
@@ -65,17 +63,17 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
   }, [isPending, data, href, navigate])
 
   const value = React.useMemo<SessionCtx | null>(() => {
-    if (!data || !me.data) return null
-    const scopes = me.data.scopes ?? []
+    if (!data) return null
+    const scopes = data.scopes ?? []
     const can = (scope: string) => scopeAllows(scopes, scope)
-    const user = me.data.name
+    const user = data.user
     return {
-      session: { ...data, user, scopes, via: me.data.via ?? data.via },
+      session: { ...data, scopes },
       can,
       canCancel: (j) => can("operate") || (can("submit") && j.submitted_by === user),
       logout: async () => {
         // A proxy's login (e.g. Cloudflare Access) ends at the proxy; there is no session here.
-        if (data.via && data.logout_url) {
+        if (data.logout_url) {
           window.location.assign(data.logout_url)
           return
         }
@@ -88,10 +86,9 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
         }
       },
     }
-  }, [data, me.data, qc])
+  }, [data, qc])
 
-  // A 401 from /v1/me is the session ending (the listener above sends the browser to log in).
-  const fatal = error ?? (me.error && !(me.error instanceof ApiError && me.error.status === 401) ? me.error : null)
+  const fatal = error
   if (fatal instanceof ApiError && fatal.status === 403) {
     // Signed in at the proxy, but serve.yaml gives this person no scope.
     return (

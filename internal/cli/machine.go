@@ -76,7 +76,9 @@ func (a *App) cmdMachine(ctx context.Context, args []string) int {
 }
 
 func (a *App) machineInvite(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine invite", "[--ttl 24h] [--label l]... [--share-link URL]")
+	cf := a.newFlags("machine invite", "[--ttl 24h] [--label l]... [--cpus N] [--memory 8GiB] [--share-link URL]")
+	cpus := cf.Float64("cpus", 0, "the machine's CPU budget, put into the install command (default: all)")
+	memory := cf.String("memory", "", "the machine's memory budget, put into the install command (default: half)")
 	ttl := cf.String("ttl", "", "how long the code is valid (default 24h)")
 	var labels multi
 	labels.split = true
@@ -90,7 +92,7 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	var inv api.InviteResult
-	if err := c.Do(ctx, "machines.invite", nil, nil, api.InviteRequest{TTL: *ttl, Labels: labels.vals, ShareLink: *share}, &inv); err != nil {
+	if err := c.Do(ctx, "machines.invite", nil, nil, api.InviteRequest{TTL: *ttl, Labels: labels.vals, ShareLink: *share, CPUs: *cpus, Memory: *memory}, &inv); err != nil {
 		return a.fail(cf.c, err)
 	}
 	if inv.JoinCommand == "" { // a server from before install commands

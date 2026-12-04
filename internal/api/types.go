@@ -71,7 +71,7 @@ type SessionInfo struct {
 type Me struct {
 	Name    string   `json:"name"`              // token name
 	Scopes  []string `json:"scopes"`            // token scopes
-	Kind    string   `json:"kind"`              // "token" or "machine"
+	Kind    string   `json:"kind"`              // "token", "machine" or "person" (auth "proxy")
 	Machine string   `json:"machine,omitempty"` // the machine, for machine tokens
 	Auth    string   `json:"auth"`              // "bearer", "session" (web UI cookie) or "proxy"
 	Via     string   `json:"via,omitempty"`     // the authenticating proxy, for auth "proxy"
@@ -406,6 +406,10 @@ type Invite struct {
 type InviteRequest struct {
 	TTL    string   `json:"ttl,omitempty"` // default "24h"
 	Labels []string `json:"labels,omitempty"`
+	// CPUs and Memory, when set, go into the install and join commands as the machine's budget
+	// (--cpus, --memory); default: all CPUs and half the memory.
+	CPUs   float64 `json:"cpus,omitempty"`
+	Memory string  `json:"memory,omitempty"`
 	// ShareLink is a Tailscale share link to the server machine, for a person whose machine is in
 	// their own tailnet. It is not stored; it only goes into the gh install command.
 	ShareLink string `json:"share_link,omitempty"`

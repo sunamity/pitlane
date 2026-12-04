@@ -27,7 +27,11 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   const [memory, setMemory] = React.useState("")
   const [ttl, setTtl] = React.useState("24h")
   const { copied, copy } = useCopy()
-  const invite = useMutation({ mutationFn: () => api.machinesInvite(labelList(labels), ttl), onError: (e) => toastError(e, "Could not create a join code") })
+  // The server puts the budget into the commands (quoted), for `pitlane machine join`.
+  const invite = useMutation({
+    mutationFn: () => api.machinesInvite({ labels: labelList(labels), ttl, cpus: Number(cpus) || undefined, memory: memory.trim() || undefined }),
+    onError: (e) => toastError(e, "Could not create a join code"),
+  })
 
   React.useEffect(() => {
     if (!open) invite.reset()
@@ -35,13 +39,10 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   }, [open])
 
   const inv = invite.data
-  // The installer passes the budget flags through to `pitlane machine join`. The join code stays in
-  // the environment (PITLANE_JOIN_CODE), never on a command line other processes can read.
-  const budget = [cpus.trim() && `--cpus ${cpus.trim()}`, memory.trim() && `--memory ${memory.trim()}`].filter((x): x is string => !!x).join(" ")
-  const withBudget = (cmd?: string) => (cmd ? [cmd, budget].filter(Boolean).join(" ") : "")
-  const command = withBudget(inv?.install_command)
-  const gh = withBudget(inv?.gh_install_command)
-  const join = withBudget(inv?.join_command)
+  // The join code stays in the environment (PITLANE_JOIN_CODE), never on a command line.
+  const command = inv?.install_command ?? ""
+  const gh = inv?.gh_install_command ?? ""
+  const join = inv?.join_command ?? ""
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -58,10 +59,10 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
               <Input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="mac, arm64" className="h-8 text-sm" disabled={!!inv} />
             </Field>
             <Field label="CPUs">
-              <Input value={cpus} onChange={(e) => setCpus(e.target.value)} inputMode="decimal" placeholder="all" className="h-8 text-sm tabular" />
+              <Input value={cpus} onChange={(e) => setCpus(e.target.value)} inputMode="decimal" placeholder="all" className="h-8 text-sm tabular" disabled={!!inv} />
             </Field>
             <Field label="Memory">
-              <Input value={memory} onChange={(e) => setMemory(e.target.value)} placeholder="8GiB" className="h-8 text-sm" />
+              <Input value={memory} onChange={(e) => setMemory(e.target.value)} placeholder="half" className="h-8 text-sm" disabled={!!inv} />
             </Field>
           </div>
           <div className="flex items-end gap-3">

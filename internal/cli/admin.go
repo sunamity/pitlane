@@ -826,13 +826,12 @@ func (a *App) cmdAgents(ctx context.Context, args []string) int {
 	tw := a.table()
 	fmt.Fprintln(tw, "SESSION\tAGENT\tMODEL\tBRANCH\tCURRENT\tPASSED\tFAILED\tLAST")
 	for _, s := range sessions {
-		name := cmp.Or(s.SessionTitle, s.Session, s.Token)
 		current := "-"
 		if j := s.Current; j != nil {
 			current = j.ID + " " + j.State
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n", name, cmp.Or(s.Agent, "-"), cmp.Or(s.Model, "-"),
-			cmp.Or(s.Branch, "-"), current, s.Passed, s.Failed, s.LastActivity.Local().Format("Jan 2 15:04"))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n", cmp.Or(s.SessionTitle, s.Session, s.Agent, s.Token), dash(s.Agent),
+			dash(s.Model), dash(s.Branch), current, s.Passed, s.Failed, ago(s.LastActivity))
 	}
 	tw.Flush()
 	return 0

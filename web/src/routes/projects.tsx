@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { ChevronRightIcon, FolderGit2Icon, PlusIcon } from "lucide-react"
 import { Avatar } from "@/components/bits"
-import { LoadError } from "@/components/load-error"
+import { EmptyState, LoadError } from "@/components/load-error"
 import { EXAMPLE_SPEC, ProjectEditor } from "@/components/project-editor"
 import { Page } from "@/components/shell"
 import { PageTitle } from "@/components/simple-table"
@@ -75,16 +75,14 @@ export function ProjectsPage() {
         ) : projects.isPending ? (
           <Skeleton className="h-40 rounded-lg" />
         ) : list.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-6 py-16 text-center">
-            <FolderGit2Icon className="size-6 text-faint" />
-            <p className="text-sm font-medium">No projects yet</p>
+          <EmptyState icon={FolderGit2Icon} title="No projects yet">
             <p className="max-w-sm text-sm text-muted-foreground">A project names the image jobs run in and the scopes (commands and their cost) they can run.</p>
             {can("admin") && (
               <Button size="sm" className="mt-2" onClick={() => setCreating(true)}>
                 <PlusIcon /> New project
               </Button>
             )}
-          </div>
+          </EmptyState>
         ) : (
           <div className="rounded-lg border bg-card">{list.map((p) => <ProjectRow key={p.name} p={p} now={now} />)}</div>
         )}

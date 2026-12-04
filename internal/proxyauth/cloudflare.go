@@ -75,30 +75,30 @@ type CloudflareAccess struct {
 	client   *http.Client
 	now      func() time.Time
 
-	mu         sync.Mutex
-	keys       map[string]*rsa.PublicKey // by kid
-	fetchedAt  time.Time
-	triedAt    time.Time // last fetch attempt, successful or not
-	minRefresh time.Duration
+	mu        sync.Mutex
+	keys      map[string]*rsa.PublicKey // by kid
+	fetchedAt time.Time
+	triedAt   time.Time // last fetch attempt, successful or not
 }
 
 // NewCloudflareAccess returns a verifier. The keys are fetched on first use. now is the clock
-// (nil: time.Now); client may be nil.
-func NewCloudflareAccess(c CloudflareAccessConfig, client *http.Client, now func() time.Time) *CloudflareAccess {
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+// (nil: time.Now).
+func NewCloudflareAccess(c CloudflareAccessConfig, now func() time.Time) *CloudflareAccess {
 	if now == nil {
 		now = time.Now
 	}
 	return &CloudflareAccess{
-		issuer:     "https://" + c.TeamDomain,
-		audience:   c.Audience,
-		certsURL:   cmp.Or(c.CertsURL, "https://"+c.TeamDomain+"/cdn-cgi/access/certs"),
-		client:     client,
-		now:        now,
-		minRefresh: keysMinRefresh,
+		issuer:   "https://" + c.TeamDomain,
+		audience: c.Audience,
+		certsURL: cmp.Or(c.CertsURL, "https://"+c.TeamDomain+"/cdn-cgi/access/certs"),
+		client:   &http.Client{Timeout: 10 * time.Second},
+		now:      now,
 	}
+}
+
+// Login is the configured login: the verifier with the scope map.
+func (c CloudflareAccessConfig) Login(now func() time.Time) *Login {
+	return &Login{Provider: NewCloudflareAccess(c, now), ScopeMap: c.ScopeMap}
 }
 
 func (*CloudflareAccess) Name() string { return "Cloudflare Access" }
@@ -208,24 +208,27 @@ func decodePart(s string, v any) error {
 	return json.Unmarshal(b, v)
 }
 
-// key returns the signing key kid, fetching the keys when they are missing, stale, or do not
-// have kid (rate-limited).
+// key returns the signing key kid. Without keys, or for an unknown kid, it fetches them first;
+// stale keys are used while a refresh runs in the background. Fetches are rate-limited
+// (keysMinRefresh), and a failed one keeps the keys there are.
 func (a *CloudflareAccess) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
 	k, ok := a.keys[kid]
-	stale := now.Sub(a.fetchedAt) > keysMaxAge
-	if ok && !stale {
-		return k, nil
-	}
-	if a.keys == nil || stale || now.Sub(a.triedAt) >= a.minRefresh {
+	may := a.keys == nil || now.Sub(a.triedAt) >= keysMinRefresh
+	switch {
+	case ok && now.Sub(a.fetchedAt) > keysMaxAge && may:
+		a.triedAt = now
+		go a.refresh(context.WithoutCancel(ctx), now)
+	case !ok && may:
 		a.triedAt = now
 		keys, err := a.fetch(ctx)
+		if err != nil && a.keys == nil {
+			return nil, fmt.Errorf("fetching the signing keys from %s: %w", a.certsURL, err)
+		}
 		if err == nil {
 			a.keys, a.fetchedAt = keys, now
-		} else if a.keys == nil {
-			return nil, fmt.Errorf("fetching the signing keys from %s: %w", a.certsURL, err)
 		}
 		k, ok = a.keys[kid]
 	}
@@ -233,6 +236,17 @@ func (a *CloudflareAccess) key(ctx context.Context, kid string) (*rsa.PublicKey,
 		return nil, fmt.Errorf("unknown signing key %q", kid)
 	}
 	return k, nil
+}
+
+// refresh fetches the keys and replaces them if that works; at is when it was started.
+func (a *CloudflareAccess) refresh(ctx context.Context, at time.Time) {
+	keys, err := a.fetch(ctx)
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.keys, a.fetchedAt = keys, at
 }
 
 func (a *CloudflareAccess) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {

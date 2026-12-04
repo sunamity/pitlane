@@ -10,6 +10,7 @@ type Op struct {
 	Method  string
 	Path    string // Go 1.22 ServeMux pattern, path params in {braces}
 	Scope   string // minimum token scope
+	Login   bool   // a public operation of logging in to the web UI (served on ui_listen too)
 	Summary string // one line, written for agents
 	In      any    // zero value of the JSON body type (POST/PUT), or nil
 	Query   []Param
@@ -51,9 +52,9 @@ var Ops = []Op{
 
 	// who am I, and web sessions (the browser UI logs in with a token and then uses a cookie)
 	{Name: "session.me", Method: "GET", Path: "/v1/me", Scope: ScopeAny, Summary: "Who is calling: the token's name, scopes and kind (token or machine), and whether it came as a bearer token or a web session.", Out: Me{}, MCP: true},
-	{Name: "session.get", Method: "GET", Path: "/v1/session", Scope: ScopeNone, Summary: "This browser's web session (cookie): user, scopes, and the CSRF token to send as X-Pitlane-CSRF on writes. 401 when not logged in.", Out: SessionInfo{}},
-	{Name: "session.create", Method: "POST", Path: "/v1/session", Scope: ScopeNone, Summary: "Log in to the web UI: exchange a read, submit, operate or admin token for an HttpOnly session cookie.", In: LoginRequest{}, Out: SessionInfo{}},
-	{Name: "session.delete", Method: "DELETE", Path: "/v1/session", Scope: ScopeNone, Summary: "Log out: end this browser's web session (send X-Pitlane-CSRF)."},
+	{Name: "session.get", Login: true, Method: "GET", Path: "/v1/session", Scope: ScopeNone, Summary: "This browser's web session (cookie): user, scopes, and the CSRF token to send as X-Pitlane-CSRF on writes. 401 when not logged in.", Out: SessionInfo{}},
+	{Name: "session.create", Login: true, Method: "POST", Path: "/v1/session", Scope: ScopeNone, Summary: "Log in to the web UI: exchange a read, submit, operate or admin token for an HttpOnly session cookie.", In: LoginRequest{}, Out: SessionInfo{}},
+	{Name: "session.delete", Login: true, Method: "DELETE", Path: "/v1/session", Scope: ScopeNone, Summary: "Log out: end this browser's web session (send X-Pitlane-CSRF)."},
 
 	// jobs
 	{Name: "jobs.submit", Method: "POST", Path: "/v1/jobs", Scope: ScopeSubmit, Summary: "Queue a job for a commit already uploaded (git.negotiate/git.upload). Returns the job, or the identical active job it joined.", In: SubmitRequest{}, Out: SubmitResult{}, MCP: true},

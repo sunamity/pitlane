@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query"
 import { ArrowUpToLineIcon, BanIcon, BotIcon, ChevronRightIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FileIcon, GitBranchIcon, InfoIcon, MoreHorizontalIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { AGENT_DETAIL_LABELS, Avatar, CommitChip, CopyButton, httpUrl, LabelChip, orderedLabels, useCopy } from "@/components/bits"
+import { JobName } from "@/components/job-name"
 import { LogViewer } from "@/components/log-viewer"
 import { CollapsibleMarkdown } from "@/components/markdown"
 import { Page } from "@/components/shell"
@@ -81,6 +82,7 @@ function CostTable({ job: j }: { job: Job }) {
 
 function Summary({ job: j, now }: { job: Job; now: number }) {
   const jobs = useQuery({ ...q.jobs({ states: ["queued"], limit: 400 }), enabled: j.state === "queued" })
+  const position = React.useMemo(() => byPredictedStart(jobs.data ?? []).findIndex((x) => x.id === j.id) + 1, [jobs.data, j.id])
   const dur = j.started_at ? (j.finished_at ? Date.parse(j.finished_at) : now) - Date.parse(j.started_at) : undefined
   const parts: React.ReactNode[] = []
   switch (j.state) {
@@ -90,7 +92,7 @@ function Summary({ job: j, now }: { job: Job; now: number }) {
       else if (j.preempt_requested) parts.push(<span className="text-st-lost">Being preempted for a higher-priority job</span>)
       break
     case "queued": {
-      const pos = byPredictedStart(jobs.data ?? []).findIndex((x) => x.id === j.id) + 1
+      const pos = position
       const { reason, prediction } = waitText(j, now)
       parts.push(<>Waiting <b className="font-medium text-foreground tabular">{formatDuration(now - Date.parse(j.created_at))}</b></>)
       if (pos) parts.push(<>#{pos} in queue</>)
@@ -139,13 +141,7 @@ function Header({ job: j, now }: { job: Job; now: number }) {
           <div className="flex min-w-0 items-start gap-2.5">
             <StatusIcon state={j.state} size={16} className="self-start mt-[5px]" />
             <h1 className="line-clamp-2 min-w-0 text-lg font-semibold tracking-[-0.01em] text-pretty">
-              {j.title ?? (
-                <>
-                  {j.project}
-                  <span className="px-1 font-normal text-faint">/</span>
-                  {j.scope}
-                </>
-              )}
+              <JobName job={j} />
             </h1>
             <span className="mt-[3px] shrink-0 rounded-[5px] border px-1.5 py-px text-2xs font-medium text-muted-foreground">{stateLabel(j.state)}</span>
           </div>

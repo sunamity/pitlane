@@ -2,8 +2,8 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { BotIcon, ExternalLinkIcon, GitBranchIcon, ListFilterIcon } from "lucide-react"
 import { Avatar, httpUrl } from "@/components/bits"
-import { ScopeName } from "@/components/job-name"
-import { LoadError } from "@/components/load-error"
+import { JobName, jobLabel, ScopeName } from "@/components/job-name"
+import { EmptyState, LoadError } from "@/components/load-error"
 import { Page } from "@/components/shell"
 import { PageTitle } from "@/components/simple-table"
 import { stateLabel, StatusIcon } from "@/components/status-icon"
@@ -34,12 +34,12 @@ function JobPip({ job: j, now }: { job: AgentJob; now: number }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Link to="/jobs/$id" params={{ id: j.id }} className="flex size-6 items-center justify-center rounded-md hover:bg-hover" aria-label={`${stateLabel(j.state)}: ${j.title ?? `${j.project}/${j.scope}`}`}>
+        <Link to="/jobs/$id" params={{ id: j.id }} className="flex size-6 items-center justify-center rounded-md hover:bg-hover" aria-label={`${stateLabel(j.state)}: ${jobLabel(j)}`}>
           <StatusIcon state={j.state} />
         </Link>
       </TooltipTrigger>
       <TooltipContent side="bottom" className="max-w-72 flex-col items-start gap-0.5">
-        <span className="font-medium">{j.title ?? <ScopeName job={j} />}</span>
+        <span className="font-medium"><JobName job={j} /></span>
         <span className="text-muted-foreground">
           {stateLabel(j.state)} · {j.project}/{j.scope} · {formatAgo(j.finished_at ?? j.created_at, now)}
         </span>
@@ -53,7 +53,7 @@ function Current({ job: j, now }: { job: AgentJob; now: number }) {
   return (
     <Link to="/jobs/$id" params={{ id: j.id }} className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-hover">
       <StatusIcon state={j.state} />
-      <span className="min-w-0 truncate font-medium">{j.title ?? <ScopeName job={j} />}</span>
+      <span className="min-w-0 truncate font-medium"><JobName job={j} /></span>
       {j.title && (
         <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
           <ScopeName job={j} />
@@ -190,16 +190,14 @@ export function AgentsPage() {
           ) : agents.isPending ? (
             Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-32 w-full rounded-lg" />)
           ) : list.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-6 py-16 text-center">
-              <BotIcon className="size-6 text-faint" />
-              <p className="text-sm font-medium">No agent sessions in this window</p>
+            <EmptyState icon={BotIcon} title="No agent sessions in this window">
               <p className="max-w-md text-sm text-muted-foreground">
                 Coding agents show up here by session. Set <code className="font-mono text-xs">PITLANE_AGENT</code> and{" "}
                 <code className="font-mono text-xs">PITLANE_SESSION</code> (and optionally <code className="font-mono text-xs">PITLANE_SESSION_TITLE</code>,{" "}
                 <code className="font-mono text-xs">PITLANE_MODEL</code>, <code className="font-mono text-xs">PITLANE_LINK</code>) in the agent&apos;s environment; <code className="font-mono text-xs">pitlane run</code>,{" "}
                 <code className="font-mono text-xs">pitlane submit</code> and <code className="font-mono text-xs">pitlane mcp</code> add them as labels.
               </p>
-            </div>
+            </EmptyState>
           ) : (
             list.map((s) => <SessionCard key={s.key} s={s} now={now} />)
           )}

@@ -14,7 +14,7 @@ export const q = {
   projects: () => queryOptions({ queryKey: ["projects"], queryFn: api.projectsList }),
   project: (name: string) => queryOptions({ queryKey: ["projects", name], queryFn: () => api.projectsGet(name) }),
   history: (name: string) => queryOptions({ queryKey: ["projects", name, "history"], queryFn: () => api.projectsHistory(name) }),
-  agents: (hours?: number) => queryOptions({ queryKey: ["agents", hours], queryFn: () => api.agentsList(hours) }),
+  agents: (hours = 24) => queryOptions({ queryKey: ["agents", hours], queryFn: () => api.agentsList(hours) }),
   profiles: (project?: string) => queryOptions({ queryKey: ["profiles", project], queryFn: () => api.profilesList(project) }),
   settings: () => queryOptions({ queryKey: ["settings"], queryFn: api.settingsGet }),
   tokens: () => queryOptions({ queryKey: ["tokens"], queryFn: api.tokensList }),

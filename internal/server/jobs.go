@@ -74,12 +74,17 @@ func (s *Server) shownJob(c *call, id string) (api.Job, error) {
 	return js[0], err
 }
 
-func (s *Server) agentsList(c *call) (any, error) {
+// sinceHours reads hours (default 24, 1 to 168) as the start of a window ending now.
+func (s *Server) sinceHours(c *call) (time.Time, error) {
 	hours, err := queryInt(c, "hours", 24)
+	return s.now().Add(-time.Duration(min(max(hours, 1), 168)) * time.Hour), err
+}
+
+func (s *Server) agentsList(c *call) (any, error) {
+	since, err := s.sinceHours(c)
 	if err != nil {
 		return nil, err
 	}
-	since := s.now().Add(-time.Duration(min(max(hours, 1), 168)) * time.Hour)
 	return s.store.Agents(c.r.Context(), c.org(), since)
 }
 
@@ -88,12 +93,10 @@ func (s *Server) jobsStats(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	hours, err := queryInt(c, "hours", 24)
+	since, err := s.sinceHours(c)
 	if err != nil {
 		return nil, err
 	}
-	hours = min(max(hours, 1), 168)
-	since := s.now().Add(-time.Duration(hours) * time.Hour)
 	return s.store.JobStats(c.r.Context(), c.org(), api.JobFilter{Project: c.r.URL.Query().Get("project"), Labels: labels}, since)
 }
 

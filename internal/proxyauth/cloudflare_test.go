@@ -19,7 +19,7 @@ func setup(t *testing.T) (*accesstest.Issuer, *CloudflareAccess, *time.Time) {
 	t.Helper()
 	iss := accesstest.New(t, team)
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-	a := NewCloudflareAccess(CloudflareAccessConfig{TeamDomain: team, Audience: aud, CertsURL: iss.CertsURL()}, nil, func() time.Time { return now })
+	a := NewCloudflareAccess(CloudflareAccessConfig{TeamDomain: team, Audience: aud, CertsURL: iss.CertsURL()}, func() time.Time { return now })
 	return iss, a, &now
 }
 

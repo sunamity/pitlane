@@ -14,7 +14,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { AddMachineDialog } from "@/components/add-machine-dialog"
-import { LoadError } from "@/components/load-error"
+import { EmptyState, LoadError } from "@/components/load-error"
 import { LabelChip, Labels, useCopy } from "@/components/bits"
 import { Page } from "@/components/shell"
 import { StatusIcon } from "@/components/status-icon"
@@ -28,6 +28,7 @@ import { q } from "@/lib/api/queries"
 import { jobTotal, parseSize, type Job, type Machine } from "@/lib/api/types"
 import { formatAgo, formatBytes, formatCpus, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
+import { jobLabel } from "@/components/job-name"
 import { toastError } from "@/lib/errors"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
@@ -284,7 +285,7 @@ export function MachinesPage() {
   const running = all.filter((j) => j.state === "running")
   const queued = all.filter((j) => j.state === "queued")
   // Machines whose room the scheduler keeps for a waiting job (others are "held for #N").
-  const held = new Map([...heldMachines(queued)].map(([m, j]) => [m, j.title ?? `${j.project}/${j.scope}`]))
+  const held = new Map([...heldMachines(queued)].map(([m, j]) => [m, jobLabel(j)]))
   const online = ms.filter((m) => m.online)
   const totalCpu = online.reduce((a, m) => a + m.budget.cpus, 0)
   const usedCpu = online.reduce((a, m) => a + m.budget.cpus - m.free_cpus, 0)
@@ -311,9 +312,7 @@ export function MachinesPage() {
           ) : machines.isPending ? (
             Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-28 w-full rounded-lg" />)
           ) : ms.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-6 py-16 text-center">
-              <ServerIcon className="size-6 text-faint" />
-              <p className="text-sm font-medium">No machines yet</p>
+            <EmptyState icon={ServerIcon} title="No machines yet">
               <p className="max-w-sm text-sm text-muted-foreground">
                 Jobs run on machines that join this server: a laptop, a workstation or a Linux box with OrbStack, Docker Desktop or Docker Engine.
               </p>
@@ -324,7 +323,7 @@ export function MachinesPage() {
               ) : (
                 <p className="text-xs text-muted-foreground">Ask an admin for a join code.</p>
               )}
-            </div>
+            </EmptyState>
           ) : (
             ms.map((m) => <MachineCard key={m.name} m={m} jobs={running.filter((j) => j.machine === m.name)} held={held.get(m.name)} now={now} />)
           )}

@@ -52,7 +52,7 @@ func (a AuthConfig) Login() *proxyauth.Login {
 	if a.CloudflareAccess == nil {
 		return nil
 	}
-	return &proxyauth.Login{Provider: proxyauth.NewCloudflareAccess(*a.CloudflareAccess, nil, nil), ScopeMap: a.CloudflareAccess.ScopeMap}
+	return a.CloudflareAccess.Login(nil)
 }
 
 // Downloads is the directory GET /dl/{file} serves from.
@@ -250,11 +250,10 @@ func Main(ctx context.Context, args []string, build Build) error {
 	// also happens when Serve fails.
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	hs := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return runCtx },
+	newServer := func(h http.Handler) *http.Server {
+		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return runCtx }}
 	}
+	hs := newServer(srv.Handler())
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -285,8 +284,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 			wg.Wait()
 			return fmt.Errorf("ui_listen: %w", err)
 		}
-		uiServer = &http.Server{Handler: srv.UIHandler(), ReadHeaderTimeout: 10 * time.Second,
-			BaseContext: func(net.Listener) context.Context { return runCtx }}
+		uiServer = newServer(srv.UIHandler())
 		go func() { serveErr <- uiServer.Serve(uln) }()
 		log.Info("pitlane serve: web UI listening", "addr", uln.Addr().String(), "login", cmp.Or(loginName(opts.Login), "tokens"))
 	}

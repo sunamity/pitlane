@@ -4,7 +4,9 @@ import { useQuery } from "@tanstack/react-query"
 import { CircleDashedIcon, FolderGit2Icon, GroupIcon, HistoryIcon, HourglassIcon, SearchIcon, ServerIcon, TagIcon, XIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { AGENT_DETAIL_LABELS, Avatar, Labels, LiveDot } from "@/components/bits"
+import { JobName, ScopeName } from "@/components/job-name"
 import { JobRowMenu } from "@/components/job-row-menu"
+import { LoadError } from "@/components/load-error"
 import { Page } from "@/components/shell"
 import { FinishedSparkline } from "@/components/sparkline"
 import { stateLabel, StatusIcon } from "@/components/status-icon"
@@ -25,7 +27,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
 import { FINAL_STATES, isActive, JOB_STATES, type Job, type JobState } from "@/lib/api/types"
-import { formatAgo, formatDateTime, formatDuration, formatUntil } from "@/lib/format"
+import { formatAge, formatDateTime, formatDuration, formatUntil } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { byPredictedStart, waitText } from "@/lib/queue"
 import { useSession } from "@/lib/session"
@@ -210,16 +212,6 @@ function ReasonCell({ job: j, now }: { job: Job; now: number }) {
   )
 }
 
-function Scope({ job: j }: { job: Job }) {
-  return (
-    <>
-      {j.project}
-      <span className="px-0.5 font-normal text-faint">/</span>
-      {j.scope}
-    </>
-  )
-}
-
 function Row({ job: j, selected, now, position }: { job: Job; selected: boolean; now: number; position?: number }) {
   const navigate = useNavigate()
   // Run time: live while running, final once finished; a queued job has none yet.
@@ -262,13 +254,13 @@ function Row({ job: j, selected, now, position }: { job: Job; selected: boolean;
             tabIndex={-1}
             title={j.title}
           >
-            {j.title ?? <Scope job={j} />}
+            <JobName job={j} />
           </Link>
           {position !== undefined && <span className="shrink-0 text-2xs text-faint tabular md:hidden">#{position}</span>}
         </span>
         {j.title && (
           <span className="hidden shrink-0 text-xs text-muted-foreground md:inline">
-            <Scope job={j} />
+            <ScopeName job={j} />
           </span>
         )}
         <span className="hidden min-w-0 flex-[1_1000_0%] truncate font-mono text-xs text-faint md:inline" title={j.spec.command}>
@@ -277,7 +269,7 @@ function Row({ job: j, selected, now, position }: { job: Job; selected: boolean;
         <span className="truncate text-xs text-muted-foreground md:hidden">
           {j.title && (
             <>
-              <Scope job={j} />
+              <ScopeName job={j} />
               <span className="px-1 text-faint">·</span>
             </>
           )}
@@ -323,8 +315,8 @@ function Row({ job: j, selected, now, position }: { job: Job; selected: boolean;
         <Tooltip>
           <TooltipTrigger asChild>
             <span>
-              <span className="md:hidden">{j.state === "running" && elapsed !== undefined ? formatDuration(elapsed) : formatAgo(when, now).replace(" ago", "")}</span>
-              <span className="hidden md:inline">{formatAgo(when, now).replace(" ago", "")}</span>
+              <span className="md:hidden">{j.state === "running" && elapsed !== undefined ? formatDuration(elapsed) : formatAge(when, now)}</span>
+              <span className="hidden md:inline">{formatAge(when, now)}</span>
             </span>
           </TooltipTrigger>
           <TooltipContent side="left" className="flex-col items-start gap-0.5 tabular">
@@ -421,8 +413,9 @@ export function QueuePage() {
   )
   const jobs = React.useMemo(() => (search.q ? loaded.filter((j) => textMatch(j, search.q!)) : loaded), [loaded, search.q])
 
-  const queuedOrder = byPredictedStart(loaded.filter((j) => j.state === "queued"))
-  const sections: Section[] = (
+  // Recomputed when the jobs change, not on every tick of the clock.
+  const position = React.useMemo(() => new Map(byPredictedStart(loaded.filter((j) => j.state === "queued")).map((j, i) => [j.id, i + 1])), [loaded])
+  const sections: Section[] = React.useMemo(() => (
     search.group
       ? groupSections(jobs, search.group)
       : [
@@ -430,7 +423,7 @@ export function QueuePage() {
           { key: "queued", title: "Queued", icon: <StatusIcon state="queued" />, jobs: byPredictedStart(jobs.filter((j) => j.state === "queued")), note: "By predicted start · the scheduler's estimate" },
           { key: "recent", title: "Recent", icon: <HistoryIcon className="size-3.5 text-muted-foreground" />, jobs: jobs.filter((j) => !isActive(j.state)).sort(newestFirst) },
         ]
-  ).filter((s) => s.jobs.length > 0)
+  ).filter((s) => s.jobs.length > 0), [jobs, search.group])
 
   const flat = sections.flatMap((s) => s.jobs)
   const [selected, setSelected] = React.useState<string | null>(null)
@@ -454,10 +447,10 @@ export function QueuePage() {
       keys: "c",
       handler: () => {
         const j = flat[selIndex]
-        if (j && (j.state === "queued" || j.state === "running") && canCancel(j)) requestCancel(j)
+        if (j && isActive(j.state) && canCancel(j)) requestCancel(j)
       },
     },
-  ], [flat, selIndex, selected])
+  ])
 
   const counts = stats.data?.counts ?? {}
   const hourlyTotal = (stats.data?.hourly ?? []).reduce((a, h) => a + h.passed + h.failed + h.other, 0)
@@ -499,9 +492,8 @@ export function QueuePage() {
 
         <div role="table" aria-label="Jobs" className="flex-1">
           {error ? (
-            <div className="flex flex-col items-center gap-1 py-24 text-center text-sm">
-              <p className="font-medium">Could not load the queue</p>
-              <p className="text-muted-foreground">{(error as Error).message}</p>
+            <div className="p-4">
+              <LoadError error={error} what="the queue" />
             </div>
           ) : pending ? (
             <div className="space-y-px p-4">
@@ -534,7 +526,7 @@ export function QueuePage() {
                     job={j}
                     now={now}
                     selected={selected === j.id}
-                    position={j.state === "queued" ? queuedOrder.findIndex((o) => o.id === j.id) + 1 : undefined}
+                    position={position.get(j.id)}
                   />
                 ))}
               </div>

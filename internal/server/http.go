@@ -30,12 +30,10 @@ func securityHeaders(h http.Handler) http.Handler {
 
 // call is one authenticated request to an operation.
 type call struct {
-	w    http.ResponseWriter
-	r    *http.Request
-	p    store.Principal
-	op   api.Op
-	auth string // "bearer", "session" or "proxy": how p was authenticated
-	via  string // the proxy's name, for auth "proxy"
+	who // the caller (zero for public operations)
+	w   http.ResponseWriter
+	r   *http.Request
+	op  api.Op
 }
 
 func (c *call) org() string { return c.p.Org }
@@ -65,7 +63,7 @@ func (s *Server) Handler() http.Handler {
 // installer, downloads, schema or join, and no machine operations.
 func (s *Server) UIHandler() http.Handler {
 	return s.handler(func(op api.Op) bool {
-		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || strings.HasPrefix(op.Name, "session."))
+		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || op.Login)
 	})
 }
 
@@ -77,17 +75,17 @@ func (s *Server) handler(serve func(api.Op) bool) http.Handler {
 		if !ok {
 			panic("server: no handler for operation " + op.Name)
 		}
-		if serve(op) {
+		switch {
+		case serve(op):
 			mux.Handle(op.Method+" "+op.Path, s.endpoint(op, h))
+		case !strings.HasPrefix(op.Path, "/v1/"):
+			mux.Handle(op.Method+" "+op.Path, http.NotFoundHandler()) // not served here, and not a UI route
 		}
 	}
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.E(api.CodeNotFound, "GET /v1/schema", "no operation %s %s", r.Method, r.URL.Path))
 	})
-	// The installer's paths that are not served are not UI routes either.
-	for _, p := range []string{"/dl/", "/install.sh", "/healthz"} {
-		mux.Handle(p, http.NotFoundHandler())
-	}
+	mux.Handle("/dl/", http.NotFoundHandler()) // a downloads path that names no file is not a UI route
 	mux.Handle("/", web.Handler())
 	return securityHeaders(mux)
 }
@@ -103,14 +101,14 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 				writeError(w, api.E(api.CodeInternal, "", "internal error"))
 			}
 		}()
-		c := &call{w: w, r: r, op: op, p: store.Principal{Org: api.DefaultOrg}}
+		c := &call{w: w, r: r, op: op, who: who{p: store.Principal{Org: api.DefaultOrg}}}
 		if op.Scope != api.ScopeNone {
 			wh, err := s.authenticate(w, r, op)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
-			c.p, c.auth, c.via = wh.p, wh.auth, wh.via
+			c.who = wh
 		}
 		out, err := h(c)
 		switch {
@@ -150,7 +148,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op)
 		return who{}, err
 	}
 	if !safeMethod(r.Method) {
-		if err := s.checkCookieWrite(r, wh.csrf, true); err != nil {
+		if err := s.checkCookieWrite(r, wh.csrf); err != nil {
 			return who{}, err
 		}
 	}
@@ -169,9 +167,9 @@ type who struct {
 // browserCaller authenticates a request without a bearer token: by the session cookie, else by
 // the proxy's assertion. A session that is no longer valid gives way to the proxy's assertion.
 func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, error) {
-	sess, hasCookie, sessErr := s.cookieSession(w, r)
-	if hasCookie && sessErr == nil {
-		return who{p: sess.Principal, auth: "session", csrf: sess.CSRF, sess: &sess}, nil
+	sess, sessErr := s.cookieSession(w, r)
+	if sess != nil {
+		return who{p: sess.Principal, auth: "session", csrf: sess.CSRF, sess: sess}, nil
 	}
 	if sessErr != nil && !api.IsCode(sessErr, api.CodeUnauthorized) {
 		return who{}, sessErr

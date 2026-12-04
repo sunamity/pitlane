@@ -317,7 +317,6 @@ func (c *Client) Join(ctx context.Context, r api.JoinRequest) (api.JoinResult, e
 	return out, c.Do(ctx, "machines.join", nil, nil, r, &out)
 }
 
-// Profiles lists the learned usage per scope (all projects for "").
 // Agents lists the agent sessions active in the last hours (0: the server's default).
 func (c *Client) Agents(ctx context.Context, hours int) ([]api.AgentSession, error) {
 	var q url.Values
@@ -329,6 +328,7 @@ func (c *Client) Agents(ctx context.Context, hours int) ([]api.AgentSession, err
 	return out, err
 }
 
+// Profiles lists the learned usage per scope (all projects for "").
 func (c *Client) Profiles(ctx context.Context, project string) ([]api.Profile, error) {
 	var q url.Values
 	if project != "" {

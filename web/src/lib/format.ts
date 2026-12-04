@@ -1,12 +1,3 @@
-/** "30s", "10m", "1h30m", "30d" → milliseconds. */
-export function parseDuration(s: string): number {
-  let ms = 0
-  const re = /(\d+(?:\.\d+)?)(ms|s|m|h|d)/g
-  const unit: Record<string, number> = { ms: 1, s: 1e3, m: 6e4, h: 3.6e6, d: 8.64e7 }
-  for (const m of s.matchAll(re)) ms += Number(m[1]) * unit[m[2]!]!
-  return ms
-}
-
 /** 192000 → "3m 12s"; 41000 → "41s"; 7_380_000 → "2h 3m". */
 export function formatDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -17,14 +8,20 @@ export function formatDuration(ms: number): string {
   return `${h}h ${String(m % 60).padStart(2, "0")}m`
 }
 
-/** Compact relative time: "now", "41s", "18m", "2h", "3d". */
-export function formatAgo(iso: string, nowMs: number): string {
+/** Compact age: "now", "41s", "18m", "2h", "3d". */
+export function formatAge(iso: string, nowMs: number): string {
   const s = Math.max(0, (nowMs - Date.parse(iso)) / 1000)
   if (s < 5) return "now"
-  if (s < 60) return `${Math.floor(s)}s ago`
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`
-  return `${Math.floor(s / 86400)}d ago`
+  if (s < 60) return `${Math.floor(s)}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m`
+  if (s < 86400) return `${Math.floor(s / 3600)}h`
+  return `${Math.floor(s / 86400)}d`
+}
+
+/** Relative time: "now", "41s ago", "18m ago". */
+export function formatAgo(iso: string, nowMs: number): string {
+  const a = formatAge(iso, nowMs)
+  return a === "now" ? a : `${a} ago`
 }
 
 const timeFmt = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" })

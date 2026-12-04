@@ -11,7 +11,12 @@ export function ScopeName({ job: j }: { job: Pick<Job, "project" | "scope"> }) {
   )
 }
 
+type Named = Pick<Job, "title" | "project" | "scope">
+
 /** The job's title, or project/scope when it has none. */
-export function JobName({ job }: { job: Job }) {
+export function JobName({ job }: { job: Named }) {
   return job.title ? <>{job.title}</> : <ScopeName job={job} />
 }
+
+/** JobName as text, for toasts, tooltips and labels. */
+export const jobLabel = (j: Named) => j.title || `${j.project}/${j.scope}`

@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"maps"
+	"time"
+)
 
 // Standard optional job labels saying which coding agent session submitted a job. Pitlane does
 // not interpret them; agents.list groups by them and the web UI shows them. The CLI and
@@ -25,23 +28,16 @@ var AgentLabelEnv = [][2]string{
 // WithAgentLabels returns labels plus each standard agent label that labels lack and whose
 // environment variable is set. labels itself is not modified.
 func WithAgentLabels(labels map[string]string, getenv func(string) string) map[string]string {
-	var out map[string]string
+	out := maps.Clone(labels)
 	for _, le := range AgentLabelEnv {
-		if _, given := labels[le[0]]; given {
-			continue
-		}
-		if v := getenv(le[1]); v != "" {
-			if out == nil {
-				out = make(map[string]string, len(labels)+len(AgentLabelEnv))
-				for k, v := range labels {
-					out[k] = v
+		if _, given := labels[le[0]]; !given {
+			if v := getenv(le[1]); v != "" {
+				if out == nil {
+					out = map[string]string{}
 				}
+				out[le[0]] = v
 			}
-			out[le[0]] = v
 		}
-	}
-	if out == nil {
-		return labels
 	}
 	return out
 }

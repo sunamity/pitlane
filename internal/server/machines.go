@@ -46,19 +46,34 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 			return nil, api.E(api.CodeBadRequest, "", "share_link %q must be an https URL (a Tailscale share link)", req.ShareLink)
 		}
 	}
+	if req.CPUs < 0 {
+		return nil, api.E(api.CodeBadRequest, "", "cpus %g must be positive", req.CPUs)
+	}
+	if req.Memory != "" {
+		if n, err := api.ParseSize(req.Memory); err != nil || n <= 0 {
+			return nil, api.E(api.CodeBadRequest, "", "memory %q must be a size like 8GiB", req.Memory)
+		}
+	}
 	code := newSecret("plj_")
 	inv := api.Invite{Code: code, ExpiresAt: s.now().Add(ttl).UTC().Truncate(time.Second), Labels: emptyIfNil(req.Labels)}
 	if err := s.store.CreateInvite(c.r.Context(), c.org(), hashSecret(code), inv.ExpiresAt, inv.Labels, c.p.Name); err != nil {
 		return nil, err
 	}
-	return s.inviteResult(inv, s.publicURL(c.r), req.ShareLink), nil
+	return s.inviteResult(inv, s.publicURL(c.r), req), nil
 }
 
 // inviteResult adds the install commands and the ways onto the server's network to an invite.
-func (s *Server) inviteResult(inv api.Invite, server, shareLink string) api.InviteResult {
+func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteRequest) api.InviteResult {
+	shareLink := req.ShareLink
 	// The code goes in the environment, not on a command line other processes can read (ps).
 	code := "PITLANE_JOIN_CODE=" + shellQuote(inv.Code)
 	args := " --server " + shellQuote(server)
+	if req.CPUs > 0 {
+		args += " --cpus " + strconv.FormatFloat(req.CPUs, 'f', -1, 64)
+	}
+	if req.Memory != "" {
+		args += " --memory " + shellQuote(req.Memory)
+	}
 	res := api.InviteResult{Invite: inv, Server: server,
 		InstallCommand: "curl -fsSL " + shellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
 		JoinCommand:    code + " pitlane machine join" + args,

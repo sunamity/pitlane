@@ -106,11 +106,3 @@ export function StatusIcon({ state, className, size = 14 }: { state: JobState; c
 }
 
 /** Icon plus text label, for headers and detail views. */
-export function StatusLabel({ state, className }: { state: JobState; className?: string }) {
-  return (
-    <span className={cn("inline-flex items-center gap-1.5 text-sm font-medium", className)}>
-      <StatusIcon state={state} />
-      <span className="text-foreground">{stateLabel(state)}</span>
-    </span>
-  )
-}

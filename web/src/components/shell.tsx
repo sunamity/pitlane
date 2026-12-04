@@ -6,7 +6,7 @@ import { toast } from "sonner"
 import { ActionsCtx, type AppActions, useAppActions } from "@/components/app-actions"
 import { AppSidebar } from "@/components/app-sidebar"
 import { CommandPalette } from "@/components/command-palette"
-import { JobName } from "@/components/job-name"
+import { JobName, jobLabel } from "@/components/job-name"
 import { StatusIcon } from "@/components/status-icon"
 import { ThemeToggle } from "@/components/theme-toggle"
 import {
@@ -37,7 +37,7 @@ function CancelDialog({ job, onClose }: { job: Job | null; onClose: () => void }
     onSuccess: (r, j) => {
       void qc.invalidateQueries()
       const stopping = (r.stopping ?? []).length > 0
-      toast(stopping ? `Stopping ${j.title ?? `${j.project}/${j.scope}`}` : `Cancelled ${j.title ?? `${j.project}/${j.scope}`}`, {
+      toast(stopping ? `Stopping ${jobLabel(j)}` : `Cancelled ${jobLabel(j)}`, {
         description: stopping ? `${j.machine} was asked to stop the job.` : "Removed from the queue.",
       })
     },
@@ -156,7 +156,7 @@ function AppFrame() {
           .jobsPrioritize(j.id)
           .then(() => {
             void qc.invalidateQueries()
-            toast(`Moved ${j.title ?? `${j.project}/${j.scope}`} to the front of the queue`)
+            toast(`Moved ${jobLabel(j)} to the front of the queue`)
           })
           .catch((e) => toastError(e, "Prioritize failed"))
       },

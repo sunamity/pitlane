@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS events (
 	actor TEXT NOT NULL, job_id TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL,
 	labels TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_org ON events (org, seq);
+CREATE INDEX IF NOT EXISTS events_job ON events (org, job_id, seq) WHERE job_id != '';
 CREATE TABLE IF NOT EXISTS fair_usage (
 	org TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (org, key));
 CREATE TABLE IF NOT EXISTS sessions (

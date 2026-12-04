@@ -43,7 +43,6 @@ export const agentsList = (hours?: number) => json<AgentSession[] | null>("GET",
 export const jobsGet = (id: string) => json<Job>("GET", `/v1/jobs/${enc(id)}`)
 export const jobsCancel = (id: string, reason?: string) => json<CancelResult>("POST", `/v1/jobs/${enc(id)}/cancel`, { body: { reason } })
 export const jobsPrioritize = (id: string) => json<Job>("POST", `/v1/jobs/${enc(id)}/prioritize`)
-export const jobsWithdraw = (id: string) => json<Job>("POST", `/v1/jobs/${enc(id)}/withdraw`)
 export const outputsGet = (id: string) => json<Record<string, string> | null>("GET", `/v1/jobs/${enc(id)}/outputs`).then((o) => o ?? {})
 
 /** logs.get: bytes from offset; long-polls up to waitMs for more bytes or a state other than state. */
@@ -62,7 +61,7 @@ export async function logsGet(id: string, offset: number, o: { waitMs?: number; 
 
 // ---- machines ----
 export const machinesList = () => json<Machine[] | null>("GET", "/v1/machines").then((m) => m ?? [])
-export const machinesInvite = (labels: string[], ttl: string) => json<InviteResult>("POST", "/v1/machines/invites", { body: { labels, ttl } })
+export const machinesInvite = (r: { labels: string[]; ttl: string; cpus?: number; memory?: string }) => json<InviteResult>("POST", "/v1/machines/invites", { body: r })
 export const machinesDrain = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/drain`)
 export const machinesPause = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/pause`)
 export const machinesResume = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/resume`)

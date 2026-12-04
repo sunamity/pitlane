@@ -132,6 +132,7 @@ Only the machine joins a tailnet. Job containers never do; they reach the networ
 
 ```sh
 pitlane machine invite --label mac            # a one-time code (valid 24h; --ttl), and the commands below
+                                               # --cpus 6 --memory 16GiB put the machine's budget into them
 ```
 
 It prints a one-line install command for the new machine:
@@ -285,13 +286,14 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 | `git/` | one bare mirror per project; snapshot commits of dirty work trees exist only here |
 | `logs/` | job logs |
 | `admin.token` | the bootstrap admin secret |
+| `csrf.key` | keys the CSRF tokens of people logged in through `auth` (without it, they reload the UI once) |
 
 Online backup (safe while the server runs; SQLite's backup API respects WAL):
 
 ```sh
 sudo install -d -o pitlane -m 0750 /var/backups/pitlane
 sudo -u pitlane sqlite3 /var/lib/pitlane/pitlane.db ".backup '/var/backups/pitlane/pitlane.db'"
-sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token
+sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token csrf.key
 ```
 
 Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl start pitlane`.

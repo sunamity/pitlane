@@ -11,7 +11,7 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import type { Job } from "@/lib/api/types"
+import { isActive, type Job } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
@@ -20,7 +20,7 @@ export function JobRowMenu({ job, className }: { job: Job; className?: string })
   const { requestCancel, prioritize } = useAppActions()
   const { copy } = useCopy()
   const { can, canCancel } = useSession()
-  const active = (job.state === "queued" || job.state === "running") && canCancel(job)
+  const active = isActive(job.state) && canCancel(job)
   const l = job.labels ?? {}
   const filterLabel = l.pr ? `pr=${l.pr}` : l.session ? `session=${l.session}` : l.branch ? `branch=${l.branch}` : undefined
   return (
