@@ -2,8 +2,6 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -13,22 +11,26 @@ import (
 )
 
 // Images built from project repositories: one row per key and platform. Submit adds the rows a
-// job needs; a machine leases the build (lease_*), uploads the image and marks it built
-// (built_at, size, sha256); loads and submits move last_used, which the retention reads.
+// job needs; a machine's job takes the build lease (lease_machine, lease_job, lease_id: the
+// job's own lease), uploads the image and marks it built (built_at, size, sha256); loads and
+// submits move last_used, which the retention reads.
+//
+// The build lease lives exactly as long as the holder's job lease: while that job is running
+// on that machine under that lease, unexpired. So a job that ends, is requeued or misses its
+// heartbeats frees it with no bookkeeping of its own, and those job changes wake the waiters.
 
+// imageCols are the columns scanImage reads; holder_expires is the holder job's lease expiry
+// (0 when the job no longer holds that lease).
 const imageCols = `project, key, platform, tag, size, sha256, built_by, built_job, built_at, created_at, last_used,
-	lease_machine, lease_expires`
-
-func (t *txn) scanImage(sc interface{ Scan(...any) error }) (api.Image, error) {
-	return scanImage(sc, t.now)
-}
+	lease_machine, COALESCE((SELECT j.lease_expires FROM jobs j WHERE j.id = images.lease_job AND j.state = 'running'
+		AND j.machine = images.lease_machine AND j.lease_id = images.lease_id), 0)`
 
 func scanImage(sc interface{ Scan(...any) error }, now time.Time) (api.Image, error) {
 	var im api.Image
-	var builtAt, created, used, leaseExp int64
+	var builtAt, created, used, holderExpires int64
 	var leaseMachine string
 	err := sc.Scan(&im.Project, &im.Key, &im.Platform, &im.Tag, &im.Size, &im.SHA256, &im.BuiltBy, &im.BuiltJob,
-		&builtAt, &created, &used, &leaseMachine, &leaseExp)
+		&builtAt, &created, &used, &leaseMachine, &holderExpires)
 	if err != nil {
 		return im, err
 	}
@@ -38,7 +40,7 @@ func scanImage(sc interface{ Scan(...any) error }, now time.Time) (api.Image, er
 		im.State = api.ImageBuilt
 		at := fromMs(builtAt)
 		im.BuiltAt = &at
-	case leaseExp > ms(now):
+	case holderExpires > ms(now):
 		im.State, im.BuildingOn = api.ImageBuilding, leaseMachine
 	default:
 		im.State = api.ImageMissing
@@ -46,10 +48,28 @@ func scanImage(sc interface{ Scan(...any) error }, now time.Time) (api.Image, er
 	return im, nil
 }
 
+// queryImages runs a SELECT of imageCols and scans every row.
+func queryImages(ctx context.Context, q querier, now time.Time, query string, args ...any) ([]api.Image, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+imageCols+` FROM images WHERE `+query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []api.Image{}
+	for rows.Next() {
+		im, err := scanImage(rows, now)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, im)
+	}
+	return out, rows.Err()
+}
+
 // wantImages records the images a new job needs (every platform of each of its builds), and
 // that they were just used.
 func (t *txn) wantImages(ctx context.Context, org string, spec api.JobSpec) error {
-	for _, b := range store.ImageBuilds(spec) {
+	for _, b := range spec.Builds() {
 		for _, p := range slices.Sorted(maps.Keys(b.Keys)) {
 			_, err := t.ExecContext(ctx, `INSERT INTO images (org, key, platform, project, tag, created_at, last_used)
 				VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org, key, platform) DO UPDATE SET last_used = excluded.last_used`,
@@ -62,68 +82,57 @@ func (t *txn) wantImages(ctx context.Context, org string, spec api.JobSpec) erro
 	return nil
 }
 
-func (t *txn) image(ctx context.Context, org, key, platform string) (api.Image, error) {
-	im, err := t.scanImage(t.QueryRowContext(ctx, `SELECT `+imageCols+` FROM images WHERE org = ? AND key = ? AND platform = ?`, org, key, platform))
-	if errors.Is(err, sql.ErrNoRows) {
-		return im, api.E(api.CodeNotFound, "images.list", "no job asks for image %s on %s", key, platform)
+func getImage(ctx context.Context, q querier, now time.Time, org, key, platform string) (api.Image, error) {
+	ims, err := queryImages(ctx, q, now, `org = ? AND key = ? AND platform = ?`, org, key, platform)
+	if err == nil && len(ims) == 0 {
+		err = api.E(api.CodeNotFound, "images.list", "no job asks for image %s on %s", key, platform)
 	}
-	return im, err
+	if err != nil {
+		return api.Image{}, err
+	}
+	return ims[0], nil
 }
 
 func (s *Store) Image(ctx context.Context, org, key, platform string) (api.Image, error) {
-	var im api.Image
-	err := s.tx(ctx, func(t *txn) (err error) {
-		im, err = t.image(ctx, org, key, platform)
-		return err
-	})
-	return im, err
+	return getImage(ctx, s.db, s.now(), org, key, platform)
 }
 
 // holds reports whether machine's job holds the image's build lease right now.
 func (t *txn) holds(ctx context.Context, org, key, platform, machine, job string) (bool, error) {
 	var n int
-	err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM images WHERE org = ? AND key = ? AND platform = ? AND lease_machine = ?
-		AND lease_job = ? AND lease_expires > ?`, org, key, platform, machine, job, ms(t.now)).Scan(&n)
+	err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM images i JOIN jobs j ON j.id = i.lease_job
+		WHERE i.org = ? AND i.key = ? AND i.platform = ? AND i.lease_machine = ? AND i.lease_job = ?
+		AND j.state = 'running' AND j.machine = i.lease_machine AND j.lease_id = i.lease_id AND j.lease_expires > ?`,
+		org, key, platform, machine, job, ms(t.now)).Scan(&n)
 	return n > 0, err
 }
 
-func (s *Store) LeaseImage(ctx context.Context, org, key, platform, machine, job string, ttl time.Duration) (api.Image, error) {
-	var im api.Image
-	err := s.tx(ctx, func(t *txn) (err error) {
-		if im, err = t.image(ctx, org, key, platform); err != nil {
-			return err
-		}
-		mine, err := t.holds(ctx, org, key, platform, machine, job)
+func (s *Store) LeaseImage(ctx context.Context, org, key, platform, machine, job, lease string) error {
+	return s.tx(ctx, func(t *txn) error {
+		im, err := getImage(ctx, t, t.now, org, key, platform)
 		if err != nil {
 			return err
 		}
 		switch {
 		case im.State == api.ImageBuilt:
 			return api.E(api.CodeConflict, "machine.image_get", "image %s is already built", im.Tag)
-		case im.State == api.ImageBuilding && !mine:
+		case im.State == api.ImageBuilding:
+			mine, err := t.holds(ctx, org, key, platform, machine, job)
+			if err != nil || mine {
+				return err
+			}
 			return api.E(api.CodeImageBuilding, "machine.image_get with wait_ms", "image %s is building on %s", im.Tag, im.BuildingOn)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE images SET lease_machine = ?, lease_job = ?, lease_expires = ?
-			WHERE org = ? AND key = ? AND platform = ?`, machine, job, ms(t.now.Add(ttl)), org, key, platform); err != nil {
-			return err
-		}
 		t.changed = true
-		im.State, im.BuildingOn = api.ImageBuilding, machine
-		return nil
+		_, err = t.ExecContext(ctx, `UPDATE images SET lease_machine = ?, lease_job = ?, lease_id = ?
+			WHERE org = ? AND key = ? AND platform = ?`, machine, job, lease, org, key, platform)
+		return err
 	})
-	return im, err
-}
-
-// renewImageLeases extends the build leases a job's machine holds: the job's heartbeat.
-func (t *txn) renewImageLeases(ctx context.Context, org, machine, job string, ttl time.Duration) error {
-	_, err := t.ExecContext(ctx, `UPDATE images SET lease_expires = ? WHERE org = ? AND lease_machine = ? AND lease_job = ?
-		AND lease_expires > ?`, ms(t.now.Add(ttl)), org, machine, job, ms(t.now))
-	return err
 }
 
 func (s *Store) ReleaseImage(ctx context.Context, org, key, platform, machine, job string) error {
 	return s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `UPDATE images SET lease_machine = '', lease_job = '', lease_expires = 0
+		res, err := t.ExecContext(ctx, `UPDATE images SET lease_machine = '', lease_job = '', lease_id = ''
 			WHERE org = ? AND key = ? AND platform = ? AND lease_machine = ? AND lease_job = ?`, org, key, platform, machine, job)
 		if err != nil {
 			return err
@@ -142,14 +151,14 @@ func (s *Store) ImageBuilt(ctx context.Context, org, key, platform, machine, job
 			return err
 		}
 		if !ok {
-			return api.E(api.CodeConflict, "machine.image_lease", "%s does not hold the build lease of image %s on %s (expired or taken over)", machine, key, platform)
+			return api.E(api.CodeConflict, "machine.image_lease", "%s does not hold the build lease of image %s on %s (its job ended or lost its lease)", machine, key, platform)
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE images SET size = ?, sha256 = ?, built_by = ?, built_job = ?, built_at = ?,
-			last_used = ?, lease_machine = '', lease_job = '', lease_expires = 0 WHERE org = ? AND key = ? AND platform = ?`,
+			last_used = ?, lease_machine = '', lease_job = '', lease_id = '' WHERE org = ? AND key = ? AND platform = ?`,
 			size, sum, machine, job, ms(t.now), ms(t.now), org, key, platform); err != nil {
 			return err
 		}
-		if im, err = t.image(ctx, org, key, platform); err != nil {
+		if im, err = getImage(ctx, t, t.now, org, key, platform); err != nil {
 			return err
 		}
 		return t.record(ctx, imageEvent(api.EvImageBuilt, store.MachineTokenPrefix+machine, org, machine, job, im))
@@ -163,7 +172,7 @@ func (s *Store) ImageLoaded(ctx context.Context, org, key, platform, machine, jo
 			ms(t.now), org, key, platform); err != nil {
 			return err
 		}
-		im, err := t.image(ctx, org, key, platform)
+		im, err := getImage(ctx, t, t.now, org, key, platform)
 		if err != nil {
 			return err
 		}
@@ -183,36 +192,22 @@ func imageEvent(typ, actor, org, machine, job string, im api.Image) api.Event {
 }
 
 func (s *Store) Images(ctx context.Context, org, project string) ([]api.Image, error) {
-	q, args := `SELECT `+imageCols+` FROM images WHERE org = ?`, []any{org}
+	q, args := `org = ?`, []any{org}
 	if project != "" {
 		q, args = q+` AND project = ?`, append(args, project)
 	}
-	rows, err := s.db.QueryContext(ctx, q+` ORDER BY project, last_used DESC, key, platform`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []api.Image{}
-	now := s.now()
-	for rows.Next() {
-		im, err := scanImage(rows, now)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, im)
-	}
-	return out, rows.Err()
+	return queryImages(ctx, s.db, s.now(), q+` ORDER BY project, last_used DESC, key, platform`, args...)
 }
 
 func (s *Store) DeleteImages(ctx context.Context, org, key, platform, actor string) ([]api.Image, error) {
 	var out []api.Image
 	err := s.tx(ctx, func(t *txn) error {
-		q, args := `SELECT `+imageCols+` FROM images WHERE org = ? AND key = ? AND built_at > 0`, []any{org, key}
+		q, args := `org = ? AND key = ? AND built_at > 0`, []any{org, key}
 		if platform != "" {
 			q, args = q+` AND platform = ?`, append(args, platform)
 		}
 		var err error
-		if out, err = t.images(ctx, q, args...); err != nil {
+		if out, err = queryImages(ctx, t, t.now, q, args...); err != nil {
 			return err
 		}
 		for _, im := range out {
@@ -229,31 +224,13 @@ func (s *Store) DeleteImages(ctx context.Context, org, key, platform, actor stri
 	return out, err
 }
 
-func (t *txn) images(ctx context.Context, q string, args ...any) ([]api.Image, error) {
-	rows, err := t.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []api.Image
-	for rows.Next() {
-		im, err := t.scanImage(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, im)
-	}
-	return out, rows.Err()
-}
-
 // RetainImages removes the images last used before `before`, except the keep most recently used
 // keys of each project on each platform (keys differ per platform) and images being built. It
 // returns the removed rows (the server deletes their files).
 func (s *Store) RetainImages(ctx context.Context, org string, before time.Time, keep int) ([]api.Image, error) {
 	var out []api.Image
 	err := s.tx(ctx, func(t *txn) error {
-		all, err := t.images(ctx, `SELECT `+imageCols+` FROM images WHERE org = ?
-			ORDER BY project, platform, last_used DESC, key`, org)
+		all, err := queryImages(ctx, t, t.now, `org = ? ORDER BY project, platform, last_used DESC, key`, org)
 		if err != nil {
 			return err
 		}

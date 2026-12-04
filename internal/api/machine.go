@@ -36,7 +36,7 @@ type InviteResult struct {
 // release fetch` puts them into the server's downloads_dir; GET /install.sh prefers that
 // installer over the embedded one.
 var DownloadFiles = []string{"pitlane-darwin-arm64", "pitlane-darwin-amd64", "pitlane-linux-arm64", "pitlane-linux-amd64",
-	"pitlane-base-linux-amd64.tar", "pitlane-base-linux-arm64.tar", "install.sh", "SHA256SUMS.sig", "SHA256SUMS"}
+	BaseImageFile(ImagePlatforms[0]), BaseImageFile(ImagePlatforms[1]), "install.sh", "SHA256SUMS.sig", "SHA256SUMS"}
 
 var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
 

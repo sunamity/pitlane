@@ -85,7 +85,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		return chownTree(*workspace, uid, gid)
 	}
-	return fmt.Errorf("unknown helper command %q (want haves or checkout)", args[0])
+	return fmt.Errorf("unknown helper command %q (want haves, checkout or chown)", args[0])
 }
 
 // git runs git with args and returns trimmed stdout.

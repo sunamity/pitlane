@@ -16,7 +16,6 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/docker"
-	"github.com/sunamity/pitlane/internal/store"
 )
 
 // Images built from the repository (architecture §4, Images): a job whose spec carries an
@@ -29,17 +28,6 @@ const LabelImage = "dev.pitlane.image"
 
 // imageWait is how long one wait for another machine's build long-polls the server.
 const imageWait = 30 * time.Second
-
-// errBuildFailed marks a failed image build: the job ends in state error with this reason.
-var errBuildFailed = errors.New("image build failed")
-
-// buildError is a failed build with docker's message.
-type buildError struct{ msg string }
-
-func (e *buildError) Error() string { return "image build failed: " + e.msg }
-func (e *buildError) Is(target error) bool {
-	return target == errBuildFailed
-}
 
 func imagePath(key, platform, leaf string) string {
 	p := "/v1/images/" + url.PathEscape(key) + "/" + api.PlatformSlug(platform)
@@ -170,7 +158,7 @@ func (j *job) buildImage(ctx context.Context, b *api.ImageBuild, key, tag, wsVol
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dockerfile, inside := store.DockerfileInContext(*b)
+	dockerfile, inside := b.DockerfileInContext()
 	if !inside {
 		dockerfile = outsideDockerfile
 	}
@@ -197,12 +185,11 @@ func (j *job) buildImage(ctx context.Context, b *api.ImageBuild, key, tag, wsVol
 	j.logf("building image %s on %s from %s (dockerfile %s)", tag, a.platform, b.Context, b.Dockerfile)
 	t := time.Now()
 	out := &lineWriter{line: func(s string) { j.logf("build: %s", s) }}
-	err := j.withBuildContext(bctx, b, wsVol, func(tarball io.Reader) error {
-		_, err := a.dk.ImageBuild(bctx, tarball, docker.BuildOptions{
+	err := j.withBuildContext(bctx, b, wsVol, inside, func(tarball io.Reader) error {
+		return a.dk.ImageBuild(bctx, tarball, docker.BuildOptions{
 			Tag: tag, Dockerfile: dockerfile, Args: args, Labels: labels, Platform: a.platform,
 			Memory: memory, CPUs: j.l.Spec.Cost.CPUs, CgroupParent: a.cfg.CgroupParent,
 		}, out)
-		return err
 	})
 	out.Flush()
 	took := time.Since(t).Round(100 * time.Millisecond)
@@ -211,12 +198,12 @@ func (j *job) buildImage(ctx context.Context, b *api.ImageBuild, key, tag, wsVol
 		case ctx.Err() != nil:
 			return nil, context.Cause(ctx)
 		case bctx.Err() != nil:
-			return nil, &buildError{msg: fmt.Sprintf("build_timeout of %s reached", timeout)}
+			return nil, fmt.Errorf("image build failed: build_timeout of %s reached", timeout)
 		}
 		var de *docker.Error
 		if errors.As(err, &de) {
 			j.logf("image build failed after %s: %s", took, de.Message)
-			return nil, &buildError{msg: de.Message}
+			return nil, fmt.Errorf("image build failed: %s", de.Message)
 		}
 		return nil, fmt.Errorf("build image %s: %w", tag, err)
 	}
@@ -262,7 +249,7 @@ const outsideDockerfile = ".pitlane.Dockerfile"
 // workspace, read through a created (never started) helper container that mounts the
 // workspace volume, re-rooted at the context, without .git, plus the Dockerfile when it lies
 // outside the context.
-func (j *job) withBuildContext(ctx context.Context, b *api.ImageBuild, wsVol string, fn func(io.Reader) error) error {
+func (j *job) withBuildContext(ctx context.Context, b *api.ImageBuild, wsVol string, inside bool, fn func(io.Reader) error) error {
 	a := j.a
 	id, err := a.createContainer(ctx, "", docker.ContainerConfig{
 		Image:      a.cfg.HelperImage,
@@ -283,7 +270,7 @@ func (j *job) withBuildContext(ctx context.Context, b *api.ImageBuild, wsVol str
 	}
 	defer src.Close()
 	var dockerfile []byte
-	if _, inside := store.DockerfileInContext(*b); !inside {
+	if !inside {
 		if dockerfile, err = j.readWorkspaceFile(ctx, id, b.Dockerfile); err != nil {
 			return err
 		}

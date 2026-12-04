@@ -173,12 +173,12 @@ func TestResolveBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := spec.Services["api"]
-	if spec.ImageBuild != nil || spec.Image != "alpine:3.20" || svc.ImageBuild == nil || svc.Build != nil || svc.ImageBuild.Dockerfile != "Dockerfile" || len(ImageBuilds(spec)) != 1 {
+	if spec.ImageBuild != nil || spec.Image != "alpine:3.20" || svc.ImageBuild == nil || svc.Build != nil || svc.ImageBuild.Dockerfile != "Dockerfile" || len(spec.Builds()) != 1 {
 		t.Errorf("scope image + service build: %+v / %+v", spec, svc)
 	}
 }
 
-const stableKey = "f9d1be5b5ff75e5fac5fac51f83f9f25"
+const stableKey = "f66ed4fb217fc3d8c31d1205bd36c648"
 
 func TestBuildPaths(t *testing.T) {
 	s := buildSpec()

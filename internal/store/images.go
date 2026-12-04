@@ -42,36 +42,14 @@ func ImageKey(b api.ImageBuild, tree, dockerfileBlob, platform, base string) str
 	field := func(s string) { fmt.Fprintf(h, "%d:%s", len(s), s) } // length-prefixed: no two inputs encode alike
 	field(imageKeyFormat)
 	field(b.Project)
-	field(dockerfileInContext(b))
+	rel, _ := b.DockerfileInContext()
+	field(rel)
 	field(tree)
 	field(dockerfileBlob)
-	for _, k := range slices.Sorted(maps.Keys(b.Args)) {
-		field(k)
-		field(b.Args[k])
-	}
+	field(envHash(b.Args)) // the same length-prefixed, sorted encoding
 	field(platform)
 	field(base)
 	return hex.EncodeToString(h.Sum(nil))[:32]
-}
-
-// dockerfileInContext is the Dockerfile's path relative to the context, or "" when it lies
-// outside it.
-func dockerfileInContext(b api.ImageBuild) string {
-	if b.Context == "." {
-		return b.Dockerfile
-	}
-	rel, ok := strings.CutPrefix(b.Dockerfile, b.Context+"/")
-	if !ok {
-		return ""
-	}
-	return rel
-}
-
-// DockerfileInContext reports the Dockerfile's path relative to the build context, and whether it
-// lies inside it at all (else the machine adds it to the context under a reserved name).
-func DockerfileInContext(b api.ImageBuild) (string, bool) {
-	rel := dockerfileInContext(b)
-	return rel, rel != ""
 }
 
 var buildArgRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -149,27 +127,13 @@ func freezeBuild(project string, spec api.ImageBuildSpec, in ImageInputs, commit
 			"build.dockerfile %q is not a file at commit %.12s", b.Dockerfile, commit)
 	}
 	blob := ""
-	if _, inside := DockerfileInContext(*b); !inside {
+	if _, inside := b.DockerfileInContext(); !inside {
 		blob = df.Hash
 	}
 	for _, p := range api.ImagePlatforms {
 		b.Keys[p] = ImageKey(*b, ctx.Hash, blob, p, in.Bases[p])
 	}
 	return b, nil
-}
-
-// ImageBuilds lists every build a job spec carries: the job's and its services'.
-func ImageBuilds(s api.JobSpec) []*api.ImageBuild {
-	var out []*api.ImageBuild
-	if s.ImageBuild != nil {
-		out = append(out, s.ImageBuild)
-	}
-	for _, name := range slices.Sorted(maps.Keys(s.Services)) {
-		if b := s.Services[name].ImageBuild; b != nil {
-			out = append(out, b)
-		}
-	}
-	return out
 }
 
 // BuildTimeout is the build_timeout setting.

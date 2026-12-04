@@ -69,11 +69,7 @@ function hasBuild(spec: ProjectSpec): boolean {
 
 /** The image the project's latest submit asked for, per platform: built, building on a machine, or missing. */
 function ProjectImages({ project, now, builds }: { project: string; now: number; builds: boolean }) {
-  const images = useQuery({
-    ...q.images(project),
-    enabled: builds,
-    refetchInterval: (query) => (query.state.data?.some((i) => i.state === "building") ? 5_000 : false),
-  })
+  const images = useQuery({ ...q.images(project), enabled: builds })
   if (!builds) return null
   const cur = currentImages(images.data ?? [])
   return (

@@ -51,7 +51,6 @@ type job struct {
 	persistent []string          // mirror and cache volumes this job uses
 	services   map[string]string // service name -> container id
 	limits     []memLimit        // each container's memory limits, the job container first
-	wsVol      string            // the workspace volume (build contexts come from it)
 	image      *api.JobImage     // where the job's built image came from (builds only)
 }
 
@@ -198,23 +197,29 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	}
 	os.Chmod(outDir, 0o777) // non-root job images must be able to write here; umask may have masked it
 
-	// The helper image first. A pulled job image comes next: its user decides the workspace
-	// owner at checkout. A built one needs the checkout (it is built from the workspace), and
-	// its user gets the workspace after the build.
+	// The helper image first, then the job's image when it is at hand (pulled, or built and
+	// already here): its user owns the workspace from the checkout on. An image still to be
+	// built needs the checkout (it is built from the workspace); its user gets the workspace
+	// after the build.
 	if err := j.ensureHelper(ctx); err != nil {
 		return j.fail(ctx, err)
 	}
-	image, uid := spec.Image, ""
-	if spec.ImageBuild == nil {
+	image, uid, owned := spec.Image, "", false
+	if b := spec.ImageBuild; b != nil {
+		image = b.Tag(a.platform)
+		owned, _ = a.dk.ImageExists(ctx, image)
+	} else {
 		if err := j.ensureImage(ctx, image); err != nil {
 			return j.fail(ctx, err)
 		}
+		owned = true
+	}
+	if owned {
 		uid = j.workspaceOwner(ctx, image)
 	}
 
 	mirrorVol := "pitlane-git-" + sanitize(l.Project)
 	wsVol := "pitlane-ws-" + sanitize(l.JobID)
-	j.wsVol = wsVol
 	j.persistent = append(j.persistent, mirrorVol)
 	for _, name := range sortedKeys(spec.Caches) {
 		j.persistent = append(j.persistent, "pitlane-cache-"+sanitize(l.Project)+"-"+sanitize(name))
@@ -247,11 +252,13 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		if err != nil {
 			return j.fail(ctx, err)
 		}
-		j.image, image = im, im.Tag
-		if uid = j.workspaceOwner(ctx, image); uid != "" {
-			if _, err := j.helper(ctx, []docker.Mount{{Type: "volume", Source: wsVol, Target: pathWorkspace}},
-				"chown", "--workspace", pathWorkspace, "--uid", uid); err != nil {
-				return j.fail(ctx, err)
+		j.image = im
+		if !owned {
+			if uid := j.workspaceOwner(ctx, image); uid != "" {
+				if _, err := j.helper(ctx, []docker.Mount{{Type: "volume", Source: wsVol, Target: pathWorkspace}},
+					"chown", "--workspace", pathWorkspace, "--uid", uid); err != nil {
+					return j.fail(ctx, err)
+				}
 			}
 		}
 	}
@@ -259,7 +266,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	network := ""
 	if len(spec.Services) > 0 {
 		network = "pitlane-" + sanitize(l.JobID)
-		if err := j.startServices(ctx, network); err != nil {
+		if err := j.startServices(ctx, network, wsVol); err != nil {
 			return j.fail(ctx, err)
 		}
 	}
@@ -524,23 +531,14 @@ func (j *job) ensureImage(ctx context.Context, ref string) error {
 	}
 	j.logf("pulling image %s", ref)
 	t := time.Now()
-	if _, err := j.a.dk.EnsureImage(ctx, ref, prefixWriter{j}); err != nil {
+	progress := &lineWriter{line: func(s string) { j.logf("  %s", s) }}
+	_, err = j.a.dk.EnsureImage(ctx, ref, progress)
+	progress.Flush()
+	if err != nil {
 		return fmt.Errorf("pull image %s: %w", ref, err)
 	}
 	j.logf("pulled %s in %s", ref, time.Since(t).Round(100*time.Millisecond))
 	return nil
-}
-
-// prefixWriter turns pull progress lines into "[pitlane] " lines of the job log.
-type prefixWriter struct{ j *job }
-
-func (w prefixWriter) Write(p []byte) (int, error) {
-	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
-		if line != "" {
-			w.j.logf("  %s", line)
-		}
-	}
-	return len(p), nil
 }
 
 var numericUser = regexp.MustCompile(`^\d+(:\d+)?$`)
@@ -681,7 +679,7 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 }
 
 // startServices creates the job's network and starts each service on it, reachable by its name.
-func (j *job) startServices(ctx context.Context, network string) error {
+func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 	a, spec := j.a, j.l.Spec
 	if _, err := a.dk.NetworkCreate(ctx, network, j.labels); err != nil {
 		return fmt.Errorf("create network %s: %w", network, err)
@@ -689,7 +687,7 @@ func (j *job) startServices(ctx context.Context, network string) error {
 	for _, name := range sortedKeys(spec.Services) {
 		svc := spec.Services[name]
 		if svc.ImageBuild != nil {
-			im, err := j.ensureBuilt(ctx, svc.ImageBuild, j.wsVol)
+			im, err := j.ensureBuilt(ctx, svc.ImageBuild, wsVol)
 			if err != nil {
 				return fmt.Errorf("service %s: %w", name, err)
 			}

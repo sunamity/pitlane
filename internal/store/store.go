@@ -101,13 +101,13 @@ type Store interface {
 	Profiles(ctx context.Context, org, project string) ([]api.Profile, error)
 
 	// Images built from project repositories (architecture §4, Images). Submit records the keys
-	// a job needs (state missing). One machine at a time leases the build of a key on a platform;
-	// its job's heartbeats (AppendLog) renew the lease, which then expires with them. Image is
-	// one row (code not_found when no job asked for it).
+	// a job needs (state missing). One job at a time holds the build lease of a key on a
+	// platform, for as long as it holds its own job lease (lease): it ends with the job, a
+	// requeue or missed heartbeats. Image is one row (code not_found when no job asked for it).
 	Image(ctx context.Context, org, key, platform string) (api.Image, error)
 	// LeaseImage grants machine's job the build lease, or answers code image_building (another
 	// machine holds it) or conflict (already built).
-	LeaseImage(ctx context.Context, org, key, platform, machine, job string, ttl time.Duration) (api.Image, error)
+	LeaseImage(ctx context.Context, org, key, platform, machine, job, lease string) error
 	// ReleaseImage gives up the lease machine's job holds, if it holds it.
 	ReleaseImage(ctx context.Context, org, key, platform, machine, job string) error
 	// ImageBuilt records the upload of the lease holder (conflict when it no longer holds the

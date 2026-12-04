@@ -1,7 +1,9 @@
 package api
 
 import (
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -40,6 +42,30 @@ func (b ImageBuild) Tag(platform string) string {
 		return ""
 	}
 	return ImageTag(b.Project, key)
+}
+
+// DockerfileInContext is the Dockerfile's path relative to the context, and whether it lies
+// inside it at all (else the machine adds it to the context under a reserved name).
+func (b ImageBuild) DockerfileInContext() (string, bool) {
+	if b.Context == "." {
+		return b.Dockerfile, true
+	}
+	rel, ok := strings.CutPrefix(b.Dockerfile, b.Context+"/")
+	return rel, ok
+}
+
+// Builds lists every build a job spec carries: the job's, then its services' by name.
+func (s JobSpec) Builds() []*ImageBuild {
+	var out []*ImageBuild
+	if s.ImageBuild != nil {
+		out = append(out, s.ImageBuild)
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Services)) {
+		if b := s.Services[name].ImageBuild; b != nil {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // ImageRegistry is the registry part of every built image's tag. It is a name only: nothing is
@@ -110,11 +136,10 @@ type Image struct {
 }
 
 // ImageLease is a granted build lease (machine.image_lease): this machine builds the image and
-// uploads it. Its heartbeats for the job renew the lease; another machine gets code
-// image_building until it is uploaded, released or expires.
+// uploads it. It lasts as long as the job's own lease; another machine gets code image_building
+// until the image is uploaded, the lease released, or the job ends or loses its lease.
 type ImageLease struct {
 	Tag            string `json:"tag"`
-	TTLMs          int64  `json:"ttl_ms"`
 	BuildTimeoutMs int64  `json:"build_timeout_ms"` // the build_timeout setting
 	MaxBytes       int64  `json:"max_bytes"`        // the image_max setting: the upload limit
 }

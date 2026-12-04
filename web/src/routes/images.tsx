@@ -17,7 +17,7 @@ export function ImagesPage() {
   const navigate = useNavigate({ from: "/images" })
   const now = useNow(30_000)
   const { can } = useSession()
-  const images = useQuery({ ...q.images(), refetchInterval: (query) => (query.state.data?.some((i) => i.state === "building") ? 5_000 : false) })
+  const images = useQuery(q.images())
   const settings = useQuery(q.settings())
   const all = images.data ?? []
   const projects = [...new Set(all.map((i) => i.project))].sort()

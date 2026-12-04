@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -142,13 +141,10 @@ func verifyRelease(dir, key string) error {
 	if err != nil {
 		return err
 	}
-	if err := build.VerifySSHSig(key, build.ReleaseNamespace, msg, sig); err != nil {
+	sums, err := build.VerifiedSums(key, msg, sig)
+	if err != nil {
 		return &api.Error{Code: "bad_signature", Message: "SHA256SUMS of the release: " + err.Error(),
 			Next: "do not use these files; check the release on GitHub"}
-	}
-	sums, err := readSums(sumsPath)
-	if err != nil {
-		return err
 	}
 	for _, name := range api.DownloadFiles {
 		if name == "SHA256SUMS" || name == "SHA256SUMS.sig" {
@@ -167,25 +163,6 @@ func verifyRelease(dir, key string) error {
 		}
 	}
 	return nil
-}
-
-// readSums parses `sha256sum` output: "<hex>  <name>" (or "<hex> *<name>" in binary mode).
-func readSums(path string) (map[string]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	sums := map[string]string{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) != 2 {
-			continue
-		}
-		sums[strings.TrimPrefix(fields[1], "*")] = strings.ToLower(fields[0])
-	}
-	return sums, sc.Err()
 }
 
 func sha256File(path string) (string, error) {

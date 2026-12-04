@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,7 +115,7 @@ func TestImageBuildSingleFlight(t *testing.T) {
 	// A gets the build; B is told A builds it.
 	var lease api.ImageLease
 	h.call("POST", imagePath(la, "/lease"), tokA, nil, &lease)
-	if lease.Tag != tag || lease.TTLMs != 30000 || lease.BuildTimeoutMs != 30*60*1000 || lease.MaxBytes != 8<<30 {
+	if lease.Tag != tag || lease.BuildTimeoutMs != 30*60*1000 || lease.MaxBytes != 8<<30 {
 		t.Fatalf("image lease: %+v", lease)
 	}
 	h.call("POST", imagePath(la, "/lease"), tokA, nil, &lease) // the holder may ask again
@@ -261,11 +262,31 @@ func TestImageLeaseReleaseAndLimits(t *testing.T) {
 	}
 }
 
-// The job's heartbeats renew the build lease; without them it expires and another machine builds.
-func TestImageLeaseRenewAndExpiry(t *testing.T) {
-	now := time.Now()
-	clock := func() time.Time { return now }
-	h := newHarnessAt(t, func() time.Time { return clock() })
+// fakeClock is a server clock tests move; the server's Run goroutine reads it too.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
+
+func (c *fakeClock) Add(d time.Duration) { c.Set(c.Now().Add(d)) }
+
+// The build lease lives exactly as long as the builder's job lease: heartbeats keep both, a
+// missed heartbeat or the end of the job frees it, and then another machine builds.
+func TestImageLeaseFollowsTheJobLease(t *testing.T) {
+	clock := &fakeClock{now: time.Now()}
+	h := newHarnessAt(t, clock.Now)
 	commit := h.buildProject()
 	_, tokA := h.joinMachine("a")
 	_, tokB := h.joinMachine("b")
@@ -274,28 +295,42 @@ func TestImageLeaseRenewAndExpiry(t *testing.T) {
 	h.call("POST", imagePath(la, "/lease"), tokA, nil, &api.ImageLease{})
 	key := la.Spec.ImageBuild.Keys["linux/amd64"]
 	ctx := context.Background()
-
-	// 20 s later A heartbeats: its lease runs another 30 s from there.
-	now = now.Add(20 * time.Second)
-	h.call("POST", "/v1/jobs/"+la.JobID+"/attempt/log?lease="+la.LeaseID+"&offset=0", tokA, []byte{}, &api.LogReply{})
-	h.call("POST", "/v1/jobs/"+lb.JobID+"/attempt/log?lease="+lb.LeaseID+"&offset=0", tokB, []byte{}, &api.LogReply{})
-	now = now.Add(20 * time.Second)
-	if im, _ := h.srv.store.Image(ctx, api.DefaultOrg, key, "linux/amd64"); im.State != api.ImageBuilding || im.BuildingOn != "a" {
-		t.Fatalf("renewed lease: %+v", im)
+	state := func() api.Image {
+		im, _ := h.srv.store.Image(ctx, api.DefaultOrg, key, "linux/amd64")
+		return im
 	}
-	// B's heartbeat renews nothing of A's: 15 s on, A's lease has expired.
-	h.call("POST", "/v1/jobs/"+lb.JobID+"/attempt/log?lease="+lb.LeaseID+"&offset=0", tokB, []byte{}, &api.LogReply{})
-	now = now.Add(15 * time.Second)
-	h.call("POST", "/v1/jobs/"+lb.JobID+"/attempt/log?lease="+lb.LeaseID+"&offset=0", tokB, []byte{}, &api.LogReply{})
-	if im, _ := h.srv.store.Image(ctx, api.DefaultOrg, key, "linux/amd64"); im.State != api.ImageMissing {
-		t.Fatalf("expired lease: %+v", im)
+	heartbeat := func(l api.Lease, tok string) {
+		h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/log?lease="+l.LeaseID+"&offset=0", tok, []byte{}, &api.LogReply{})
+	}
+
+	// 20 s later both heartbeat: A's job lease, and with it its build lease, runs 30 s more.
+	clock.Add(20 * time.Second)
+	heartbeat(la, tokA)
+	heartbeat(lb, tokB)
+	clock.Add(20 * time.Second)
+	if im := state(); im.State != api.ImageBuilding || im.BuildingOn != "a" {
+		t.Fatalf("held lease: %+v", im)
+	}
+	// A misses its heartbeats: 15 s on its job lease has run out, and the build lease with it.
+	heartbeat(lb, tokB)
+	clock.Add(15 * time.Second)
+	if im := state(); im.State != api.ImageMissing {
+		t.Fatalf("after the job lease ran out: %+v", im)
 	}
 	h.call("POST", imagePath(lb, "/lease"), tokB, nil, &api.ImageLease{})
+	if im := state(); im.State != api.ImageBuilding || im.BuildingOn != "b" {
+		t.Fatalf("B's lease: %+v", im)
+	}
+	// B's job ends without an upload: the build lease ends with it.
+	h.call("POST", "/v1/jobs/"+lb.JobID+"/attempt/report?lease="+lb.LeaseID, tokB, api.Report{State: api.StateError, Reason: "image build failed: x"}, nil)
+	if im := state(); im.State != api.ImageMissing {
+		t.Fatalf("after the job ended: %+v", im)
+	}
 }
 
 func TestImageRetention(t *testing.T) {
-	now := time.Now().Add(-30 * 24 * time.Hour)
-	h := newHarnessAt(t, func() time.Time { return now })
+	clock := &fakeClock{now: time.Now().Add(-30 * 24 * time.Hour)}
+	h := newHarnessAt(t, clock.Now)
 	ctx := context.Background()
 	org := api.DefaultOrg
 	src := gittest.New(t)
@@ -321,10 +356,11 @@ func TestImageRetention(t *testing.T) {
 	var builds []map[string]string
 	for i := range 5 {
 		builds = append(builds, submit("app", i))
-		now = now.Add(24 * time.Hour)
+		clock.Add(24 * time.Hour)
 	}
 	other := submit("other", 9)
-	now = time.Now()
+	now := time.Now()
+	clock.Set(now)
 	recent := submit("app", 10)
 	ims, _ := h.srv.store.Images(ctx, org, "")
 	for _, im := range ims {

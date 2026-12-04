@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -19,6 +18,16 @@ const helperPullTimeout = 10 * time.Minute
 // ensureImage is App.EnsureImage: the agent's own BaseLoader against the daemon at host, so
 // the default helper image is loaded from the server (never a registry).
 func ensureImage(ctx context.Context, host, server, ref string) (string, error) {
+	return withBaseLoader(ctx, host, server, func(b agent.BaseLoader) (string, error) { return b.Ensure(ctx, ref) })
+}
+
+// imageAccess is App.ImageAccess: the agent's BaseLoader.Check, which says how the agent would
+// get the helper image without getting it.
+func imageAccess(ctx context.Context, host, server, ref string) (string, error) {
+	return withBaseLoader(ctx, host, server, func(b agent.BaseLoader) (string, error) { return b.Check(ctx, ref) })
+}
+
+func withBaseLoader(ctx context.Context, host, server string, fn func(agent.BaseLoader) (string, error)) (string, error) {
 	dk, err := dockerClient(ctx, host)
 	if err != nil {
 		return "", err
@@ -28,50 +37,7 @@ func ensureImage(ctx context.Context, host, server, ref string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return agent.BaseLoader{Docker: dk, Server: server, Arch: docker.GoArch(info.Architecture), TmpDir: os.TempDir()}.Ensure(ctx, ref)
-}
-
-// imageAccess is App.ImageAccess: whether the agent will get its helper image, without getting
-// it. A present image costs no network call. A missing pitlane-base of a release is checked
-// against the server's downloads, a development build's needs nothing (the agent builds it), and
-// any other image is asked of its registry (GET /distribution/{ref}/json, anonymously).
-func imageAccess(ctx context.Context, host, server, ref string) (string, error) {
-	dk, err := dockerClient(ctx, host)
-	if err != nil {
-		return "", err
-	}
-	defer dk.Close()
-	if ok, err := dk.ImageExists(ctx, ref); err != nil || ok {
-		return "present", err
-	}
-	repo, tag := docker.SplitRef(ref)
-	switch {
-	case repo == api.BaseImageRepo && api.IsReleaseVersion(tag):
-		info, err := dk.Info(ctx)
-		if err != nil {
-			return "", err
-		}
-		file := api.BaseImageFile("linux/" + docker.GoArch(info.Architecture))
-		req, err := http.NewRequestWithContext(ctx, "HEAD", strings.TrimRight(server, "/")+"/dl/"+file, nil)
-		if err != nil {
-			return "", err
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return "", err
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("the server does not serve %s (%s)", file, resp.Status)
-		}
-		return "not loaded yet; the server serves " + file + " (the agent loads it for the first job)", nil
-	case repo == api.BaseImageRepo:
-		return "not built yet; this development build builds it for the first job", nil
-	}
-	if err := dk.DistributionInspect(ctx, ref); err != nil {
-		return "", err
-	}
-	return "not pulled yet; the registry serves it (the agent pulls it for the first job)", nil
+	return fn(agent.BaseLoader{Docker: dk, Server: server, Arch: docker.GoArch(info.Architecture), TmpDir: os.TempDir()})
 }
 
 func dockerClient(ctx context.Context, host string) (*docker.Client, error) {

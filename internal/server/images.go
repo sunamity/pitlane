@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/store"
 )
 
@@ -38,11 +39,12 @@ func (s *Server) imageFile(org string, im api.Image) string {
 // imageInputs looks up what the project's builds name at the commit, and the base image the
 // server serves per platform, for store.Resolve to key the builds with.
 func (s *Server) imageInputs(ctx context.Context, org string, p api.Project, commit string) (store.ImageInputs, error) {
-	in := store.ImageInputs{Objects: map[string]store.GitObject{}, Bases: s.baseImages()}
+	in := store.ImageInputs{Objects: map[string]store.GitObject{}}
 	paths := store.BuildPaths(p.Spec)
 	if len(paths) == 0 {
 		return in, nil
 	}
+	in.Bases = s.baseImages()
 	objs, err := s.relay.Objects(ctx, org, p.Name, commit, paths)
 	if err != nil {
 		return in, err
@@ -58,28 +60,14 @@ func (s *Server) imageInputs(ctx context.Context, org string, p api.Project, com
 // release signature), or this server's version when it has none. Machines load that very tar,
 // so a new release keys, and so rebuilds, every project image.
 func (s *Server) baseImages() map[string]string {
-	sums := readSums(filepath.Join(s.opts.DownloadsDir, "SHA256SUMS"))
+	b, _ := os.ReadFile(filepath.Join(s.opts.DownloadsDir, "SHA256SUMS")) // none: no sums
+	sums := build.ParseSums(b)
 	out := map[string]string{}
 	for _, p := range api.ImagePlatforms {
 		if sum := sums[api.BaseImageFile(p)]; sum != "" {
 			out[p] = "sha256:" + sum
 		} else {
 			out[p] = "version:" + s.opts.Version
-		}
-	}
-	return out
-}
-
-// readSums parses a SHA256SUMS file ("<hex>  <name>" lines); nil when there is none.
-func readSums(file string) map[string]string {
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return nil
-	}
-	out := map[string]string{}
-	for _, line := range strings.Split(string(b), "\n") {
-		if f := strings.Fields(line); len(f) == 2 {
-			out[strings.TrimPrefix(f[1], "*")] = strings.ToLower(f[0])
 		}
 	}
 	return out
@@ -104,7 +92,7 @@ func (s *Server) imageRequest(c *call) (imageRequest, error) {
 		return r, err
 	}
 	r.job = j
-	for _, b := range store.ImageBuilds(j.Spec) {
+	for _, b := range j.Spec.Builds() {
 		if b.Keys[r.platform] == r.key {
 			r.tag = b.Tag(r.platform)
 			return r, nil
@@ -126,11 +114,12 @@ func (s *Server) machineImageGet(c *call) (any, error) {
 	}
 	ctx, org := c.r.Context(), c.org()
 	var im api.Image
-	err = s.pollUntil(ctx, wait, s.store.Changes, func() (bool, time.Time, error) {
+	// The build ends with an upload or a release, or with the builder's job (it ends, is
+	// requeued or loses its lease): each is a store change.
+	err = s.poll(ctx, wait, func() (bool, error) {
 		var err error
 		im, err = s.store.Image(ctx, org, ir.key, ir.platform)
-		// A lease expires without a change: look again every second while one is held.
-		return err != nil || im.State != api.ImageBuilding, time.Now().Add(time.Second), err
+		return err != nil || im.State != api.ImageBuilding, err
 	})
 	if err != nil {
 		return nil, err
@@ -157,7 +146,6 @@ func (s *Server) machineImageGet(c *call) (any, error) {
 	h := c.w.Header()
 	h.Set("Content-Type", "application/x-tar")
 	h.Set("Content-Length", strconv.FormatInt(st.Size(), 10))
-	h.Set("X-Pitlane-Image-Sha256", im.SHA256)
 	h.Set("X-Pitlane-Image-Built-By", im.BuiltBy)
 	c.w.WriteHeader(http.StatusOK)
 	if n, err := io.Copy(c.w, f); err != nil || n != st.Size() {
@@ -179,12 +167,10 @@ func (s *Server) machineImageLease(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ttl := store.LeaseTTL(st)
-	if _, err := s.store.LeaseImage(ctx, org, ir.key, ir.platform, c.p.Machine, ir.job.ID, ttl); err != nil {
+	if err := s.store.LeaseImage(ctx, org, ir.key, ir.platform, c.p.Machine, ir.job.ID, c.r.URL.Query().Get("lease")); err != nil {
 		return nil, err
 	}
-	return api.ImageLease{Tag: ir.tag, TTLMs: ttl.Milliseconds(), BuildTimeoutMs: store.BuildTimeout(st).Milliseconds(),
-		MaxBytes: store.ImageMax(st)}, nil
+	return api.ImageLease{Tag: ir.tag, BuildTimeoutMs: store.BuildTimeout(st).Milliseconds(), MaxBytes: store.ImageMax(st)}, nil
 }
 
 func (s *Server) machineImageRelease(c *call) (any, error) {
@@ -295,7 +281,7 @@ func checkImageTar(r io.Reader, tag string) error {
 			return fmt.Errorf("not a tar: %w", err)
 		}
 		name := strings.TrimPrefix(h.Name, "./")
-		if clean := strings.TrimSuffix(name, "/"); clean != "" && (path.IsAbs(clean) || path.Clean(clean) != clean || clean == ".." || strings.HasPrefix(clean, "../")) {
+		if clean := strings.TrimSuffix(name, "/"); clean != "" && (!filepath.IsLocal(clean) || path.Clean(clean) != clean) {
 			return fmt.Errorf("entry %q is not a clean relative path", h.Name)
 		}
 		switch h.Typeflag {

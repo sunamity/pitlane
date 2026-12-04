@@ -30,13 +30,11 @@ type BuildOptions struct {
 type streamLine struct {
 	Stream      string `json:"stream"`
 	Status      string `json:"status"`
+	ID          string `json:"id"` // a pull's layer
 	Error       string `json:"error"`
 	ErrorDetail struct {
 		Message string `json:"message"`
 	} `json:"errorDetail"`
-	Aux struct {
-		ID string `json:"ID"`
-	} `json:"aux"`
 }
 
 // readStream reads a JSON line stream to its end, writing its text to out (may be nil). The
@@ -58,10 +56,8 @@ func readStream(r io.Reader, out io.Writer, each func(streamLine)) error {
 			}
 			return &Error{Status: 500, Message: strings.TrimSpace(msg)}
 		}
-		if out != nil {
-			if text := m.Stream + m.Status; text != "" {
-				io.WriteString(out, text)
-			}
+		if out != nil && m.Stream != "" {
+			io.WriteString(out, m.Stream)
 		}
 		if each != nil {
 			each(m)
@@ -70,9 +66,9 @@ func readStream(r io.Reader, out io.Writer, each func(streamLine)) error {
 }
 
 // ImageBuild builds an image from a context tar (streamed: the caller may produce it as the
-// daemon reads) and returns its id. The build's output goes to out as the daemon sends it.
-// Base images that are present are used as they are (pull=false); missing ones are pulled.
-func (c *Client) ImageBuild(ctx context.Context, buildContext io.Reader, o BuildOptions, out io.Writer) (string, error) {
+// daemon reads). The build's output goes to out as the daemon sends it. Base images that are
+// present are used as they are (pull=false); missing ones are pulled.
+func (c *Client) ImageBuild(ctx context.Context, buildContext io.Reader, o BuildOptions, out io.Writer) error {
 	q := url.Values{"t": {o.Tag}, "dockerfile": {o.Dockerfile}, "rm": {"1"}, "forcerm": {"1"}, "version": {"1"}}
 	for name, m := range map[string]map[string]string{"buildargs": o.Args, "labels": o.Labels} {
 		if len(m) > 0 {
@@ -96,24 +92,10 @@ func (c *Client) ImageBuild(ctx context.Context, buildContext io.Reader, o Build
 	}
 	resp, err := c.doRaw(ctx, "POST", "/build", q, buildContext, "application/x-tar")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
-	var id string
-	err = readStream(resp.Body, out, func(m streamLine) {
-		if m.Aux.ID != "" {
-			id = m.Aux.ID
-		}
-	})
-	if err != nil {
-		return "", err
-	}
-	if id == "" { // older daemons only print it
-		if ii, err := c.ImageInspect(ctx, o.Tag); err == nil {
-			id = ii.ID
-		}
-	}
-	return id, nil
+	return readStream(resp.Body, out, nil)
 }
 
 // ImageSave streams `docker save` of one image (GET /images/{name}/get).

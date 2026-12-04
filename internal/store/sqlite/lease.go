@@ -134,9 +134,6 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 		if _, err := t.ExecContext(ctx, q+` WHERE id = ?`, append(args, id)...); err != nil {
 			return err
 		}
-		if err := t.renewImageLeases(ctx, org, machine, id, store.LeaseTTL(st)); err != nil {
-			return err
-		}
 		// A retry may resend bytes the server already holds; keep only the new suffix. Bytes
 		// over log_max still count as accepted, so the machine's offsets keep moving.
 		if skip := l.attemptBytes - offset; skip < int64(len(data)) {

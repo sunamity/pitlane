@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS images (
 	size INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', built_by TEXT NOT NULL DEFAULT '',
 	built_job TEXT NOT NULL DEFAULT '', built_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
 	last_used INTEGER NOT NULL, lease_machine TEXT NOT NULL DEFAULT '', lease_job TEXT NOT NULL DEFAULT '',
-	lease_expires INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (org, key, platform));
+	lease_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (org, key, platform));
 CREATE INDEX IF NOT EXISTS images_project ON images (org, project);
 `
 

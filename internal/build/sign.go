@@ -161,3 +161,24 @@ func writeStr(w *bytes.Buffer, s []byte) {
 	w.Write(n[:])
 	w.Write(s)
 }
+
+// ParseSums reads `sha256sum` output ("<hex>  <name>", or "<hex> *<name>" in binary mode) into
+// name -> lowercase hex.
+func ParseSums(b []byte) map[string]string {
+	sums := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) == 2 {
+			sums[strings.TrimPrefix(f[1], "*")] = strings.ToLower(f[0])
+		}
+	}
+	return sums
+}
+
+// VerifiedSums checks that sig signs sums with authorizedKey (the release key) and returns
+// the checksums it lists.
+func VerifiedSums(authorizedKey string, sums, sig []byte) (map[string]string, error) {
+	if err := VerifySSHSig(authorizedKey, ReleaseNamespace, sums, sig); err != nil {
+		return nil, err
+	}
+	return ParseSums(sums), nil
+}
