@@ -380,3 +380,80 @@ USER builder
 		}
 	}
 }
+
+// staticHelper builds testdata/helperbin as a static linux binary for arch.
+func staticHelper(t *testing.T, arch string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "pitlane")
+	build := exec.Command(goTool(), "build", "-o", bin, "./testdata/helperbin")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build helper binary: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// A development build can be its own helper only as a static linux binary of the runtime's
+// architecture; otherwise it says how to get one.
+func TestDevBinaryUsable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: builds a binary")
+	}
+	bin := staticHelper(t, "amd64")
+	if err := devBinaryUsable(bin, "amd64"); err != nil {
+		t.Fatalf("a static linux/amd64 binary: %v", err)
+	}
+	if err := devBinaryUsable(bin, "arm64"); err == nil || !strings.Contains(err.Error(), "runtime is linux/arm64") {
+		t.Fatalf("wrong architecture: %v", err)
+	}
+	notELF := filepath.Join(t.TempDir(), "x")
+	os.WriteFile(notELF, []byte("#!/bin/sh\n"), 0o755)
+	if err := devBinaryUsable(notELF, "amd64"); err == nil || !strings.Contains(err.Error(), "not a linux one") {
+		t.Fatalf("not an ELF file: %v", err)
+	}
+	err := BaseLoader{Arch: "arm64", Executable: bin}.buildDev(context.Background(), "pitlane-base:dev") // no Docker: never reached
+	if err == nil || !strings.Contains(err.Error(), "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/pitlane") || !strings.Contains(err.Error(), "helper_image") {
+		t.Fatalf("the fix is not named: %v", err)
+	}
+}
+
+// A development build (version not a release) builds pitlane-base:<version> from its own binary.
+func TestBaseLoaderBuildsDevImage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker CLI not installed")
+	}
+	dk, err := docker.New(dockertest.Host(t))
+	if err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	if err := dk.Ping(ctx); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	info, err := dk.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch := docker.GoArch(info.Architecture)
+	suffix := randHex(4)
+	sel, _ := docker.Select(map[string]string{LabelAgent: "pd-" + suffix, LabelInstall: "inst-" + suffix})
+	ref := "pitlane-base:dev-t" + suffix
+	t.Cleanup(func() { dk.ImageRemove(context.Background(), sel, ref) }) // exact tag, this test's labels only
+	b := BaseLoader{Docker: dk, Arch: arch, Labels: sel.Labels(), Executable: staticHelper(t, arch)}
+	how, err := b.Ensure(ctx, ref)
+	if err != nil || how != "built" {
+		t.Fatalf("Ensure: %q %v", how, err)
+	}
+	out := run(t, ".", "docker", "run", "--rm", "--entrypoint", "sh", ref, "-c",
+		`git --version >/dev/null && command -v bash curl timeout >/dev/null && (pitlane 2>&1 || true)`)
+	if !strings.Contains(out, "usage: pitlane helper") {
+		t.Fatalf("the dev base image lacks git, the readiness tools or the binary: %s", out)
+	}
+	if how, err := b.Ensure(ctx, ref); err != nil || how != "present" {
+		t.Fatalf("second Ensure: %q %v", how, err)
+	}
+}

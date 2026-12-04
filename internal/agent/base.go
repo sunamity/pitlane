@@ -2,11 +2,12 @@ package agent
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,8 @@ type BaseLoader struct {
 	TmpDir     string // where a downloaded tar waits for its checksum check
 	HTTP       *http.Client
 	Labels     map[string]string // labels on an image built for a development build
+	// Executable is the binary a development build puts into its base image; default this one.
+	Executable string
 	Logf       func(format string, args ...any)
 }
 
@@ -203,40 +206,74 @@ func (b BaseLoader) read(ctx context.Context, name string) ([]byte, error) {
 }
 
 // buildDev builds the base image of a development build: helper.Dockerfile with this very
-// binary, which must then be a linux binary of the runtime's architecture.
+// binary, which must then be a statically linked linux binary of the runtime's architecture (a
+// cgo build needs the build host's C library, which the Debian base may not have).
 func (b BaseLoader) buildDev(ctx context.Context, ref string) error {
-	if runtime.GOOS != "linux" || runtime.GOARCH != b.Arch {
-		return fmt.Errorf("%s is missing, and this development build (%s/%s) cannot build it for a linux/%s runtime: "+
-			"build it in a Pitlane checkout (docker build -t %s .), or set helper_image in the agent config", ref, runtime.GOOS, runtime.GOARCH, b.Arch, ref)
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	bin, err := os.ReadFile(exe)
-	if err != nil {
-		return err
-	}
-	var ctxTar bytes.Buffer
-	tw := tar.NewWriter(&ctxTar)
-	for _, f := range []struct {
-		name string
-		mode int64
-		data []byte
-	}{{"Dockerfile", 0o644, helperDockerfile}, {"pitlane", 0o755, bin}} {
-		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.data)), Typeflag: tar.TypeReg}); err != nil {
+	exe := b.Executable
+	if exe == "" {
+		var err error
+		if exe, err = os.Executable(); err != nil {
 			return err
 		}
-		tw.Write(f.data)
 	}
-	if err := tw.Close(); err != nil {
+	if err := devBinaryUsable(exe, b.Arch); err != nil {
+		return fmt.Errorf("%s is missing, and this development build cannot be its helper: %v; "+
+			"rebuild pitlane with CGO_ENABLED=0 GOOS=linux GOARCH=%s go build ./cmd/pitlane, or build the image in a Pitlane checkout "+
+			"(docker build -t %s .), or set helper_image in the agent config", ref, err, b.Arch, ref)
+	}
+	bin, err := os.Open(exe)
+	if err != nil {
 		return err
 	}
+	defer bin.Close()
+	st, err := bin.Stat()
+	if err != nil {
+		return err
+	}
+	// The context streams to the daemon: the Dockerfile, then the binary, never all in memory.
+	pr, pw := io.Pipe()
+	go func() {
+		tw := tar.NewWriter(pw)
+		err := tw.WriteHeader(&tar.Header{Name: "Dockerfile", Mode: 0o644, Size: int64(len(helperDockerfile)), Typeflag: tar.TypeReg})
+		if err == nil {
+			_, err = tw.Write(helperDockerfile)
+		}
+		if err == nil {
+			err = tw.WriteHeader(&tar.Header{Name: "pitlane", Mode: 0o755, Size: st.Size(), Typeflag: tar.TypeReg})
+		}
+		if err == nil {
+			_, err = io.Copy(tw, bin)
+		}
+		if err == nil {
+			err = tw.Close()
+		}
+		pw.CloseWithError(err)
+	}()
 	b.logf("building %s from this development build", ref)
-	err = b.Docker.ImageBuild(ctx, &ctxTar, docker.BuildOptions{Tag: ref, Dockerfile: "Dockerfile", Labels: b.Labels,
-		Platform: b.platform()}, nil)
+	err = b.Docker.ImageBuild(ctx, pr, docker.BuildOptions{Tag: ref, Dockerfile: "Dockerfile", Labels: b.Labels, Platform: b.platform()}, nil)
+	pr.CloseWithError(errors.New("build ended"))
 	if err != nil {
 		return fmt.Errorf("build %s: %w", ref, err)
+	}
+	return nil
+}
+
+// devBinaryUsable checks that the file is a statically linked linux ELF binary for arch (Go
+// names), so it runs in the base image whatever C library that has.
+func devBinaryUsable(file, arch string) error {
+	f, err := elf.Open(file)
+	if err != nil {
+		return fmt.Errorf("it is a %s/%s binary, not a linux one", runtime.GOOS, runtime.GOARCH)
+	}
+	defer f.Close()
+	want := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[arch]
+	if f.Machine != want {
+		return fmt.Errorf("it is built for %s, the container runtime is linux/%s", f.Machine, arch)
+	}
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			return errors.New("it is dynamically linked (built with cgo)")
+		}
 	}
 	return nil
 }
