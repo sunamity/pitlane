@@ -111,7 +111,7 @@ type Service struct {
 //   - Command: this command, run in the service container (docker exec), exits 0.
 //
 // The agent checks every Interval (default 1s) until the check passes or Timeout (default 60s)
-// has passed since the service started; then the job ends in state error.
+// has passed since the service started, or the service exits; then the job ends in state error.
 type Ready struct {
 	TCP      int      `json:"tcp,omitempty" yaml:"tcp,omitempty"`
 	HTTP     string   `json:"http,omitempty" yaml:"http,omitempty"`

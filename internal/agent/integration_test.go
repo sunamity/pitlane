@@ -899,6 +899,40 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 		}
 	}
 
+	// D and E: a service that exits before it is ready ends the wait at once, with its log, for an
+	// http check (its network namespace is gone) and for a tcp check (it exits while probed).
+	for _, tc := range []struct {
+		id, marker, cmd string
+		ready           api.Ready
+	}{
+		{"job-d", "boom-at-boot", "echo boom-at-boot; exit 1", api.Ready{HTTP: "http://localhost:8080/", Timeout: "60s"}},
+		{"job-e", "boom-later", "echo boom-later; sleep 1; exit 1", api.Ready{TCP: 8080, Timeout: "60s", Interval: "200ms"}},
+	} {
+		started := time.Now()
+		jb := h.fs.add(tc.id, api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
+			Services: map[string]api.Service{"crash": {Image: "alpine:3.20", Command: []string{"sh", "-c", tc.cmd}, Ready: &tc.ready}},
+			Cost:     small, TimeoutSec: 120}, h.commit, nil)
+		rep, log := h.waitReport(jb), h.logOf(jb)
+		if rep.State != api.StateError || rep.Reason != "service crash exited before it was ready" {
+			t.Errorf("%s: report %+v\n%s", tc.id, rep, log)
+		}
+		if !strings.Contains(log, tc.marker) || strings.Contains(log, "should-not-run") {
+			t.Errorf("%s: log lacks the service's output, or the job ran:\n%s", tc.id, log)
+		}
+		if d := time.Since(started); d > 40*time.Second {
+			t.Errorf("%s: took %s; an exited service must not wait out its 60s timeout", tc.id, d)
+		}
+	}
+
+	// F: cancelled while waiting for a service: cancelled, not "not ready".
+	jobF := h.fs.add("job-f", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
+		Services: map[string]api.Service{"hang": {Image: "alpine:3.20", Command: []string{"sleep", "3600"},
+			Ready: &api.Ready{TCP: 9999, Timeout: "5m"}}},
+		Cost: small, TimeoutSec: 600}, h.commit, func(j *fakeJob) { j.cancelWhen = "service hang up" })
+	if rep := h.waitReport(jobF); rep.State != api.StateCancelled {
+		t.Errorf("F: report %+v\n%s", rep, h.logOf(jobF))
+	}
+
 	h.stopAgent()
 	select {
 	case err := <-h.runErr:
@@ -917,7 +951,7 @@ echo "service cache: $(cat /svc-data/from-svc)"`,
 	sort.Strings(vnames)
 	p := h.fs.project
 	if len(cs) != 0 || len(ns) != 0 || strings.Join(vnames, ",") != "pitlane-cache-"+p+"-db-data,pitlane-cache-"+p+"-runtime-cache,pitlane-git-"+p {
-		t.Errorf("leftovers: %d containers, %d networks, volumes %v", len(cs), len(ns), vnames)
+		t.Errorf("leftovers: containers %+v, %d networks, volumes %v", cs, len(ns), vnames)
 	}
 }
 

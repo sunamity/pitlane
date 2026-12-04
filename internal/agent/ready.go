@@ -25,13 +25,17 @@ type startedService struct {
 	at time.Time
 }
 
-// errNotReady is a service that did not pass its readiness check in time. Its message is the
-// job's error reason.
+// errNotReady is a service that did not pass its readiness check in time, or exited before it
+// did. Its message is the job's error reason.
 type errNotReady struct {
 	service, timeout string
+	exited           bool
 }
 
 func (e *errNotReady) Error() string {
+	if e.exited {
+		return fmt.Sprintf("service %s exited before it was ready", e.service)
+	}
 	return fmt.Sprintf("service %s not ready after %s", e.service, e.timeout)
 }
 
@@ -72,7 +76,9 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 	}()
 	prober := func(networkMode string) (string, error) {
 		init := true
-		id, err := a.createContainer(ctx, "", docker.ContainerConfig{
+		// Created without the job's context: a cancel that cut the request short could leave the
+		// daemon to finish the create after cleanup has looked. The id is always recorded.
+		id, err := a.createContainer(bg, "", docker.ContainerConfig{
 			Image:      a.cfg.HelperImage,
 			Entrypoint: []string{},
 			Cmd:        []string{"sleep", "infinity"},
@@ -117,6 +123,10 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 		case r.HTTP != "":
 			id, err := prober("container:" + started[name].id)
 			if err != nil {
+				if !j.serviceRunning(ctx, started[name].id) { // its network namespace is gone
+					j.serviceLog(bg, name, started[name].id)
+					return &errNotReady{service: name, exited: true}
+				}
 				return fmt.Errorf("service %s: %w", name, err)
 			}
 			u := r.HTTP
@@ -137,7 +147,7 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 	errs := make(chan error, len(checks))
 	for _, c := range checks {
 		go func() {
-			err := j.awaitReady(wctx, c.name, c.ready, started[c.name].at, c.container, c.cmd)
+			err := j.awaitReady(wctx, c.name, c.ready, started[c.name], c.container, c.cmd)
 			if err != nil {
 				stop()
 			}
@@ -169,9 +179,10 @@ func (j *job) waitReady(ctx context.Context, network string, started map[string]
 	return first
 }
 
-// awaitReady probes one service every interval until a probe passes or the service's timeout
-// (counted from its start) is over.
-func (j *job) awaitReady(ctx context.Context, name string, r api.Ready, since time.Time, container string, cmd func(int) []string) error {
+// awaitReady probes one service every interval until a probe passes, the service's timeout
+// (counted from its start) is over, or the service container has exited.
+func (j *job) awaitReady(ctx context.Context, name string, r api.Ready, svc startedService, container string, cmd func(int) []string) error {
+	since := svc.at
 	timeout, err := time.ParseDuration(r.Timeout)
 	if err != nil || timeout <= 0 {
 		timeout, _ = time.ParseDuration(api.DefaultReadyTimeout)
@@ -197,6 +208,12 @@ func (j *job) awaitReady(ctx context.Context, name string, r api.Ready, since ti
 		if err == nil && code == 0 {
 			j.logf("service %s ready in %s", name, time.Since(since).Round(100*time.Millisecond))
 			return nil
+		}
+		if !j.serviceRunning(ctx, svc.id) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return &errNotReady{service: name, timeout: r.Timeout, exited: true}
 		}
 		wait := min(interval, time.Until(deadline))
 		if wait > 0 {
@@ -228,6 +245,21 @@ func (j *job) serviceLog(ctx context.Context, name, id string) {
 	for _, line := range strings.Split(text, "\n") {
 		j.logf("  %s", line)
 	}
+}
+
+// serviceRunning reports whether the container is still running. When it cannot tell, it says
+// yes: the readiness timeout still ends the wait.
+func (j *job) serviceRunning(ctx context.Context, id string) bool {
+	cs, err := j.a.dk.ContainerList(ctx, j.sel())
+	if err != nil {
+		return true
+	}
+	for _, c := range cs {
+		if c.ID == id {
+			return c.State == "running"
+		}
+	}
+	return false
 }
 
 // sel selects this job's Docker objects.
