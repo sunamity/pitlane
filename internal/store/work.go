@@ -19,6 +19,9 @@ const WorkWindow = 14 * 24 * time.Hour
 type WorkUpdate struct {
 	PRs     []api.PullRequest // upserted by number; unchanged ones are no change
 	Release *api.ReleaseState // replaces the stored state when set
+	// ApprovalLabel is the project's vcs.approval_label: an open pull request that newly carries
+	// it gets an approval request (unless one is pending).
+	ApprovalLabel string
 }
 
 // RepoMatches reports whether a job's repo (host/owner/name from its checkout's origin, or "")
@@ -128,10 +131,8 @@ func jobsStage(latest []api.Job, sha string) (stage, reason string) {
 // agentOf is the agent session of the newest job with the standard agent labels.
 func agentOf(jobs []api.Job) *api.WorkAgent {
 	for _, j := range jobs {
-		l := j.Labels
-		if l[api.LabelAgent] != "" || l[api.LabelSession] != "" {
-			return &api.WorkAgent{Agent: l[api.LabelAgent], Session: l[api.LabelSession], SessionTitle: l[api.LabelSessionTitle],
-				Model: l[api.LabelModel], Link: l[api.LabelLink]}
+		if a := api.AgentFromLabels(j.Labels); a != nil {
+			return a
 		}
 	}
 	return nil

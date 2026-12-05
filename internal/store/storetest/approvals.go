@@ -1,0 +1,338 @@
+package storetest
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+func (e *env) vcsProject(label string) {
+	e.t.Helper()
+	spec := demoSpec()
+	spec.VCS = &api.VCSSpec{Provider: api.VCSGitHub, Repo: workRepo, ApprovalLabel: label}
+	_, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	e.must(err)
+}
+
+func (e *env) attach(subject, kind, variant, by string, size int64) (api.Attachment, []api.Attachment) {
+	e.t.Helper()
+	a, replaced, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: kind, Variant: variant,
+		ContentType: "image/png", Size: size, File: "f-" + e.commit()[32:], UploadedBy: by}, store.AttachLimits{})
+	e.must(err)
+	return a, replaced
+}
+
+func (e *env) approval(subject string) api.Approval {
+	e.t.Helper()
+	a, err := e.s.Approval(e.ctx, org, "demo", subject)
+	e.must(err)
+	return a
+}
+
+func (e *env) putPRs(label string, prs ...api.PullRequest) {
+	e.t.Helper()
+	e.must(e.s.PutWork(e.ctx, org, "demo", workRepo, store.WorkUpdate{PRs: prs, ApprovalLabel: label}))
+}
+
+// testApprovals: evidence is attached in rounds (draft until requested), a request replaces the
+// pending one, a decision names the request it saw and records the head commit, new commits make
+// it stale, a later attachment opens the next round, history keeps every step, and events carry
+// no text.
+func testApprovals(t *testing.T, e *env) {
+	e.vcsProject("")
+	head1, head2 := e.commit(), e.commit()
+	e.putPRs("", api.PullRequest{Number: 7, Title: "feat: dark mode", HeadRef: "feat/dark", HeadSHA: head1, BaseRef: "main", State: api.PROpen,
+		URL: "https://github.com/example-org/app/pull/7"})
+
+	if _, err := e.s.Approval(e.ctx, org, "demo", "pr:7"); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("no approval yet: %v", err)
+	}
+	sched := e.s.SchedChanges()
+	light, _ := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
+	select {
+	case <-sched:
+		t.Fatal("an attachment woke lease polls")
+	default:
+	}
+	a := e.approval("pr:7")
+	if a.State != api.ApprovalDraft || a.Round != 1 || len(a.Attachments) != 1 || a.Attachments[0].ID != light.ID || a.PR != 7 ||
+		a.Title != "feat: dark mode" || a.Branch != "feat/dark" || a.HeadSHA != head1 || a.URL == "" || a.Notice == "" {
+		t.Fatalf("draft: %+v", a)
+	}
+	// The same slot (kind, variant, role, caption) replaces; another variant adds.
+	again, replaced := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 120)
+	if len(replaced) != 1 || replaced[0].ID != light.ID {
+		t.Fatalf("replaced: %+v", replaced)
+	}
+	dark, _ := e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 100)
+	_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "https://preview.example.com/7", UploadedBy: "agent-tok"}, store.AttachLimits{})
+	e.must(err)
+	if a = e.approval("pr:7"); len(a.Attachments) != 3 || a.Attachments[0].ID != again.ID || a.Attachments[1].ID != dark.ID || a.Attachments[2].URL == "" {
+		t.Fatalf("attachments: %+v", a.Attachments)
+	}
+	for _, bad := range []api.Attachment{
+		{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "http://preview.example.com"},
+		{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "https://user:pw@preview.example.com"},
+		{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, Size: 10, ContentType: "image/png"},
+		{Project: "demo", Subject: "pr:7", Kind: "html", Size: 10},
+		{Project: "demo", Subject: "pr:x", Kind: api.AttachImage, Size: 10},
+		{Project: "demo", Subject: "pr:7", Kind: api.AttachImage, Variant: "sepia", Size: 10},
+	} {
+		if _, _, err := e.s.Attach(e.ctx, org, bad, store.AttachLimits{}); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "nope", Subject: "pr:7", Kind: api.AttachImage, Size: 1}, store.AttachLimits{}); !api.IsCode(err, api.CodeUnknownProject) {
+		t.Errorf("unknown project: %v", err)
+	}
+
+	// Requests: the second replaces the first.
+	agent := &api.WorkAgent{Agent: "coder", Session: "s1"}
+	a, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: "first", Actor: "agent-tok", Agent: agent})
+	e.must(err)
+	first := a.Request
+	a, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: "**Dark mode** for the queue", Actor: "agent-tok"})
+	e.must(err)
+	if a.State != api.ApprovalPending || a.Request == first || a.Summary != "**Dark mode** for the queue" || a.RequestedBy != "agent-tok" ||
+		a.RequestSHA != head1 || a.Agent == nil || a.Agent.Agent != "coder" || len(a.Attachments) != 3 || a.Stale {
+		t.Fatalf("pending: %+v", a)
+	}
+	if _, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: strings.Repeat("x", api.ApprovalSummaryMax+1)}); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("long summary: %v", err)
+	}
+
+	// Decisions: of the request seen, with a comment when changes are requested.
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first}, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("a replaced request: %v", err)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "  "}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("changes without a comment: %v", err)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "maybe"}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("bad decision: %v", err)
+	}
+	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request}, "owner")
+	e.must(err)
+	if a.State != api.ApprovalApproved || a.Decision == nil || a.Decision.By != "owner" || a.Decision.HeadSHA != head1 || a.Decision.Comment != "Looks right" ||
+		len(a.History) != 3 || a.History[2].Kind != api.EntryDecided || a.Stale {
+		t.Fatalf("approved: %+v", a)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve"}, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("decided twice: %v", err)
+	}
+	evs := e.events(api.EvApprovalRequested, api.EvApprovalDecided, api.EvAttachmentAdded)
+	if len(evs) != 7 || evs[6].Type != api.EvApprovalDecided || evs[6].Data["decision"] != api.ApprovalApproved || evs[6].Actor != "owner" {
+		t.Fatalf("events: %+v", evs)
+	}
+	for _, ev := range evs {
+		for k, v := range ev.Data {
+			if s, ok := v.(string); ok && (strings.Contains(s, "Dark") || strings.Contains(s, "Looks") || strings.Contains(s, "feat")) {
+				t.Errorf("event %s carries text in %s: %q", ev.Type, k, s)
+			}
+		}
+	}
+
+	// A new commit: stale, at the head it was approved at.
+	e.putPRs("", api.PullRequest{Number: 7, Title: "feat: dark mode", HeadRef: "feat/dark", HeadSHA: head2, BaseRef: "main", State: api.PROpen})
+	if a = e.approval("pr:7"); !a.Stale || a.HeadSHA != head2 || a.Decision.HeadSHA != head1 || a.State != api.ApprovalApproved {
+		t.Fatalf("stale: %+v", a)
+	}
+
+	// The next round: an attachment after the decision opens it; earlier evidence moves to Earlier.
+	next, _ := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
+	a = e.approval("pr:7")
+	if a.State != api.ApprovalDraft || a.Round != 2 || a.Decision != nil || len(a.Attachments) != 1 || a.Attachments[0].ID != next.ID || len(a.Earlier) != 3 {
+		t.Fatalf("round 2: %+v", a)
+	}
+	a, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: "again", Actor: "agent-tok"})
+	e.must(err)
+	if a.RequestSHA != head2 || a.Stale {
+		t.Fatalf("round 2 request: %+v", a)
+	}
+	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "The contrast is too low"}, "owner")
+	e.must(err)
+	if a.State != api.ApprovalChangesRequested || a.Round != 2 || len(a.History) != 5 {
+		t.Fatalf("changes requested: %+v", a)
+	}
+	if ps, err := e.s.Participants(e.ctx, org, "demo", "pr:7"); err != nil || len(ps) != 1 || ps[0] != "agent-tok" {
+		t.Fatalf("participants: %v %v", ps, err)
+	}
+
+	// Lists by state.
+	list := func(states ...string) []api.Approval {
+		as, err := e.s.Approvals(e.ctx, org, store.ApprovalFilter{States: states})
+		e.must(err)
+		return as
+	}
+	if n := len(list(api.ApprovalPending)); n != 0 {
+		t.Fatalf("pending: %d", n)
+	}
+	if as := list(api.ApprovalApproved, api.ApprovalChangesRequested); len(as) != 1 || as[0].History != nil || len(as[0].Attachments) != 1 {
+		t.Fatalf("decided: %+v", as)
+	}
+
+	// Below vcs.expose, a list shows the visible projects' approvals and the participant's own.
+	for _, c := range []struct {
+		who     string
+		visible []string
+		want    int
+	}{{"AGENT-TOK", nil, 1}, {"stranger", nil, 0}, {"stranger", []string{"demo"}, 1}} {
+		as, err := e.s.Approvals(e.ctx, org, store.ApprovalFilter{Participant: c.who, Visible: c.visible})
+		e.must(err)
+		if len(as) != c.want {
+			t.Errorf("participant %s, visible %v: %d approvals, want %d", c.who, c.visible, len(as), c.want)
+		}
+	}
+
+	// Deleting an attachment.
+	if _, err := e.s.DeleteAttachment(e.ctx, org, next.ID, "agent-tok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AttachmentByID(e.ctx, org, next.ID); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("deleted: %v", err)
+	}
+}
+
+// testApprovalBranch: an agent's branch without a pull request: its head is the newest job's
+// commit on it, and once a pull request is opened for the branch the approval shows it.
+func testApprovalBranch(t *testing.T, e *env) {
+	e.vcsProject("")
+	j := e.submit("unit", onBranch("agent/fix", ""))
+	a, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "branch:agent/fix", Summary: "s", Title: "Fix the empty state", Actor: "agent-tok"})
+	e.must(err)
+	if a.Branch != "agent/fix" || a.PR != 0 || a.RequestSHA != j.Commit || a.HeadSHA != j.Commit || a.Title != "Fix the empty state" {
+		t.Fatalf("branch: %+v", a)
+	}
+	later := e.submit("unit", onBranch("agent/fix", ""))
+	if a = e.approval("branch:agent/fix"); !a.Stale || a.HeadSHA != later.Commit {
+		t.Fatalf("a new job on the branch: %+v", a)
+	}
+	e.putPRs("", api.PullRequest{Number: 12, Title: "fix: empty state", HeadRef: "agent/fix", HeadSHA: later.Commit, BaseRef: "main", State: api.PROpen})
+	if a = e.approval("branch:agent/fix"); a.PR != 12 || a.Title != "fix: empty state" || !a.Stale || a.HeadSHA != later.Commit {
+		t.Fatalf("with a pull request: %+v", a)
+	}
+	if _, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "branch:a..b", Summary: "s"}); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("bad branch: %v", err)
+	}
+}
+
+// testApprovalLabel: a pull request that newly carries vcs.approval_label gets a request (once,
+// not at every sync, never over a pending one); removing and adding the label asks again.
+func testApprovalLabel(t *testing.T, e *env) {
+	const label = "needs-owner-ui"
+	e.vcsProject(label)
+	head := e.commit()
+	pr := api.PullRequest{Number: 9, Title: "feat: new settings page", HeadRef: "feat/settings", HeadSHA: head, BaseRef: "main", State: api.PROpen, Labels: []string{"ui", label}}
+	e.putPRs(label, pr)
+	a := e.approval("pr:9")
+	if a.State != api.ApprovalPending || a.Summary != "feat: new settings page" || len(a.History) != 1 || a.History[0].Source != "label" || a.RequestSHA != head {
+		t.Fatalf("labelled: %+v", a)
+	}
+	e.putPRs(label, pr) // the next sync: no new request
+	if a = e.approval("pr:9"); len(a.History) != 1 {
+		t.Fatalf("a second sync asked again: %+v", a.History)
+	}
+	_, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:9", api.DecideRequest{Decision: "approve"}, "owner")
+	e.must(err)
+	e.putPRs(label, pr) // still labelled after the decision: no new request
+	if a = e.approval("pr:9"); a.State != api.ApprovalApproved || len(a.History) != 2 {
+		t.Fatalf("decided, still labelled: %+v", a)
+	}
+	pr.Labels = []string{"ui"}
+	e.putPRs(label, pr)
+	pr.Labels = []string{"ui", label}
+	e.putPRs(label, pr)
+	if a = e.approval("pr:9"); a.State != api.ApprovalPending || a.Round != 2 || len(a.History) != 3 {
+		t.Fatalf("labelled again: %+v", a)
+	}
+	// An agent's pending request is never replaced by the label.
+	pr2 := api.PullRequest{Number: 10, Title: "feat: b", HeadRef: "feat/b", HeadSHA: e.commit(), BaseRef: "main", State: api.PROpen}
+	e.putPRs(label, pr2)
+	_, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:10", Summary: "the agent's summary", Actor: "agent-tok"})
+	e.must(err)
+	pr2.Labels = []string{label}
+	e.putPRs(label, pr2)
+	if a = e.approval("pr:10"); a.Summary != "the agent's summary" || len(a.History) != 1 {
+		t.Fatalf("label over a pending request: %+v", a)
+	}
+	// A closed pull request is never asked about.
+	e.putPRs(label, api.PullRequest{Number: 11, Title: "c", HeadRef: "c", HeadSHA: e.commit(), BaseRef: "main", State: api.PRClosed, Labels: []string{label}})
+	if _, err := e.s.Approval(e.ctx, org, "demo", "pr:11"); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("closed: %v", err)
+	}
+}
+
+// testApprovalLimits: attachments count against a project's and the server's caps, checked
+// when the row is stored; a replaced attachment no longer counts.
+func testApprovalLimits(t *testing.T, e *env) {
+	e.vcsProject("")
+	lim := store.AttachLimits{Project: 1000, Total: 1500}
+	add := func(subject, variant string, size int64) error {
+		_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: api.AttachImage, Variant: variant, Size: size, File: "f" + e.commit()[30:]}, lim)
+		return err
+	}
+	e.must(add("pr:1", "light", 600))
+	e.must(add("pr:1", "light", 900)) // replaces the 600
+	if err := add("pr:1", "dark", 200); !api.IsCode(err, api.CodeTooLarge) {
+		t.Fatalf("over the project cap: %v", err)
+	}
+	other := demoSpec()
+	other.Project = "other"
+	_, err := e.s.ApplyProject(e.ctx, org, other, false, "admin")
+	e.must(err)
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "other", Subject: "pr:1", Kind: api.AttachImage, Size: 700, File: "g"}, lim); !api.IsCode(err, api.CodeTooLarge) {
+		t.Fatalf("over the total cap: %v", err)
+	}
+	// Links take no space.
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:1", Kind: api.AttachPreview, URL: "https://p.example.com"}, lim); err != nil {
+		t.Fatal(err)
+	}
+	files, err := e.s.AttachmentFiles(e.ctx, org)
+	e.must(err)
+	if len(files["demo"]) != 1 {
+		t.Fatalf("files: %v", files)
+	}
+}
+
+// testApprovalRetention: approvals decided before the cutoff go with their history and
+// attachments (the stored files are returned), so do those of pull requests closed before it
+// and stale drafts; pending ones of open pull requests stay.
+func testApprovalRetention(t *testing.T, e *env) {
+	e.vcsProject("")
+	open := api.PullRequest{Number: 1, Title: "a", HeadRef: "a", HeadSHA: e.commit(), BaseRef: "main", State: api.PROpen}
+	closing := api.PullRequest{Number: 2, Title: "b", HeadRef: "b", HeadSHA: e.commit(), BaseRef: "main", State: api.PROpen}
+	e.putPRs("", open, closing)
+	for _, sub := range []string{"pr:1", "pr:2", "pr:3", "branch:agent/x"} {
+		e.attach(sub, api.AttachImage, "", "agent-tok", 10)
+	}
+	for _, sub := range []string{"pr:1", "pr:2", "pr:3"} {
+		_, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: sub, Summary: "s", Actor: "agent-tok"})
+		e.must(err)
+	}
+	_, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:3", api.DecideRequest{Decision: "approve"}, "owner")
+	e.must(err)
+	closed := e.clock.Now()
+	closing.State, closing.ClosedAt = api.PRClosed, &closed
+	e.putPRs("", closing)
+
+	e.clock.Advance(time.Hour)
+	if files, n, err := e.s.PurgeApprovals(e.ctx, org, e.clock.Now().Add(-2*time.Hour)); err != nil || n != 0 || len(files) != 0 {
+		t.Fatalf("nothing is old enough: %d %v %v", n, files, err)
+	}
+	files, n, err := e.s.PurgeApprovals(e.ctx, org, e.clock.Now())
+	e.must(err)
+	if n != 3 || len(files) != 3 {
+		t.Fatalf("purged %d approvals, %d files", n, len(files))
+	}
+	if _, err := e.s.Approval(e.ctx, org, "demo", "pr:1"); err != nil {
+		t.Fatalf("a pending approval of an open pull request went: %v", err)
+	}
+	for _, sub := range []string{"pr:2", "pr:3", "branch:agent/x"} {
+		if _, err := e.s.Approval(e.ctx, org, "demo", sub); !api.IsCode(err, api.CodeNotFound) {
+			t.Errorf("%s stayed: %v", sub, err)
+		}
+	}
+}

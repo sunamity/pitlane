@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -444,4 +445,75 @@ func ReadSSE(r io.Reader, fn func(data []byte) error) error {
 			return err
 		}
 	}
+}
+
+// ---- approvals ----
+
+func approvalPath(project, subject string) map[string]string {
+	return map[string]string{"project": project, "subject": subject}
+}
+
+// Approvals lists approvals: of a project ("" all), in state (pending, decided, draft, all; ""
+// pending), one subject ("" all).
+func (c *Client) Approvals(ctx context.Context, project, state, subject string) ([]api.Approval, error) {
+	q := url.Values{}
+	for k, v := range map[string]string{"project": project, "state": state, "subject": subject} {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	var out []api.Approval
+	return out, c.Do(ctx, "approvals.list", nil, q, nil, &out)
+}
+
+// Approval is one subject's approval; with waitMs > 0 it waits up to that long while the
+// approval is pending or draft.
+func (c *Client) Approval(ctx context.Context, project, subject string, waitMs int64) (api.Approval, error) {
+	var q url.Values
+	if waitMs > 0 {
+		q = url.Values{"wait_ms": {strconv.FormatInt(waitMs, 10)}}
+	}
+	var out api.Approval
+	return out, c.Do(ctx, "approvals.get", approvalPath(project, subject), q, nil, &out)
+}
+
+// WaitDecided waits until the approval is decided.
+func (c *Client) WaitDecided(ctx context.Context, project, subject string) (api.Approval, error) {
+	for {
+		a, err := c.Approval(ctx, project, subject, 60000)
+		if err != nil || api.Decided(a.State) {
+			return a, err
+		}
+	}
+}
+
+func (c *Client) RequestApproval(ctx context.Context, project, subject string, r api.ApprovalRequest) (api.Approval, error) {
+	var out api.Approval
+	return out, c.Do(ctx, "approvals.request", approvalPath(project, subject), nil, r, &out)
+}
+
+func (c *Client) Decide(ctx context.Context, project, subject string, d api.DecideRequest) (api.Approval, error) {
+	var out api.Approval
+	return out, c.Do(ctx, "approvals.decide", approvalPath(project, subject), nil, d, &out)
+}
+
+// Attach uploads an attachment: file as the body (nil for a link in meta's url), with meta
+// (kind, variant, role, caption, url) in the query.
+func (c *Client) Attach(ctx context.Context, project, subject string, meta url.Values, file io.Reader) (api.Attachment, error) {
+	var out api.Attachment
+	var in any // nil for a link: a nil io.Reader in an interface would not be
+	if file != nil {
+		in = file
+	}
+	return out, c.Do(ctx, "approvals.attach", approvalPath(project, subject), meta, in, &out)
+}
+
+// AttachFile uploads the local file at path as an attachment.
+func (c *Client) AttachFile(ctx context.Context, project, subject string, meta url.Values, path string) (api.Attachment, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return api.Attachment{}, &api.Error{Code: api.CodeBadRequest, Message: err.Error(), Status: 400}
+	}
+	defer f.Close()
+	return c.Attach(ctx, project, subject, meta, f)
 }

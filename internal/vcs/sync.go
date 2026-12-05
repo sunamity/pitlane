@@ -215,16 +215,21 @@ func (s *Syncer) state(p api.Project) *project {
 // errNoTokenFile is the status of a server with no github_token_file.
 var errNoTokenFile = errors.New("no github_token_file in serve.yaml")
 
-// token reads the token file. It refuses a file that others may read or that another user
-// owns (checkTokenFile). Its errors never carry the content, nor the path: the sync status
-// reaches read callers.
+// token reads the token file (ReadTokenFile).
 func (s *Syncer) token() (string, error) {
 	if s.o.TokenFile == "" {
 		return "", errNoTokenFile
 	}
+	return ReadTokenFile(s.o.TokenFile, "github_token_file")
+}
+
+// ReadTokenFile reads a token from path, the serve.yaml setting named setting. It refuses a file
+// that others may read or that another user owns (checkTokenFile). Its errors never carry the
+// content, nor the path: the sync status reaches read callers.
+func ReadTokenFile(path, setting string) (string, error) {
 	// The *os.PathError of these names the file; its inner error does not.
-	unreadable := func(err error) error { return fmt.Errorf("cannot read github_token_file: %v", errors.Unwrap(err)) }
-	f, err := os.Open(s.o.TokenFile)
+	unreadable := func(err error) error { return fmt.Errorf("cannot read %s: %v", setting, errors.Unwrap(err)) }
+	f, err := os.Open(path)
 	if err != nil {
 		return "", unreadable(err)
 	}
@@ -233,7 +238,7 @@ func (s *Syncer) token() (string, error) {
 	if err != nil {
 		return "", unreadable(err)
 	}
-	if err := checkTokenFile(fi); err != nil {
+	if err := checkTokenFile(fi, setting); err != nil {
 		return "", err
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
@@ -242,7 +247,7 @@ func (s *Syncer) token() (string, error) {
 	}
 	tok := strings.TrimSpace(string(b))
 	if tok == "" {
-		return "", errors.New("github_token_file is empty")
+		return "", fmt.Errorf("%s is empty", setting)
 	}
 	return tok, nil
 }
@@ -354,7 +359,7 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 	if err != nil && !errors.As(err, &rl) {
 		return err
 	}
-	if perr := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release}); perr != nil {
+	if perr := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release, ApprovalLabel: spec.ApprovalLabel}); perr != nil {
 		return perr
 	}
 	return err

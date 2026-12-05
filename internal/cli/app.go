@@ -146,6 +146,11 @@ func commands() []command {
 		{"images", "Images built from project repositories (images delete KEY to remove one)", (*App).cmdImages},
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
 		{"work", "Pull requests and branches by stage, synced with the VCS", (*App).cmdWork},
+		{"approvals", "Approvals waiting for a person, or one with --pr/--branch (--wait for the decision)", (*App).cmdApprovals},
+		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
+		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
+		{"approve", "Approve a pending approval (operate)", (*App).cmdApprove},
+		{"decline", "Request changes on a pending approval, with --comment (operate)", (*App).cmdDecline},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},
@@ -226,6 +231,10 @@ read --result-file instead, which holds exactly one line:
   error <reason>      pitlane or the machine failed (upload, server, job error);
                       "error detached": a signal stopped following a job this
                       submission joined, which keeps running (exit 130)
+
+pitlane approvals --wait (and request-approval --wait): 0 approved at the
+current head, 3 changes requested (read the comment), 1 approved at an older
+commit (new commits since: request approval again), 2 error.
 
 Other commands: 0 success, 1 doctor found failing checks, 2 error.
 `

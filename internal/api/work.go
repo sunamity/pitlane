@@ -31,6 +31,9 @@ type VCSSpec struct {
 	// releases.next): "operate" (default) or "read". Titles, authors, branches and labels of a
 	// private repository are not for every read login.
 	Expose string `json:"expose,omitempty" yaml:"expose,omitempty"`
+	// ApprovalLabel, when a pull request newly carries it, asks for an approval of the pull
+	// request (summary: its title) unless one is pending (architecture, "Approvals").
+	ApprovalLabel string `json:"approval_label,omitempty" yaml:"approval_label,omitempty"`
 }
 
 // ExposeScope is the lowest scope that may read the project's Work view.

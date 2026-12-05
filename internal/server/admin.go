@@ -74,6 +74,13 @@ func (s *Server) handlers() map[string]handler {
 		"profiles.list":           s.profilesList,
 		"work.list":               s.workList,
 		"releases.next":           s.releasesNext,
+		"approvals.list":          s.approvalsList,
+		"approvals.get":           s.approvalsGet,
+		"approvals.request":       s.approvalsRequest,
+		"approvals.decide":        s.approvalsDecide,
+		"approvals.attach":        s.approvalsAttach,
+		"attachments.get":         s.attachmentsGet,
+		"attachments.delete":      s.attachmentsDelete,
 	}
 	for name, state := range machineStates {
 		h[name] = s.machineState(state)

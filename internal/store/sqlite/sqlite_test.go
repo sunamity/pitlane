@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -70,7 +71,9 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	exec(`DROP INDEX jobs_profile_runs`)
+	for _, m := range regexp.MustCompile(`CREATE INDEX IF NOT EXISTS (\w+)`).FindAllStringSubmatch(addedIndexes, -1) {
+		exec(`DROP INDEX ` + m[1]) // indexes on added columns go before their columns
+	}
 	for _, c := range addedColumns {
 		exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
 	}

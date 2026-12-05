@@ -176,6 +176,42 @@ type Store interface {
 	Work(ctx context.Context, org string, p api.Project) ([]api.WorkStage, error)
 	PurgeWork(ctx context.Context, org string, closedBefore, staleBefore time.Time) (int, error)
 
+	// Approvals (architecture, "Approvals"): per subject (a pull request or a branch of a
+	// project), rounds of attachments, a request and a decision. Writes record approval.* and
+	// attachment.* events, which wake event streams and long polls but never lease polls.
+	//
+	// Attach stores an attachment's row in the subject's current round (opening the next round
+	// after a decision; creating the subject as a draft), refusing past the limits (code
+	// too_large), and replacing the round's attachment of the same kind, variant, role and caption,
+	// which it returns so the caller deletes its file.
+	Attach(ctx context.Context, org string, a api.Attachment, lim AttachLimits) (api.Attachment, []api.Attachment, error)
+	// RequestApproval makes or replaces the pending request of a subject.
+	RequestApproval(ctx context.Context, org string, in ApprovalInput) (api.Approval, error)
+	// DecideApproval decides the pending request: conflict when nothing is pending, or when
+	// d.Request names another request than the pending one. The decision records the subject's
+	// head commit.
+	DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) (api.Approval, error)
+	// Approval is one subject's approval with its history and earlier rounds' attachments
+	// (not_found when there is none).
+	Approval(ctx context.Context, org, project, subject string) (api.Approval, error)
+	// ApprovalState is an approval's state alone, for long polls.
+	ApprovalState(ctx context.Context, org, project, subject string) (string, error)
+	// Approvals lists approvals, most recently updated first, without history.
+	Approvals(ctx context.Context, org string, f ApprovalFilter) ([]api.Approval, error)
+	// Participants are the names that requested or attached to a subject (who may read it
+	// below vcs.expose).
+	Participants(ctx context.Context, org, project, subject string) ([]string, error)
+	AttachmentByID(ctx context.Context, org, id string) (api.Attachment, error)
+	// DeleteAttachment deletes an attachment's row and returns it.
+	DeleteAttachment(ctx context.Context, org, id, actor string) (api.Attachment, error)
+	// PurgeApprovals deletes approvals decided before `before`, or whose pull request closed or
+	// merged before it, with their history and attachments; it returns the stored attachments
+	// it deleted, whose files the caller removes, and how many approvals went.
+	PurgeApprovals(ctx context.Context, org string, before time.Time) ([]api.Attachment, int, error)
+	// AttachmentFiles lists every stored attachment's project and file, for sweeping files
+	// no row names.
+	AttachmentFiles(ctx context.Context, org string) (map[string]map[string]bool, error)
+
 	// Events and usage. Events returns events after since, oldest first; LatestEvents returns the
 	// newest limit events after since, newest first.
 	Events(ctx context.Context, org string, q EventQuery) ([]api.Event, error)
@@ -220,6 +256,34 @@ type Upload struct {
 	SHA256   string
 	ImageIDs []string
 	File     string
+}
+
+// AttachLimits bound stored attachments: the bytes of one project's and of all (0: no cap).
+type AttachLimits struct {
+	Project, Total int64
+}
+
+// ApprovalInput is an approvals.request as the store sees it. Agent comes from the request's
+// agent labels.
+type ApprovalInput struct {
+	Project, Subject string
+	Summary, Title   string
+	HeadSHA          string
+	Agent            *api.WorkAgent
+	Actor            string
+	Source           string // "" or "label"
+}
+
+// ApprovalFilter selects approvals: of a project ("" all), in states (none: all), one subject
+// ("" all), at most Limit (default and maximum 500). With Participant, only those of the Visible
+// projects and the subjects Participant requested or attached to (names compare without case).
+type ApprovalFilter struct {
+	Project     string
+	States      []string
+	Subject     string
+	Limit       int
+	Participant string
+	Visible     []string
 }
 
 // Touch is what a lease poll tells about the machine. Zero fields are left unchanged.

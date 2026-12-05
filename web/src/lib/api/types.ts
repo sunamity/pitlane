@@ -166,6 +166,11 @@ export interface Settings {
   images_total_max: string
   /** Machines need every one of these labels to build images (others load them). */
   build_labels?: string[] | null
+  // Approvals.
+  attachment_max: string
+  attachments_project_max: string
+  attachments_total_max: string
+  approval_retention: string
 }
 
 /** images.list entry: one image of a project on one platform. */
@@ -452,6 +457,10 @@ export const EVENT_TYPES = [
   "image.loaded",
   "image.deleted",
   "work.updated",
+  "approval.requested",
+  "approval.decided",
+  "attachment.added",
+  "attachment.deleted",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
 
@@ -676,4 +685,80 @@ export interface NextRelease {
   capped?: boolean
   released: { tag: string; prs: Change[] | null }[] | null
   status: VCSStatus
+}
+
+// ---- approvals (internal/api/approvals.go) ----
+
+export type ApprovalState = "draft" | "pending" | "approved" | "changes_requested"
+
+/** Evidence for an approval: a stored screenshot or video (attachments.get), or a link. */
+export interface Attachment {
+  id: string
+  project: string
+  subject: string
+  round: number
+  kind: "image" | "video" | "preview"
+  variant?: "light" | "dark"
+  role?: "before" | "after"
+  /** Plain text the uploader wrote. */
+  caption?: string
+  content_type?: string
+  size?: number
+  /** An external https link instead of a stored file. */
+  url?: string
+  uploaded_by: string
+  created_at: string
+}
+
+export interface ApprovalEntry {
+  seq: number
+  kind: "requested" | "decided"
+  round: number
+  at: string
+  by: string
+  head_sha?: string
+  summary?: string
+  decision?: "approved" | "changes_requested"
+  comment?: string
+  source?: string
+}
+
+export interface ApprovalDecision {
+  decision: "approved" | "changes_requested"
+  by: string
+  at: string
+  head_sha?: string
+  comment?: string
+}
+
+/** approvals.list / approvals.get: one subject's approval (a pull request, or a branch). */
+export interface Approval {
+  id: string
+  project: string
+  /** pr:<number> or branch:<name> */
+  subject: string
+  pr?: number
+  branch?: string
+  title?: string
+  url?: string
+  pr_state?: string
+  agent?: WorkAgent | null
+  state: ApprovalState
+  round: number
+  /** The pending request's entry, which a decision names. */
+  request?: number
+  /** Markdown the requester wrote. */
+  summary?: string
+  requested_by?: string
+  requested_at?: string
+  request_sha?: string
+  decision?: ApprovalDecision | null
+  head_sha?: string
+  /** New commits since the decision (or the request). */
+  stale?: boolean
+  attachments: Attachment[]
+  history?: ApprovalEntry[] | null
+  earlier?: Attachment[] | null
+  updated_at: string
+  notice?: string
 }

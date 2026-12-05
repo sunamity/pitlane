@@ -46,6 +46,9 @@ type Config struct {
 	GitHubTokenFile string `yaml:"github_token_file"`
 	// GitHubAPIURL replaces https://api.github.com: GitHub Enterprise Server, or a test's fake.
 	GitHubAPIURL string `yaml:"github_api_url"`
+	// GitHubWriteTokenFile is a file holding a token that may comment on pull requests: a
+	// decision on an approval is posted to its pull request. Unset (the default): no writes.
+	GitHubWriteTokenFile string `yaml:"github_write_token_file"`
 }
 
 // AuthConfig is serve.yaml auth: logging people in through an authenticating proxy.
@@ -239,7 +242,8 @@ func Main(ctx context.Context, args []string, build Build) error {
 
 	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
 		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo),
-		Login: cfg.Auth.Login(), GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL}
+		Login: cfg.Auth.Login(), GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL,
+		GitHubWriteTokenFile: cfg.GitHubWriteTokenFile}
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr
 	}

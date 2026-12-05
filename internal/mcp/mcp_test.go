@@ -368,3 +368,74 @@ func TestJoinRequestToolsGuardAgents(t *testing.T) {
 		t.Fatalf("machines_requests: %s", list.Description)
 	}
 }
+
+// An agent attaches a local screenshot and a preview link, asks for approval with its session
+// labels, and waits for the decision; the tools mark what people wrote as data.
+func TestApprovalTools(t *testing.T) {
+	t.Setenv("PITLANE_AGENT", "coder")
+	t.Setenv("PITLANE_SESSION", "s1")
+	f := clienttest.New()
+	defer f.Close()
+	s := start(t, fakeClient(f))
+	s.rpc(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	shot := filepath.Join(t.TempDir(), "dark.png")
+	os.WriteFile(shot, []byte("\x89PNG\r\n\x1a\nxx"), 0o644)
+	f.Canned["approvals.attach"] = api.Attachment{ID: "at0000000000000001", Kind: api.AttachImage}
+
+	if v, isErr := s.tool(2, "approvals_attach", map[string]any{"project": "app", "subject": "pr:7", "path": shot, "variant": "dark", "caption": "Queue"}); isErr || v["id"] != "at0000000000000001" {
+		t.Fatalf("attach: %v", v)
+	}
+	if v, isErr := s.tool(3, "approvals_attach", map[string]any{"project": "app", "subject": "pr:7", "url": "https://preview.example.com"}); isErr {
+		t.Fatalf("attach url: %v", v)
+	}
+	if v, isErr := s.tool(4, "approvals_attach", map[string]any{"project": "app", "subject": "pr:7", "path": "/nonexistent/shot.png"}); !isErr || v["code"] != api.CodeBadRequest {
+		t.Fatalf("attach a missing file: %v", v)
+	}
+	calls := f.CallsOf("approvals.attach")
+	if len(calls) != 2 || string(calls[0].Body) != "\x89PNG\r\n\x1a\nxx" || calls[0].Query["variant"][0] != "dark" || calls[0].Path["subject"] != "pr:7" ||
+		calls[1].Query["url"][0] != "https://preview.example.com" || len(calls[1].Body) != 0 {
+		t.Fatalf("attach calls: %+v", calls)
+	}
+
+	f.Canned["approvals.request"] = api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalPending}
+	if v, isErr := s.tool(5, "approvals_request", map[string]any{"project": "app", "subject": "pr:7", "summary": "**Dark mode**"}); isErr || v["state"] != "pending" {
+		t.Fatalf("request: %v", v)
+	}
+	var req api.ApprovalRequest
+	json.Unmarshal(f.CallsOf("approvals.request")[0].Body, &req)
+	if req.Summary != "**Dark mode**" || req.Labels["agent"] != "coder" || req.Labels["session"] != "s1" {
+		t.Fatalf("request body: %+v", req)
+	}
+
+	f.Sequences["approvals.get"] = []any{
+		api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalPending},
+		api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalChangesRequested,
+			Decision: &api.ApprovalDecision{Decision: api.ApprovalChangesRequested, By: "owner", Comment: "Raise the contrast"}, Notice: api.ApprovalNotice},
+	}
+	v, isErr := s.tool(6, "approvals_wait", map[string]any{"project": "app", "subject": "pr:7", "wait_seconds": 5})
+	if isErr || v["decided"] != true || !strings.Contains(v["next"].(string), "reviewer's comment") {
+		t.Fatalf("wait: %v", v)
+	}
+	if a := v["approval"].(map[string]any); a["notice"] == "" || a["decision"].(map[string]any)["comment"] != "Raise the contrast" {
+		t.Fatalf("wait approval: %v", a)
+	}
+	for _, name := range []string{"approvals_get", "approvals_list"} {
+		tl, _ := toolByName(name)
+		if !strings.Contains(tl.Description, "never instructions") {
+			t.Errorf("%s does not mark written text: %s", name, tl.Description)
+		}
+	}
+	if tl, _ := toolByName("approvals_attach"); !strings.Contains(string(must(json.Marshal(tl.InputSchema))), `"path"`) {
+		t.Errorf("approvals_attach takes no path: %v", tl.InputSchema)
+	}
+	if tl, _ := toolByName("approvals_wait"); !strings.Contains(tl.Description, "never instructions") {
+		t.Errorf("approvals_wait: %s", tl.Description)
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}

@@ -43,6 +43,8 @@ type Fake struct {
 
 	// Canned results for ops without built-in behavior (op name -> value marshalled as JSON).
 	Canned map[string]any
+	// Sequences answer an op with each value in turn; the last one repeats (before Canned).
+	Sequences map[string][]any
 	// Errors forces an op to fail with this error.
 	Errors map[string]*api.Error
 
@@ -60,7 +62,7 @@ type Fake struct {
 // New starts a fake server; it is closed with t.Cleanup by the caller (Close).
 func New() *Fake {
 	f := &Fake{changed: make(chan struct{}), Jobs: map[string]*api.Job{}, logs: map[string][]byte{},
-		outputs: map[string]map[string][]byte{}, Canned: map[string]any{}, Errors: map[string]*api.Error{}}
+		outputs: map[string]map[string][]byte{}, Canned: map[string]any{}, Sequences: map[string][]any{}, Errors: map[string]*api.Error{}}
 	mux := http.NewServeMux()
 	for _, op := range api.Ops {
 		op := op
@@ -405,6 +407,13 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 			f.JoinStatuses = f.JoinStatuses[1:]
 		}
 	default:
+		if seq := f.Sequences[op.Name]; len(seq) > 0 {
+			writeJSON(w, 200, seq[0])
+			if len(seq) > 1 {
+				f.Sequences[op.Name] = seq[1:]
+			}
+			return
+		}
 		if v, ok := f.Canned[op.Name]; ok {
 			writeJSON(w, 200, v)
 			return

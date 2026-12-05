@@ -37,7 +37,9 @@ func TestReadScopeRedactsEnv(t *testing.T) {
 	id := secretProject(t, h)
 	reader := h.token("viewer", "read")
 	submitter := h.token("dev", "submit")
-	path := strings.NewReplacer("{id}", id, "{project}", "demo", "{name}", "nope")
+	path := strings.NewReplacer("{id}", id, "{project}", "demo", "{name}", "nope", "{subject}", "pr:1")
+	// An approval of project demo (no vcs: read sees it) for approvals.list and approvals.get.
+	h.call("POST", "/v1/projects/demo/approvals/pr:1/request", submitter, api.ApprovalRequest{Summary: "s"}, &api.Approval{})
 
 	// Every operation a read token may call: no sentinel in any answer.
 	swept := 0
@@ -47,6 +49,9 @@ func TestReadScopeRedactsEnv(t *testing.T) {
 		}
 		if op.Body == "sse" {
 			continue // events.watch streams the events events.list returns, checked below
+		}
+		if op.Name == "attachments.get" {
+			continue // a file, by an attachment id: TestApprovals
 		}
 		p := path.Replace(op.Path)
 		if op.Name == "logs.get" {
