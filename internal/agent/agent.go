@@ -211,6 +211,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)
+	go a.reportHost(ctx, api.HostStatsInterval)
 
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
 	jobsCtx, killJobs := context.WithCancelCause(context.WithoutCancel(ctx))

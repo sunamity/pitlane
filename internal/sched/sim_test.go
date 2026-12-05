@@ -65,6 +65,10 @@ type simMachine struct {
 	name   string
 	budget Resources
 	warm   map[string]time.Time
+	// host is the host's memory (0: not modelled); other is what the host's other work uses at
+	// a time. The agent reports what the host has available; the scheduler sees it with HostMem.
+	host  int64
+	other func(time.Time) int64
 }
 
 type simConfig struct {
@@ -94,6 +98,7 @@ type simResult struct {
 	classOver      int // times more full jobs ran than the limit allows
 	admitOver      int // admissions that broke the memory rule
 	memOver        int // event times where true current memory exceeded a budget
+	hostOver       int // event times where Pitlane's and the other work's memory exceeded a host
 	tierViolations int // lower tier picked while a higher-tier job was eligible
 	waitByPrio     map[int]time.Duration
 	fairShareB     float64 // requester b's share of CPU-seconds served while a and b both had work queued
@@ -111,6 +116,7 @@ type sim struct {
 	res      simResult
 	served   map[string]float64   // CPU-seconds by requester while a and b both wait
 	ended    map[string]simCharge // decayed CPU-seconds of ended attempts, as the store keeps them
+	observe  func()               // called at every event time after the invariants are checked (tests)
 }
 
 // simCharge is a requester's decayed usage of ended attempts (the store's fair_usage row).
@@ -230,7 +236,7 @@ func (s *sim) state() *State {
 				continue
 			}
 			r := Running{ID: j.id, Project: j.typ.project, Priority: j.prio, Need: j.need, Mem: j.need.Mem, Class: j.typ.class,
-				Started: j.start, Preemptible: j.typ.preemptible, Timeout: simTimeout}
+				Started: j.start, Preemptible: j.typ.preemptible, Timeout: simTimeout, MemNow: s.jobMem(j, s.now)}
 			if j.prFor != "" {
 				r.Stop = Stop{Reason: StopPreempt, For: j.prFor}
 			}
@@ -253,6 +259,10 @@ func (s *sim) state() *State {
 			sched = sched.add(r.Need)
 		}
 		sm.Waiting = sched.CPUs < m.budget.CPUs*max(s.cfg.policy.CPUOvercommit, 1)-cpuEpsilon && sched.Mem < m.budget.Mem
+		if m.host > 0 { // the agent's latest sample: everything the host runs, Pitlane's jobs included
+			avail := m.host - m.other(s.now) - s.actualMem(m, s.now)
+			sm.HostMem = &avail
+		}
 		st.Machines = append(st.Machines, sm)
 	}
 	for _, j := range s.jobs {
@@ -458,6 +468,12 @@ func (s *sim) check() {
 		if s.actualMem(m, s.now) > m.budget.Mem {
 			s.res.memOver++
 		}
+		if m.host > 0 && s.actualMem(m, s.now)+m.other(s.now) > m.host {
+			s.res.hostOver++
+		}
+	}
+	if s.observe != nil {
+		s.observe()
 	}
 }
 
@@ -797,4 +813,50 @@ func TestSimulatorPackingAblation(t *testing.T) {
 			r.maxWait, r.p95Wait.Round(time.Second))
 	}
 	t.Log(table.String())
+}
+
+// Other work on a machine's host: a burst that leaves less memory than Pitlane's budget. With
+// respect_host_memory the machine takes only what the host has room for, so once the jobs it
+// started before the burst have ended the host is never overcommitted; counting the budget
+// alone keeps filling it. Every job still finishes (the burst ends).
+func TestSimulatorHostMemory(t *testing.T) {
+	typ := &simType{name: "suite", project: "p", declared: res(2, 4), cpu: 2, mem: 3.5, dur: 3 * time.Minute}
+	var jobs []*simJob
+	for i := range 120 {
+		jobs = append(jobs, &simJob{id: fmt.Sprintf("j%03d", i), seq: int64(i + 1), typ: typ, fair: "a",
+			arrive: t0.Add(time.Duration(i) * 20 * time.Second), cpu: 2, peak: 7 * gib / 2, work: 180})
+	}
+	burst, until := t0.Add(10*time.Minute), t0.Add(40*time.Minute)
+	other := func(at time.Time) int64 { // 4 GiB, then 24 GiB for half an hour
+		if !at.Before(burst) && at.Before(until) {
+			return 24 * gib
+		}
+		return 4 * gib
+	}
+	// After the burst begins, jobs started before it may still be running for one job's length.
+	grace := burst.Add(typ.dur + simSetup + simTick)
+	var line strings.Builder
+	for _, on := range []bool{false, true} {
+		cfg := configSmart
+		cfg.policy.HostMemory = on
+		cfg.name = fmt.Sprintf("smart, respect_host_memory %v", on)
+		m := &simMachine{name: "build-box", budget: res(8, 16), host: 32 * gib, other: other}
+		s := newSim(t, cfg, []*simMachine{m}, jobs, nil)
+		over := 0
+		s.observe = func() {
+			if s.now.After(grace) && s.actualMem(m, s.now)+other(s.now) > m.host {
+				over++
+			}
+		}
+		r := s.run()
+		fmt.Fprintf(&line, "\n%-36s host overcommitted at %3d event times (%d after the first jobs ended), makespan %s",
+			cfg.name, r.hostOver, over, r.makespan.Round(time.Second))
+		if on && over > 0 {
+			t.Errorf("%s: host overcommitted at %d event times after the burst's first jobs ended", cfg.name, over)
+		}
+		if !on && over == 0 {
+			t.Errorf("%s: counting the budget alone should overcommit the host during the burst", cfg.name)
+		}
+	}
+	t.Log(line.String())
 }

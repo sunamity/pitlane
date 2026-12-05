@@ -540,6 +540,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.JoinRequests == "" {
 		s.JoinRequests = "on"
 	}
+	if s.RespectHostMemory == "" {
+		s.RespectHostMemory = "on"
+	}
 	var errs []string
 	if s.MemoryLimitFactor == nil { // absent takes the default; 0 is a value (declared limits)
 		f := api.DefaultMemoryLimitFactor
@@ -578,6 +581,9 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if s.JoinRequests != "on" && s.JoinRequests != "off" {
 		errs = append(errs, fmt.Sprintf("join_requests %q must be on or off", s.JoinRequests))
+	}
+	if s.RespectHostMemory != "on" && s.RespectHostMemory != "off" {
+		errs = append(errs, fmt.Sprintf("respect_host_memory %q must be on or off", s.RespectHostMemory))
 	}
 	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
 		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))
@@ -662,6 +668,7 @@ func SchedSettings(s api.Settings) Sched {
 			ReserveAfter:  duration(n.ReserveAfter),
 			PreemptAfter:  duration(n.PreemptAfter),
 			Backfill:      n.Backfill == "on",
+			HostMemory:    n.RespectHostMemory == "on",
 		},
 		ProfileWindow:     n.ProfileWindow,
 		MemoryHeadroom:    n.MemoryHeadroom,

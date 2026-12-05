@@ -36,7 +36,7 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		return 0
 	}
 	tw := a.table()
-	fmt.Fprintln(tw, "NAME\tSTATE\tONLINE\tBUDGET\tFREE\tLABELS\tJOBS\tPLATFORM\tSEEN")
+	fmt.Fprintln(tw, "NAME\tSTATE\tONLINE\tHOST\tBUDGET\tFREE\tLABELS\tJOBS\tPLATFORM\tSEEN")
 	for _, m := range ms {
 		online := "no"
 		if m.Online {
@@ -45,12 +45,34 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 				online = "idle"
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%g cpu / %s\t%g cpu / %s\t%s\t%d\t%s\t%s\n", m.Name, m.State, online,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%g cpu / %s\t%g cpu / %s\t%s\t%d\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),
 			m.Budget.CPUs, dash(m.Budget.Memory), m.FreeCPUs, api.FormatSize(m.FreeMem), dash(strings.Join(m.Labels, ",")),
 			len(m.Jobs), dash(m.Platform), ago(m.LastSeen))
 	}
 	tw.Flush()
 	return 0
+}
+
+// hostSummary is the whole machine's use by its latest sample, e.g. "63% cpu, 41.2/57GiB"; on
+// macOS with the VM jobs run in ("vm 8GiB"). "stale" when the agent stopped reporting.
+func hostSummary(h *api.HostStats) string {
+	if h == nil {
+		return "-"
+	}
+	if h.Stale {
+		return "stale"
+	}
+	var parts []string
+	if h.CPUPercent != nil {
+		parts = append(parts, fmt.Sprintf("%.0f%% cpu", *h.CPUPercent))
+	}
+	if h.MemUsed != nil && h.MemTotal > 0 {
+		parts = append(parts, fmt.Sprintf("%.1f/%s", float64(*h.MemUsed)/(1<<30), api.FormatMem(h.MemTotal)))
+	}
+	if h.RuntimeMemTotal > 0 {
+		parts = append(parts, "vm "+api.FormatMem(h.RuntimeMemTotal))
+	}
+	return dash(strings.Join(parts, ", "))
 }
 
 const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | remove NAME"

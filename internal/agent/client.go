@@ -223,6 +223,23 @@ func (c *machineClient) Bundle(ctx context.Context, jobID, lease string, haves [
 	return true, nil
 }
 
+// Stats reports the host (machine.stats).
+func (c *machineClient) Stats(ctx context.Context, h api.HostStats) error {
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp, err := c.do(ctx, "POST", "/v1/machine/stats", nil, bytes.NewReader(b), "application/json")
+	if err != nil {
+		return err
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return nil
+}
+
 // Report finishes the attempt.
 func (c *machineClient) Report(ctx context.Context, jobID, lease string, r api.Report) error {
 	b, err := json.Marshal(r)

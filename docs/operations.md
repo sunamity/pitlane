@@ -186,6 +186,8 @@ Re-running it is safe. A pitlane that matches the server's `SHA256SUMS` is not d
 - **Rejected** (the machine was removed, or this is another server), or **unknown** (the token is valid but the server has no record of its machine any more): the machine joins again with the code and keeps its `install_id`.
 - **The server does not answer:** join fails and changes nothing.
 
+**Host stats.** Every agent reports its whole machine every 15 s: CPU, load, memory and the disk of the runtime's data (Linux) or its `work_dir`; on macOS also the OrbStack or Docker Desktop VM's size, which caps the jobs there. `pitlane machines` shows it in HOST (e.g. `63% cpu, 41.2/57GiB`; `stale` when the agent stopped reporting for a minute), and the Machines page shows it above Pitlane's budget. The budget is Pitlane's share only: a machine running out of memory because of other work is still a machine running out of memory. So by default (`respect_host_memory: on`) a Linux machine takes a job only when its host has room for the job's memory, everything else running there counted; the job waits with e.g. `build-box: 3.1GiB free on the host, job needs 4GiB`. To schedule by budget alone, `pitlane settings set --respect-host-memory off`. macOS machines, machines without recent stats and agents too old to send them are scheduled by budget only; the budget (`--cpus`, `--memory`) remains how you leave room for other work you know about.
+
 Either way, join then reinstalls the agent service, which restarts the agent on the current binary and config, and gets the helper image. `--dry-run` shows every step without changing anything. To remove Pitlane from a machine, run `uninstall.sh` from the release, or `pitlane machine leave` and delete the binary. Tailscale and OrbStack stay; it prints how to remove them. The server keeps listing the machine (offline, its token still valid) until an admin runs `pitlane machine remove <name>`; `uninstall.sh` says so, and when an admin token for the machine's own server is at hand it offers to run it (`--yes` runs it without asking). It only uses a token with the server it belongs to: `PITLANE_TOKEN` when `PITLANE_SERVER` is the machine's server, the `pitlane login` config when its server is, or, on the server host, `admin.token` over loopback when `public_url` is the machine's server.
 
 `machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
@@ -353,7 +355,7 @@ What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorizat
 ## 7. Drain, pause, remove
 
 ```sh
-pitlane machines                    # state, free capacity, running jobs
+pitlane machines                    # state, host use, budget, free capacity, running jobs
 pitlane machine drain mbp-alice    # finish running jobs, take no new ones
 pitlane machine pause mbp-alice    # the same effect, for a short break
 pitlane machine resume mbp-alice
@@ -414,7 +416,7 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 
 | Symptom | Check | Usual fix |
 | --- | --- | --- |
-| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit`, `held for #3`, `starts ~3m on build-1`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`? | Resume or add a machine, lower the scope's cost, raise the budget, add the label |
+| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit`, `held for #3`, `starts ~3m on build-1`, `build-1: 3.1GiB free on the host, job needs 4GiB`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
 | Machines look busy but run little | `pitlane profiles`: declared costs far above the measured ones (`doctor` warns) | Lower the cost in the project config; the scheduler already packs by the measured cost after 3 passed runs |
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
 | Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |

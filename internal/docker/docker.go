@@ -315,6 +315,7 @@ type Info struct {
 	NCPU          int    `json:"NCPU"`
 	MemTotal      int64  `json:"MemTotal"`
 	ServerVersion string `json:"ServerVersion"`
+	DockerRootDir string `json:"DockerRootDir"` // the engine's data root, on the engine's host
 }
 
 func (c *Client) Info(ctx context.Context) (Info, error) {

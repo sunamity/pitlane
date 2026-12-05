@@ -28,12 +28,14 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if m.state != sched.Active {
 			return nil // drained or paused: it waits for a change of state
 		}
-		st, b, err := t.schedState(ctx, org, seen)
+		st, b, hostStale, err := t.schedState(ctx, org, seen)
 		if err != nil {
 			return err
 		}
 		d := st.Pick(machine)
-		out.Recheck = earliest(st.NextChange(), offlineAt(seen, t.now))
+		// A host sample going stale stops holding jobs back; a new one that leaves more room is
+		// a scheduling change of its own (SetHostStats).
+		out.Recheck = earliest(earliest(st.NextChange(), offlineAt(seen, t.now)), hostStale)
 		if !d.OK {
 			return nil
 		}
@@ -413,7 +415,7 @@ func (t *txn) stopAnswer(ctx context.Context, org string, l leased) (cancel, pre
 	case l.stopSent:
 		return false, true, nil
 	}
-	st, _, err := t.schedState(ctx, org, nil)
+	st, _, _, err := t.schedState(ctx, org, nil)
 	if err != nil {
 		return false, false, err
 	}
@@ -480,7 +482,7 @@ func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
 		if err != nil {
 			return err
 		}
-		st, _, err := t.schedState(ctx, org, seen)
+		st, _, hostStale, err := t.schedState(ctx, org, seen)
 		if err != nil {
 			return err
 		}
@@ -504,7 +506,11 @@ func (s *Store) Preempt(ctx context.Context, org string) (int, error) {
 			t.changed, t.sched = true, true
 		}
 		if n == 0 {
-			next(earliest(st.NextChange(), offlineAt(seen, t.now)))
+			at := earliest(st.NextChange(), offlineAt(seen, t.now))
+			if !hostStale.IsZero() { // host samples count: less room on a host is no scheduling change
+				at = earliest(at, t.now.Add(api.HostStatsInterval))
+			}
+			next(at)
 		}
 		return nil
 	})

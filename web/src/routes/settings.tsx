@@ -49,6 +49,7 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "starve_after", help: "After this wait a job is served in order, ahead of fair share, packing and backfill.", placeholder: "10m", off: "0" },
       { key: "preempt_after", help: "A higher-priority job waiting this long may stop preemptible jobs.", placeholder: "2m", off: "0" },
       { key: "backfill", help: "Behind a waiting big job, its machine takes only jobs that end before it can start.", placeholder: "on", off: "off: reservation rule only" },
+      { key: "respect_host_memory", help: "A job waits while a machine's host, its other work counted, has less memory free than the job needs (Linux machines with recent host stats).", placeholder: "on", off: "off: the budget alone" },
       { key: "reserve_after", help: "When nothing predicts an end, one machine is held for the first job after this wait.", placeholder: "10m", off: "0" },
     ],
   },

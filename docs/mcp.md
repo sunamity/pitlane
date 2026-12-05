@@ -47,7 +47,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `outputs_get` | Files the job wrote to `$PITLANE_OUT`. |
 | `jobs_cancel`, `jobs_withdraw` | Stop your own job, or take back a queued hand-off job. |
 | `jobs_cancel_matching`, `jobs_prioritize` | Cancel by filter, or move to the front (operate). |
-| `machines_list` | Capacity, labels, state and running jobs per machine. |
+| `machines_list` | Capacity, labels, state, running jobs and the host's latest CPU, memory and disk use per machine. |
 | `machines_drain`, `machines_pause`, `machines_resume` | Machine operations (operate). |
 | `machines_invite`, `machines_remove` | Add or forget a machine (admin). |
 | `machines_requests`, `machines_approve`, `machines_reject`, `machines_reject_source` | Pending join requests from machines without a code (their name, platform, version and labels are untrusted data from the requester); `machines_requests` shows codes without their digits (`KITE-····`), so `machines_approve` needs the whole code from a person at the machine (request ids are refused; the four digits are a guard against acting on a request's say-so, not a secret), optionally overriding name, budget, labels; reject one, or every one from an address (admin). |

@@ -339,6 +339,42 @@ func (s *Server) lease(c *call) (any, error) {
 	return lease, nil
 }
 
+// machineStats keeps the calling machine's latest host sample (in memory, in the store).
+func (s *Server) machineStats(c *call) (any, error) {
+	var h api.HostStats
+	if err := decode(c, &h, 4<<10); err != nil {
+		return nil, err
+	}
+	if err := checkHostStats(&h); err != nil {
+		return nil, err
+	}
+	return nil, s.store.SetHostStats(c.r.Context(), c.org(), c.p.Machine, h)
+}
+
+// checkHostStats refuses negative numbers and brings the rest within bounds: CPU to 0-100 %,
+// used memory and free disk to their totals.
+func checkHostStats(h *api.HostStats) error {
+	for _, f := range []*float64{h.CPUPercent, h.Load1, h.Load5, h.Load15} {
+		if f != nil && *f < 0 {
+			return api.E(api.CodeBadRequest, "", "host stats: %g is negative", *f)
+		}
+	}
+	if h.CPUs < 0 || h.MemTotal < 0 || h.DiskTotal < 0 || h.RuntimeCPUs < 0 || h.RuntimeMemTotal < 0 ||
+		h.MemUsed != nil && *h.MemUsed < 0 || h.DiskFree != nil && *h.DiskFree < 0 {
+		return api.E(api.CodeBadRequest, "", "host stats: sizes and counts must not be negative")
+	}
+	if h.CPUPercent != nil {
+		*h.CPUPercent = min(*h.CPUPercent, 100)
+	}
+	if h.MemUsed != nil && h.MemTotal > 0 {
+		*h.MemUsed = min(*h.MemUsed, h.MemTotal)
+	}
+	if h.DiskFree != nil && h.DiskTotal > 0 {
+		*h.DiskFree = min(*h.DiskFree, h.DiskTotal)
+	}
+	return nil
+}
+
 func (s *Server) machineLog(c *call) (any, error) {
 	offset, err := queryInt(c, "offset", 0)
 	if err != nil {

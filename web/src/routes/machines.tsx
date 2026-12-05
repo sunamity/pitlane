@@ -26,7 +26,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
-import { jobTotal, parseSize, type Job, type Machine } from "@/lib/api/types"
+import { jobTotal, parseSize, type HostStats, type Job, type Machine } from "@/lib/api/types"
 import { formatAgo, formatBytes, formatCpus, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
 import { jobLabel } from "@/components/job-name"
@@ -47,33 +47,103 @@ function MachineState({ m }: { m: Machine }) {
   )
 }
 
-/** Capacity used out of the budget. One segment per running job, 2px apart; calm colour even when full. */
-function Meter({ label, used, total, unit, segments, className }: { label: string; used: number; total: number; unit?: string; segments: { id: string; value: number; title: string }[]; className?: string }) {
-  const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1))
+type Segment = { id: string; value: number; title: string }
+
+const num = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1))
+const gib = (bytes: number) => bytes / 1024 ** 3
+const pct = (p: number) => `${Math.round(p)}%`
+
+/** One thin bar with its label and value: a single fill, or one segment per running job (2px apart). Calm colour even when full. */
+function Bar({ label, aria, value, total, children, segments }: { label: string; aria: string; value: number; total: number; children: React.ReactNode; segments?: Segment[] }) {
+  const width = (v: number) => `${total > 0 ? Math.min(100, Math.max(0, (v / total) * 100)) : 0}%`
   return (
-    <div className={cn("grid gap-1.5", className)}>
-      <div className="flex items-baseline justify-between text-xs">
-        <span className="text-muted-foreground">{label}</span>
-        <span className="tabular">
-          <span className="font-medium text-foreground">{fmt(used)}</span>
-          <span className="text-muted-foreground">
-            {" "}
-            / {fmt(total)}
-            {unit && ` ${unit}`}
-          </span>
-        </span>
+    <div className="grid grid-cols-[3.25rem_minmax(0,1fr)_auto] items-center gap-x-2.5 text-xs">
+      <span className="text-muted-foreground">{label}</span>
+      <div className="flex h-1 gap-[2px] overflow-hidden rounded-full bg-meter-track" role="meter" aria-label={aria} aria-valuemin={0} aria-valuemax={total} aria-valuenow={value}>
+        {segments ? (
+          segments.map((s) => (
+            <Tooltip key={s.id}>
+              <TooltipTrigger asChild>
+                <span className="h-full bg-meter first:rounded-l-full last:rounded-r-full hover:opacity-80" style={{ width: width(s.value) }} />
+              </TooltipTrigger>
+              <TooltipContent>{s.title}</TooltipContent>
+            </Tooltip>
+          ))
+        ) : (
+          <span className="h-full rounded-full bg-meter" style={{ width: width(value) }} />
+        )}
       </div>
-      <div className="flex h-1.5 gap-[2px] overflow-hidden rounded-full bg-meter-track" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={total} aria-valuenow={used}>
-        {segments.map((s) => (
-          <Tooltip key={s.id}>
-            <TooltipTrigger asChild>
-              <span className="h-full bg-meter first:rounded-l-full last:rounded-r-full hover:opacity-80" style={{ width: `${(s.value / total) * 100}%` }} />
-            </TooltipTrigger>
-            <TooltipContent>{s.title}</TooltipContent>
-          </Tooltip>
-        ))}
-      </div>
+      <span className="min-w-[5.5rem] text-right tabular text-muted-foreground">{children}</span>
     </div>
+  )
+}
+
+/** A panel of the card: a caption with a note on the right, then its bars. */
+function Panel({ title, note, className, children, ...rest }: { title: string; note?: React.ReactNode; className?: string; children: React.ReactNode } & React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div className={cn("grid content-start gap-1.5", className)} {...rest}>
+      <div className="flex items-baseline justify-between gap-3 text-2xs text-muted-foreground">
+        <span className="font-medium text-foreground/80">{title}</span>
+        {note && <span className="truncate tabular">{note}</span>}
+      </div>
+      {children}
+    </div>
+  )
+}
+
+/** Fresh host numbers, or nothing: a stale sample no longer describes the machine. */
+const freshHost = (m: Machine): HostStats | undefined => (m.host && !m.host.stale ? m.host : undefined)
+
+/** What the host does beyond what Pitlane's jobs reserve there: a lower bound, so it never blames other work falsely. Memory only when jobs run on the host itself (not in a macOS VM). */
+function outsideWork(m: Machine): { cpu?: number; mem?: number } {
+  const h = freshHost(m)
+  if (!h) return {}
+  const out: { cpu?: number; mem?: number } = {}
+  const reservedCpu = m.budget.cpus - m.free_cpus
+  if (h.cpu_percent != null && h.cpus) {
+    const cpu = h.cpu_percent - (reservedCpu / h.cpus) * 100
+    if (cpu >= 25) out.cpu = cpu
+  }
+  if (h.mem_used != null && h.mem_total && !h.runtime_mem_total) {
+    const mem = h.mem_used - (parseSize(m.budget.memory) - m.free_memory)
+    if (mem >= 0.15 * h.mem_total) out.mem = mem
+  }
+  return out
+}
+
+function HostPanel({ m, now, className }: { m: Machine; now: number; className?: string }) {
+  const h = m.host
+  if (!h) {
+    return (
+      <Panel title="Host" data-host="none" className={className}>
+        <p className="text-xs text-muted-foreground">{m.online ? "No host stats from this agent version" : "No host stats"}</p>
+      </Panel>
+    )
+  }
+  const loads = [h.load1, h.load5, h.load15]
+  const note = h.stale ? `no recent stats · ${formatAgo(h.sampled_at, now)}` : loads.every((l) => l != null) ? `load ${loads.map((l) => l!.toFixed(1)).join("  ")}` : undefined
+  return (
+    <Panel title="Host" note={note} data-host={h.stale ? "stale" : "fresh"} className={cn(className, h.stale && "[&>*:not(:first-child)]:opacity-50")}>
+      <Bar label="CPU" aria={`${m.name} host CPU`} value={h.cpu_percent ?? 0} total={100}>
+        {h.cpu_percent != null ? <span className="text-foreground">{pct(h.cpu_percent)}</span> : "–"}
+        {h.cpus ? <span> of {h.cpus}</span> : null}
+      </Bar>
+      <Bar label="Memory" aria={`${m.name} host memory`} value={h.mem_used ?? 0} total={h.mem_total ?? 0}>
+        {h.mem_used != null && h.mem_total ? (
+          <>
+            <span className="text-foreground">{num(Math.round(gib(h.mem_used) * 10) / 10)}</span> / {num(Math.round(gib(h.mem_total)))} GiB
+          </>
+        ) : (
+          "–"
+        )}
+      </Bar>
+      {h.runtime_mem_total ? (
+        <p className="text-2xs text-muted-foreground tabular" data-host-vm>
+          Jobs run in a VM: {h.runtime_cpus ? `${h.runtime_cpus} CPU · ` : ""}
+          {num(Math.round(gib(h.runtime_mem_total) * 10) / 10)} GiB
+        </p>
+      ) : null}
+    </Panel>
   )
 }
 
@@ -211,9 +281,11 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
       const t = jobTotal(j.spec)
       return { id: j.id, value: pick(t), title: `${j.project}/${j.scope} · ${unit === "GiB" ? formatBytes(t.memory) : `${formatCpus(t.cpus)} CPU`}` }
     })
+  const outside = outsideWork(m)
+  const busy = [outside.cpu != null && `${pct(outside.cpu)} CPU`, outside.mem != null && `${Math.round(gib(outside.mem))} GiB memory`].filter(Boolean).join(", ")
   return (
-    <div className={cn("rounded-lg border bg-card", !m.online && "bg-transparent")}>
-      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-3 p-4 md:grid-cols-[auto_minmax(0,1fr)_minmax(0,180px)_minmax(0,180px)_auto] md:items-center md:gap-x-6">
+    <div data-machine={m.name} className={cn("rounded-lg border bg-card", !m.online && "bg-transparent")}>
+      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-4 p-4 md:grid-cols-[auto_minmax(0,1fr)_minmax(0,220px)_minmax(0,220px)_auto] md:gap-x-6">
         <span className={cn("flex size-8 items-center justify-center rounded-md border bg-subtle text-muted-foreground", !m.online && "opacity-60")}>
           <Icon className="size-4" />
         </span>
@@ -234,12 +306,27 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
               ))}
             </span>
           </div>
+          {busy && (
+            <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-busy-outside>
+              <span className="size-1.5 shrink-0 rounded-full bg-st-lost" />
+              <span>
+                Busy outside Pitlane: <span className="text-foreground tabular">{busy}</span>
+              </span>
+            </div>
+          )}
         </div>
         <div className="col-start-3 row-start-1 md:col-start-5">
           <MachineMenu m={m} />
         </div>
-        <Meter label="CPU" used={usedCpu} total={m.budget.cpus} segments={segs((t) => t.cpus, "CPU")} className="col-span-3 md:col-span-1 md:col-start-3 md:row-start-1" />
-        <Meter label="Memory" used={usedMem / 1024 ** 3} total={mem / 1024 ** 3} unit="GiB" segments={segs((t) => t.memory / 1024 ** 3, "GiB")} className="col-span-3 md:col-span-1 md:col-start-4 md:row-start-1" />
+        <HostPanel m={m} now={now} className="col-span-3 md:col-span-1 md:col-start-3 md:row-start-1" />
+        <Panel title="Pitlane budget" note="reserved by jobs" data-budget className="col-span-3 md:col-span-1 md:col-start-4 md:row-start-1">
+          <Bar label="CPU" aria={`${m.name} CPU reserved`} value={usedCpu} total={m.budget.cpus} segments={segs((t) => t.cpus, "CPU")}>
+            <span className="text-foreground">{num(usedCpu)}</span> of {num(m.budget.cpus)}
+          </Bar>
+          <Bar label="Memory" aria={`${m.name} memory reserved`} value={gib(usedMem)} total={gib(mem)} segments={segs((t) => gib(t.memory), "GiB")}>
+            <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(mem)} GiB
+          </Bar>
+        </Panel>
       </div>
       {(jobs.length > 0 || held || m.online) && (
         <div className="border-t px-2 py-1.5">
@@ -256,7 +343,7 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
           )}
           {jobs.length === 0 && !held && (
             <div className="flex h-8 items-center px-2 text-xs text-muted-foreground">
-              {m.state === "active" ? "Idle · waiting for a job that fits" : "No running jobs"}
+              {m.state === "active" ? "No Pitlane jobs · waiting for one that fits" : "No Pitlane jobs"}
             </div>
           )}
         </div>
@@ -269,7 +356,8 @@ export function MachinesPage() {
   const search = useSearch({ from: "/app/machines" })
   const navigate = useNavigate({ from: "/machines" })
   const now = useNow()
-  const machines = useQuery(q.machines())
+  // Host stats arrive with no event: re-read them about as often as agents send them.
+  const machines = useQuery({ ...q.machines(), refetchInterval: 15_000 })
   const jobs = useQuery(q.jobs({ states: ["running", "queued"], limit: 400 }))
   const { can } = useSession()
   const [adding, setAdding] = React.useState(!!search.add)
@@ -292,6 +380,14 @@ export function MachinesPage() {
   const usedCpu = online.reduce((a, m) => a + m.budget.cpus - m.free_cpus, 0)
   const totalMem = online.reduce((a, m) => a + parseSize(m.budget.memory), 0)
   const usedMem = online.reduce((a, m) => a + parseSize(m.budget.memory) - m.free_memory, 0)
+  // The hosts as a whole: CPU weighted by cores, memory summed, over machines with fresh stats.
+  const hosts = online.map(freshHost).filter((h): h is HostStats => !!h)
+  const cpuHosts = hosts.filter((h) => h.cpu_percent != null && h.cpus)
+  const hostCores = cpuHosts.reduce((a, h) => a + h.cpus!, 0)
+  const hostCpu = hostCores ? cpuHosts.reduce((a, h) => a + h.cpu_percent! * h.cpus!, 0) / hostCores : undefined
+  const memHosts = hosts.filter((h) => h.mem_used != null && h.mem_total)
+  const hostMemTotal = memHosts.reduce((a, h) => a + h.mem_total!, 0)
+  const hostMemUsed = memHosts.reduce((a, h) => a + h.mem_used!, 0)
 
   return (
     <Page crumbs={[{ label: "Machines" }]}>
@@ -299,8 +395,29 @@ export function MachinesPage() {
         <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="text-base font-semibold">Machines</h1>
-            <p className="mt-0.5 text-sm text-muted-foreground tabular">
-              {online.length} of {ms.length} online · {formatCpus(usedCpu)} of {totalCpu} CPU and {formatGiB(usedMem)} of {formatGiB(totalMem)} GiB in use
+            <p className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-sm text-muted-foreground tabular" data-summary>
+              <span>
+                {online.length} of {ms.length} online
+              </span>
+              {(hostCpu != null || hostMemTotal > 0) && (
+                <span data-summary-host>
+                  Hosts{" "}
+                  {hostCpu != null && (
+                    <>
+                      <span className="text-foreground">{pct(hostCpu)}</span> CPU
+                    </>
+                  )}
+                  {hostCpu != null && hostMemTotal > 0 && ", "}
+                  {hostMemTotal > 0 && (
+                    <>
+                      <span className="text-foreground">{num(Math.round(gib(hostMemUsed)))}</span> of {num(Math.round(gib(hostMemTotal)))} GiB used
+                    </>
+                  )}
+                </span>
+              )}
+              <span data-summary-budget>
+                Pitlane reserved <span className="text-foreground">{formatCpus(usedCpu)}</span> of {totalCpu} CPU, <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(totalMem)} GiB
+              </span>
             </p>
           </div>
           {can("admin") && <Button size="sm" onClick={() => setOpen(true)}>
@@ -331,7 +448,7 @@ export function MachinesPage() {
           )}
         </div>
         <p className="mt-4 text-xs text-muted-foreground">
-          Machines pull work that fits their free budget, choosing by priority, fair share and fit; jobs are counted at their learned cost once their scope has 3 runs. A draining machine finishes its jobs and takes no new ones.
+          Host is the whole machine, Pitlane's jobs and everything else on it. Machines pull work that fits their free Pitlane budget and, on Linux, the memory their host has free, choosing by priority, fair share and fit; jobs are counted at their learned cost once their scope has 3 runs. A draining machine finishes its jobs and takes no new ones.
         </p>
       </div>
       <AddMachineDialog open={adding} onOpenChange={setOpen} />

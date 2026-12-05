@@ -123,23 +123,72 @@ func earliest(a, b time.Time) time.Time {
 }
 
 // schedState is the scheduler's view of the org now: the cached inputs, the machines' last
-// calls (seen, read now if nil) and the open lease polls.
-func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRow) (*sched.State, *base, error) {
+// calls (seen, read now if nil), the open lease polls and the hosts' latest samples. hostStale
+// is when the first of those samples goes stale (zero: none counts).
+func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRow) (st *sched.State, b *base, hostStale time.Time, err error) {
 	if seen == nil {
-		var err error
 		if seen, err = machinesSeen(ctx, t, org); err != nil {
-			return nil, nil, err
+			return nil, nil, time.Time{}, err
 		}
 	}
-	b, err := t.base(ctx, org)
-	if err != nil {
-		return nil, nil, err
+	if b, err = t.base(ctx, org); err != nil {
+		return nil, nil, time.Time{}, err
 	}
-	return b.state(t.now, seen, t.s.waiting(org)), b, nil
+	var h hostInput
+	if b.set.HostMemory {
+		if h.avail, hostStale = t.s.hostMem(org, t.now); len(h.avail) > 0 {
+			// Heartbeats change it without a scheduling change, so the cached inputs have it old.
+			if h.memNow, err = runningMemNow(ctx, t, org); err != nil {
+				return nil, nil, time.Time{}, err
+			}
+		}
+	}
+	return b.state(t.now, seen, t.s.waiting(org), h), b, hostStale, nil
+}
+
+// hostInput is what the hosts' samples add to a decision: per machine with a fresh sample, the
+// memory its host has available, and what each running job uses now (fresh, by job id).
+type hostInput struct {
+	avail  map[string]int64
+	memNow map[string]int64
+}
+
+// apply sets m's host memory and its running jobs' current memory.
+func (h hostInput) apply(m *sched.Machine) {
+	avail, ok := h.avail[m.Name]
+	if !ok {
+		return
+	}
+	m.HostMem = &avail
+	m.Running = slices.Clone(m.Running) // the cached one is shared
+	for i := range m.Running {
+		if n, ok := h.memNow[m.Running[i].ID]; ok {
+			m.Running[i].MemNow = n
+		}
+	}
+}
+
+// runningMemNow is what each running job of the org was last measured to use.
+func runningMemNow(ctx context.Context, q querier, org string) (map[string]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, mem_now FROM jobs WHERE org = ? AND state = 'running'`, org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var n int64
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
 }
 
 // state derives the scheduler's State at now.
-func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string) *sched.State {
+func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string, host hostInput) *sched.State {
 	st := &sched.State{Now: now, Classes: b.classes, Policy: b.set.Policy, Queue: slices.Clone(b.queue)}
 	for _, name := range slices.Sorted(maps.Keys(b.views)) {
 		m := b.views[name].sched // a copy; its Running slice is shared and never changed
@@ -147,6 +196,7 @@ func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string) *
 			m.State = r.state
 			m.Online = now.Sub(r.last) < store.OnlineWindow
 		}
+		host.apply(&m)
 		m.Waiting = slices.Contains(waiting, name)
 		m.Warm = map[string]bool{}
 		for p, at := range b.warm[name] {
@@ -428,7 +478,7 @@ func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error 
 		if queued {
 			var b *base
 			var err error
-			if st, b, err = t.schedState(ctx, org, nil); err != nil {
+			if st, b, _, err = t.schedState(ctx, org, nil); err != nil {
 				return err
 			}
 			set = b.set
