@@ -275,7 +275,7 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 }
 
 // approvalsURL is the web UI's Approvals page on c's server.
-func approvalsURL(c *client.Client) string { return strings.TrimSuffix(c.Server, "/") + "/approvals" }
+func approvalsURL(c *client.Client) string { return c.Server + "/approvals" }
 
 func decidedBy(ap api.Approval) string {
 	if ap.Decision != nil {
@@ -309,8 +309,7 @@ func (a *App) waitApproval(ctx context.Context, cf *cmdFlags, c *client.Client, 
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	// Stale is about the current round; a decision of an earlier one is reported as it was.
-	stale := ap.Stale && ap.Round == round
+	stale := client.RoundStale(ap, round)
 	if cf.c.json {
 		a.printJSON(map[string]any{"approval": ap, "decision": d, "stale": stale})
 	} else {

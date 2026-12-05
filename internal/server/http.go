@@ -124,6 +124,11 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 			}
 			c.who = wh
 		}
+		if op.People && c.auth != "session" && c.auth != "proxy" {
+			writeError(w, api.E(api.CodeForbidden, "do this in the web UI: "+strings.TrimSuffix(s.publicURL(r), "/"),
+				"%s is for people, in the web UI's login, never with a bearer token", op.Name))
+			return
+		}
 		out, err := h(c)
 		switch {
 		case err != nil:

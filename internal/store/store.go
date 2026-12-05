@@ -184,21 +184,21 @@ type Store interface {
 	// after a decision; creating the subject as a draft), refusing past the limits (code
 	// too_large), and replacing the round's attachment of the same kind, variant, role and caption,
 	// which it returns so the caller deletes its file.
-	// A change to a pending round's evidence makes its request again (a new entry), so a decision
-	// naming the old request is refused. only, when set, is a caller below the project's
+	// A change to the current round's attachments counts in its evidence (Approval.Evidence),
+	// so a decision naming what was shown before is refused. only, when set, is a caller below the project's
 	// vcs.expose: it may not write to a subject another name takes part in (forbidden), checked in
 	// the transaction.
 	Attach(ctx context.Context, org string, a api.Attachment, lim AttachLimits, only string) (api.Attachment, []api.Attachment, error)
 	// RequestApproval makes or replaces the pending request of a subject.
 	RequestApproval(ctx context.Context, org string, in ApprovalInput) (api.Approval, error)
 	// DecideApproval decides the pending request: conflict when nothing is pending, or when
-	// d.Request or d.HeadSHA name another request or head than now; forbidden when actor
+	// d.Request, d.Evidence or d.HeadSHA name another request, evidence or head than now; forbidden when actor
 	// requested or attached to the round. The decision records the request's commit.
 	DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) (api.Approval, error)
 	// Approval is one subject's approval with its history and earlier rounds' attachments
 	// (not_found when there is none).
 	Approval(ctx context.Context, org, project, subject string) (api.Approval, error)
-	// ApprovalState is an approval's state, round and request alone, for long polls.
+	// ApprovalState is an approval's state, round, request and evidence alone, for long polls.
 	ApprovalState(ctx context.Context, org, project, subject string) (ApprovalPosition, error)
 	// Approvals lists approvals, most recently updated first, without history.
 	Approvals(ctx context.Context, org string, f ApprovalFilter) ([]api.Approval, error)
@@ -275,15 +275,15 @@ type ApprovalInput struct {
 	HeadSHA          string
 	Agent            *api.WorkAgent
 	Actor            string
-	Source           string // "", "label" or "evidence" (re-made after the evidence changed)
+	Source           string // "" or "label"
 	// Only, when set, is a caller below the project's vcs.expose (see Attach).
 	Only string
 }
 
 // ApprovalPosition is where an approval is: its state, round and request entry.
 type ApprovalPosition struct {
-	State          string
-	Round, Request int
+	State                    string
+	Round, Request, Evidence int
 }
 
 // ApprovalFilter selects approvals: of a project ("" all), in states (none: all), one subject

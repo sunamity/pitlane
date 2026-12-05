@@ -36,7 +36,7 @@ func (e *env) approval(subject string) api.Approval {
 func (e *env) decide(subject, decision, comment, actor string) (api.Approval, error) {
 	e.t.Helper()
 	a := e.approval(subject)
-	return e.s.DecideApproval(e.ctx, org, "demo", subject, api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request, HeadSHA: a.HeadSHA}, actor)
+	return e.s.DecideApproval(e.ctx, org, "demo", subject, api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}, actor)
 }
 
 func (e *env) putPRs(label string, prs ...api.PullRequest) {
@@ -112,7 +112,7 @@ func testApprovals(t *testing.T, e *env) {
 	}
 
 	// Decisions: of the request seen, with a comment when changes are requested.
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first, Evidence: a.Evidence, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("a replaced request: %v", err)
 	}
 	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "  "}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
@@ -124,33 +124,33 @@ func testApprovals(t *testing.T, e *env) {
 	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve"}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("no request named: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, HeadSHA: head2}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head2}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("another head than the decider saw: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, HeadSHA: head1}, "AGENT-tok"); !api.IsCode(err, api.CodeForbidden) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "AGENT-tok"); !api.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("the requester approves its own request: %v", err)
 	}
-	// Evidence that changes while the request is pending makes it again: a decision on what the
-	// decider saw before is refused.
-	seen := a.Request
+	// Evidence that changes while the request is pending (here replaced) counts: a decision on
+	// what the decider saw before is refused. The request stays the agent's.
+	seen := a.Evidence
 	e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 90)
-	if a = e.approval("pr:7"); a.Request == seen || a.State != api.ApprovalPending || a.History[len(a.History)-1].Source != "evidence" || a.RequestSHA != head1 {
+	if a = e.approval("pr:7"); a.Evidence != seen+1 || a.State != api.ApprovalPending || len(a.History) != 2 || a.RequestedBy != "agent-tok" {
 		t.Fatalf("evidence changed: %+v", a)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: seen, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: seen, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("a decision on changed evidence: %v", err)
 	}
-	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request, HeadSHA: head1}, "owner")
+	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "owner")
 	e.must(err)
 	if a.State != api.ApprovalApproved || a.Decision == nil || a.Decision.By != "owner" || a.Decision.HeadSHA != head1 || a.Decision.Comment != "Looks right" ||
-		len(a.History) != 4 || a.History[3].Kind != api.EntryDecided || a.Stale {
+		len(a.History) != 3 || a.History[2].Kind != api.EntryDecided || a.Stale {
 		t.Fatalf("approved: %+v", a)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("decided twice: %v", err)
 	}
 	evs := e.events(api.EvApprovalRequested, api.EvApprovalDecided, api.EvAttachmentAdded)
-	if len(evs) != 9 || evs[8].Type != api.EvApprovalDecided || evs[8].Data["decision"] != api.ApprovalApproved || evs[8].Actor != "owner" {
+	if len(evs) != 8 || evs[7].Type != api.EvApprovalDecided || evs[7].Data["decision"] != api.ApprovalApproved || evs[7].Actor != "owner" {
 		t.Fatalf("events: %+v", evs)
 	}
 	for _, ev := range evs {
@@ -180,7 +180,7 @@ func testApprovals(t *testing.T, e *env) {
 	}
 	a, err = e.decide("pr:7", "changes_requested", "The contrast is too low", "owner")
 	e.must(err)
-	if a.State != api.ApprovalChangesRequested || a.Round != 2 || len(a.History) != 6 {
+	if a.State != api.ApprovalChangesRequested || a.Round != 2 || len(a.History) != 5 {
 		t.Fatalf("changes requested: %+v", a)
 	}
 	if ps, err := e.s.Participants(e.ctx, org, "demo", "pr:7"); err != nil || len(ps) != 1 || ps[0] != "agent-tok" {

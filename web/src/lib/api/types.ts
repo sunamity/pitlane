@@ -747,6 +747,8 @@ export interface Approval {
   round: number
   /** The pending request's entry, which a decision names. */
   request?: number
+  /** Changes to the round's attachments, which a decision names. */
+  evidence: number
   /** Markdown the requester wrote. */
   summary?: string
   requested_by?: string

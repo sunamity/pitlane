@@ -58,6 +58,9 @@ func Document(version string) map[string]any {
 			"name": op.Name, "method": op.Method, "path": op.Path, "scope": op.Scope, "summary": op.Summary,
 			"body": body, "mcp": op.MCP, "params": params,
 		}
+		if op.People {
+			d["people"] = true // a person's web session only, never a bearer token
+		}
 		if op.MCP {
 			d["mcp_tool"] = strings.ReplaceAll(op.Name, ".", "_")
 		}

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -173,7 +172,10 @@ type Approval struct {
 	State        string `json:"state"` // draft | pending | approved | changes_requested
 	Round        int    `json:"round"`
 	// The current round's request (pending, or what the decision decided).
-	Request     int       `json:"request,omitempty"` // its entry seq: decide names it
+	Request int `json:"request,omitempty"` // its entry seq: decide names it
+	// Evidence counts the changes to the round's attachments (added, replaced, deleted): decide
+	// names it, so a decision on evidence that changed since is refused.
+	Evidence    int       `json:"evidence"`
 	Summary     string    `json:"summary,omitempty"`
 	RequestedBy string    `json:"requested_by,omitempty"`
 	RequestedAt time.Time `json:"requested_at,omitzero"`
@@ -198,51 +200,51 @@ type Approval struct {
 // HostActor prefixes the actor of what the VCS sync did (a request from vcs.approval_label).
 const HostActor = "vcs:"
 
-// WithoutHostData returns the approval as caller sees it below the project's vcs.expose,
-// without anything synced from the repository host: the pull request (its number on a branch
-// subject, title, URL, state and head), a pull request subject's branch, whether new commits
-// came (Stale), the summaries of requests the sync made, and every commit except those caller
-// supplied itself (head_sha of its own requests). The approval passed in is not changed.
+// WithoutHostData is the approval as caller sees it below the project's vcs.expose: built from
+// an allow-list, so nothing synced from the repository host reaches it, whatever field is added
+// later. It keeps the subject, the caller's own writing and the round's evidence and decision;
+// of commits, only those caller supplied (its own requests' head_sha); not the pull request (on a
+// branch subject), its title, URL, state or head, nor whether new commits came (Stale), nor the
+// summaries of requests the sync made. The approval passed in is not changed.
 func WithoutHostData(a Approval, caller string) Approval {
-	a.Title, a.URL, a.PRState, a.HeadSHA, a.Stale = a.RequestTitle, "", "", "", false
-	if pr, _, _ := ParseSubject(a.Subject); pr > 0 {
-		a.Branch = ""
-	} else {
-		a.PR = 0
-	}
-	if strings.HasPrefix(a.RequestedBy, HostActor) {
-		a.Summary = ""
-	}
-	// The commits caller supplied: its own requests' (it must give head_sha below vcs.expose).
 	own := map[string]bool{}
-	if SameSubmitter(a.RequestedBy, caller) && a.RequestSHA != "" {
+	if SameSubmitter(a.RequestedBy, caller) {
 		own[a.RequestSHA] = true
 	}
 	for _, e := range a.History {
-		if e.Kind == EntryRequested && SameSubmitter(e.By, caller) && e.HeadSHA != "" {
+		if e.Kind == EntryRequested && SameSubmitter(e.By, caller) {
 			own[e.HeadSHA] = true
 		}
 	}
-	if !own[a.RequestSHA] {
-		a.RequestSHA = ""
-	}
-	if a.Decision != nil && !own[a.Decision.HeadSHA] {
-		d := *a.Decision
-		d.HeadSHA = ""
-		a.Decision = &d
-	}
-	if a.History != nil {
-		a.History = slices.Clone(a.History)
-		for i, e := range a.History {
-			if strings.HasPrefix(e.By, HostActor) {
-				a.History[i].Summary = ""
-			}
-			if !own[e.HeadSHA] {
-				a.History[i].HeadSHA = ""
-			}
+	ownSHA := func(sha string) string {
+		if own[sha] {
+			return sha
 		}
+		return ""
 	}
-	return a
+	hostText := func(by, text string) string {
+		if strings.HasPrefix(by, HostActor) {
+			return ""
+		}
+		return text
+	}
+	v := Approval{ID: a.ID, Project: a.Project, Subject: a.Subject, Title: a.RequestTitle, Agent: a.Agent, State: a.State, Round: a.Round,
+		Request: a.Request, Evidence: a.Evidence, Summary: hostText(a.RequestedBy, a.Summary), RequestedBy: a.RequestedBy,
+		RequestedAt: a.RequestedAt, RequestSHA: ownSHA(a.RequestSHA), Attachments: a.Attachments, Earlier: a.Earlier,
+		UpdatedAt: a.UpdatedAt, Notice: a.Notice, RequestTitle: a.RequestTitle}
+	if pr, branch, _ := ParseSubject(a.Subject); pr > 0 {
+		v.PR = pr
+	} else {
+		v.Branch = branch
+	}
+	if d := a.Decision; d != nil {
+		v.Decision = &ApprovalDecision{Decision: d.Decision, By: d.By, At: d.At, HeadSHA: ownSHA(d.HeadSHA), Comment: d.Comment}
+	}
+	for _, e := range a.History {
+		e.Summary, e.HeadSHA = hostText(e.By, e.Summary), ownSHA(e.HeadSHA)
+		v.History = append(v.History, e)
+	}
+	return v
 }
 
 // ApprovalNotice goes with every approval that carries written text.
@@ -264,12 +266,13 @@ type ApprovalRequest struct {
 type DecideRequest struct {
 	Decision string `json:"decision"` // approved (or approve) | changes_requested
 	Comment  string `json:"comment,omitempty"`
-	// Request is the request entry the decider saw (Approval.Request), and HeadSHA the subject's
-	// head commit it saw (Approval.HeadSHA): the decision is refused (conflict) when a request
-	// replaced it (a new request, or a change to the round's evidence) or the head moved
-	// meanwhile. The decision is recorded at the request's commit (Approval.RequestSHA).
-	Request int    `json:"request"`
-	HeadSHA string `json:"head_sha,omitempty"`
+	// Request, Evidence and HeadSHA are what the decider saw (Approval.Request, .Evidence,
+	// .HeadSHA): the decision is refused (conflict) when a new request replaced it, the round's
+	// evidence changed or the head moved meanwhile. It is recorded at the request's commit
+	// (Approval.RequestSHA).
+	Request  int    `json:"request"`
+	Evidence int    `json:"evidence"`
+	HeadSHA  string `json:"head_sha,omitempty"`
 }
 
 // NormalizeDecision accepts approve/approved and decline/changes_requested/request_changes.

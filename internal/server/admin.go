@@ -101,12 +101,13 @@ type schemaOp struct {
 	Scope   string `json:"scope"`
 	Summary string `json:"summary"`
 	MCP     bool   `json:"mcp"`
+	People  bool   `json:"people,omitempty"`
 }
 
 func (s *Server) schema(c *call) (any, error) {
 	ops := make([]schemaOp, 0, len(api.Ops))
 	for _, o := range api.Ops {
-		ops = append(ops, schemaOp{o.Name, o.Method, o.Path, o.Scope, o.Summary, o.MCP})
+		ops = append(ops, schemaOp{o.Name, o.Method, o.Path, o.Scope, o.Summary, o.MCP, o.People})
 	}
 	return map[string]any{"ops": ops, "event_types": api.EventTypes, "error_codes": api.ErrorCodes}, nil
 }

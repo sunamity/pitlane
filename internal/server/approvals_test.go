@@ -190,7 +190,7 @@ func TestApprovals(t *testing.T) {
 		t.Fatalf("the owner's view: %+v", full)
 	}
 
-	// Who sees it: below vcs.expose (operate) only the agent that asked.
+	// Below vcs.expose (operate), neither the reader nor the stranger sees it.
 	h.fail("GET", approvalPath("pr:7", ""), reader, nil, api.CodeForbidden)
 	h.fail("GET", approvalPath("pr:7", ""), stranger, nil, api.CodeForbidden)
 	// Below vcs.expose, no pull request subjects at all.
@@ -235,14 +235,14 @@ func TestApprovals(t *testing.T) {
 	waited := make(chan api.Approval, 1)
 	go func() {
 		var w api.Approval
-		resp, data := h.do("GET", approvalPath("pr:7", "?wait_ms=20000"), agent, nil)
+		resp, data := h.do("GET", approvalPath("pr:7", "?wait_ms=20000&round=1"), agent, nil) // its round: new evidence in it does not end the wait
 		if resp.StatusCode == 200 {
 			json.Unmarshal(data, &w)
 		}
 		waited <- w
 	}()
 	time.Sleep(100 * time.Millisecond)
-	seen := api.DecideRequest{Decision: "approved", Comment: "Ship it, @dev-a", Request: a.Request, HeadSHA: a.HeadSHA}
+	seen := api.DecideRequest{Decision: "approved", Comment: "Ship it, @dev-a", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}
 	// No bearer token decides, whatever its scope: an agent may hold one.
 	for _, tok := range []string{agent, ops, h.admin} {
 		h.fail("POST", approvalPath("pr:7", "/decide"), tok, seen, api.CodeForbidden)
@@ -255,14 +255,20 @@ func TestApprovals(t *testing.T) {
 		d    api.DecideRequest
 		code string
 	}{
-		{api.DecideRequest{Decision: "approved", Request: a.Request + 1, HeadSHA: sha}, api.CodeConflict},                 // another request
-		{api.DecideRequest{Decision: "approved", Request: a.Request, HeadSHA: strings.Repeat("b", 40)}, api.CodeConflict}, // another head
-		{api.DecideRequest{Decision: "approved", HeadSHA: sha}, api.CodeBadRequest},                                       // no request
-		{api.DecideRequest{Decision: "changes_requested", Request: a.Request, HeadSHA: sha}, api.CodeBadRequest},          // no comment
+		{api.DecideRequest{Decision: "approved", Request: a.Request + 1, Evidence: a.Evidence, HeadSHA: sha}, api.CodeConflict},                 // another request
+		{api.DecideRequest{Decision: "approved", Request: a.Request, Evidence: a.Evidence, HeadSHA: strings.Repeat("b", 40)}, api.CodeConflict}, // another head
+		{api.DecideRequest{Decision: "approved", Evidence: a.Evidence, HeadSHA: sha}, api.CodeBadRequest},                                       // no request
+		{api.DecideRequest{Decision: "changes_requested", Request: a.Request, Evidence: a.Evidence, HeadSHA: sha}, api.CodeBadRequest},          // no comment
 	} {
 		resp, data := owner.decide("pr:7", c.d)
 		h.wantError(fmt.Sprintf("%+v", c.d), resp, data, c.code)
 	}
+	// Evidence that changes after the owner looked: the decision is refused, then made again.
+	h.attach(agent, "pr:7", url.Values{"caption": {"one more"}}, pngOf(color.Gray{Y: 128}))
+	resp, data = owner.decide("pr:7", seen)
+	h.wantError("changed evidence", resp, data, api.CodeConflict)
+	h.call("GET", approvalPath("pr:7", ""), ops, nil, &a)
+	seen.Evidence = a.Evidence
 	resp, data = owner.decide("pr:7", seen)
 	var decided api.Approval
 	if json.Unmarshal(data, &decided); resp.StatusCode != 200 || decided.State != api.ApprovalApproved || decided.Decision.By != "owner" || decided.Decision.HeadSHA != sha {
@@ -280,7 +286,7 @@ func TestApprovals(t *testing.T) {
 	// Events: requested, attachments, decided; no text in them, readable by read.
 	var evs []api.Event
 	h.call("GET", "/v1/events/list?types=approval.requested,approval.decided,attachment.added", reader, nil, &evs)
-	if len(evs) != 5 || evs[4].Type != api.EvApprovalDecided || evs[4].Data["decision"] != "approved" {
+	if len(evs) != 6 || evs[5].Type != api.EvApprovalDecided || evs[5].Data["decision"] != "approved" {
 		t.Fatalf("events: %+v", evs)
 	}
 	raw, _ := json.Marshal(evs)
@@ -471,7 +477,7 @@ func TestApprovalBelowExpose(t *testing.T) {
 	if full.PR != 12 || full.Title != "fix: empty state" || full.HeadSHA != prHead || !full.Stale {
 		t.Fatalf("the owner's view: %+v", full)
 	}
-	resp, data = h.login(ops).decide("branch:agent/fix", api.DecideRequest{Decision: "approved", Request: full.Request, HeadSHA: full.HeadSHA})
+	resp, data = h.login(ops).decide("branch:agent/fix", api.DecideRequest{Decision: "approved", Request: full.Request, Evidence: full.Evidence, HeadSHA: full.HeadSHA})
 	wantStatus(t, resp, data, 200)
 	h.call("GET", approvalPath("branch:agent/fix", ""), agent, nil, &a)
 	if a.State != api.ApprovalApproved || a.Decision.HeadSHA != mine || a.Stale || a.HeadSHA != "" || a.History[1].HeadSHA != mine {
@@ -495,7 +501,7 @@ func TestApprovalRetention(t *testing.T) {
 	at := h.attach(agent, "pr:3", nil, pngOf(color.White))
 	var a api.Approval
 	h.call("POST", approvalPath("pr:3", "/request"), agent, api.ApprovalRequest{Summary: "s"}, &a)
-	resp, data := h.login(ops).decide("pr:3", api.DecideRequest{Decision: "approved", Request: a.Request, HeadSHA: a.HeadSHA})
+	resp, data := h.login(ops).decide("pr:3", api.DecideRequest{Decision: "approved", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA})
 	wantStatus(t, resp, data, 200)
 	file := h.srv.attachmentFile(api.DefaultOrg, mustAttachment(t, h, at.ID))
 	stray := filepath.Join(filepath.Dir(file), "stray.png")

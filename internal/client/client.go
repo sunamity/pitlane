@@ -467,12 +467,20 @@ func (c *Client) Approvals(ctx context.Context, project, state, subject string) 
 	return out, c.Do(ctx, "approvals.list", nil, q, nil, &out)
 }
 
-// Approval is one subject's approval; with waitMs > 0 it waits up to that long while the
-// approval is pending or draft.
+// Approval is one subject's approval; with waitMs > 0 it waits up to that long until it is
+// decided or moves on.
 func (c *Client) Approval(ctx context.Context, project, subject string, waitMs int64) (api.Approval, error) {
-	var q url.Values
+	return c.approvalIn(ctx, project, subject, 0, waitMs)
+}
+
+// approvalIn is Approval waiting on round only (0: any change).
+func (c *Client) approvalIn(ctx context.Context, project, subject string, round int, waitMs int64) (api.Approval, error) {
+	q := url.Values{}
 	if waitMs > 0 {
-		q = url.Values{"wait_ms": {strconv.FormatInt(waitMs, 10)}}
+		q.Set("wait_ms", strconv.FormatInt(waitMs, 10))
+		if round > 0 {
+			q.Set("round", strconv.Itoa(round))
+		}
 	}
 	var out api.Approval
 	return out, c.Do(ctx, "approvals.get", approvalPath(project, subject), q, nil, &out)
@@ -496,8 +504,7 @@ func RoundDecision(a api.Approval, round int) *api.ApprovalEntry {
 // undecided.
 func (c *Client) WaitDecision(ctx context.Context, a api.Approval, round int, until time.Time) (api.Approval, *api.ApprovalEntry, error) {
 	if a.State == api.ApprovalDraft && a.Round == round {
-		return a, nil, &api.Error{Code: api.CodeBadRequest, Status: 400, Message: fmt.Sprintf("%s %s has no request in round %d: nothing to wait for", a.Project, a.Subject, a.Round),
-			Next: "approvals.request"}
+		return a, nil, api.E(api.CodeBadRequest, "approvals.request", "%s %s has no request in round %d: nothing to wait for", a.Project, a.Subject, a.Round)
 	}
 	for {
 		if d := RoundDecision(a, round); d != nil {
@@ -510,20 +517,19 @@ func (c *Client) WaitDecision(ctx context.Context, a api.Approval, round int, un
 			}
 		}
 		var err error
-		if a, err = c.Approval(ctx, a.Project, a.Subject, wait); err != nil {
+		if a, err = c.approvalIn(ctx, a.Project, a.Subject, round, wait); err != nil {
 			return a, nil, err
 		}
 	}
 }
 
+// RoundStale reports whether a's round is round and approved at an older commit than its head:
+// a decision of an earlier round is reported as it was.
+func RoundStale(a api.Approval, round int) bool { return a.Round == round && a.Stale }
+
 func (c *Client) RequestApproval(ctx context.Context, project, subject string, r api.ApprovalRequest) (api.Approval, error) {
 	var out api.Approval
 	return out, c.Do(ctx, "approvals.request", approvalPath(project, subject), nil, r, &out)
-}
-
-func (c *Client) Decide(ctx context.Context, project, subject string, d api.DecideRequest) (api.Approval, error) {
-	var out api.Approval
-	return out, c.Do(ctx, "approvals.decide", approvalPath(project, subject), nil, d, &out)
 }
 
 // Attach uploads an attachment: file as the body (nil for a link in meta's url), with meta

@@ -116,18 +116,21 @@ CREATE TABLE IF NOT EXISTS vcs_release (
 	PRIMARY KEY (org, project));
 CREATE TABLE IF NOT EXISTS approvals (
 	org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, id TEXT NOT NULL UNIQUE, pr INTEGER NOT NULL,
-	branch TEXT NOT NULL, state TEXT NOT NULL, round INTEGER NOT NULL, request INTEGER NOT NULL, title TEXT NOT NULL,
+	branch TEXT NOT NULL, state TEXT NOT NULL, round INTEGER NOT NULL, request INTEGER NOT NULL, evidence INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL,
 	agent TEXT NOT NULL, pr_state TEXT NOT NULL DEFAULT '', closed_at INTEGER, label_seen INTEGER NOT NULL DEFAULT 0,
 	decided_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (org, project, subject));
 CREATE INDEX IF NOT EXISTS approvals_updated ON approvals (org, updated_at);
 CREATE TABLE IF NOT EXISTS approval_entries (
 	org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
-	round INTEGER NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, head_sha TEXT NOT NULL, summary TEXT NOT NULL,
+	round INTEGER NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, by_fold TEXT NOT NULL, head_sha TEXT NOT NULL, summary TEXT NOT NULL,
 	decision TEXT NOT NULL, comment TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (org, project, subject, seq));
+CREATE INDEX IF NOT EXISTS approval_entries_by ON approval_entries (org, by_fold) WHERE kind = 'requested';
 CREATE TABLE IF NOT EXISTS attachments (
 	id TEXT PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, round INTEGER NOT NULL,
 	kind TEXT NOT NULL, variant TEXT NOT NULL, role TEXT NOT NULL, caption TEXT NOT NULL, content_type TEXT NOT NULL,
-	size INTEGER NOT NULL, url TEXT NOT NULL, file TEXT NOT NULL, uploaded_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+	size INTEGER NOT NULL, url TEXT NOT NULL, file TEXT NOT NULL, uploaded_by TEXT NOT NULL, uploaded_by_fold TEXT NOT NULL,
+	created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS attachments_by ON attachments (org, uploaded_by_fold);
 CREATE INDEX IF NOT EXISTS attachments_subject ON attachments (org, project, subject, round);
 `
 

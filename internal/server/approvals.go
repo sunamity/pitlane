@@ -182,8 +182,12 @@ func (s *Server) approvalsGet(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Wait for a decision, or for the approval to move on (a new request or round), which a
-	// waiter pinned to its request must see too.
+	round, err := queryInt(c, "round", 0)
+	if err != nil {
+		return nil, err
+	}
+	// Wait for a decision, or for the approval to move on: with round, only to the next round
+	// (a waiter on its round ignores new requests and evidence in it); else any change.
 	ctx, org := c.r.Context(), c.org()
 	var start store.ApprovalPosition
 	err = s.poll(ctx, wait, func() (bool, error) {
@@ -191,7 +195,11 @@ func (s *Server) approvalsGet(c *call) (any, error) {
 		if start == (store.ApprovalPosition{}) {
 			start = pos
 		}
-		return err != nil || api.Decided(pos.State) || pos != start, err
+		moved := pos != start
+		if round > 0 {
+			moved = pos.Round != int(round)
+		}
+		return err != nil || api.Decided(pos.State) || moved, err
 	})
 	if err != nil {
 		return nil, err
@@ -243,11 +251,6 @@ func (s *Server) approvalsDecide(c *call) (any, error) {
 	p, subject, err := s.approvalSubject(c)
 	if err != nil {
 		return nil, err
-	}
-	// A person decides, in the web UI: never a bearer token, which an agent could hold.
-	if c.auth != "session" && c.auth != "proxy" {
-		return nil, api.E(api.CodeForbidden, "decide in the web UI: "+strings.TrimSuffix(s.publicURL(c.r), "/")+"/approvals",
-			"approvals are decided by a person in the web UI, not with a bearer token")
 	}
 	if err := s.approvalHidden(c, p, subject); err != nil {
 		return nil, err

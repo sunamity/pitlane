@@ -40,14 +40,13 @@ var ReleaseRepo = ""
 
 // Process exit codes (see `pitlane help exit-codes`).
 const (
-	ExitOK       = 0
-	ExitFailed   = 1 // a job failed without an exit code, or doctor checks failed
-	ExitUsage    = 2 // bad usage, or a server/client error (and job state error)
-	ExitDeclined = 3 // not taken: declined or withdrawn
-	ExitLost     = 4 // the job was lost (lease expired too often)
-	// ExitApprovalGone: the approval `approvals --wait` waited on was deleted (retention).
-	ExitApprovalGone = 4
-	ExitCancelled    = 130 // cancelled, or interrupted by SIGINT/SIGTERM
+	ExitOK           = 0
+	ExitFailed       = 1        // a job failed without an exit code, or doctor checks failed
+	ExitUsage        = 2        // bad usage, or a server/client error (and job state error)
+	ExitDeclined     = 3        // not taken: declined or withdrawn
+	ExitLost         = 4        // the job was lost (lease expired too often)
+	ExitApprovalGone = ExitLost // the approval `approvals --wait` waited on was deleted (retention)
+	ExitCancelled    = 130      // cancelled, or interrupted by SIGINT/SIGTERM
 )
 
 // App holds everything a command touches outside the process, so tests can replace it.

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { Browser, BrowserContext, Page } from "@playwright/test"
 import { expect, hardened, test } from "./fixtures"
-import { env, login, pl } from "./pitlane"
+import { env, login, pl, sessionPost } from "./pitlane"
 
 // Approvals against a real server, with the stand-in GitHub of run.sh: an agent (a submit token)
 // attaches real screenshots of this UI in light and dark, before and after, a video and a preview
@@ -331,13 +331,10 @@ async function declineInSession(page: Page, subject: string) {
   const path = `/v1/projects/${project()}/approvals/${encodeURIComponent(subject)}`
   const a = await page.request.get(path)
   if (!a.ok()) return
-  const ap = (await a.json()) as { state: string; request: number; head_sha?: string }
+  const ap = (await a.json()) as { state: string; request: number; evidence: number; head_sha?: string }
   if (ap.state !== "pending") return
-  const { csrf } = (await (await page.request.get("/v1/session")).json()) as { csrf: string }
-  await page.request.post(`${path}/decide`, {
-    headers: { "X-Pitlane-CSRF": csrf },
-    data: { decision: "changes_requested", comment: "e2e cleanup", request: ap.request, head_sha: ap.head_sha },
-  })
+  const res = await sessionPost(page, `${path}/decide`, { decision: "changes_requested", comment: "e2e cleanup", request: ap.request, evidence: ap.evidence, head_sha: ap.head_sha })
+  if (!res.ok()) throw new Error(`cleanup of ${subject}: ${res.status()} ${await res.text()}`)
 }
 
 function writeTemp(file: string, content: string): string {

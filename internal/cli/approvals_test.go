@@ -51,7 +51,7 @@ func TestApprovalsWait(t *testing.T) {
 			t.Errorf("%s stale=%v: exit %d, want %d: %s %s", c.final.State, c.final.Stale, code, c.code, ta.out.String(), ta.errb.String())
 		}
 		calls := f.CallsOf("approvals.get")
-		if len(calls) != 3 || calls[0].Path["subject"] != "pr:7" || calls[1].Query["wait_ms"][0] != "60000" {
+		if len(calls) != 3 || calls[0].Path["subject"] != "pr:7" || calls[1].Query["wait_ms"][0] != "60000" || calls[1].Query["round"][0] != "1" {
 			t.Fatalf("calls: %+v", calls)
 		}
 		if c.final.State == api.ApprovalChangesRequested && !strings.Contains(ta.out.String(), "Raise the contrast") {

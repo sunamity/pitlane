@@ -34,6 +34,12 @@ export function jobId(out: string): string {
   return id
 }
 
+/** POSTs as the page's web session: with its cookie and the CSRF token of GET /v1/session. */
+export async function sessionPost(page: Page, path: string, data: object) {
+  const { csrf } = (await (await page.request.get("/v1/session")).json()) as { csrf: string }
+  return page.request.post(path, { headers: { "X-Pitlane-CSRF": csrf }, data })
+}
+
 export async function login(page: Page, token: string) {
   await page.goto("/login")
   await page.getByPlaceholder("plt_…").fill(token)

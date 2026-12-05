@@ -18,13 +18,14 @@ import (
 // server's). A subject's round groups the evidence of one request: attachments and requests
 // after a decision open the next round.
 
-const approvalCols = `id, project, subject, pr, branch, state, round, request, title, agent, pr_state, label_seen, updated_at`
+const approvalCols = `id, project, subject, pr, branch, state, round, request, evidence, title, agent, pr_state, label_seen, updated_at`
 
 type approvalRow struct {
 	id, project, subject string
 	pr                   int
 	branch, state        string
 	round, request       int
+	evidence             int // changes to the round's attachments
 	title, agent         string
 	prState              string
 	labelSeen            bool
@@ -33,7 +34,7 @@ type approvalRow struct {
 
 func scanApprovalRow(sc interface{ Scan(...any) error }) (approvalRow, error) {
 	var r approvalRow
-	err := sc.Scan(&r.id, &r.project, &r.subject, &r.pr, &r.branch, &r.state, &r.round, &r.request, &r.title, &r.agent, &r.prState, &r.labelSeen, &r.updated)
+	err := sc.Scan(&r.id, &r.project, &r.subject, &r.pr, &r.branch, &r.state, &r.round, &r.request, &r.evidence, &r.title, &r.agent, &r.prState, &r.labelSeen, &r.updated)
 	return r, err
 }
 
@@ -72,14 +73,17 @@ func (t *txn) subject(ctx context.Context, org, project, subject string) (approv
 	if api.Decided(r.state) {
 		r.round++
 		r.state, r.request = api.ApprovalDraft, 0
-		_, err = t.ExecContext(ctx, `UPDATE approvals SET round = ?, state = ?, request = 0, updated_at = ? WHERE org = ? AND id = ?`,
+		r.evidence = 0
+		_, err = t.ExecContext(ctx, `UPDATE approvals SET round = ?, state = ?, request = 0, evidence = 0, updated_at = ? WHERE org = ? AND id = ?`,
 			r.round, r.state, ms(t.now), org, r.id)
 	}
 	return r, err
 }
 
-func (t *txn) touchApproval(ctx context.Context, org, id string) error {
-	_, err := t.ExecContext(ctx, `UPDATE approvals SET updated_at = ? WHERE org = ? AND id = ?`, ms(t.now), org, id)
+// evidenceChanged records a change to the current round's attachments: a decision on what was
+// shown before is refused (DecideApproval).
+func (t *txn) evidenceChanged(ctx context.Context, org, id string) error {
+	_, err := t.ExecContext(ctx, `UPDATE approvals SET evidence = evidence + 1, updated_at = ? WHERE org = ? AND id = ?`, ms(t.now), org, id)
 	return err
 }
 
@@ -132,19 +136,16 @@ func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim st
 			}
 		}
 		a.ID, a.CreatedAt = newID("at"), t.now
-		if _, err := t.ExecContext(ctx, `INSERT INTO attachments (id, org, project, subject, round, kind, variant, role, caption, content_type, size, url, file, uploaded_by, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, org, a.Project, a.Subject, a.Round, a.Kind, a.Variant, a.Role, a.Caption,
-			a.ContentType, a.Size, a.URL, a.File, a.UploadedBy, ms(t.now)); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO attachments (id, org, project, subject, round, kind, variant, role, caption, content_type, size, url, file,
+			uploaded_by, uploaded_by_fold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, org, a.Project, a.Subject, a.Round, a.Kind,
+			a.Variant, a.Role, a.Caption, a.ContentType, a.Size, a.URL, a.File, a.UploadedBy, api.FoldName(a.UploadedBy), ms(t.now)); err != nil {
 			return err
 		}
-		if err := t.touchApproval(ctx, org, r.id); err != nil {
+		if err := t.evidenceChanged(ctx, org, r.id); err != nil {
 			return err
 		}
-		if err := t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentAdded, Actor: a.UploadedBy, Project: a.Project,
-			Data: map[string]any{"approval": r.id, "attachment": a.ID, "kind": a.Kind, "round": a.Round}}); err != nil {
-			return err
-		}
-		return t.reissue(ctx, newHeads(t, org), &r, a.UploadedBy)
+		return t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentAdded, Actor: a.UploadedBy, Project: a.Project,
+			Data: map[string]any{"approval": r.id, "attachment": a.ID, "kind": a.Kind, "round": a.Round}})
 	})
 	a.CreatedAt = a.CreatedAt.UTC()
 	return a, replaced, err
@@ -184,8 +185,9 @@ func (t *txn) request(ctx context.Context, h *heads, r *approvalRow, in store.Ap
 	if err != nil {
 		return err
 	}
-	if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, head_sha, summary, decision, comment, source)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)`, org, r.project, r.subject, seq, api.EntryRequested, r.round, ms(t.now), in.Actor, head, in.Summary, in.Source); err != nil {
+	if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)`, org, r.project, r.subject, seq, api.EntryRequested, r.round, ms(t.now), in.Actor, api.FoldName(in.Actor),
+		head, in.Summary, in.Source); err != nil {
 		return err
 	}
 	r.state, r.request = api.ApprovalPending, seq
@@ -203,21 +205,6 @@ func (t *txn) request(ctx context.Context, h *heads, r *approvalRow, in store.Ap
 		Data: map[string]any{"approval": r.id, "request": seq, "round": r.round}})
 }
 
-// reissue makes a pending request again after its round's evidence changed, by actor: the same
-// summary and commit under a new entry (source "evidence"), so a decision naming the old one is
-// refused. A round that is not pending is left alone.
-func (t *txn) reissue(ctx context.Context, h *heads, r *approvalRow, actor string) error {
-	if r.state != api.ApprovalPending {
-		return nil
-	}
-	var summary, head string
-	if err := t.QueryRowContext(ctx, `SELECT summary, head_sha FROM approval_entries WHERE org = ? AND project = ? AND subject = ? AND seq = ?`,
-		h.org, r.project, r.subject, r.request).Scan(&summary, &head); err != nil {
-		return err
-	}
-	return t.request(ctx, h, r, store.ApprovalInput{Project: r.project, Subject: r.subject, Summary: summary, HeadSHA: head, Actor: actor, Source: "evidence"})
-}
-
 // onlyParticipant refuses (forbidden) a write by only (a caller below the project's vcs.expose,
 // "" for anyone else) to a subject another name requested or attached to: taking part would let
 // it read that one's approval.
@@ -229,11 +216,9 @@ func (t *txn) onlyParticipant(ctx context.Context, org, project, subject, only s
 	if err != nil {
 		return err
 	}
-	for _, n := range names {
-		if !api.SameSubmitter(n, only) {
-			return api.E(api.CodeForbidden, "ask an admin to set vcs.expose: read in project "+project,
-				"%s %s is another's approval, which %s may not read", project, subject, only)
-		}
+	if slices.ContainsFunc(names, func(n string) bool { return !api.SameSubmitter(n, only) }) {
+		return api.E(api.CodeForbidden, "ask an admin to set vcs.expose: read in project "+project,
+			"%s %s is another's approval, which %s may not read", project, subject, only)
 	}
 	return nil
 }
@@ -283,7 +268,9 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 			}
 			return api.E(api.CodeConflict, "approvals.get", "%s %s is not pending: %s", project, subject, what)
 		case d.Request != r.request:
-			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: request %d was replaced by request %d (a new request, or changed evidence)", project, subject, d.Request, r.request)
+			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: request %d was replaced by request %d", project, subject, d.Request, r.request)
+		case d.Evidence != r.evidence:
+			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: its attachments changed since", project, subject)
 		}
 		h := newHeads(t, org)
 		_, now, err := h.of(ctx, r)
@@ -291,17 +278,15 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 			return err
 		}
 		if d.HeadSHA != now {
-			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: the head moved to %s since %s", project, subject, shortSHA(now), shortSHA(d.HeadSHA))
+			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: the head moved to %s since %s", project, subject, cmp.Or(short(now), "none"), cmp.Or(short(d.HeadSHA), "none"))
 		}
 		// Nobody approves what they asked for or showed.
 		names, err := participants(ctx, t, org, project, subject, r.round)
 		if err != nil {
 			return err
 		}
-		for _, n := range names {
-			if api.SameSubmitter(n, actor) {
-				return api.E(api.CodeForbidden, "ask another person to decide", "%s requested or attached to this round of %s %s: it may not decide it", actor, project, subject)
-			}
+		if slices.ContainsFunc(names, func(n string) bool { return api.SameSubmitter(n, actor) }) {
+			return api.E(api.CodeForbidden, "ask another person to decide", "%s requested or attached to this round of %s %s: it may not decide it", actor, project, subject)
 		}
 		// The decision is about the evidence: at the request's commit.
 		var head string
@@ -313,8 +298,9 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 		if err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, head_sha, summary, decision, comment, source)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '')`, org, project, subject, seq, api.EntryDecided, r.round, ms(t.now), actor, head, d.Decision, d.Comment); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '')`, org, project, subject, seq, api.EntryDecided, r.round, ms(t.now), actor, api.FoldName(actor),
+			head, d.Decision, d.Comment); err != nil {
 			return err
 		}
 		r.state = d.Decision
@@ -345,7 +331,7 @@ func (s *Store) Approval(ctx context.Context, org, project, subject string) (api
 
 func (s *Store) ApprovalState(ctx context.Context, org, project, subject string) (store.ApprovalPosition, error) {
 	var p store.ApprovalPosition
-	err := s.db.QueryRowContext(ctx, `SELECT state, round, request FROM approvals WHERE org = ? AND project = ? AND subject = ?`, org, project, subject).Scan(&p.State, &p.Round, &p.Request)
+	err := s.db.QueryRowContext(ctx, `SELECT state, round, request, evidence FROM approvals WHERE org = ? AND project = ? AND subject = ?`, org, project, subject).Scan(&p.State, &p.Round, &p.Request, &p.Evidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, notFound("approval", project+" "+subject, "approvals.list")
 	}
@@ -418,23 +404,22 @@ func (s *Store) Participants(ctx context.Context, org, project, subject string) 
 	return participants(ctx, s.db, org, project, subject, -1)
 }
 
-// participantSubjects are the subjects name requested or attached to, as "project\x00subject".
+// participantSubjects are the subjects name requested or attached to, as "project\x00subject"
+// (by the folded names, indexed, which compare as api.SameSubmitter does).
 func (s *Store) participantSubjects(ctx context.Context, org, name string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT project, subject, by FROM approval_entries WHERE org = ?1 AND kind = 'requested'
-		UNION SELECT project, subject, uploaded_by FROM attachments WHERE org = ?1`, org)
+	rows, err := s.db.QueryContext(ctx, `SELECT project, subject FROM approval_entries WHERE org = ?1 AND by_fold = ?2 AND kind = 'requested'
+		UNION SELECT project, subject FROM attachments WHERE org = ?1 AND uploaded_by_fold = ?2`, org, api.FoldName(name))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []string{}
 	for rows.Next() {
-		var p, sub, by string
-		if err := rows.Scan(&p, &sub, &by); err != nil {
+		var p, sub string
+		if err := rows.Scan(&p, &sub); err != nil {
 			return nil, err
 		}
-		if api.SameSubmitter(by, name) {
-			out = append(out, p+"\x00"+sub)
-		}
+		out = append(out, p+"\x00"+sub)
 	}
 	return out, rows.Err()
 }
@@ -490,27 +475,15 @@ func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string) (ap
 		if err != nil || !ok {
 			return err
 		}
-		if err := t.touchApproval(ctx, org, r.id); err != nil {
-			return err
+		if a.Round == r.round {
+			if err := t.evidenceChanged(ctx, org, r.id); err != nil {
+				return err
+			}
 		}
-		if err := t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentDeleted, Actor: actor, Project: a.Project,
-			Data: map[string]any{"approval": r.id, "attachment": a.ID}}); err != nil {
-			return err
-		}
-		if a.Round != r.round {
-			return nil
-		}
-		return t.reissue(ctx, newHeads(t, org), &r, actor)
+		return t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentDeleted, Actor: actor, Project: a.Project,
+			Data: map[string]any{"approval": r.id, "attachment": a.ID}})
 	})
 	return a, err
-}
-
-// shortSHA is a commit's first 12 digits ("none" for "").
-func shortSHA(sha string) string {
-	if sha == "" {
-		return "none"
-	}
-	return sha[:min(12, len(sha))]
 }
 
 func (s *Store) PurgeApprovals(ctx context.Context, org string, before time.Time) ([]api.Attachment, int, error) {
@@ -649,7 +622,7 @@ func (h *heads) of(ctx context.Context, r approvalRow) (*api.PullRequest, string
 func (h *heads) view(ctx context.Context, r approvalRow, full bool) (api.Approval, error) {
 	q, org := h.q, h.org
 	a := api.Approval{ID: r.id, Project: r.project, Subject: r.subject, PR: r.pr, Branch: r.branch, Title: r.title, PRState: r.prState,
-		State: r.state, Round: r.round, Request: r.request, Attachments: []api.Attachment{}, UpdatedAt: fromMs(r.updated), RequestTitle: r.title}
+		State: r.state, Round: r.round, Request: r.request, Evidence: r.evidence, Attachments: []api.Attachment{}, UpdatedAt: fromMs(r.updated), RequestTitle: r.title}
 	if r.agent != "" {
 		a.Agent = fromJSON[*api.WorkAgent](r.agent)
 	}

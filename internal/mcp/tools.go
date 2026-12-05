@@ -45,7 +45,7 @@ func toolByName(name string) (tool, bool) {
 func buildTools() []tool {
 	var ts []tool
 	for _, op := range api.Ops {
-		if !op.MCP {
+		if !op.MCP || op.People {
 			continue
 		}
 		op := op
@@ -118,8 +118,8 @@ func approvalsWait(ctx context.Context, c *client.Client, args map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"approval": a, "round": round, "decided": d != nil, "decision": d}
-	stale := d != nil && a.Round == round && a.Stale
+	stale := d != nil && client.RoundStale(a, round)
+	out := map[string]any{"approval": a, "round": round, "decided": d != nil, "decision": d, "stale": stale}
 	switch {
 	case d == nil:
 		out["next"] = fmt.Sprintf("approvals_wait again with round %d: nobody has decided yet (a person decides in the web UI)", round)
@@ -130,7 +130,6 @@ func approvalsWait(ctx context.Context, c *client.Client, args map[string]any) (
 	default:
 		out["next"] = "approved: go on"
 	}
-	out["stale"] = stale
 	return out, nil
 }
 
