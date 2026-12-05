@@ -318,9 +318,19 @@ type EventQuery struct {
 type Session struct {
 	IDHash    string
 	TokenHash string
+	// Origin is what the session was opened with: SessionFromToken (a token login) or
+	// SessionFromAccess (a person's verified proxy identity). Only the latter may call people
+	// operations where a proxy login is configured.
+	Origin    string
 	CreatedAt time.Time
 	ExpiresAt time.Time
 }
+
+// Session origins.
+const (
+	SessionFromToken  = "token"
+	SessionFromAccess = "access"
+)
 
 // Join request limits: requests expire (and are then purged) after JoinRequestTTL; at most
 // MaxPendingJoinRequests wait at once, MaxPendingJoinRequestsPerSource of them from one source

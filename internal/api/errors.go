@@ -45,6 +45,7 @@ const (
 	CodeTooLarge        = "too_large"        // the upload is over its size limit
 	CodeBuildRefused    = "build_refused"    // this machine may not build the image (its base, build_labels); it loads it once built
 	CodeUnsupportedType = "unsupported_type" // an attachment that is not png, jpeg, webp, gif, mp4 or webm
+	CodePersonRequired  = "person_required"  // a people operation (approvals.decide) from a bearer token, or from a token-login session where Access is configured
 	// Approve-on-join.
 	CodeJoinRequestsOff = "join_requests_disabled" // settings join_requests is off: use an invite
 	CodeJoinRejected    = "join_rejected"          // an admin rejected the join request
@@ -56,7 +57,7 @@ const (
 var statusOf = map[string]int{
 	CodeBadRequest: 400, CodeInvalidSpec: 400, CodeCommandRefused: 400, CodeUnknownScope: 400,
 	CodeUnauthorized: 401, CodeInviteInvalid: 401,
-	CodeForbidden: 403, CodeJoinRequestsOff: 403, CodeJoinRejected: 403, CodeBuildRefused: 403,
+	CodeForbidden: 403, CodePersonRequired: 403, CodeJoinRequestsOff: 403, CodeJoinRejected: 403, CodeBuildRefused: 403,
 	CodeNotFound: 404, CodeUnknownProject: 404,
 	CodeStaleLease: 409, CodeNotQueued: 409, CodeNotWithdrawable: 409, CodeConflict: 409, CodeNoIdleMachine: 409, CodeSuperseded: 409,
 	CodeImageBuilding: 409,

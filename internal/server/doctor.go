@@ -81,6 +81,13 @@ func (s *Server) doctor(c *call) (any, error) {
 		add("attachments", true, fmt.Sprintf("approval attachments take %s in %s (%s)", api.FormatSize(used), s.attachmentsDir(), limit), "")
 	}
 
+	if s.opts.Login == nil {
+		// Without a proxy login, a session opened with a token may decide: an agent holding an
+		// operate token could, for others' work.
+		checks = append(checks, api.Check{Name: "approvals", OK: true, Warn: true,
+			Detail: "decisions accept token-login sessions",
+			Next:   "configure Cloudflare Access on ui_listen (serve.yaml auth.cloudflare_access) so only a person's identity can decide"})
+	}
 	add("clock", clockSane(), time.Now().UTC().Format(time.RFC3339), "sync the server clock (NTP)")
 
 	if profiles, err := s.store.Profiles(ctx, org, ""); err == nil {

@@ -84,6 +84,9 @@ type SessionInfo struct {
 	// in by it rather than with a token; LogoutURL then ends the proxy's session.
 	Via       string `json:"via,omitempty"`
 	LogoutURL string `json:"logout_url,omitempty"`
+	// People: this login may call people operations (approvals.decide): a person's proxy
+	// identity, or any web session where no proxy login is configured.
+	People bool `json:"people,omitempty"`
 }
 
 // Me is who is calling (session.me).

@@ -63,3 +63,20 @@ export class AccessTeam {
     return `${head}.${sign("sha256", Buffer.from(head), this.key).toString("base64url")}`
   }
 }
+
+// One Access team for the whole run, its key kept in a file: the server caches the key by key
+// id, so a second key under the same id (another team, or a retry in a new worker) would not verify.
+// Shared by the specs of a worker; closeAccessTeam ends its key server.
+let team: AccessTeam | undefined
+export async function accessTeam(audience: string, keyFile: string, jwksPort: number): Promise<AccessTeam> {
+  if (!team) {
+    team = new AccessTeam(audience, keyFile)
+    await team.listen(jwksPort)
+  }
+  return team
+}
+
+export async function closeAccessTeam() {
+  await team?.close()
+  team = undefined
+}

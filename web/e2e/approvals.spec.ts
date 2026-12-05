@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { Browser, BrowserContext, Page } from "@playwright/test"
+import { accessTeam, closeAccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
 import { env, login, pl, sessionPost } from "./pitlane"
 
@@ -144,6 +145,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
   const shots = process.env.PITLANE_E2E_SHOTS
   if (shots) mkdirSync(shots, { recursive: true })
   const head = fake("approvals head")
+  let owner: Page | undefined
   try {
     // Pull request #52 on the stand-in GitHub; reading Work makes the server sync it.
     await setGitHub({
@@ -190,11 +192,30 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     // The agent waits for the decision.
     const waited = plAsync(["approvals", ...pr, "--wait"], agentEnv)
 
-    // The sidebar counts what waits.
-    await page.setViewportSize({ width: 1440, height: 900 })
+    // Where Cloudflare Access logs people in (run.sh sets it up on ui_listen), a token-login session
+    // decides nothing: the admin's page offers no buttons and says where to decide, and the API
+    // refuses it.
     await page.goto("/approvals")
-    await expect(page.locator("[data-pending-approvals]")).toHaveAttribute("data-pending-approvals", "2")
-    const card = page.locator('[data-approval="branch:feat/queue-group"]')
+    await expect(page.locator('[data-approval="branch:feat/queue-group"]')).toBeVisible()
+    await expect(page.locator("[data-decide-elsewhere]")).toBeVisible()
+    await expect(page.locator("[data-approve]")).toHaveCount(0)
+    const asToken = await (await page.request.get(`/v1/projects/${project()}/approvals/${encodeURIComponent("branch:feat/queue-group")}`)).json()
+    const refused = await sessionPost(page, `/v1/projects/${project()}/approvals/${encodeURIComponent("branch:feat/queue-group")}/decide`,
+      { decision: "approved", request: asToken.request, evidence: asToken.evidence, head_sha: asToken.head_sha })
+    expect(refused.status()).toBe(403)
+    expect((await refused.json()).code).toBe("person_required")
+
+    // The owner: a person signed in through Access (operator@example.com, operate) on ui_listen.
+    const team = await accessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"), Number(env("PITLANE_E2E_JWKS_PORT")))
+    const ownerCtx = await browser.newContext({ baseURL: env("PITLANE_E2E_UI_URL"), viewport: { width: 1440, height: 900 },
+      extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("operator@example.com") } })
+    owner = hardened(await ownerCtx.newPage())
+
+    // The sidebar counts what waits.
+    await owner.setViewportSize({ width: 1440, height: 900 })
+    await owner.goto("/approvals")
+    await expect(owner.locator("[data-pending-approvals]")).toHaveAttribute("data-pending-approvals", "2")
+    const card = owner.locator('[data-approval="branch:feat/queue-group"]')
     await expect(card.locator("[data-title]")).toHaveText("feat: group the queue by branch")
     await expect(card.locator("[data-summary]")).toContainText("Groups the queue by branch")
     await expect(card.locator("[data-agent]")).toContainText("coder")
@@ -207,55 +228,55 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     await expect(card.locator("video")).toHaveCount(1)
     // The video seeks: its file answers Range requests.
     const vid = await card.locator("video").getAttribute("src")
-    const part = await page.request.get(vid!, { headers: { Range: "bytes=0-3" } })
+    const part = await owner.request.get(vid!, { headers: { Range: "bytes=0-3" } })
     expect(part.status()).toBe(206)
     expect(part.headers()["content-type"]).toBe("video/webm")
     // The Work page puts it first.
-    await page.goto(`/work?project=${project()}`)
-    await expect(page.locator('[data-approvals-lane] [data-approval-row="branch:feat/queue-group"]')).toBeVisible()
+    await owner.goto(`/work?project=${project()}`)
+    await expect(owner.locator('[data-approvals-lane] [data-approval-row="branch:feat/queue-group"]')).toBeVisible()
     if (shots) {
       for (const t of ["dark", "light"] as const) {
-        await theme(page, t)
-        await expect(page.locator("[data-approvals-lane]")).toBeVisible()
-        await page.mouse.move(0, 0)
-        await page.screenshot({ path: `${shots}/work-lane-${t}-1440.png` })
-        await page.goto("/approvals")
+        await theme(owner, t)
+        await expect(owner.locator("[data-approvals-lane]")).toBeVisible()
+        await owner.mouse.move(0, 0)
+        await owner.screenshot({ path: `${shots}/work-lane-${t}-1440.png` })
+        await owner.goto("/approvals")
         await expect(card.locator("[data-gallery] img").first()).toBeVisible()
-        await page.waitForFunction(() => Array.from(document.querySelectorAll("[data-gallery] img")).every((i) => (i as HTMLImageElement).complete))
-        await page.screenshot({ path: `${shots}/approvals-${t}-1440.png` })
+        await owner.waitForFunction(() => Array.from(document.querySelectorAll("[data-gallery] img")).every((i) => (i as HTMLImageElement).complete))
+        await owner.screenshot({ path: `${shots}/approvals-${t}-1440.png` })
         await card.evaluate((el) => el.scrollIntoView({ block: "start" }))
-        await page.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
-        await page.waitForTimeout(300) // the loaded images replace their placeholders
-        await page.screenshot({ path: `${shots}/approvals-pr-${t}-1440.png` })
-        await page.goto(`/work?project=${project()}`)
+        await owner.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
+        await owner.waitForTimeout(300) // the loaded images replace their placeholders
+        await owner.screenshot({ path: `${shots}/approvals-pr-${t}-1440.png` })
+        await owner.goto(`/work?project=${project()}`)
       }
-      await page.evaluate(() => localStorage.removeItem("pitlane-theme"))
+      await owner.evaluate(() => localStorage.removeItem("pitlane-theme"))
     }
 
     // The owner on a phone: one card per approval, a swipeable gallery, a lightbox, sticky buttons.
-    await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto("/approvals")
+    await owner.setViewportSize({ width: 390, height: 844 })
+    await owner.goto("/approvals")
     await expect(card).toBeVisible()
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
     await expect(card.locator("[data-approve]")).toBeVisible()
     if (shots) {
       for (const t of ["dark", "light"] as const) {
-        await theme(page, t)
+        await theme(owner, t)
         await expect(card.locator("[data-gallery] img").first()).toBeVisible()
-        await page.waitForFunction(() => Array.from(document.querySelectorAll("[data-gallery] img")).every((i) => (i as HTMLImageElement).complete))
-        await page.screenshot({ path: `${shots}/approvals-${t}-390.png` })
+        await owner.waitForFunction(() => Array.from(document.querySelectorAll("[data-gallery] img")).every((i) => (i as HTMLImageElement).complete))
+        await owner.screenshot({ path: `${shots}/approvals-${t}-390.png` })
         await card.evaluate((el) => el.scrollIntoView({ block: "start" }))
         await card.locator("[data-gallery]").evaluate((el) => el.scrollTo({ left: el.scrollWidth }))
-        await page.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
+        await owner.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
         await card.locator("[data-gallery]").evaluate((el) => el.scrollTo({ left: 0 }))
-        await page.waitForTimeout(300)
-        await page.screenshot({ path: `${shots}/approvals-pr-${t}-390.png` })
+        await owner.waitForTimeout(300)
+        await owner.screenshot({ path: `${shots}/approvals-pr-${t}-390.png` })
       }
     }
     await tiles.nth(0).locator("button").click()
-    const box = page.locator("[data-lightbox]")
+    const box = owner.locator("[data-lightbox]")
     await expect(box.locator("[data-lightbox-count]")).toHaveText("1 / 3")
-    await page.keyboard.press("ArrowRight")
+    await owner.keyboard.press("ArrowRight")
     await expect(box.locator("[data-lightbox-count]")).toHaveText("2 / 3")
     // A swipe to the left shows the next one.
     await box.evaluate((el) => {
@@ -264,11 +285,11 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
       el.dispatchEvent(new TouchEvent("touchend", { bubbles: true, touches: [], changedTouches: [touch(120)] }))
     })
     await expect(box.locator("[data-lightbox-count]")).toHaveText("3 / 3")
-    if (shots) await page.screenshot({ path: `${shots}/lightbox-light-390.png` })
-    await page.keyboard.press("Escape")
+    if (shots) await owner.screenshot({ path: `${shots}/lightbox-light-390.png` })
+    await owner.keyboard.press("Escape")
     await expect(box).toHaveCount(0)
-    await page.evaluate(() => localStorage.removeItem("pitlane-theme"))
-    await page.reload()
+    await owner.evaluate(() => localStorage.removeItem("pitlane-theme"))
+    await owner.reload()
 
     // A read login (vcs.expose: read for a moment) sees the cards and no buttons.
     writeFileSync(file, original.replace(/^vcs:\n(\s+)/m, "vcs:\n$1expose: read\n$1"))
@@ -287,41 +308,42 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
 
     // The owner approves from the sticky bar; the agent's wait ends with 0.
     await card.locator("[data-approve]").click()
-    await expect(page.getByText("Approved #52")).toBeVisible()
+    await expect(owner.getByText("Approved #52")).toBeVisible()
     await expect(card).toHaveCount(0)
     const res = await waited
     expect(res.code, res.out).toBe(0)
     expect(res.out).toContain("approved by")
 
     // The other one: changes requested, which needs a comment.
-    const other = page.locator('[data-approval="branch:agent/empty-state"]')
+    const other = owner.locator('[data-approval="branch:agent/empty-state"]')
     await other.getByRole("button", { name: "Request changes" }).click()
     await expect(other.locator("[data-send-changes]")).toBeDisabled()
     await other.getByLabel("What should change").fill("Say which filter hid the jobs, and offer to clear it.")
     await other.locator("[data-send-changes]").click()
-    await expect(page.getByText("Asked for changes on")).toBeVisible()
-    await page.goto("/approvals?tab=decided")
-    const decided = page.locator('[data-approval="branch:feat/queue-group"]')
+    await expect(owner.getByText("Asked for changes on")).toBeVisible()
+    await owner.goto("/approvals?tab=decided")
+    const decided = owner.locator('[data-approval="branch:feat/queue-group"]')
     await expect(decided.locator("[data-decision]")).toHaveAttribute("data-decision", "approved")
-    await expect(page.locator('[data-approval="branch:agent/empty-state"] [data-decision]')).toContainText("offer to clear it")
+    await expect(owner.locator('[data-approval="branch:agent/empty-state"] [data-decision]')).toContainText("offer to clear it")
     await decided.locator("[data-history-toggle]").click()
     await expect(decided.locator("[data-history] [data-entry]")).toHaveCount(2)
     if (shots) {
       for (const t of ["dark", "light"] as const) {
         for (const width of [1440, 390]) {
-          await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
-          await theme(page, t)
+          await owner.setViewportSize({ width, height: width === 390 ? 844 : 900 })
+          await theme(owner, t)
           await expect(decided).toBeVisible()
-          await page.screenshot({ path: `${shots}/decided-${t}-${width}.png`, fullPage: width === 390 })
+          await owner.screenshot({ path: `${shots}/decided-${t}-${width}.png`, fullPage: width === 390 })
         }
       }
-      await page.evaluate(() => localStorage.removeItem("pitlane-theme"))
+      await owner.evaluate(() => localStorage.removeItem("pitlane-theme"))
     }
   } finally {
     // Leave the project as run.sh made it, and nothing pending (the other specs' read login
     // must not see Work, and their Work view has no approvals lane).
     pl(["project", "apply", writeTemp(file, original)])
-    for (const subject of ["branch:feat/queue-group", "branch:agent/empty-state"]) await declineInSession(page, subject)
+    if (owner) for (const subject of ["branch:feat/queue-group", "branch:agent/empty-state"]) await declineInSession(owner, subject)
+    await closeAccessTeam()
   }
 })
 

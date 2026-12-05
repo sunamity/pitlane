@@ -43,7 +43,10 @@ export function ApprovalsPage() {
   const hash = useRouterState({ select: (s) => s.location.hash })
   const set = (patch: Partial<ApprovalsSearch>) => navigate({ search: (s) => ({ ...s, ...patch }), replace: true })
   const now = useNow(15_000)
-  const { can } = useSession()
+  const { can, session } = useSession()
+  // Deciding takes the operate scope and a person's own login: where Cloudflare Access is set up,
+  // its identity, never a session opened with a token.
+  const canDecide = can("operate") && !!session.people
   const decided = search.tab === "decided"
   const pending = useQuery(q.approvals())
   const past = useQuery({ ...q.approvals("decided"), enabled: decided })
@@ -86,7 +89,15 @@ export function ApprovalsPage() {
               </DropdownMenuRadioGroup>
             </FilterChip>
           )}
-          {!can("operate") && <span className="ml-auto text-2xs text-faint">Deciding needs the operate scope</span>}
+          {!can("operate") ? (
+            <span className="ml-auto text-2xs text-faint">Deciding needs the operate scope</span>
+          ) : (
+            !canDecide && (
+              <span className="ml-auto text-2xs text-faint" data-decide-elsewhere>
+                Decide from the web UI behind Cloudflare Access, signed in as yourself
+              </span>
+            )
+          )}
         </div>
 
         <div className="mx-auto w-full max-w-3xl flex-1 space-y-3 py-0 md:space-y-4 md:p-5" data-approvals={decided ? "decided" : "pending"}>
@@ -111,7 +122,7 @@ export function ApprovalsPage() {
               )}
             </div>
           ) : (
-            shown.map((a) => <ApprovalCard key={`${a.project}/${a.subject}`} a={a} now={now} canDecide={can("operate")} />)
+            shown.map((a) => <ApprovalCard key={`${a.project}/${a.subject}`} a={a} now={now} canDecide={canDecide} />)
           )}
         </div>
       </div>

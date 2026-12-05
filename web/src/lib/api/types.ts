@@ -520,6 +520,8 @@ export interface SessionInfo {
   /** Set when an authenticating proxy logged the person in. */
   via?: string
   logout_url?: string
+  /** This login may decide approvals: a person's proxy identity, or any session without one. */
+  people?: boolean
 }
 
 export interface ApiErrorBody {

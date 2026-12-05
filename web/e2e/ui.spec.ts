@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Page } from "@playwright/test"
-import { AccessTeam } from "./access"
+import { AccessTeam, accessTeam as runAccessTeam, closeAccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
 import { env, jobId, login, pl, sessionPost } from "./pitlane"
 
@@ -187,20 +187,8 @@ test("a read token sees everything and is offered no action", async ({ page }) =
   pl(["cancel", id])
 })
 
-// One Access team for the whole run, its key kept in a file: the server caches the key by key
-// id, so a second key under the same id (another team, or a retry in a new worker) would not verify.
-let team: AccessTeam | undefined
-async function accessTeam(): Promise<AccessTeam> {
-  if (!team) {
-    team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"))
-    await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
-  }
-  return team
-}
-test.afterAll(async () => {
-  await team?.close()
-  team = undefined
-})
+const accessTeam = () => runAccessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"), Number(env("PITLANE_E2E_JWKS_PORT")))
+test.afterAll(closeAccessTeam)
 
 test("Cloudflare Access logs people in on ui_listen; the API needs a login there", async ({ browser }) => {
   const team = await accessTeam()

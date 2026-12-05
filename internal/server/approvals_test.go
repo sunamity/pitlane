@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/proxyauth"
+	"github.com/sunamity/pitlane/internal/proxyauth/accesstest"
 	"github.com/sunamity/pitlane/internal/vcs/vcstest"
 )
 
@@ -245,7 +247,7 @@ func TestApprovals(t *testing.T) {
 	seen := api.DecideRequest{Decision: "approved", Comment: "Ship it, @dev-a", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}
 	// No bearer token decides, whatever its scope: an agent may hold one.
 	for _, tok := range []string{agent, ops, h.admin} {
-		h.fail("POST", approvalPath("pr:7", "/decide"), tok, seen, api.CodeForbidden)
+		h.fail("POST", approvalPath("pr:7", "/decide"), tok, seen, api.CodePersonRequired)
 	}
 	// Nor the requester in a web session of its own.
 	resp, data = h.login(agent).decide("pr:7", seen)
@@ -545,4 +547,90 @@ func TestSniffAttachment(t *testing.T) {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
 	}
+}
+
+// TestApprovalDecideWithAccess: where Cloudflare Access logs people in, only a person's Access
+// identity decides: a token-login session is refused (person_required), on either listener; the
+// UI is told which logins may (session.get people). Without Access, any session may, and doctor
+// says so.
+func TestApprovalDecideWithAccess(t *testing.T) {
+	h, iss, uiURL := accessHarness(t)
+	h.applyVCS("operate")
+	agent := h.token("agent", "operate")
+	ops := h.token("owner", "operate")
+	var a api.Approval
+	h.call("POST", approvalPath("branch:agent/x", "/request"), agent, api.ApprovalRequest{Summary: "s", HeadSHA: strings.Repeat("a", 40)}, &a)
+	seen := api.DecideRequest{Decision: "approved", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}
+
+	// A token-login session: refused for deciding, on the main listener and on ui_listen, and
+	// told so in session.get; it works for everything else.
+	owner := h.login(ops)
+	resp, data := owner.decide("branch:agent/x", seen)
+	e := h.wantError("a token session decides", resp, data, api.CodePersonRequired)
+	if !strings.Contains(e.Next, "Cloudflare Access") {
+		t.Errorf("next: %q", e.Next)
+	}
+	onUI := &browser{h: h, base: uiURL, cookie: owner.cookie, name: owner.name, csrf: owner.csrf}
+	resp, data = onUI.decide("branch:agent/x", seen)
+	h.wantError("a token session on ui_listen", resp, data, api.CodePersonRequired)
+	resp, data = owner.do("GET", "/v1/session", nil, nil)
+	var info api.SessionInfo
+	if json.Unmarshal(data, &info); resp.StatusCode != 200 || info.People {
+		t.Fatalf("a token session's session.get: %d %s", resp.StatusCode, data)
+	}
+	resp, data = owner.do("GET", approvalPath("branch:agent/x", ""), nil, nil)
+	wantStatus(t, resp, data, 200)
+
+	// A person through Access (operate): may decide.
+	alice := accessBrowser(h, uiURL, iss.Sign(accesstest.Claims{Email: "alice@example.com", Aud: accessAud, IssuedAt: time.Now()}))
+	resp, data = alice.do("GET", "/v1/session", nil, nil)
+	if json.Unmarshal(data, &info); resp.StatusCode != 200 || !info.People {
+		t.Fatalf("an Access identity's session.get: %d %s", resp.StatusCode, data)
+	}
+	alice.csrf = info.CSRF
+	resp, data = alice.decide("branch:agent/x", seen)
+	var decided api.Approval
+	if json.Unmarshal(data, &decided); resp.StatusCode != 200 || decided.Decision == nil || decided.Decision.By != "alice@example.com" {
+		t.Fatalf("Access decides: %d %s", resp.StatusCode, data)
+	}
+
+	// Doctor: no warning with Access; one without it.
+	var d api.Doctor
+	h.call("GET", "/v1/doctor", h.admin, nil, &d)
+	for _, c := range d.Checks {
+		if c.Name == "approvals" {
+			t.Errorf("a warning with Access: %+v", c)
+		}
+	}
+	plain := newHarness(t)
+	plain.call("GET", "/v1/doctor", plain.admin, nil, &d)
+	found := false
+	for _, c := range d.Checks {
+		if c.Name == "approvals" {
+			found = c.OK && c.Warn && strings.Contains(c.Detail, "token-login sessions") && strings.Contains(c.Next, "Cloudflare Access")
+		}
+	}
+	if !found {
+		t.Errorf("no approvals warning without Access: %+v", d.Checks)
+	}
+	resp, data = plain.login(plain.admin).do("GET", "/v1/session", nil, nil)
+	if json.Unmarshal(data, &info); !info.People {
+		t.Errorf("without Access a token session may decide: %s", data)
+	}
+}
+
+// With apply_on_main, a person may decide on the main listener too: their Access identity wins
+// over a token session the same browser holds, for a people operation.
+func TestApprovalDecideAccessOnMain(t *testing.T) {
+	h, iss, _ := accessHarness(t, func(c *proxyauth.CloudflareAccessConfig) { c.ApplyOnMain = true })
+	h.applyVCS("operate")
+	agent := h.token("agent", "operate")
+	var a api.Approval
+	h.call("POST", approvalPath("branch:agent/x", "/request"), agent, api.ApprovalRequest{Summary: "s", HeadSHA: strings.Repeat("a", 40)}, &a)
+	tokenSession := h.login(h.admin)
+	alice := accessBrowser(h, h.ts.URL, iss.Sign(accesstest.Claims{Email: "alice@example.com", Aud: accessAud, IssuedAt: time.Now()}))
+	alice.cookie = tokenSession.cookie
+	alice.csrf = h.srv.proxyCSRF("alice@example.com")
+	resp, data := alice.decide("branch:agent/x", api.DecideRequest{Decision: "approved", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA})
+	wantStatus(t, resp, data, 200, `"by":"alice@example.com"`)
 }

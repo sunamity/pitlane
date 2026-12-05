@@ -31,6 +31,7 @@ type Session struct {
 	ID        string // the cookie value; never logged
 	CSRF      string // required in X-Pitlane-CSRF on every state-changing request
 	Principal store.Principal
+	Origin    string // store.SessionFromToken or SessionFromAccess
 	ExpiresAt time.Time
 	Extended  bool // the expiry moved; the cookie is re-sent
 }
@@ -55,10 +56,11 @@ func (s *Server) Login(ctx context.Context, secret string) (Session, error) {
 	}
 	id := newSecret("pls_")
 	expires := now.Add(SessionTTL)
-	if err := s.store.CreateSession(ctx, api.DefaultOrg, store.Session{IDHash: hashSecret(id), TokenHash: tokenHash, CreatedAt: now, ExpiresAt: expires}); err != nil {
+	if err := s.store.CreateSession(ctx, api.DefaultOrg, store.Session{IDHash: hashSecret(id), TokenHash: tokenHash, Origin: store.SessionFromToken,
+		CreatedAt: now, ExpiresAt: expires}); err != nil {
 		return Session{}, err
 	}
-	return Session{ID: id, CSRF: csrfToken(id), Principal: p, ExpiresAt: expires, Extended: true}, nil
+	return Session{ID: id, CSRF: csrfToken(id), Principal: p, Origin: store.SessionFromToken, ExpiresAt: expires, Extended: true}, nil
 }
 
 // Session resolves a session id from the cookie (code unauthorized when it is unknown, expired
@@ -78,7 +80,7 @@ func (s *Server) Session(ctx context.Context, id string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	sess := Session{ID: id, CSRF: csrfToken(id), Principal: p, ExpiresAt: row.ExpiresAt}
+	sess := Session{ID: id, CSRF: csrfToken(id), Principal: p, Origin: row.Origin, ExpiresAt: row.ExpiresAt}
 	if row.ExpiresAt.Sub(now) < SessionTTL-sessionRefresh {
 		sess.ExpiresAt = now.Add(SessionTTL)
 		if err := s.store.ExtendSession(ctx, api.DefaultOrg, idHash, sess.ExpiresAt); err != nil {
@@ -217,7 +219,7 @@ func (s *Server) sessionMe(c *call) (any, error) {
 
 func (s *Server) sessionGet(c *call) (any, error) {
 	c.w.Header().Set("Cache-Control", "no-store")
-	wh, err := s.browserCaller(c.w, c.r)
+	wh, err := s.browserCaller(c.w, c.r, false)
 	if err != nil {
 		if api.IsCode(err, api.CodeUnauthorized) {
 			return nil, api.E(api.CodeUnauthorized, "log in: POST /v1/session with a token", "not logged in")
@@ -225,9 +227,11 @@ func (s *Server) sessionGet(c *call) (any, error) {
 		return nil, err
 	}
 	if wh.sess != nil {
-		return wh.sess.info(), nil
+		info := wh.sess.info()
+		info.People = s.personCaller(wh) == nil
+		return info, nil
 	}
-	return api.SessionInfo{User: wh.p.Name, Scopes: wh.p.Scopes, CSRF: wh.csrf, Via: wh.via, LogoutURL: s.opts.Login.LogoutURL()}, nil
+	return api.SessionInfo{User: wh.p.Name, Scopes: wh.p.Scopes, CSRF: wh.csrf, Via: wh.via, LogoutURL: s.opts.Login.LogoutURL(), People: s.personCaller(wh) == nil}, nil
 }
 
 func (s *Server) sessionCreate(c *call) (any, error) {
@@ -259,7 +263,7 @@ func (s *Server) sessionDelete(c *call) (any, error) {
 	// Where the proxy's login names the caller (on ui_listen it wins over a token session), that
 	// login ends at the proxy (logout_url). A token session this browser also holds belongs to
 	// someone else and is left alone.
-	if wh, err := s.browserCaller(c.w, c.r); err == nil && wh.auth == "proxy" {
+	if wh, err := s.browserCaller(c.w, c.r, false); err == nil && wh.auth == "proxy" {
 		return nil, nil
 	}
 	sess, err := s.cookieSession(c.w, c.r)

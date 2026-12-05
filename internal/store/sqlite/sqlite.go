@@ -211,6 +211,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
 	{"jobs", "phase", "TEXT NOT NULL DEFAULT ''", ""},  // what the running attempt does (api.Phase*)
 	{"jobs", "image", "TEXT NOT NULL DEFAULT ''", ""},  // api.JobImage of the last report
+	// What a web session was opened with (store.SessionFromToken, SessionFromAccess).
+	{"sessions", "origin", "TEXT NOT NULL DEFAULT 'token'", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

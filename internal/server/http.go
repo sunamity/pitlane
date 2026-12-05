@@ -124,10 +124,11 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 			}
 			c.who = wh
 		}
-		if op.People && c.auth != "session" && c.auth != "proxy" {
-			writeError(w, api.E(api.CodeForbidden, "do this in the web UI: "+strings.TrimSuffix(s.publicURL(r), "/"),
-				"%s is for people, in the web UI's login, never with a bearer token", op.Name))
-			return
+		if op.People {
+			if err := s.personCaller(c.who); err != nil {
+				writeError(w, err)
+				return
+			}
 		}
 		out, err := h(c)
 		switch {
@@ -162,7 +163,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op)
 		}
 		return who{p: p, auth: "bearer"}, authorize(p, op)
 	}
-	wh, err := s.browserCaller(w, r)
+	wh, err := s.browserCaller(w, r, op.People)
 	if err != nil {
 		return who{}, err
 	}
@@ -183,13 +184,33 @@ type who struct {
 	via  string // the proxy's name, for auth "proxy"
 }
 
+// personCaller allows a people operation (api.Op.People): never a bearer token, which an agent
+// may hold; where a proxy login is configured, only a person's verified identity (the proxy's
+// assertion, or a session opened from one), never a session opened with a token; without one,
+// any web session.
+func (s *Server) personCaller(c who) error {
+	switch {
+	case c.auth == "proxy":
+		return nil
+	case c.auth == "session" && s.opts.Login == nil:
+		return nil
+	case c.auth == "session" && c.sess != nil && c.sess.Origin == store.SessionFromAccess:
+		return nil
+	case c.auth == "session":
+		return api.E(api.CodePersonRequired, "decide from the web UI behind "+s.opts.Login.Name()+" (ui_listen), signed in as yourself",
+			"a session opened with a token may not do this where %s logs people in: only a person's own identity may", s.opts.Login.Name())
+	}
+	return api.E(api.CodePersonRequired, "do this in the web UI", "only a person in the web UI may do this, never with a bearer token")
+}
+
 // browserCaller authenticates a request without a bearer token: by the session cookie or by the
-// proxy's assertion. The proxy's assertion counts only on ui_listen (the tunnel's listener), or
+// proxy's assertion. For a people operation (people), the proxy's assertion wins wherever it
+// counts, so a person whose browser also holds a token session is still themselves. The proxy's assertion counts only on ui_listen (the tunnel's listener), or
 // on the main listener too with apply_on_main. On ui_listen a valid assertion wins over a token
 // session: a shared browser may still hold someone's token session, but the person the proxy
 // signed in is the one at the keyboard. Elsewhere the session wins, and a session that is no
 // longer valid gives way to the assertion.
-func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, error) {
+func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request, people bool) (who, error) {
 	login := s.opts.Login
 	if login != nil && !onUI(r) && !login.ApplyOnMain {
 		login = nil
@@ -199,7 +220,7 @@ func (s *Server) browserCaller(w http.ResponseWriter, r *http.Request) (who, err
 		asserted bool
 		idErr    error
 	)
-	if login != nil && onUI(r) {
+	if login != nil && (onUI(r) || people) {
 		if id, asserted, idErr = login.Identify(r); asserted && idErr == nil {
 			return s.proxyCaller(login, id)
 		}
