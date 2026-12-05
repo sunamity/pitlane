@@ -225,30 +225,23 @@ func (c *machineClient) Bundle(ctx context.Context, jobID, lease string, haves [
 
 // Stats reports the host (machine.stats).
 func (c *machineClient) Stats(ctx context.Context, h api.HostStats) error {
-	b, err := json.Marshal(h)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	resp, err := c.do(ctx, "POST", "/v1/machine/stats", nil, bytes.NewReader(b), "application/json")
-	if err != nil {
-		return err
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	return nil
+	return c.postJSON(ctx, "/v1/machine/stats", nil, h, 30*time.Second)
 }
 
 // Report finishes the attempt.
 func (c *machineClient) Report(ctx context.Context, jobID, lease string, r api.Report) error {
-	b, err := json.Marshal(r)
+	return c.postJSON(ctx, jobPath(jobID, "report"), url.Values{"lease": {lease}}, r, 60*time.Second)
+}
+
+// postJSON posts v as JSON, within timeout, and discards the answer.
+func (c *machineClient) postJSON(ctx context.Context, path string, q url.Values, v any, timeout time.Duration) error {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	resp, err := c.do(ctx, "POST", jobPath(jobID, "report"), url.Values{"lease": {lease}}, bytes.NewReader(b), "application/json")
+	resp, err := c.do(ctx, "POST", path, q, bytes.NewReader(b), "application/json")
 	if err != nil {
 		return err
 	}

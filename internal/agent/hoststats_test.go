@@ -104,8 +104,13 @@ func TestHostSampleDarwin(t *testing.T) {
 		t.Fatalf("cpu %v (want the second sample: 100 - 69.15)", s.CPUPercent)
 	}
 
-	// Tools missing or failing: nothing is guessed.
+	// The CPU count and memory size are read once.
 	h.run = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("no") }
+	if s := h.sample(context.Background()); s.CPUs != 10 || s.MemTotal != 32*testGiB || s.MemUsed != nil {
+		t.Fatalf("cached: %+v", s)
+	}
+	// Tools missing or failing: nothing is guessed.
+	h = &hostSampler{goos: "darwin", run: h.run}
 	if s := h.sample(context.Background()); s.CPUs != 0 || s.MemTotal != 0 || s.MemUsed != nil || s.CPUPercent != nil || s.Load1 != nil {
 		t.Fatalf("without tools: %+v", s)
 	}

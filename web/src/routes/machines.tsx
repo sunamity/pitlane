@@ -49,7 +49,6 @@ function MachineState({ m }: { m: Machine }) {
 
 type Segment = { id: string; value: number; title: string }
 
-const num = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1))
 const gib = (bytes: number) => bytes / 1024 ** 3
 const pct = (p: number) => `${Math.round(p)}%`
 
@@ -131,7 +130,7 @@ function HostPanel({ m, now, className }: { m: Machine; now: number; className?:
       <Bar label="Memory" aria={`${m.name} host memory`} value={h.mem_used ?? 0} total={h.mem_total ?? 0}>
         {h.mem_used != null && h.mem_total ? (
           <>
-            <span className="text-foreground">{num(Math.round(gib(h.mem_used) * 10) / 10)}</span> / {num(Math.round(gib(h.mem_total)))} GiB
+            <span className="text-foreground">{formatGiB(h.mem_used)}</span> / {Math.round(gib(h.mem_total))} GiB
           </>
         ) : (
           "–"
@@ -140,7 +139,7 @@ function HostPanel({ m, now, className }: { m: Machine; now: number; className?:
       {h.runtime_mem_total ? (
         <p className="text-2xs text-muted-foreground tabular" data-host-vm>
           Jobs run in a VM: {h.runtime_cpus ? `${h.runtime_cpus} CPU · ` : ""}
-          {num(Math.round(gib(h.runtime_mem_total) * 10) / 10)} GiB
+          {formatGiB(h.runtime_mem_total)} GiB
         </p>
       ) : null}
     </Panel>
@@ -321,7 +320,7 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
         <HostPanel m={m} now={now} className="col-span-3 md:col-span-1 md:col-start-3 md:row-start-1" />
         <Panel title="Pitlane budget" note="reserved by jobs" data-budget className="col-span-3 md:col-span-1 md:col-start-4 md:row-start-1">
           <Bar label="CPU" aria={`${m.name} CPU reserved`} value={usedCpu} total={m.budget.cpus} segments={segs((t) => t.cpus, "CPU")}>
-            <span className="text-foreground">{num(usedCpu)}</span> of {num(m.budget.cpus)}
+            <span className="text-foreground">{formatCpus(usedCpu)}</span> of {formatCpus(m.budget.cpus)}
           </Bar>
           <Bar label="Memory" aria={`${m.name} memory reserved`} value={gib(usedMem)} total={gib(mem)} segments={segs((t) => gib(t.memory), "GiB")}>
             <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(mem)} GiB
@@ -388,6 +387,18 @@ export function MachinesPage() {
   const memHosts = hosts.filter((h) => h.mem_used != null && h.mem_total)
   const hostMemTotal = memHosts.reduce((a, h) => a + h.mem_total!, 0)
   const hostMemUsed = memHosts.reduce((a, h) => a + h.mem_used!, 0)
+  const hostParts = [
+    hostCpu != null && (
+      <>
+        <span className="text-foreground">{pct(hostCpu)}</span> CPU
+      </>
+    ),
+    hostMemTotal > 0 && (
+      <>
+        <span className="text-foreground">{Math.round(gib(hostMemUsed))}</span> of {Math.round(gib(hostMemTotal))} GiB used
+      </>
+    ),
+  ].filter(Boolean)
 
   return (
     <Page crumbs={[{ label: "Machines" }]}>
@@ -399,20 +410,15 @@ export function MachinesPage() {
               <span>
                 {online.length} of {ms.length} online
               </span>
-              {(hostCpu != null || hostMemTotal > 0) && (
+              {hostParts.length > 0 && (
                 <span data-summary-host>
                   Hosts{" "}
-                  {hostCpu != null && (
-                    <>
-                      <span className="text-foreground">{pct(hostCpu)}</span> CPU
-                    </>
-                  )}
-                  {hostCpu != null && hostMemTotal > 0 && ", "}
-                  {hostMemTotal > 0 && (
-                    <>
-                      <span className="text-foreground">{num(Math.round(gib(hostMemUsed)))}</span> of {num(Math.round(gib(hostMemTotal)))} GiB used
-                    </>
-                  )}
+                  {hostParts.map((p, i) => (
+                    <React.Fragment key={i}>
+                      {i > 0 && ", "}
+                      {p}
+                    </React.Fragment>
+                  ))}
                 </span>
               )}
               <span data-summary-budget>

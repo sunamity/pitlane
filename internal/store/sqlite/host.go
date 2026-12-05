@@ -2,10 +2,11 @@ package sqlite
 
 import (
 	"context"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/sched"
 )
 
 // Host samples (machine.stats) live in memory only: one per machine, the latest. They refill
@@ -16,19 +17,38 @@ import (
 // never one: the next decision simply sees it.
 const hostWake = 256 << 20
 
-func hostKey(org, name string) string { return org + "/" + name }
-
 func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostStats) error {
 	now := s.now()
 	h.SampledAt, h.Stale = now.UTC(), false
 	s.mu.Lock()
-	prev, had := s.host[hostKey(org, name)]
-	s.host[hostKey(org, name)] = h
+	hosts := s.host[org]
+	if hosts == nil {
+		hosts = map[string]api.HostStats{}
+		s.host[org] = hosts
+	}
+	prev, had := hosts[name]
+	hosts[name] = h
+	wake := had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
 	s.mu.Unlock()
-	if had && moreRoom(prev, h, now) {
+	if wake {
 		s.schedNotify.Broadcast()
 	}
 	return nil
+}
+
+// queuedMayUse reports whether the room h leaves may matter to the org's queue, as far as the
+// cached scheduler inputs tell (without them, it may): the policy counts the host, and some
+// queued job's memory fits what h has available. Hold s.mu.
+func (s *Store) queuedMayUse(org string, h api.HostStats) bool {
+	c := s.cache[org]
+	if c == nil || c.base == nil {
+		return true
+	}
+	if !c.base.set.HostMemory {
+		return false
+	}
+	avail, ok := h.MemAvailable()
+	return !ok || slices.ContainsFunc(c.base.queue, func(j sched.Job) bool { return j.Need.Mem <= avail })
 }
 
 // moreRoom reports whether next may let a job start that prev held back: prev was fresh and
@@ -45,7 +65,7 @@ func moreRoom(prev, next api.HostStats, now time.Time) bool {
 // hostStats is a machine's latest sample as machines.list shows it, nil if none.
 func (s *Store) hostStats(org, name string, now time.Time) *api.HostStats {
 	s.mu.Lock()
-	h, ok := s.host[hostKey(org, name)]
+	h, ok := s.host[org][name]
 	s.mu.Unlock()
 	if !ok {
 		return nil
@@ -61,9 +81,8 @@ func (s *Store) hostMem(org string, now time.Time) (map[string]int64, time.Time)
 	defer s.mu.Unlock()
 	out := map[string]int64{}
 	var stale time.Time
-	for k, h := range s.host {
-		name, ok := strings.CutPrefix(k, org+"/")
-		if !ok || now.Sub(h.SampledAt) >= api.HostStatsStale {
+	for name, h := range s.host[org] {
+		if now.Sub(h.SampledAt) >= api.HostStatsStale {
 			continue
 		}
 		if avail, ok := h.MemAvailable(); ok {
@@ -77,6 +96,6 @@ func (s *Store) hostMem(org string, now time.Time) (map[string]int64, time.Time)
 // forgetHost drops a removed machine's sample.
 func (s *Store) forgetHost(org, name string) {
 	s.mu.Lock()
-	delete(s.host, hostKey(org, name))
+	delete(s.host[org], name)
 	s.mu.Unlock()
 }

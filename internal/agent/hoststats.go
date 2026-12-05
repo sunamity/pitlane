@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/diskspace"
 	"github.com/sunamity/pitlane/internal/docker"
 )
 
@@ -28,10 +29,18 @@ type hostSampler struct {
 	run  func(ctx context.Context, name string, args ...string) ([]byte, error)
 	disk func(dir string) (total, free int64, err error)
 	prev *cpuTimes // Linux: the previous /proc/stat reading, for CPU use between samples
+
+	cpus     int         // macOS: hw.ncpu and hw.memsize, read once
+	memTotal int64       // ...
+	info     docker.Info // the container runtime, read at most every infoEvery (its /info is not cheap)
+	infoAt   time.Time
 }
 
+// infoEvery is how often the runtime's size and data root are read again.
+const infoEvery = 5 * time.Minute
+
 func newHostSampler() *hostSampler {
-	return &hostSampler{goos: runtime.GOOS, proc: "/proc", run: runTool, disk: diskSpace}
+	return &hostSampler{goos: runtime.GOOS, proc: "/proc", run: runTool, disk: diskspace.Of}
 }
 
 // runTool runs a system tool by absolute path (launchd's PATH may lack it) with C-locale output.
@@ -96,7 +105,7 @@ func (t cpuTimes) percentSince(prev cpuTimes) (float64, bool) {
 		return 0, false
 	}
 	dt, di := t.total-prev.total, t.idle-prev.idle
-	return min(100*float64(dt-min(di, dt))/float64(dt), 100), true
+	return 100 * float64(dt-min(di, dt)) / float64(dt), true
 }
 
 // parseProcStat reads the aggregate CPU times of /proc/stat and counts the per-CPU lines (the
@@ -135,21 +144,18 @@ func parseProcStat(b []byte) (cpuTimes, int, bool) {
 // parseLoads reads three load averages: /proc/loadavg ("6.12 7.80 8.95 3/1234 56789") or
 // macOS's vm.loadavg ("{ 6.12 7.80 8.95 }").
 func parseLoads(s string) (l1, l5, l15 *float64) {
-	var out []*float64
-	for _, f := range strings.Fields(strings.Trim(strings.TrimSpace(s), "{}")) {
-		if len(out) == 3 {
-			break
-		}
-		v, err := strconv.ParseFloat(f, 64)
-		if err != nil || v < 0 {
-			return nil, nil, nil
-		}
-		out = append(out, &v)
-	}
-	if len(out) != 3 {
+	f := strings.Fields(strings.Trim(strings.TrimSpace(s), "{}"))
+	if len(f) < 3 {
 		return nil, nil, nil
 	}
-	return out[0], out[1], out[2]
+	var v [3]float64
+	for i := range v {
+		var err error
+		if v[i], err = strconv.ParseFloat(f[i], 64); err != nil || v[i] < 0 {
+			return nil, nil, nil
+		}
+	}
+	return &v[0], &v[1], &v[2]
 }
 
 // parseMeminfo reads MemTotal and MemAvailable (kB) from /proc/meminfo: used is total less
@@ -197,16 +203,16 @@ func (h *hostSampler) darwin(ctx context.Context, s *api.HostStats) {
 		}
 		return strings.TrimSpace(string(b))
 	}
-	if n, err := strconv.Atoi(sysctl("hw.ncpu")); err == nil && n > 0 {
-		s.CPUs = n
+	if h.cpus == 0 {
+		h.cpus, _ = strconv.Atoi(sysctl("hw.ncpu"))
 	}
-	if n, err := strconv.ParseInt(sysctl("hw.memsize"), 10, 64); err == nil && n > 0 {
-		s.MemTotal = n
+	if h.memTotal == 0 {
+		h.memTotal, _ = strconv.ParseInt(sysctl("hw.memsize"), 10, 64)
 	}
+	s.CPUs, s.MemTotal = max(h.cpus, 0), max(h.memTotal, 0)
 	s.Load1, s.Load5, s.Load15 = parseLoads(sysctl("vm.loadavg"))
 	if b, err := h.run(ctx, "/usr/bin/vm_stat"); err == nil && s.MemTotal > 0 {
 		if used, ok := parseVMStat(b); ok {
-			used = min(used, s.MemTotal)
 			s.MemUsed = &used
 		}
 	}
@@ -307,9 +313,13 @@ func withRuntime(s *api.HostStats, goos string, info docker.Info) (local bool) {
 // runtime is a local engine on this host, else the work_dir's volume.
 func (a *Agent) hostStats(ctx context.Context, hs *hostSampler) api.HostStats {
 	s := hs.sample(ctx)
-	info, err := a.dk.Info(ctx)
-	if err == nil && withRuntime(&s, hs.goos, info) && strings.HasPrefix(a.dk.Host(), "unix://") {
-		hs.withDisk(&s, info.DockerRootDir, a.cfg.WorkDir)
+	if time.Since(hs.infoAt) >= infoEvery {
+		if info, err := a.dk.Info(ctx); err == nil {
+			hs.info, hs.infoAt = info, time.Now()
+		}
+	}
+	if !hs.infoAt.IsZero() && withRuntime(&s, hs.goos, hs.info) && strings.HasPrefix(a.dk.Host(), "unix://") {
+		hs.withDisk(&s, hs.info.DockerRootDir, a.cfg.WorkDir)
 	} else {
 		hs.withDisk(&s, a.cfg.WorkDir)
 	}

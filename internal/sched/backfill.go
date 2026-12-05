@@ -97,26 +97,20 @@ func (s *State) releases(m *Machine) []release {
 
 // roomAt is the one capacity accounting of the scheduler: when machine m, holding used now and
 // freeing rel (in releaseOrder) over time, has room for need, and the room left over then. ok is
-// false if that depends on an end that is unknown, or it never has room. With the host's memory
-// known, need must fit what the host has left too: jobs placed beyond what m holds now take from
-// it, and each job that ends gives back what it held (the rest of the host's work is taken to
-// stay as it is).
+// false if that depends on an end that is unknown, or it never has room. The host's memory
+// counts too (roomFor).
 func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources) (time.Time, Resources, bool) {
 	c := s.capacity(m)
-	hostBase, host := s.hostRoom(m)
-	fits := func(free Resources) bool {
-		return fitsIn(free, need) && (!host || need.Mem <= hostBase-(used.Mem-m.Used.Mem))
-	}
-	if free := c.sub(used); fits(free) {
-		return s.Now, free.sub(need), true
+	if s.roomFor(m, used, need) {
+		return s.Now, c.sub(used).sub(need), true
 	}
 	for _, r := range rel {
 		if !r.ok {
 			break
 		}
 		used = used.sub(r.holds)
-		if free := c.sub(used); fits(free) {
-			return later(r.at, s.Now), free.sub(need), true
+		if s.roomFor(m, used, need) {
+			return later(r.at, s.Now), c.sub(used).sub(need), true
 		}
 	}
 	return time.Time{}, Resources{}, false
@@ -180,13 +174,22 @@ func (s *State) computeShadow() *Shadow {
 
 // fitsSomewhere reports whether some online machine could take j right now.
 func (s *State) fitsSomewhere(j Job) bool {
-	return slices.ContainsFunc(s.Machines, func(m Machine) bool { return m.Online && s.fits(&m, j) })
+	return s.anyOnline(func(m *Machine) bool { return s.fits(m, j) })
 }
 
 // budgetFitsSomewhere reports whether j's budget fits some online machine right now, whatever
 // its host has left.
 func (s *State) budgetFitsSomewhere(j Job) bool {
-	return slices.ContainsFunc(s.Machines, func(m Machine) bool { return m.Online && s.fitsBudget(&m, j) })
+	return s.anyOnline(func(m *Machine) bool { return s.fitsBudget(m, j) })
+}
+
+func (s *State) anyOnline(ok func(*Machine) bool) bool {
+	for i := range s.Machines {
+		if m := &s.Machines[i]; m.Online && ok(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // reservation is the reserve_after rule: the first job in serving order that has waited

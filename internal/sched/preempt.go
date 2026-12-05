@@ -59,22 +59,19 @@ func (s *State) Preempt() []Victim {
 				}
 				return cmp.Compare(a.ID, b.ID)
 			})
-			// Not s.free: that clamps at zero, so on a machine whose measured use is above its
-			// budget, adding back what a victim holds would overstate the room it makes. A victim
-			// gives back to the host what it holds, too.
-			free := s.capacity(m).sub(m.Used)
-			hostFree, host := s.hostRoom(m)
-			fits := func() bool { return fitsIn(free, h.Need) && (!host || h.Need.Mem <= hostFree) }
+			// roomFor, not s.free: that clamps at zero, so on a machine whose measured use is
+			// above its budget, adding back what a victim holds would overstate the room it makes.
+			used := m.Used
 			p := plan{machine: m.Name}
 			for _, r := range cands {
-				if fits() {
+				if s.roomFor(m, used, h.Need) {
 					break
 				}
-				free, hostFree = free.add(r.holds()), hostFree+r.holds().Mem
+				used = used.sub(r.holds())
 				p.ids = append(p.ids, r.ID)
 				p.lost += s.Now.Sub(r.Started).Seconds()
 			}
-			if len(p.ids) == 0 || !fits() {
+			if len(p.ids) == 0 || !s.roomFor(m, used, h.Need) {
 				continue
 			}
 			if best == nil || len(p.ids) < len(best.ids) || (len(p.ids) == len(best.ids) && p.lost < best.lost) {

@@ -134,8 +134,10 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 	var shortRoom int64
 	for _, m := range labelled {
 		if !s.fits(m, j) {
-			if room, ok := s.hostShort(m, j); ok && s.fitsBudget(m, j) && (short == nil || room > shortRoom) {
-				short, shortRoom = m, room
+			if s.fitsBudget(m, j) { // so the host is short
+				if room, _ := s.hostRoom(m); short == nil || room > shortRoom {
+					short, shortRoom = m, room
+				}
 			}
 			continue
 		}

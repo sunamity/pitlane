@@ -343,11 +343,7 @@ func (s *State) free(m *Machine) Resources {
 
 // fits reports whether m can take j right now, class limits aside.
 func (s *State) fits(m *Machine, j Job) bool {
-	if !s.fitsBudget(m, j) {
-		return false
-	}
-	_, short := s.hostShort(m, j)
-	return !short
+	return s.fitsBudget(m, j) && s.hostFits(m, m.Used, j.Need)
 }
 
 // fitsBudget is fits without the host: Pitlane's own accounting only.
@@ -355,25 +351,33 @@ func (s *State) fitsBudget(m *Machine, j Job) bool {
 	return m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.free(m), j.Need)
 }
 
+// roomFor is the scheduler's one capacity test: whether m, holding used, has room for need within
+// its capacity and, with the host's memory known, within what the host has left.
+func (s *State) roomFor(m *Machine, used, need Resources) bool {
+	return fitsIn(s.capacity(m).sub(used), need) && s.hostFits(m, used, need)
+}
+
+// hostFits reports whether need fits what m's host has left while m holds used: jobs held
+// beyond what m holds now take from the host's room, and each one gone gives back what it held
+// (the host's other work is taken to stay as it is). True when the host's memory is unknown.
+func (s *State) hostFits(m *Machine, used, need Resources) bool {
+	room, ok := s.hostRoom(m)
+	return !ok || need.Mem <= room-(used.Mem-m.Used.Mem)
+}
+
 // hostRoom is the memory m's host has left for a new job: what it has available, less what
-// Pitlane's running jobs there hold but do not use yet (they may still grow into it, and a job
-// leased after the sample is not in it at all). ok is false when that is unknown or the policy
-// ignores the host.
+// Pitlane's running jobs there are scheduled for but do not use yet (they may still grow into
+// it, and a job leased after the sample is not in it at all). ok is false when that is unknown
+// or the policy ignores the host.
 func (s *State) hostRoom(m *Machine) (room int64, ok bool) {
 	if !s.Policy.HostMemory || m.HostMem == nil {
 		return 0, false
 	}
 	room = *m.HostMem
 	for _, r := range m.Running {
-		room -= max(r.Mem-r.MemNow, 0)
+		room -= max(r.Need.Mem-r.MemNow, 0)
 	}
 	return room, true
-}
-
-// hostShort reports whether m's host lacks the memory for j now, and the room it has.
-func (s *State) hostShort(m *Machine, j Job) (int64, bool) {
-	room, ok := s.hostRoom(m)
-	return room, ok && j.Need.Mem > room
 }
 
 // everFits reports whether m could take j once idle: active, online, labels, budget.

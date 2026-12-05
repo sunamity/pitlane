@@ -40,9 +40,9 @@ type Store struct {
 	writes atomic.Int64 // write transactions begun, for tests of what does not take the write lock
 
 	mu    sync.Mutex
-	gen   uint64                   // scheduling changes so far; cached snapshots are valid for one
-	cache map[string]*schedCache   // per org
-	host  map[string]api.HostStats // "org/machine" -> latest host sample (host.go)
+	gen   uint64                              // scheduling changes so far; cached snapshots are valid for one
+	cache map[string]*schedCache              // per org
+	host  map[string]map[string]api.HostStats // org -> machine -> latest host sample (host.go)
 }
 
 var _ store.Store = (*Store)(nil)
@@ -135,7 +135,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		o.Waiting = func(string) []string { return nil }
 	}
 	s := &Store{db: db, logDir: o.LogDir, now: o.Now, waiting: o.Waiting, notify: store.NewNotifier(),
-		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]api.HostStats{}}
+		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]map[string]api.HostStats{}}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err

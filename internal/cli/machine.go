@@ -53,7 +53,7 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 	return 0
 }
 
-// hostSummary is the whole machine's use by its latest sample, e.g. "63% cpu, 41.2/57GiB"; on
+// hostSummary is the whole machine's use by its latest sample, e.g. "63% cpu, 41.2GiB/57GiB"; on
 // macOS with the VM jobs run in ("vm 8GiB"). "stale" when the agent stopped reporting.
 func hostSummary(h *api.HostStats) string {
 	if h == nil {
@@ -67,7 +67,7 @@ func hostSummary(h *api.HostStats) string {
 		parts = append(parts, fmt.Sprintf("%.0f%% cpu", *h.CPUPercent))
 	}
 	if h.MemUsed != nil && h.MemTotal > 0 {
-		parts = append(parts, fmt.Sprintf("%.1f/%s", float64(*h.MemUsed)/(1<<30), api.FormatMem(h.MemTotal)))
+		parts = append(parts, api.FormatMem(*h.MemUsed)+"/"+api.FormatMem(h.MemTotal))
 	}
 	if h.RuntimeMemTotal > 0 {
 		parts = append(parts, "vm "+api.FormatMem(h.RuntimeMemTotal))
