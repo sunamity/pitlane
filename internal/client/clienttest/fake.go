@@ -43,7 +43,8 @@ type Fake struct {
 
 	// Canned results for ops without built-in behavior (op name -> value marshalled as JSON).
 	Canned map[string]any
-	// Sequences answer an op with each value in turn; the last one repeats (before Canned).
+	// Sequences answer an op with each value in turn (an *api.Error answers as an error); the
+	// last one repeats (before Canned).
 	Sequences map[string][]any
 	// Errors forces an op to fail with this error.
 	Errors map[string]*api.Error
@@ -408,7 +409,11 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		if seq := f.Sequences[op.Name]; len(seq) > 0 {
-			writeJSON(w, 200, seq[0])
+			if e, ok := seq[0].(*api.Error); ok {
+				writeErr(w, e)
+			} else {
+				writeJSON(w, 200, seq[0])
+			}
 			if len(seq) > 1 {
 				f.Sequences[op.Name] = seq[1:]
 			}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -477,12 +478,40 @@ func (c *Client) Approval(ctx context.Context, project, subject string, waitMs i
 	return out, c.Do(ctx, "approvals.get", approvalPath(project, subject), q, nil, &out)
 }
 
-// WaitDecided waits until the approval is decided.
-func (c *Client) WaitDecided(ctx context.Context, project, subject string) (api.Approval, error) {
+// RoundDecision is the decision of round in a's history (approvals.get), or nil.
+func RoundDecision(a api.Approval, round int) *api.ApprovalEntry {
+	for i := len(a.History) - 1; i >= 0; i-- {
+		if e := a.History[i]; e.Kind == api.EntryDecided && e.Round == round {
+			return &e
+		}
+	}
+	return nil
+}
+
+// WaitDecision waits until round of a (as approvals.get or approvals.request returned it) is
+// decided, following the requests the round makes meanwhile (a new request, changed evidence),
+// and returns the approval and that decision: also when the next round opened before this call
+// saw it. A round still a draft has nothing to wait for (bad_request); an approval deleted
+// meanwhile answers not_found. With until set, it returns (a, nil, nil) once until passes
+// undecided.
+func (c *Client) WaitDecision(ctx context.Context, a api.Approval, round int, until time.Time) (api.Approval, *api.ApprovalEntry, error) {
+	if a.State == api.ApprovalDraft && a.Round == round {
+		return a, nil, &api.Error{Code: api.CodeBadRequest, Status: 400, Message: fmt.Sprintf("%s %s has no request in round %d: nothing to wait for", a.Project, a.Subject, a.Round),
+			Next: "approvals.request"}
+	}
 	for {
-		a, err := c.Approval(ctx, project, subject, 60000)
-		if err != nil || api.Decided(a.State) {
-			return a, err
+		if d := RoundDecision(a, round); d != nil {
+			return a, d, nil
+		}
+		wait := int64(60000)
+		if !until.IsZero() {
+			if wait = min(wait, time.Until(until).Milliseconds()); wait <= 0 {
+				return a, nil, nil
+			}
+		}
+		var err error
+		if a, err = c.Approval(ctx, a.Project, a.Subject, wait); err != nil {
+			return a, nil, err
 		}
 	}
 }

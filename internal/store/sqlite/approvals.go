@@ -87,12 +87,15 @@ func (t *txn) touchApproval(ctx context.Context, org, id string) error {
 // caption.
 const attachmentSlot = `org = ? AND project = ? AND subject = ? AND round = ? AND kind = ? AND variant = ? AND role = ? AND caption = ?`
 
-func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim store.AttachLimits) (api.Attachment, []api.Attachment, error) {
+func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim store.AttachLimits, only string) (api.Attachment, []api.Attachment, error) {
 	if err := store.CheckAttachment(a); err != nil {
 		return a, nil, err
 	}
 	var replaced []api.Attachment
 	err := s.tx(ctx, func(t *txn) error {
+		if err := t.onlyParticipant(ctx, org, a.Project, a.Subject, only); err != nil {
+			return err
+		}
 		r, err := t.subject(ctx, org, a.Project, a.Subject)
 		if err != nil {
 			return err
@@ -137,8 +140,11 @@ func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim st
 		if err := t.touchApproval(ctx, org, r.id); err != nil {
 			return err
 		}
-		return t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentAdded, Actor: a.UploadedBy, Project: a.Project,
-			Data: map[string]any{"approval": r.id, "attachment": a.ID, "kind": a.Kind, "round": a.Round}})
+		if err := t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentAdded, Actor: a.UploadedBy, Project: a.Project,
+			Data: map[string]any{"approval": r.id, "attachment": a.ID, "kind": a.Kind, "round": a.Round}}); err != nil {
+			return err
+		}
+		return t.reissue(ctx, newHeads(t, org), &r, a.UploadedBy)
 	})
 	a.CreatedAt = a.CreatedAt.UTC()
 	return a, replaced, err
@@ -150,6 +156,9 @@ func (s *Store) RequestApproval(ctx context.Context, org string, in store.Approv
 	}
 	var out api.Approval
 	err := s.tx(ctx, func(t *txn) error {
+		if err := t.onlyParticipant(ctx, org, in.Project, in.Subject, in.Only); err != nil {
+			return err
+		}
 		r, err := t.subject(ctx, org, in.Project, in.Subject)
 		if err != nil {
 			return err
@@ -194,6 +203,60 @@ func (t *txn) request(ctx context.Context, h *heads, r *approvalRow, in store.Ap
 		Data: map[string]any{"approval": r.id, "request": seq, "round": r.round}})
 }
 
+// reissue makes a pending request again after its round's evidence changed, by actor: the same
+// summary and commit under a new entry (source "evidence"), so a decision naming the old one is
+// refused. A round that is not pending is left alone.
+func (t *txn) reissue(ctx context.Context, h *heads, r *approvalRow, actor string) error {
+	if r.state != api.ApprovalPending {
+		return nil
+	}
+	var summary, head string
+	if err := t.QueryRowContext(ctx, `SELECT summary, head_sha FROM approval_entries WHERE org = ? AND project = ? AND subject = ? AND seq = ?`,
+		h.org, r.project, r.subject, r.request).Scan(&summary, &head); err != nil {
+		return err
+	}
+	return t.request(ctx, h, r, store.ApprovalInput{Project: r.project, Subject: r.subject, Summary: summary, HeadSHA: head, Actor: actor, Source: "evidence"})
+}
+
+// onlyParticipant refuses (forbidden) a write by only (a caller below the project's vcs.expose,
+// "" for anyone else) to a subject another name requested or attached to: taking part would let
+// it read that one's approval.
+func (t *txn) onlyParticipant(ctx context.Context, org, project, subject, only string) error {
+	if only == "" {
+		return nil
+	}
+	names, err := participants(ctx, t, org, project, subject, -1)
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		if !api.SameSubmitter(n, only) {
+			return api.E(api.CodeForbidden, "ask an admin to set vcs.expose: read in project "+project,
+				"%s %s is another's approval, which %s may not read", project, subject, only)
+		}
+	}
+	return nil
+}
+
+// participants are the names that requested or attached to a subject, in round (-1: any).
+func participants(ctx context.Context, q querier, org, project, subject string, round int) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT by FROM approval_entries WHERE org = ?1 AND project = ?2 AND subject = ?3 AND kind = 'requested' AND (?4 < 0 OR round = ?4)
+		UNION SELECT uploaded_by FROM attachments WHERE org = ?1 AND project = ?2 AND subject = ?3 AND (?4 < 0 OR round = ?4)`, org, project, subject, round)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
 func nextEntry(ctx context.Context, q querier, org, project, subject string) (int, error) {
 	var seq int
 	err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM approval_entries WHERE org = ? AND project = ? AND subject = ?`, org, project, subject).Scan(&seq)
@@ -219,20 +282,32 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 				what = "it was decided already"
 			}
 			return api.E(api.CodeConflict, "approvals.get", "%s %s is not pending: %s", project, subject, what)
-		case d.Request != 0 && d.Request != r.request:
-			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: request %d was replaced by request %d", project, subject, d.Request, r.request)
+		case d.Request != r.request:
+			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: request %d was replaced by request %d (a new request, or changed evidence)", project, subject, d.Request, r.request)
 		}
 		h := newHeads(t, org)
-		_, head, err := h.of(ctx, r)
+		_, now, err := h.of(ctx, r)
 		if err != nil {
 			return err
 		}
-		if head == "" {
-			err = t.QueryRowContext(ctx, `SELECT head_sha FROM approval_entries WHERE org = ? AND project = ? AND subject = ? AND seq = ?`,
-				org, project, subject, r.request).Scan(&head)
-			if err != nil {
-				return err
+		if d.HeadSHA != now {
+			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: the head moved to %s since %s", project, subject, shortSHA(now), shortSHA(d.HeadSHA))
+		}
+		// Nobody approves what they asked for or showed.
+		names, err := participants(ctx, t, org, project, subject, r.round)
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			if api.SameSubmitter(n, actor) {
+				return api.E(api.CodeForbidden, "ask another person to decide", "%s requested or attached to this round of %s %s: it may not decide it", actor, project, subject)
 			}
+		}
+		// The decision is about the evidence: at the request's commit.
+		var head string
+		if err := t.QueryRowContext(ctx, `SELECT head_sha FROM approval_entries WHERE org = ? AND project = ? AND subject = ? AND seq = ?`,
+			org, project, subject, r.request).Scan(&head); err != nil {
+			return err
 		}
 		seq, err := nextEntry(ctx, t, org, project, subject)
 		if err != nil {
@@ -268,13 +343,13 @@ func (s *Store) Approval(ctx context.Context, org, project, subject string) (api
 	return newHeads(s.db, org).view(ctx, r, true)
 }
 
-func (s *Store) ApprovalState(ctx context.Context, org, project, subject string) (string, error) {
-	var state string
-	err := s.db.QueryRowContext(ctx, `SELECT state FROM approvals WHERE org = ? AND project = ? AND subject = ?`, org, project, subject).Scan(&state)
+func (s *Store) ApprovalState(ctx context.Context, org, project, subject string) (store.ApprovalPosition, error) {
+	var p store.ApprovalPosition
+	err := s.db.QueryRowContext(ctx, `SELECT state, round, request FROM approvals WHERE org = ? AND project = ? AND subject = ?`, org, project, subject).Scan(&p.State, &p.Round, &p.Request)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", notFound("approval", project+" "+subject, "approvals.list")
+		return p, notFound("approval", project+" "+subject, "approvals.list")
 	}
-	return state, err
+	return p, err
 }
 
 func (s *Store) Approvals(ctx context.Context, org string, f store.ApprovalFilter) ([]api.Approval, error) {
@@ -289,12 +364,14 @@ func (s *Store) Approvals(ctx context.Context, org string, f store.ApprovalFilte
 		args = append(args, f.Subject)
 	}
 	if f.Participant != "" {
-		// Visible projects, or subjects the participant requested or attached to.
-		q += ` AND (project IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM approval_entries e WHERE e.org = approvals.org
-			AND e.project = approvals.project AND e.subject = approvals.subject AND e.kind = 'requested' AND e.by = ? COLLATE NOCASE)
-			OR EXISTS (SELECT 1 FROM attachments t WHERE t.org = approvals.org AND t.project = approvals.project AND t.subject = approvals.subject
-			AND t.uploaded_by = ? COLLATE NOCASE))`
-		args = append(args, toJSON(emptyIfNil(f.Visible)), f.Participant, f.Participant)
+		// Visible projects, or subjects the participant requested or attached to (names compare
+		// as api.SameSubmitter does, here rather than in SQL).
+		own, err := s.participantSubjects(ctx, org, f.Participant)
+		if err != nil {
+			return nil, err
+		}
+		q += ` AND (project IN (SELECT value FROM json_each(?)) OR project || char(0) || subject IN (SELECT value FROM json_each(?)))`
+		args = append(args, toJSON(emptyIfNil(f.Visible)), toJSON(own))
 	}
 	if len(f.States) > 0 {
 		q += ` AND state IN (` + placeholders(len(f.States)) + `)`
@@ -338,19 +415,26 @@ func (s *Store) Approvals(ctx context.Context, org string, f store.ApprovalFilte
 }
 
 func (s *Store) Participants(ctx context.Context, org, project, subject string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT by FROM approval_entries WHERE org = ?1 AND project = ?2 AND subject = ?3 AND kind = 'requested'
-		UNION SELECT uploaded_by FROM attachments WHERE org = ?1 AND project = ?2 AND subject = ?3`, org, project, subject)
+	return participants(ctx, s.db, org, project, subject, -1)
+}
+
+// participantSubjects are the subjects name requested or attached to, as "project\x00subject".
+func (s *Store) participantSubjects(ctx context.Context, org, name string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT project, subject, by FROM approval_entries WHERE org = ?1 AND kind = 'requested'
+		UNION SELECT project, subject, uploaded_by FROM attachments WHERE org = ?1`, org)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	out := []string{}
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var p, sub, by string
+		if err := rows.Scan(&p, &sub, &by); err != nil {
 			return nil, err
 		}
-		out = append(out, n)
+		if api.SameSubmitter(by, name) {
+			out = append(out, p+"\x00"+sub)
+		}
 	}
 	return out, rows.Err()
 }
@@ -409,10 +493,24 @@ func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string) (ap
 		if err := t.touchApproval(ctx, org, r.id); err != nil {
 			return err
 		}
-		return t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentDeleted, Actor: actor, Project: a.Project,
-			Data: map[string]any{"approval": r.id, "attachment": a.ID}})
+		if err := t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentDeleted, Actor: actor, Project: a.Project,
+			Data: map[string]any{"approval": r.id, "attachment": a.ID}}); err != nil {
+			return err
+		}
+		if a.Round != r.round {
+			return nil
+		}
+		return t.reissue(ctx, newHeads(t, org), &r, actor)
 	})
 	return a, err
+}
+
+// shortSHA is a commit's first 12 digits ("none" for "").
+func shortSHA(sha string) string {
+	if sha == "" {
+		return "none"
+	}
+	return sha[:min(12, len(sha))]
 }
 
 func (s *Store) PurgeApprovals(ctx context.Context, org string, before time.Time) ([]api.Attachment, int, error) {
@@ -666,7 +764,7 @@ func (t *txn) syncApprovals(ctx context.Context, org, project string, u store.Wo
 		if u.ApprovalLabel == "" || pr.State != api.PROpen && pr.State != api.PRDraft {
 			continue
 		}
-		labeled := slices.Contains(pr.Labels, u.ApprovalLabel)
+		labeled := slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, u.ApprovalLabel) }) // GitHub labels ignore case
 		switch {
 		case labeled && !(has && r.labelSeen):
 			if !has || r.state != api.ApprovalPending {

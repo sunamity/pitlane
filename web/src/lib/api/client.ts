@@ -73,7 +73,9 @@ export const releasesNext = (project: string) => json<NextRelease>("GET", `/v1/p
 const approvalPath = (project: string, subject: string) => `/v1/projects/${enc(project)}/approvals/${enc(subject)}`
 export const approvalsList = (state: "pending" | "decided") => json<Approval[]>("GET", "/v1/approvals", { query: { state } })
 export const approvalsGet = (project: string, subject: string) => json<Approval>("GET", approvalPath(project, subject))
-export const approvalsDecide = (project: string, subject: string, d: { decision: "approved" | "changes_requested"; comment?: string; request?: number }) =>
+/** approvals.decide, naming the request and the head commit the card showed: the server refuses
+ * (conflict) when either changed, and only a person's web session may decide. */
+export const approvalsDecide = (project: string, subject: string, d: { decision: "approved" | "changes_requested"; comment?: string; request: number; head_sha?: string }) =>
   json<Approval>("POST", `${approvalPath(project, subject)}/decide`, { body: d })
 /** The URL of a stored attachment's file (the session cookie authenticates it). */
 export const attachmentUrl = (id: string) => `/v1/attachments/${enc(id)}`

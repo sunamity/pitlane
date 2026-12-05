@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -68,24 +69,19 @@ func (s *Server) approvalVisible(c *call, p api.Project, subject string) (bool, 
 	return slices.ContainsFunc(ps, func(n string) bool { return api.SameSubmitter(n, c.p.Name) }), err
 }
 
-// approvalWritable lets a caller below vcs.expose start a subject's approval, or add to one only
-// it and the VCS sync (an approval label) take part in: it would then read another token's
-// summaries, attachments and decisions. What came from the repository host it never sees
-// (shownApproval).
-func (s *Server) approvalWritable(c *call, p api.Project, subject string) error {
+// belowExpose is the caller's name when it is below the project's vcs.expose ("" otherwise): it
+// writes only to subjects it alone takes part in (the store checks, in its transaction), never
+// to a pull request's (whose data it may not see), and sees only what it supplied
+// (api.WithoutHostData).
+func belowExpose(c *call, p api.Project, subject string) (string, error) {
 	if workVisible(c, p) {
-		return nil
+		return "", nil
 	}
-	ps, err := s.store.Participants(c.r.Context(), c.org(), p.Name, subject)
-	if err != nil {
-		return err
+	if pr, _, _ := api.ParseSubject(subject); pr > 0 {
+		return "", api.E(api.CodeForbidden, "use branch:<name> with head_sha, or ask an admin to set vcs.expose: read in project "+p.Name,
+			"the pull requests of project %s are visible to %s and above; %s may ask for approval of a branch only", p.Name, p.Spec.VCS.ExposeScope(), c.p.Name)
 	}
-	for _, n := range ps {
-		if !api.SameSubmitter(n, c.p.Name) && !strings.HasPrefix(n, api.HostActor) {
-			return workHidden(c, p)
-		}
-	}
-	return nil
+	return c.p.Name, nil
 }
 
 // approvalHidden is workHidden for a subject's approval: forbidden unless approvalVisible.
@@ -101,7 +97,7 @@ func (s *Server) approvalHidden(c *call, p api.Project, subject string) error {
 // it, which the store cannot fill.
 func (s *Server) shownApproval(c *call, p api.Project, a api.Approval) api.Approval {
 	if !workVisible(c, p) {
-		return api.WithoutHostData(a)
+		return api.WithoutHostData(a, c.p.Name)
 	}
 	if v := p.Spec.VCS; v != nil && a.URL == "" && a.Branch != "" {
 		a.URL = vcs.BranchURL(s.opts.GitHubAPIURL, v.Repo, a.Branch)
@@ -186,10 +182,16 @@ func (s *Server) approvalsGet(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Wait for a decision, or for the approval to move on (a new request or round), which a
+	// waiter pinned to its request must see too.
 	ctx, org := c.r.Context(), c.org()
+	var start store.ApprovalPosition
 	err = s.poll(ctx, wait, func() (bool, error) {
-		st, err := s.store.ApprovalState(ctx, org, p.Name, subject)
-		return err != nil || api.Decided(st), err
+		pos, err := s.store.ApprovalState(ctx, org, p.Name, subject)
+		if start == (store.ApprovalPosition{}) {
+			start = pos
+		}
+		return err != nil || api.Decided(pos.State) || pos != start, err
 	})
 	if err != nil {
 		return nil, err
@@ -216,15 +218,21 @@ func (s *Server) approvalsRequest(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.approvalWritable(c, p, subject); err != nil {
+	only, err := belowExpose(c, p, subject)
+	if err != nil {
 		return nil, err
 	}
 	var req api.ApprovalRequest
 	if err := decode(c, &req, maxJSON); err != nil {
 		return nil, err
 	}
+	if only != "" && req.HeadSHA == "" {
+		// The server would take the head from the host, which this caller may not see.
+		return nil, api.E(api.CodeBadRequest, "send head_sha: the commit the evidence shows (git rev-parse HEAD)",
+			"below vcs.expose of project %s, a request names its commit", p.Name)
+	}
 	a, err := s.store.RequestApproval(c.r.Context(), c.org(), store.ApprovalInput{Project: p.Name, Subject: subject, Summary: req.Summary,
-		Title: req.Title, HeadSHA: req.HeadSHA, Agent: agentOf(req.Labels), Actor: c.p.Name})
+		Title: req.Title, HeadSHA: req.HeadSHA, Agent: agentOf(req.Labels), Actor: c.p.Name, Only: only})
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +243,11 @@ func (s *Server) approvalsDecide(c *call) (any, error) {
 	p, subject, err := s.approvalSubject(c)
 	if err != nil {
 		return nil, err
+	}
+	// A person decides, in the web UI: never a bearer token, which an agent could hold.
+	if c.auth != "session" && c.auth != "proxy" {
+		return nil, api.E(api.CodeForbidden, "decide in the web UI: "+strings.TrimSuffix(s.publicURL(c.r), "/")+"/approvals",
+			"approvals are decided by a person in the web UI, not with a bearer token")
 	}
 	if err := s.approvalHidden(c, p, subject); err != nil {
 		return nil, err
@@ -285,12 +298,15 @@ func decisionComment(a api.Approval) string {
 		what = "Changes requested"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "**%s** by %s in Pitlane", what, d.By)
+	// Not the decider's name: it may be an email address.
+	fmt.Fprintf(&b, "**%s** by the owner in Pitlane", what)
 	if d.HeadSHA != "" {
 		fmt.Fprintf(&b, " at %s", d.HeadSHA[:min(12, len(d.HeadSHA))])
 	}
 	b.WriteString(".")
 	if c := strings.TrimSpace(d.Comment); c != "" {
+		// Quoted, with @ escaped so the comment mentions nobody.
+		c = strings.ReplaceAll(c, "@", "&#64;")
 		b.WriteString("\n\n> " + strings.ReplaceAll(c, "\n", "\n> "))
 	}
 	return b.String()
@@ -339,7 +355,8 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.approvalWritable(c, p, subject); err != nil {
+	only, err := belowExpose(c, p, subject)
+	if err != nil {
 		return nil, err
 	}
 	if !s.attachBuckets.take(c.p.Name, s.now()) {
@@ -356,14 +373,14 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 
 	meta := c.r.URL.Query() // or multipart fields before the file
 	var body io.Reader
+	var mr *multipart.Reader
 	mediaType, _, _ := mime.ParseMediaType(c.r.Header.Get("Content-Type"))
 	if mediaType == "multipart/form-data" {
 		if c.r.ContentLength > one+multipartSlack {
 			return nil, tooLarge
 		}
 		c.r.Body = http.MaxBytesReader(c.w, c.r.Body, one+multipartSlack)
-		mr, err := c.r.MultipartReader()
-		if err != nil {
+		if mr, err = c.r.MultipartReader(); err != nil {
 			return nil, api.E(api.CodeBadRequest, "", "multipart body: %v", err)
 		}
 		for body == nil {
@@ -403,7 +420,7 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 		if a.Kind == "" {
 			a.Kind = api.AttachPreview
 		}
-		stored, _, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax})
+		stored, _, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
 		return stored, err
 	}
 
@@ -453,12 +470,18 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 	case size > one:
 		return nil, tooLarge
 	}
+	if mr != nil {
+		// Metadata after the file would not be what the file was checked and stored with.
+		if _, err := mr.NextPart(); !errors.Is(err, io.EOF) {
+			return nil, api.E(api.CodeBadRequest, "send the metadata fields before the file", "a multipart field after the file")
+		}
+	}
 	a.Size, a.File = size, newSecret("")[:24]+ext
 	dst := filepath.Join(dir, a.File)
 	if err := os.Rename(f.Name(), dst); err != nil {
 		return nil, err
 	}
-	stored, replaced, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax})
+	stored, replaced, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
 	if err != nil {
 		os.Remove(dst)
 		return nil, err
@@ -521,8 +544,8 @@ func (s *Server) attachmentsGet(c *call) (any, error) {
 	h.Set("Content-Type", a.ContentType)
 	h.Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": a.ID + filepath.Ext(a.File)}))
 	h.Set("Content-Security-Policy", attachmentCSP)
-	h.Set("Cache-Control", "private, max-age=86400")
-	h.Set("ETag", `"`+a.ID+`"`) // an attachment's file never changes
+	h.Set("Cache-Control", "private, no-cache") // revalidated: an attachment may be deleted
+	h.Set("ETag", `"`+a.ID+`"`)                 // an attachment's file never changes
 	http.ServeContent(c.w, c.r, "", a.CreatedAt, f)
 	return written, nil
 }

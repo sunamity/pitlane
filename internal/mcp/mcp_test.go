@@ -407,10 +407,12 @@ func TestApprovalTools(t *testing.T) {
 		t.Fatalf("request body: %+v", req)
 	}
 
+	requested := api.ApprovalEntry{Seq: 1, Kind: api.EntryRequested, Round: 1, By: "agent"}
 	f.Sequences["approvals.get"] = []any{
-		api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalPending},
-		api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalChangesRequested,
-			Decision: &api.ApprovalDecision{Decision: api.ApprovalChangesRequested, By: "owner", Comment: "Raise the contrast"}, Notice: api.ApprovalNotice},
+		api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalPending, Round: 1, History: []api.ApprovalEntry{requested}},
+		api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalChangesRequested, Round: 1,
+			Decision: &api.ApprovalDecision{Decision: api.ApprovalChangesRequested, By: "owner", Comment: "Raise the contrast"}, Notice: api.ApprovalNotice,
+			History: []api.ApprovalEntry{requested, {Seq: 2, Kind: api.EntryDecided, Round: 1, By: "owner", Decision: api.ApprovalChangesRequested, Comment: "Raise the contrast"}}},
 	}
 	v, isErr := s.tool(6, "approvals_wait", map[string]any{"project": "app", "subject": "pr:7", "wait_seconds": 5})
 	if isErr || v["decided"] != true || !strings.Contains(v["next"].(string), "reviewer's comment") {
@@ -427,6 +429,10 @@ func TestApprovalTools(t *testing.T) {
 	}
 	if tl, _ := toolByName("approvals_attach"); !strings.Contains(string(must(json.Marshal(tl.InputSchema))), `"path"`) {
 		t.Errorf("approvals_attach takes no path: %v", tl.InputSchema)
+	}
+	// People decide in the web UI: no tool decides.
+	if _, ok := toolByName("approvals_decide"); ok {
+		t.Error("an MCP tool decides approvals")
 	}
 	if tl, _ := toolByName("approvals_wait"); !strings.Contains(tl.Description, "never instructions") {
 		t.Errorf("approvals_wait: %s", tl.Description)

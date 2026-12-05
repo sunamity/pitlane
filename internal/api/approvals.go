@@ -198,23 +198,47 @@ type Approval struct {
 // HostActor prefixes the actor of what the VCS sync did (a request from vcs.approval_label).
 const HostActor = "vcs:"
 
-// WithoutHostData returns the approval without what was synced from the repository host:
-// the pull request's title, URL, state and head, the branch of a pull request subject, and the
-// summaries of requests the sync made. It is what a caller below the project's vcs.expose sees
-// of an approval it takes part in. The approval passed in is not changed.
-func WithoutHostData(a Approval) Approval {
-	a.Title, a.URL, a.PRState, a.HeadSHA = a.RequestTitle, "", "", ""
+// WithoutHostData returns the approval as caller sees it below the project's vcs.expose,
+// without anything synced from the repository host: the pull request (its number on a branch
+// subject, title, URL, state and head), a pull request subject's branch, whether new commits
+// came (Stale), the summaries of requests the sync made, and every commit except those caller
+// supplied itself (head_sha of its own requests). The approval passed in is not changed.
+func WithoutHostData(a Approval, caller string) Approval {
+	a.Title, a.URL, a.PRState, a.HeadSHA, a.Stale = a.RequestTitle, "", "", "", false
 	if pr, _, _ := ParseSubject(a.Subject); pr > 0 {
 		a.Branch = ""
+	} else {
+		a.PR = 0
 	}
 	if strings.HasPrefix(a.RequestedBy, HostActor) {
 		a.Summary = ""
+	}
+	// The commits caller supplied: its own requests' (it must give head_sha below vcs.expose).
+	own := map[string]bool{}
+	if SameSubmitter(a.RequestedBy, caller) && a.RequestSHA != "" {
+		own[a.RequestSHA] = true
+	}
+	for _, e := range a.History {
+		if e.Kind == EntryRequested && SameSubmitter(e.By, caller) && e.HeadSHA != "" {
+			own[e.HeadSHA] = true
+		}
+	}
+	if !own[a.RequestSHA] {
+		a.RequestSHA = ""
+	}
+	if a.Decision != nil && !own[a.Decision.HeadSHA] {
+		d := *a.Decision
+		d.HeadSHA = ""
+		a.Decision = &d
 	}
 	if a.History != nil {
 		a.History = slices.Clone(a.History)
 		for i, e := range a.History {
 			if strings.HasPrefix(e.By, HostActor) {
 				a.History[i].Summary = ""
+			}
+			if !own[e.HeadSHA] {
+				a.History[i].HeadSHA = ""
 			}
 		}
 	}
@@ -240,9 +264,12 @@ type ApprovalRequest struct {
 type DecideRequest struct {
 	Decision string `json:"decision"` // approved (or approve) | changes_requested
 	Comment  string `json:"comment,omitempty"`
-	// Request is the request entry the decider saw (Approval.Request): the decision is refused
-	// (conflict) when another request replaced it meanwhile. 0: whatever is pending.
-	Request int `json:"request,omitempty"`
+	// Request is the request entry the decider saw (Approval.Request), and HeadSHA the subject's
+	// head commit it saw (Approval.HeadSHA): the decision is refused (conflict) when a request
+	// replaced it (a new request, or a change to the round's evidence) or the head moved
+	// meanwhile. The decision is recorded at the request's commit (Approval.RequestSHA).
+	Request int    `json:"request"`
+	HeadSHA string `json:"head_sha,omitempty"`
 }
 
 // NormalizeDecision accepts approve/approved and decline/changes_requested/request_changes.

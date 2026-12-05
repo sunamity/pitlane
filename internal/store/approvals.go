@@ -35,6 +35,9 @@ func CheckDecision(d api.DecideRequest) (api.DecideRequest, error) {
 	if err != nil {
 		return d, err
 	}
+	if d.Request <= 0 {
+		return d, api.E(api.CodeBadRequest, "approvals.get", "name the request you decide (request, from approvals.get)")
+	}
 	d.Decision = dec
 	switch {
 	case len(d.Comment) > api.ApprovalCommentMax:

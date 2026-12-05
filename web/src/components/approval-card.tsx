@@ -289,7 +289,7 @@ function Decide({ a }: { a: Approval }) {
   const ref = React.useRef<HTMLTextAreaElement>(null)
   const what = a.pr ? `#${a.pr}` : approvalTitle(a)
   const m = useMutation({
-    mutationFn: (decision: "approved" | "changes_requested") => api.approvalsDecide(a.project, a.subject, { decision, comment: comment.trim() || undefined, request: a.request }),
+    mutationFn: (decision: "approved" | "changes_requested") => api.approvalsDecide(a.project, a.subject, { decision, comment: comment.trim() || undefined, request: a.request ?? 0, head_sha: a.head_sha }),
     onSuccess: (r) => {
       // Off the pending list at once; the approval.decided event refreshes the rest.
       qc.setQueryData<Approval[]>(q.approvals().queryKey, (old) => old?.filter((x) => x.id !== r.id))

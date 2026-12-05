@@ -96,6 +96,7 @@ func buildTools() []tool {
 			"project":      {"type": "string", "description": "project name"},
 			"subject":      {"type": "string", "description": "pr:<number> or branch:<name>"},
 			"wait_seconds": {"type": "integer", "description": "how long to wait (default 600, max 3600; 0 returns at once)"},
+			"round":        {"type": "integer", "description": "the round to wait on, from approvals_request (default: the current one): its decision is returned even after a new round opened"},
 		}, []string{"project", "subject"}),
 		call: approvalsWait,
 	})
@@ -107,30 +108,29 @@ func approvalsWait(ctx context.Context, c *client.Client, args map[string]any) (
 	if project == "" || subject == "" {
 		return nil, api.E(api.CodeBadRequest, "approvals_list", "project and subject are required")
 	}
-	wait := min(intArg(args, "wait_seconds", 600), 3600)
-	deadline := time.Now().Add(time.Duration(wait) * time.Second)
-	var a api.Approval
-	for {
-		ms := min(max(time.Until(deadline).Milliseconds(), 0), 60000)
-		var err error
-		if a, err = c.Approval(ctx, project, subject, ms); err != nil {
-			return nil, err
-		}
-		if api.Decided(a.State) || time.Until(deadline) <= 0 {
-			break
-		}
+	a, err := c.Approval(ctx, project, subject, 0)
+	if err != nil {
+		return nil, err
 	}
-	out := map[string]any{"approval": a, "decided": api.Decided(a.State)}
+	round := int(intArg(args, "round", int64(a.Round)))
+	wait := min(intArg(args, "wait_seconds", 600), 3600)
+	a, d, err := c.WaitDecision(ctx, a, round, time.Now().Add(time.Duration(wait)*time.Second))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"approval": a, "round": round, "decided": d != nil, "decision": d}
+	stale := d != nil && a.Round == round && a.Stale
 	switch {
-	case !api.Decided(a.State):
-		out["next"] = "approvals_wait again: nobody has decided yet"
-	case a.State == api.ApprovalChangesRequested:
+	case d == nil:
+		out["next"] = fmt.Sprintf("approvals_wait again with round %d: nobody has decided yet (a person decides in the web UI)", round)
+	case d.Decision == api.ApprovalChangesRequested:
 		out["next"] = "address the reviewer's comment, attach new evidence, then approvals_request again"
-	case a.Stale:
+	case stale:
 		out["next"] = "approved at an older commit: approvals_request again for the new commits"
 	default:
 		out["next"] = "approved: go on"
 	}
+	out["stale"] = stale
 	return out, nil
 }
 
@@ -221,6 +221,14 @@ func callOp(ctx context.Context, c *client.Client, op api.Op, args map[string]an
 	}
 	if op.Name == "logs.get" {
 		return logsGet(ctx, c, path["id"], q)
+	}
+	if op.Name == "approvals.request" && body["head_sha"] == nil {
+		// The commit the evidence shows: this checkout's (required below vcs.expose).
+		if dir, err := os.Getwd(); err == nil {
+			if head, err := gitsnap.Head(ctx, dir); err == nil {
+				body["head_sha"] = head
+			}
+		}
 	}
 	if op.Name == "jobs.submit" || op.Name == "approvals.request" {
 		labels, err := labelArgs(body["labels"])

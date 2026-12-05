@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -91,14 +92,20 @@ func (h *harness) attach(token, subject string, q url.Values, body []byte) api.A
 	return a
 }
 
-// TestApprovals: an agent (submit) attaches screenshots and a preview link and asks for
-// approval; read logins below vcs.expose see nothing, the agent sees its own; the owner
-// (operate) decides the request it saw; the agent's long poll returns the decision; the
-// decision is commented on the pull request with the write token.
+// decide posts a decision through a web session and returns the response.
+func (b *browser) decide(subject string, d api.DecideRequest) (*http.Response, []byte) {
+	return b.write("POST", approvalPath(subject, "/decide"), d)
+}
+
+// TestApprovals: an agent (here with an operate token) attaches screenshots and a preview link
+// and asks for approval; read logins below vcs.expose see nothing; no bearer token decides, nor
+// the requester's own session; the owner decides in a web session the request and head it saw;
+// the agent's long poll returns the decision; the decision is commented on the pull request
+// with the write token.
 func TestApprovals(t *testing.T) {
 	h, gh := newApprovalHarness(t, nil)
 	reader := h.token("viewer", "read")
-	agent := h.token("agent", "submit")
+	agent := h.token("agent", "operate")
 	stranger := h.token("other-agent", "submit")
 	ops := h.token("owner", "operate")
 	sha := strings.Repeat("a", 40)
@@ -133,6 +140,18 @@ func TestApprovals(t *testing.T) {
 	if json.Unmarshal(data, &dark); resp.StatusCode != 200 || dark.Variant != "dark" || dark.Caption != "Queue, dark" || dark.ContentType != "image/png" {
 		t.Fatalf("multipart: %d %s", resp.StatusCode, data)
 	}
+	// Metadata after the file is refused: the file was checked without it.
+	mp.Reset()
+	mw = multipart.NewWriter(&mp)
+	fw, _ = mw.CreateFormFile("file", "late.png")
+	fw.Write(pngOf(color.Black))
+	mw.WriteField("variant", "dark")
+	mw.Close()
+	req, _ = http.NewRequest("POST", h.ts.URL+approvalPath("pr:7", "/attachments"), &mp)
+	req.Header.Set("Authorization", "Bearer "+agent)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, data = h.send(req)
+	h.wantError("a field after the file", resp, data, api.CodeBadRequest)
 	preview := h.attach(agent, "pr:7", url.Values{"url": {"https://preview.example.com/pr-7"}}, nil)
 	if preview.Kind != api.AttachPreview || preview.URL == "" || preview.Size != 0 {
 		t.Fatalf("preview: %+v", preview)
@@ -161,9 +180,7 @@ func TestApprovals(t *testing.T) {
 	var a api.Approval
 	h.call("POST", approvalPath("pr:7", "/request"), agent, api.ApprovalRequest{Summary: "**Dark mode** for the queue",
 		Labels: map[string]string{"agent": "coder", "session": "s1"}}, &a)
-	// The agent (below vcs.expose) never sees what was synced from the host: the PR's title,
-	// URL, branch and head.
-	if a.State != api.ApprovalPending || a.PR != 7 || a.Title != "" || a.URL != "" || a.Branch != "" || a.HeadSHA != "" ||
+	if a.State != api.ApprovalPending || a.PR != 7 || a.Title != "feat: dark mode" || a.Branch != "feat/dark" || a.HeadSHA != sha ||
 		a.RequestSHA != sha || len(a.Attachments) != 3 || a.Agent == nil || a.Agent.Agent != "coder" || a.Notice == "" {
 		t.Fatalf("requested: %+v", a)
 	}
@@ -176,7 +193,7 @@ func TestApprovals(t *testing.T) {
 	// Who sees it: below vcs.expose (operate) only the agent that asked.
 	h.fail("GET", approvalPath("pr:7", ""), reader, nil, api.CodeForbidden)
 	h.fail("GET", approvalPath("pr:7", ""), stranger, nil, api.CodeForbidden)
-	// Joining another's approval below vcs.expose would make the stranger a participant: refused.
+	// Below vcs.expose, no pull request subjects at all.
 	resp, data = h.upload(stranger, "pr:7", url.Values{"url": {"https://preview.example.com/x"}}, nil)
 	h.wantError("a stranger attaches", resp, data, api.CodeForbidden)
 	h.fail("POST", approvalPath("pr:7", "/request"), stranger, api.ApprovalRequest{Summary: "mine now"}, api.CodeForbidden)
@@ -200,6 +217,7 @@ func TestApprovals(t *testing.T) {
 	hd := resp.Header
 	if resp.StatusCode != 200 || hd.Get("Content-Type") != "image/png" || !strings.HasPrefix(hd.Get("Content-Disposition"), "inline") ||
 		hd.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(hd.Get("Content-Security-Policy"), "sandbox") ||
+		!strings.Contains(hd.Get("Cache-Control"), "no-cache") || hd.Get("ETag") == "" ||
 		!bytes.Equal(body, pngOf(color.White)) {
 		t.Fatalf("served: %d %v", resp.StatusCode, hd)
 	}
@@ -224,17 +242,35 @@ func TestApprovals(t *testing.T) {
 		waited <- w
 	}()
 	time.Sleep(100 * time.Millisecond)
-	h.fail("POST", approvalPath("pr:7", "/decide"), agent, api.DecideRequest{Decision: "approved"}, api.CodeForbidden)
-	h.fail("POST", approvalPath("pr:7", "/decide"), ops, api.DecideRequest{Decision: "approved", Request: a.Request + 1}, api.CodeConflict)
-	h.fail("POST", approvalPath("pr:7", "/decide"), ops, api.DecideRequest{Decision: "changes_requested"}, api.CodeBadRequest)
+	seen := api.DecideRequest{Decision: "approved", Comment: "Ship it, @dev-a", Request: a.Request, HeadSHA: a.HeadSHA}
+	// No bearer token decides, whatever its scope: an agent may hold one.
+	for _, tok := range []string{agent, ops, h.admin} {
+		h.fail("POST", approvalPath("pr:7", "/decide"), tok, seen, api.CodeForbidden)
+	}
+	// Nor the requester in a web session of its own.
+	resp, data = h.login(agent).decide("pr:7", seen)
+	h.wantError("self-approval", resp, data, api.CodeForbidden)
+	owner := h.login(ops)
+	for _, c := range []struct {
+		d    api.DecideRequest
+		code string
+	}{
+		{api.DecideRequest{Decision: "approved", Request: a.Request + 1, HeadSHA: sha}, api.CodeConflict},                 // another request
+		{api.DecideRequest{Decision: "approved", Request: a.Request, HeadSHA: strings.Repeat("b", 40)}, api.CodeConflict}, // another head
+		{api.DecideRequest{Decision: "approved", HeadSHA: sha}, api.CodeBadRequest},                                       // no request
+		{api.DecideRequest{Decision: "changes_requested", Request: a.Request, HeadSHA: sha}, api.CodeBadRequest},          // no comment
+	} {
+		resp, data := owner.decide("pr:7", c.d)
+		h.wantError(fmt.Sprintf("%+v", c.d), resp, data, c.code)
+	}
+	resp, data = owner.decide("pr:7", seen)
 	var decided api.Approval
-	h.call("POST", approvalPath("pr:7", "/decide"), ops, api.DecideRequest{Decision: "approved", Comment: "Ship it", Request: a.Request}, &decided)
-	if decided.State != api.ApprovalApproved || decided.Decision.By != "owner" || decided.Decision.HeadSHA != sha {
-		t.Fatalf("decided: %+v", decided)
+	if json.Unmarshal(data, &decided); resp.StatusCode != 200 || decided.State != api.ApprovalApproved || decided.Decision.By != "owner" || decided.Decision.HeadSHA != sha {
+		t.Fatalf("decided: %d %s", resp.StatusCode, data)
 	}
 	select {
 	case w := <-waited:
-		if w.State != api.ApprovalApproved || w.Decision == nil || w.Decision.Comment != "Ship it" {
+		if w.State != api.ApprovalApproved || w.Decision == nil || w.Decision.Comment != "Ship it, @dev-a" {
 			t.Fatalf("the agent's wait: %+v", w)
 		}
 	case <-time.After(10 * time.Second):
@@ -262,7 +298,9 @@ func TestApprovals(t *testing.T) {
 	})
 	gh.Do(func(f *vcstest.Fake) {
 		c := f.Comments[0]
-		if c.Number != 7 || c.Token != writeToken || !strings.Contains(c.Body, "**Approved** by owner") || !strings.Contains(c.Body, "> Ship it") {
+		// Not the decider's name (an email, maybe), and the quoted comment mentions nobody.
+		if c.Number != 7 || c.Token != writeToken || !strings.Contains(c.Body, "**Approved** by the owner") || !strings.Contains(c.Body, "> Ship it, &#64;dev-a") ||
+			strings.Contains(c.Body, "@") {
 			t.Errorf("comment: %+v", c)
 		}
 		for _, r := range f.Requests {
@@ -324,7 +362,7 @@ func (e *endless) Read(p []byte) (int, error) {
 // than evicting; uploads are rate-limited per token.
 func TestApprovalUploadLimits(t *testing.T) {
 	h, _ := newApprovalHarness(t, func(s *Server) { s.attachBuckets = newBuckets(6, time.Hour, 16) })
-	agent := h.token("agent", "submit")
+	agent := h.token("agent", "operate")
 	h.call("PUT", "/v1/settings", h.admin, api.Settings{AttachmentMax: "600KiB", AttachmentsProjectMax: "1MiB"}, &api.Settings{})
 
 	big := append(pngOf(color.White), make([]byte, 700<<10)...)
@@ -389,21 +427,6 @@ func TestApprovalLabelRequest(t *testing.T) {
 	if len(list) != 1 || list[0].Subject != "pr:9" || list[0].Summary != "feat: settings page" || list[0].RequestedBy != "vcs:needs-owner-ui" {
 		t.Fatalf("label: %+v", list)
 	}
-	// An agent below vcs.expose may join an approval only the label asked for, and sees nothing
-	// of the host's: no title, no summary (the PR's title).
-	agent := h.token("agent", "submit")
-	h.attach(agent, "pr:9", url.Values{"variant": {"light"}}, pngOf(color.White))
-	var mine api.Approval
-	h.call("GET", approvalPath("pr:9", ""), agent, nil, &mine)
-	if mine.Title != "" || mine.Summary != "" || mine.History[0].Summary != "" || mine.Branch != "" || len(mine.Attachments) != 1 {
-		t.Fatalf("the agent's view of a labelled PR: %+v", mine)
-	}
-	// Requesting an approval of a synced PR nobody asked about tells it nothing of the PR.
-	var probe api.Approval
-	h.call("POST", approvalPath("pr:8", "/request"), agent, api.ApprovalRequest{Summary: "probe"}, &probe)
-	if probe.Title != "" || probe.Branch != "" || probe.URL != "" || probe.HeadSHA != "" || probe.PRState != "" {
-		t.Fatalf("a probe learns the PR: %+v", probe)
-	}
 	if err := h.srv.vcs.SyncNow(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
@@ -414,6 +437,52 @@ func TestApprovalLabelRequest(t *testing.T) {
 	}
 }
 
+// TestApprovalBelowExpose: a token below the project's vcs.expose asks for approval of a branch
+// only, naming its commit, and sees nothing synced from the host: not the branch's pull request,
+// its head or whether it moved; it never joins another token's approval.
+func TestApprovalBelowExpose(t *testing.T) {
+	h, gh := newApprovalHarness(t, nil)
+	agent := h.token("agent", "submit")
+	stranger := h.token("stranger", "submit")
+	ops := h.token("owner", "operate")
+	prHead, mine := strings.Repeat("c", 40), strings.Repeat("e", 40)
+	gh.Do(func(f *vcstest.Fake) {
+		f.PRs = []vcstest.PR{{Number: 12, Title: "fix: empty state", Author: "dev-a", HeadRef: "agent/fix", HeadSHA: prHead, BaseRef: "main", State: "open", Updated: time.Now()}}
+	})
+	p, _ := h.srv.store.Project(context.Background(), api.DefaultOrg, "demo")
+	if err := h.srv.vcs.SyncNow(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	// No pull request subjects: probing one would reveal it.
+	resp, data := h.upload(agent, "pr:12", nil, bytes.NewReader(pngOf(color.White)))
+	h.wantError("attach to a PR", resp, data, api.CodeForbidden)
+	h.fail("POST", approvalPath("pr:12", "/request"), agent, api.ApprovalRequest{Summary: "probe", HeadSHA: mine}, api.CodeForbidden)
+	// A branch, with the commit the evidence shows.
+	h.attach(agent, "branch:agent/fix", url.Values{"variant": {"dark"}}, pngOf(color.Black))
+	h.fail("POST", approvalPath("branch:agent/fix", "/request"), agent, api.ApprovalRequest{Summary: "s"}, api.CodeBadRequest)
+	var a api.Approval
+	h.call("POST", approvalPath("branch:agent/fix", "/request"), agent, api.ApprovalRequest{Summary: "s", Title: "Fix the empty state", HeadSHA: mine}, &a)
+	if a.PR != 0 || a.Title != "Fix the empty state" || a.URL != "" || a.HeadSHA != "" || a.Stale || a.RequestSHA != mine || a.History[0].HeadSHA != mine {
+		t.Fatalf("the agent's view: %+v", a)
+	}
+	// The owner sees the branch's pull request, its head, and that it is not the request's.
+	var full api.Approval
+	h.call("GET", approvalPath("branch:agent/fix", ""), ops, nil, &full)
+	if full.PR != 12 || full.Title != "fix: empty state" || full.HeadSHA != prHead || !full.Stale {
+		t.Fatalf("the owner's view: %+v", full)
+	}
+	resp, data = h.login(ops).decide("branch:agent/fix", api.DecideRequest{Decision: "approved", Request: full.Request, HeadSHA: full.HeadSHA})
+	wantStatus(t, resp, data, 200)
+	h.call("GET", approvalPath("branch:agent/fix", ""), agent, nil, &a)
+	if a.State != api.ApprovalApproved || a.Decision.HeadSHA != mine || a.Stale || a.HeadSHA != "" || a.History[1].HeadSHA != mine {
+		t.Fatalf("the agent's view of the decision: %+v", a)
+	}
+	// Another token below vcs.expose may not join it.
+	resp, data = h.upload(stranger, "branch:agent/fix", url.Values{"url": {"https://preview.example.com/x"}}, nil)
+	h.wantError("a stranger joins", resp, data, api.CodeForbidden)
+	h.fail("GET", approvalPath("branch:agent/fix", ""), stranger, nil, api.CodeForbidden)
+}
+
 // TestApprovalRetention: the hourly pass deletes old decided approvals with their files, and
 // files no row names.
 func TestApprovalRetention(t *testing.T) {
@@ -421,11 +490,13 @@ func TestApprovalRetention(t *testing.T) {
 	clock := func() time.Time { return now }
 	h := newHarnessSetup(t, Options{Now: clock}, nil)
 	h.applyVCS("operate")
-	agent := h.token("agent", "submit")
+	agent := h.token("agent", "operate")
 	ops := h.token("owner", "operate")
 	at := h.attach(agent, "pr:3", nil, pngOf(color.White))
-	h.call("POST", approvalPath("pr:3", "/request"), agent, api.ApprovalRequest{Summary: "s"}, &api.Approval{})
-	h.call("POST", approvalPath("pr:3", "/decide"), ops, api.DecideRequest{Decision: "approved"}, &api.Approval{})
+	var a api.Approval
+	h.call("POST", approvalPath("pr:3", "/request"), agent, api.ApprovalRequest{Summary: "s"}, &a)
+	resp, data := h.login(ops).decide("pr:3", api.DecideRequest{Decision: "approved", Request: a.Request, HeadSHA: a.HeadSHA})
+	wantStatus(t, resp, data, 200)
 	file := h.srv.attachmentFile(api.DefaultOrg, mustAttachment(t, h, at.ID))
 	stray := filepath.Join(filepath.Dir(file), "stray.png")
 	os.WriteFile(stray, []byte("x"), 0o640)

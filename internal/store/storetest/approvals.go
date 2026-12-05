@@ -20,7 +20,7 @@ func (e *env) vcsProject(label string) {
 func (e *env) attach(subject, kind, variant, by string, size int64) (api.Attachment, []api.Attachment) {
 	e.t.Helper()
 	a, replaced, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: kind, Variant: variant,
-		ContentType: "image/png", Size: size, File: "f-" + e.commit()[32:], UploadedBy: by}, store.AttachLimits{})
+		ContentType: "image/png", Size: size, File: "f-" + e.commit()[32:], UploadedBy: by}, store.AttachLimits{}, "")
 	e.must(err)
 	return a, replaced
 }
@@ -30,6 +30,13 @@ func (e *env) approval(subject string) api.Approval {
 	a, err := e.s.Approval(e.ctx, org, "demo", subject)
 	e.must(err)
 	return a
+}
+
+// decide decides subject's pending request as actor, naming the request and head it sees.
+func (e *env) decide(subject, decision, comment, actor string) (api.Approval, error) {
+	e.t.Helper()
+	a := e.approval(subject)
+	return e.s.DecideApproval(e.ctx, org, "demo", subject, api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request, HeadSHA: a.HeadSHA}, actor)
 }
 
 func (e *env) putPRs(label string, prs ...api.PullRequest) {
@@ -68,7 +75,7 @@ func testApprovals(t *testing.T, e *env) {
 		t.Fatalf("replaced: %+v", replaced)
 	}
 	dark, _ := e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 100)
-	_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "https://preview.example.com/7", UploadedBy: "agent-tok"}, store.AttachLimits{})
+	_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "https://preview.example.com/7", UploadedBy: "agent-tok"}, store.AttachLimits{}, "")
 	e.must(err)
 	if a = e.approval("pr:7"); len(a.Attachments) != 3 || a.Attachments[0].ID != again.ID || a.Attachments[1].ID != dark.ID || a.Attachments[2].URL == "" {
 		t.Fatalf("attachments: %+v", a.Attachments)
@@ -81,11 +88,11 @@ func testApprovals(t *testing.T, e *env) {
 		{Project: "demo", Subject: "pr:x", Kind: api.AttachImage, Size: 10},
 		{Project: "demo", Subject: "pr:7", Kind: api.AttachImage, Variant: "sepia", Size: 10},
 	} {
-		if _, _, err := e.s.Attach(e.ctx, org, bad, store.AttachLimits{}); !api.IsCode(err, api.CodeBadRequest) {
+		if _, _, err := e.s.Attach(e.ctx, org, bad, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeBadRequest) {
 			t.Errorf("%+v: %v", bad, err)
 		}
 	}
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "nope", Subject: "pr:7", Kind: api.AttachImage, Size: 1}, store.AttachLimits{}); !api.IsCode(err, api.CodeUnknownProject) {
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "nope", Subject: "pr:7", Kind: api.AttachImage, Size: 1}, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeUnknownProject) {
 		t.Errorf("unknown project: %v", err)
 	}
 
@@ -105,7 +112,7 @@ func testApprovals(t *testing.T, e *env) {
 	}
 
 	// Decisions: of the request seen, with a comment when changes are requested.
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("a replaced request: %v", err)
 	}
 	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "  "}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
@@ -114,17 +121,36 @@ func testApprovals(t *testing.T, e *env) {
 	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "maybe"}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("bad decision: %v", err)
 	}
-	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request}, "owner")
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve"}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("no request named: %v", err)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, HeadSHA: head2}, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("another head than the decider saw: %v", err)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, HeadSHA: head1}, "AGENT-tok"); !api.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("the requester approves its own request: %v", err)
+	}
+	// Evidence that changes while the request is pending makes it again: a decision on what the
+	// decider saw before is refused.
+	seen := a.Request
+	e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 90)
+	if a = e.approval("pr:7"); a.Request == seen || a.State != api.ApprovalPending || a.History[len(a.History)-1].Source != "evidence" || a.RequestSHA != head1 {
+		t.Fatalf("evidence changed: %+v", a)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: seen, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("a decision on changed evidence: %v", err)
+	}
+	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request, HeadSHA: head1}, "owner")
 	e.must(err)
 	if a.State != api.ApprovalApproved || a.Decision == nil || a.Decision.By != "owner" || a.Decision.HeadSHA != head1 || a.Decision.Comment != "Looks right" ||
-		len(a.History) != 3 || a.History[2].Kind != api.EntryDecided || a.Stale {
+		len(a.History) != 4 || a.History[3].Kind != api.EntryDecided || a.Stale {
 		t.Fatalf("approved: %+v", a)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve"}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("decided twice: %v", err)
 	}
 	evs := e.events(api.EvApprovalRequested, api.EvApprovalDecided, api.EvAttachmentAdded)
-	if len(evs) != 7 || evs[6].Type != api.EvApprovalDecided || evs[6].Data["decision"] != api.ApprovalApproved || evs[6].Actor != "owner" {
+	if len(evs) != 9 || evs[8].Type != api.EvApprovalDecided || evs[8].Data["decision"] != api.ApprovalApproved || evs[8].Actor != "owner" {
 		t.Fatalf("events: %+v", evs)
 	}
 	for _, ev := range evs {
@@ -152,9 +178,9 @@ func testApprovals(t *testing.T, e *env) {
 	if a.RequestSHA != head2 || a.Stale {
 		t.Fatalf("round 2 request: %+v", a)
 	}
-	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "The contrast is too low"}, "owner")
+	a, err = e.decide("pr:7", "changes_requested", "The contrast is too low", "owner")
 	e.must(err)
-	if a.State != api.ApprovalChangesRequested || a.Round != 2 || len(a.History) != 5 {
+	if a.State != api.ApprovalChangesRequested || a.Round != 2 || len(a.History) != 6 {
 		t.Fatalf("changes requested: %+v", a)
 	}
 	if ps, err := e.s.Participants(e.ctx, org, "demo", "pr:7"); err != nil || len(ps) != 1 || ps[0] != "agent-tok" {
@@ -214,6 +240,18 @@ func testApprovalBranch(t *testing.T, e *env) {
 	if a = e.approval("branch:agent/fix"); a.PR != 12 || a.Title != "fix: empty state" || !a.Stale || a.HeadSHA != later.Commit {
 		t.Fatalf("with a pull request: %+v", a)
 	}
+	// A caller below vcs.expose writes only to what it alone takes part in (checked in the
+	// transaction; names compare without case).
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "branch:agent/fix", Kind: api.AttachPreview, URL: "https://p.example.com",
+		UploadedBy: "stranger"}, store.AttachLimits{}, "stranger"); !api.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("a stranger joins: %v", err)
+	}
+	if _, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "branch:agent/fix", Summary: "x", Actor: "stranger", Only: "stranger"}); !api.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("a stranger requests: %v", err)
+	}
+	if _, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "branch:agent/fix", Summary: "again", Actor: "AGENT-TOK", Only: "AGENT-TOK"}); err != nil {
+		t.Fatalf("the requester again: %v", err)
+	}
 	if _, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "branch:a..b", Summary: "s"}); !api.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("bad branch: %v", err)
 	}
@@ -235,7 +273,7 @@ func testApprovalLabel(t *testing.T, e *env) {
 	if a = e.approval("pr:9"); len(a.History) != 1 {
 		t.Fatalf("a second sync asked again: %+v", a.History)
 	}
-	_, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:9", api.DecideRequest{Decision: "approve"}, "owner")
+	_, err := e.decide("pr:9", "approve", "", "owner")
 	e.must(err)
 	e.putPRs(label, pr) // still labelled after the decision: no new request
 	if a = e.approval("pr:9"); a.State != api.ApprovalApproved || len(a.History) != 2 {
@@ -271,7 +309,7 @@ func testApprovalLimits(t *testing.T, e *env) {
 	e.vcsProject("")
 	lim := store.AttachLimits{Project: 1000, Total: 1500}
 	add := func(subject, variant string, size int64) error {
-		_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: api.AttachImage, Variant: variant, Size: size, File: "f" + e.commit()[30:]}, lim)
+		_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: api.AttachImage, Variant: variant, Size: size, File: "f" + e.commit()[30:]}, lim, "")
 		return err
 	}
 	e.must(add("pr:1", "light", 600))
@@ -283,11 +321,11 @@ func testApprovalLimits(t *testing.T, e *env) {
 	other.Project = "other"
 	_, err := e.s.ApplyProject(e.ctx, org, other, false, "admin")
 	e.must(err)
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "other", Subject: "pr:1", Kind: api.AttachImage, Size: 700, File: "g"}, lim); !api.IsCode(err, api.CodeTooLarge) {
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "other", Subject: "pr:1", Kind: api.AttachImage, Size: 700, File: "g"}, lim, ""); !api.IsCode(err, api.CodeTooLarge) {
 		t.Fatalf("over the total cap: %v", err)
 	}
 	// Links take no space.
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:1", Kind: api.AttachPreview, URL: "https://p.example.com"}, lim); err != nil {
+	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:1", Kind: api.AttachPreview, URL: "https://p.example.com"}, lim, ""); err != nil {
 		t.Fatal(err)
 	}
 	files, err := e.s.AttachmentFiles(e.ctx, org)
@@ -312,7 +350,7 @@ func testApprovalRetention(t *testing.T, e *env) {
 		_, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: sub, Summary: "s", Actor: "agent-tok"})
 		e.must(err)
 	}
-	_, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:3", api.DecideRequest{Decision: "approve"}, "owner")
+	_, err := e.decide("pr:3", "approve", "", "owner")
 	e.must(err)
 	closed := e.clock.Now()
 	closing.State, closing.ClosedAt = api.PRClosed, &closed

@@ -165,7 +165,10 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     // The agent's evidence: real screenshots of this UI, a video, a preview link.
     const ev = await shootEvidence(page, work)
     const video = (await recordVideo(browser, join(work, "video"))) ?? (await canvasVideo(page, join(work, "canvas")))
-    const pr = ["--project", project(), "--pr", "52"]
+    // The agent's token is below the project's vcs.expose (operate): it asks about its branch,
+    // naming the commit its screenshots show, and never sees the pull request's data. The owner
+    // sees the branch's pull request, #52.
+    const pr = ["--project", project(), "--branch", "feat/queue-group"]
     asAgent(["attach", ...pr, "--image", ev["before-light"]!, "--variant", "light", "--role", "before", "--caption", "Queue"])
     asAgent(["attach", ...pr, "--image", ev["after-light"]!, "--variant", "light", "--role", "after", "--caption", "Queue grouped by branch"])
     asAgent(["attach", ...pr, "--image", ev["after-dark"]!, "--variant", "dark", "--role", "after", "--caption", "Queue grouped by branch"])
@@ -178,10 +181,10 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
       "Groups the queue by **branch** when `?group=branch` is set, each group headed by its latest state.\n\n" +
         "- Light and dark screenshots of the grouped queue\n- Before: the flat queue\n\nCheck the group headers on a narrow screen.",
     )
-    asAgent(["request-approval", ...pr, "--summary-file", summary])
+    asAgent(["request-approval", ...pr, "--head", head, "--summary-file", summary])
     // A second one, on an agent's branch: what the read login looks at.
     asAgent(["attach", "--project", project(), "--branch", "agent/empty-state", "--image", ev["after-dark"]!, "--variant", "dark", "--caption", "Empty state"])
-    asAgent(["request-approval", "--project", project(), "--branch", "agent/empty-state", "--title", "Empty state for filtered queues",
+    asAgent(["request-approval", "--project", project(), "--branch", "agent/empty-state", "--head", fake("empty state"), "--title", "Empty state for filtered queues",
       "--summary", "Shows what to do when no job matches the filters."])
 
     // The agent waits for the decision.
@@ -191,7 +194,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto("/approvals")
     await expect(page.locator("[data-pending-approvals]")).toHaveAttribute("data-pending-approvals", "2")
-    const card = page.locator('[data-approval="pr:52"]')
+    const card = page.locator('[data-approval="branch:feat/queue-group"]')
     await expect(card.locator("[data-title]")).toHaveText("feat: group the queue by branch")
     await expect(card.locator("[data-summary]")).toContainText("Groups the queue by branch")
     await expect(card.locator("[data-agent]")).toContainText("coder")
@@ -209,7 +212,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     expect(part.headers()["content-type"]).toBe("video/webm")
     // The Work page puts it first.
     await page.goto(`/work?project=${project()}`)
-    await expect(page.locator('[data-approvals-lane] [data-approval-row="pr:52"]')).toBeVisible()
+    await expect(page.locator('[data-approvals-lane] [data-approval-row="branch:feat/queue-group"]')).toBeVisible()
     if (shots) {
       for (const t of ["dark", "light"] as const) {
         await theme(page, t)
@@ -221,7 +224,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
         await page.waitForFunction(() => Array.from(document.querySelectorAll("[data-gallery] img")).every((i) => (i as HTMLImageElement).complete))
         await page.screenshot({ path: `${shots}/approvals-${t}-1440.png` })
         await card.evaluate((el) => el.scrollIntoView({ block: "start" }))
-        await page.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="pr:52"]')
+        await page.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
         await page.waitForTimeout(300) // the loaded images replace their placeholders
         await page.screenshot({ path: `${shots}/approvals-pr-${t}-1440.png` })
         await page.goto(`/work?project=${project()}`)
@@ -243,7 +246,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
         await page.screenshot({ path: `${shots}/approvals-${t}-390.png` })
         await card.evaluate((el) => el.scrollIntoView({ block: "start" }))
         await card.locator("[data-gallery]").evaluate((el) => el.scrollTo({ left: el.scrollWidth }))
-        await page.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="pr:52"]')
+        await page.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
         await card.locator("[data-gallery]").evaluate((el) => el.scrollTo({ left: 0 }))
         await page.waitForTimeout(300)
         await page.screenshot({ path: `${shots}/approvals-pr-${t}-390.png` })
@@ -275,7 +278,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     await login(reader, newToken("read"))
     await reader.goto("/approvals")
     await expect(reader.locator('[data-approval="branch:agent/empty-state"]')).toContainText("Empty state for filtered queues")
-    await expect(reader.locator('[data-approval="pr:52"] [data-gallery] [data-attachment]')).toHaveCount(3)
+    await expect(reader.locator('[data-approval="branch:feat/queue-group"] [data-gallery] [data-attachment]')).toHaveCount(3)
     await expect(reader.locator("[data-decide]")).toHaveCount(0)
     await expect(reader.locator("[data-approve]")).toHaveCount(0)
     await expect(reader.getByText("Deciding needs the operate scope")).toBeVisible()
@@ -290,10 +293,15 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     expect(res.code, res.out).toBe(0)
     expect(res.out).toContain("approved by")
 
-    // The other one: changes requested (a comment is required), from the command line.
-    pl(["decline", "--project", project(), "--branch", "agent/empty-state", "--comment", "Say which filter hid the jobs, and offer to clear it."])
+    // The other one: changes requested, which needs a comment.
+    const other = page.locator('[data-approval="branch:agent/empty-state"]')
+    await other.getByRole("button", { name: "Request changes" }).click()
+    await expect(other.locator("[data-send-changes]")).toBeDisabled()
+    await other.getByLabel("What should change").fill("Say which filter hid the jobs, and offer to clear it.")
+    await other.locator("[data-send-changes]").click()
+    await expect(page.getByText("Asked for changes on")).toBeVisible()
     await page.goto("/approvals?tab=decided")
-    const decided = page.locator('[data-approval="pr:52"]')
+    const decided = page.locator('[data-approval="branch:feat/queue-group"]')
     await expect(decided.locator("[data-decision]")).toHaveAttribute("data-decision", "approved")
     await expect(page.locator('[data-approval="branch:agent/empty-state"] [data-decision]')).toContainText("offer to clear it")
     await decided.locator("[data-history-toggle]").click()
@@ -313,15 +321,24 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     // Leave the project as run.sh made it, and nothing pending (the other specs' read login
     // must not see Work, and their Work view has no approvals lane).
     pl(["project", "apply", writeTemp(file, original)])
-    for (const subject of [["--pr", "52"], ["--branch", "agent/empty-state"]]) {
-      try {
-        pl(["decline", "--project", project(), ...subject, "--comment", "e2e cleanup"])
-      } catch {
-        /* decided already */
-      }
-    }
+    for (const subject of ["branch:feat/queue-group", "branch:agent/empty-state"]) await declineInSession(page, subject)
   }
 })
+
+/** Requests changes on subject's pending approval through the page's web session (people decide,
+ * never a bearer token); nothing when it is not pending. */
+async function declineInSession(page: Page, subject: string) {
+  const path = `/v1/projects/${project()}/approvals/${encodeURIComponent(subject)}`
+  const a = await page.request.get(path)
+  if (!a.ok()) return
+  const ap = (await a.json()) as { state: string; request: number; head_sha?: string }
+  if (ap.state !== "pending") return
+  const { csrf } = (await (await page.request.get("/v1/session")).json()) as { csrf: string }
+  await page.request.post(`${path}/decide`, {
+    headers: { "X-Pitlane-CSRF": csrf },
+    data: { decision: "changes_requested", comment: "e2e cleanup", request: ap.request, head_sha: ap.head_sha },
+  })
+}
 
 function writeTemp(file: string, content: string): string {
   writeFileSync(file, content)

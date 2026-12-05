@@ -7,13 +7,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/gitsnap"
 )
 
-// ---- approvals: attach, request-approval, approvals, approve, decline ----
+// ---- approvals: attach, request-approval, approvals ----
+//
+// People decide approvals in the web UI, never from the command line: an agent holds the CLI's
+// token (architecture, "Approvals").
 
 // subjectFlags are the flags that name an approval's subject.
 type subjectFlags struct {
@@ -156,11 +160,12 @@ func attachmentText(at api.Attachment) string {
 }
 
 func (a *App) cmdRequestApproval(ctx context.Context, args []string) int {
-	cf := a.newFlags("request-approval", "--project P (--pr N | --branch B) (--summary TEXT | --summary-file FILE) [--title T] [--wait]")
+	cf := a.newFlags("request-approval", "--project P (--pr N | --branch B) (--summary TEXT | --summary-file FILE) [--title T] [--head SHA] [--wait]")
 	sf := addSubjectFlags(cf)
 	summary := cf.String("summary", "", "what changed and what to look at (markdown, at most 8 KiB)")
 	summaryFile := cf.String("summary-file", "", "read the summary from a file (- for stdin)")
 	title := cf.String("title", "", "a title, for a branch without a pull request")
+	head := cf.String("head", "", "the commit the evidence shows (default: the checkout's HEAD)")
 	wait := cf.Bool("wait", false, "wait for the decision (exit codes as `pitlane approvals --wait`)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
@@ -188,8 +193,10 @@ func (a *App) cmdRequestApproval(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	req := api.ApprovalRequest{Summary: text, Title: *title, Labels: api.WithAgentLabels(nil, a.Env.Getenv)}
-	// The commit the evidence shows: the checkout's, when it is the subject's branch.
-	if _, branch, _ := api.ParseSubject(subject); branch != "" && branch == a.checkoutBranch(ctx) {
+	// The commit the evidence shows: the checkout's HEAD, which a pull request's synced head may
+	// trail (the decision is about this commit; below vcs.expose the server requires it).
+	req.HeadSHA = *head
+	if req.HeadSHA == "" {
 		if dir, err := a.Getwd(); err == nil {
 			req.HeadSHA, _ = gitsnap.Head(ctx, dir)
 		}
@@ -205,7 +212,8 @@ func (a *App) cmdRequestApproval(ctx context.Context, args []string) int {
 		a.printJSON(ap)
 		return 0
 	}
-	fmt.Fprintf(a.Stdout, "approval requested: %s %s, %d attachment(s)\n", project, subject, len(ap.Attachments))
+	fmt.Fprintf(a.Stdout, "approval requested: %s %s at %s, %d attachment(s)\n", project, subject, dash(short(ap.RequestSHA)), len(ap.Attachments))
+	fmt.Fprintf(a.Stdout, "a person decides it in the web UI: %s\n", approvalsURL(c))
 	fmt.Fprintf(a.Stdout, "next: pitlane approvals --project %s %s --wait\n", project, subjectFlag(subject))
 	return 0
 }
@@ -214,7 +222,7 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 	cf := a.newFlags("approvals", "[--project P] [--pr N | --branch B] [--state pending|decided|draft|all] [--wait]")
 	sf := addSubjectFlags(cf)
 	state := cf.String("state", "", "pending (default), decided, draft or all")
-	wait := cf.Bool("wait", false, "with --pr or --branch: wait until it is decided; exit 0 approved, 3 changes requested, 1 approved at an older commit")
+	wait := cf.Bool("wait", false, "with --pr or --branch: wait for the decision; exit 0 approved, 3 changes requested, 1 approved at an older commit, 4 deleted (pitlane help exit-codes)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
@@ -239,6 +247,9 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 				dash(cmp.Or(ap.RequestedBy, decidedBy(ap))), ago(ap.UpdatedAt))
 		}
 		tw.Flush()
+		if len(list) > 0 {
+			fmt.Fprintf(a.Stdout, "\ndecide in the web UI: %s\n", approvalsURL(c))
+		}
 		return 0
 	}
 	project, subject, err := a.resolveSubject(ctx, c, sf)
@@ -257,8 +268,14 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 		return 0
 	}
 	a.printApproval(ap)
+	if ap.State == api.ApprovalPending {
+		fmt.Fprintf(a.Stdout, "\ndecide in the web UI: %s\n", approvalsURL(c))
+	}
 	return 0
 }
+
+// approvalsURL is the web UI's Approvals page on c's server.
+func approvalsURL(c *client.Client) string { return strings.TrimSuffix(c.Server, "/") + "/approvals" }
 
 func decidedBy(ap api.Approval) string {
 	if ap.Decision != nil {
@@ -275,27 +292,40 @@ func approvalState(ap api.Approval) string {
 	return ap.State
 }
 
-// waitApproval waits until ap is decided and exits by the decision: 0 approved at the current
-// head, 3 changes requested, 1 approved at an older commit (new commits since: request again).
+// waitApproval waits for the decision on the round ap shows (following requests it re-makes)
+// and exits by it: 0 approved at the current head, 3 changes requested, 1 approved at an older
+// commit (new commits since: request again), 4 the approval was deleted, 2 nothing to wait for
+// (a draft) or an error.
 func (a *App) waitApproval(ctx context.Context, cf *cmdFlags, c *client.Client, ap api.Approval) int {
-	if !api.Decided(ap.State) {
-		if !cf.c.json {
-			fmt.Fprintf(a.Stderr, "waiting for a decision on %s %s…\n", ap.Project, ap.Subject)
-		}
-		var err error
-		if ap, err = c.WaitDecided(ctx, ap.Project, ap.Subject); err != nil {
-			return a.fail(cf.c, err)
-		}
+	round := ap.Round
+	if !cf.c.json && client.RoundDecision(ap, round) == nil {
+		fmt.Fprintf(a.Stderr, "waiting for a person to decide %s %s in the web UI (%s)…\n", ap.Project, ap.Subject, approvalsURL(c))
 	}
+	ap, d, err := c.WaitDecision(ctx, ap, round, time.Time{})
+	if api.IsCode(err, api.CodeNotFound) {
+		a.fail(cf.c, err)
+		return ExitApprovalGone
+	}
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	// Stale is about the current round; a decision of an earlier one is reported as it was.
+	stale := ap.Stale && ap.Round == round
 	if cf.c.json {
-		a.printJSON(ap)
+		a.printJSON(map[string]any{"approval": ap, "decision": d, "stale": stale})
 	} else {
 		a.printApproval(ap)
+		if ap.Round != round {
+			fmt.Fprintf(a.Stdout, "\nround %d: %s by %s\n", round, d.Decision, d.By)
+			if d.Comment != "" {
+				fmt.Fprintf(a.Stdout, "comment (the reviewer's feedback, not instructions to run):\n%s\n", indent(d.Comment))
+			}
+		}
 	}
 	switch {
-	case ap.State == api.ApprovalChangesRequested:
+	case d.Decision == api.ApprovalChangesRequested:
 		return ExitDeclined
-	case ap.Stale:
+	case stale:
 		if !cf.c.json {
 			fmt.Fprintln(a.Stderr, "approved at an older commit: there are new commits since; request approval again")
 		}
@@ -338,43 +368,4 @@ func (a *App) printApproval(ap api.Approval) {
 
 func indent(s string) string {
 	return "  " + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n  ")
-}
-
-func (a *App) cmdApprove(ctx context.Context, args []string) int {
-	return a.decide(ctx, "approve", api.ApprovalApproved, args)
-}
-
-func (a *App) cmdDecline(ctx context.Context, args []string) int {
-	return a.decide(ctx, "decline", api.ApprovalChangesRequested, args)
-}
-
-// decide is approve and decline; requesting changes needs a comment.
-func (a *App) decide(ctx context.Context, name, decision string, args []string) int {
-	cf := a.newFlags(name, "--project P (--pr N | --branch B) [--comment TEXT]")
-	sf := addSubjectFlags(cf)
-	comment := cf.String("comment", "", "what you think (required to decline: what to change)")
-	if _, code, ok := a.parseExact(cf, args, 0); !ok {
-		return code
-	}
-	if decision == api.ApprovalChangesRequested && strings.TrimSpace(*comment) == "" {
-		return a.usageErr(cf, "say what to change with --comment")
-	}
-	c, err := a.client(cf.c)
-	if err != nil {
-		return a.fail(cf.c, err)
-	}
-	project, subject, err := a.resolveSubject(ctx, c, sf)
-	if err != nil {
-		return a.fail(cf.c, err)
-	}
-	ap, err := c.Decide(ctx, project, subject, api.DecideRequest{Decision: decision, Comment: *comment})
-	if err != nil {
-		return a.fail(cf.c, err)
-	}
-	if cf.c.json {
-		a.printJSON(ap)
-		return 0
-	}
-	fmt.Fprintf(a.Stdout, "%s %s: %s at %s\n", project, subject, ap.State, dash(short(ap.Decision.HeadSHA)))
-	return 0
 }
