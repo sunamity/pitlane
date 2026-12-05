@@ -75,4 +75,26 @@ func TestBuildsCheck(t *testing.T) {
 	if c := ta.buildsCheck(&agent.Config{CgroupParent: "pitlane.slice"}); c.Warn || !strings.Contains(c.Detail, "pids.max 4096") {
 		t.Errorf("bounded: %+v", c)
 	}
+	// systemd nests a dash-named slice in its parent's directory.
+	os.MkdirAll(filepath.Join(root, "pitlane.slice", "pitlane-jobs.slice"), 0o755)
+	os.WriteFile(filepath.Join(root, "pitlane.slice", "pitlane-jobs.slice", "pids.max"), []byte("8192\n"), 0o644)
+	if c := ta.buildsCheck(&agent.Config{CgroupParent: "pitlane-jobs.slice"}); c.Warn || !strings.Contains(c.Detail, "pids.max 8192") {
+		t.Errorf("nested slice: %+v", c)
+	}
+}
+
+func TestSlicePath(t *testing.T) {
+	for in, want := range map[string]string{
+		"pitlane.slice":        "pitlane.slice",
+		"pitlane-jobs.slice":   "pitlane.slice/pitlane-jobs.slice",
+		"a-b-c.slice":          "a.slice/a-b.slice/a-b-c.slice",
+		"a--b.slice":           "",
+		"-.slice":              "",
+		"pitlane/jobs":         "",
+		"system.slice/x.slice": "",
+	} {
+		if got := slicePath(in); got != want {
+			t.Errorf("slicePath(%q) = %q, want %q", in, got, want)
+		}
+	}
 }

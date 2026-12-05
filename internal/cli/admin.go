@@ -769,7 +769,7 @@ func (a *App) buildsCheck(cfg *agent.Config) api.Check {
 		if root == "" {
 			root = "/sys/fs/cgroup"
 		}
-		b, err := os.ReadFile(filepath.Join(root, filepath.Clean("/"+cfg.CgroupParent), "pids.max"))
+		b, err := readPidsMax(root, cfg.CgroupParent)
 		switch pids := strings.TrimSpace(string(b)); {
 		case err != nil:
 			ck.Warn, ck.Detail = true, "builds run under "+cfg.CgroupParent+", but its pids.max cannot be read ("+err.Error()+")"
@@ -788,6 +788,40 @@ func (a *App) buildsCheck(cfg *agent.Config) api.Check {
 		ck.Next = "to build here, set cgroup_parent to a slice with TasksMax= and MemoryMax= (or allow_unbounded_builds: true)"
 	}
 	return ck
+}
+
+// readPidsMax reads pids.max of the cgroup a container with this cgroup_parent lands in: the
+// path itself (Docker's cgroupfs driver, or a top-level slice), else the systemd slice's own
+// directory, where each dash nests a slice in its parent (a-b.slice is a.slice/a-b.slice).
+func readPidsMax(root, parent string) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(root, filepath.Clean("/"+parent), "pids.max"))
+	if err == nil {
+		return b, nil
+	}
+	if p := slicePath(parent); p != "" && p != parent {
+		if b, err2 := os.ReadFile(filepath.Join(root, p, "pids.max")); err2 == nil {
+			return b, nil
+		}
+	}
+	return nil, err
+}
+
+// slicePath is where systemd puts a slice unit in the cgroup tree, "" for anything that is not a
+// plain slice name.
+func slicePath(name string) string {
+	stem, ok := strings.CutSuffix(name, ".slice")
+	if !ok || stem == "" || strings.Contains(stem, "/") {
+		return ""
+	}
+	parts := strings.Split(stem, "-")
+	dirs := make([]string, len(parts))
+	for i := range parts {
+		if parts[i] == "" {
+			return ""
+		}
+		dirs[i] = strings.Join(parts[:i+1], "-") + ".slice"
+	}
+	return filepath.Join(dirs...)
 }
 
 func (a *App) agentChecks(ctx context.Context, cfg *agent.Config) []api.Check {
