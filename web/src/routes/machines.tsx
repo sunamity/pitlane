@@ -115,7 +115,7 @@ function HostPanel({ m, now, className }: { m: Machine; now: number; className?:
   if (!h) {
     return (
       <Panel title="Host" data-host="none" className={className}>
-        <p className="text-xs text-muted-foreground">{m.online ? "No host stats from this agent version" : "No host stats"}</p>
+        <p className="text-xs text-muted-foreground">{m.online ? "No host stats yet (older agents send none)" : "No host stats"}</p>
       </Panel>
     )
   }

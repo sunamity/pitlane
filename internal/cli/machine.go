@@ -42,7 +42,7 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		if m.Online {
 			online = "yes"
 			if m.Waiting {
-				online = "idle"
+				online = "polling"
 			}
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%g cpu / %s\t%g cpu / %s\t%s\t%d\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),

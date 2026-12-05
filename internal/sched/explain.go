@@ -164,7 +164,7 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 	case blocker != "":
 		return fmt.Sprintf("held for #%d", s.order[s.pos[blocker]].Seq)
 	case short != nil:
-		return fmt.Sprintf("%s: %s free on the host, job needs %s", short.Name, api.FormatMem(max(shortRoom, 0)), api.FormatMem(j.Need.Mem))
+		return fmt.Sprintf("host of %s has %s free, job needs %s", short.Name, api.FormatMem(max(shortRoom, 0)), api.FormatMem(j.Need.Mem))
 	case behindFair:
 		return "behind fair share"
 	}

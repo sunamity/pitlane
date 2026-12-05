@@ -57,7 +57,7 @@ func testHostStats(t *testing.T, e *env) {
 	if l := e.claim(m); l != nil {
 		t.Fatalf("claimed %s on a host with 3 GiB available", l.JobID)
 	}
-	if got := e.shown(j.ID); got.WaitReason != "build-box: 3GiB free on the host, job needs 4GiB" || got.EstimatedStart != nil {
+	if got := e.shown(j.ID); got.WaitReason != "host of build-box has 3GiB free, job needs 4GiB" || got.EstimatedStart != nil {
 		t.Fatalf("wait: %q %v", got.WaitReason, got.EstimatedStart)
 	}
 

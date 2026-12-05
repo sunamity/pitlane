@@ -98,11 +98,17 @@ func (s *State) releases(m *Machine) []release {
 // roomAt is the one capacity accounting of the scheduler: when machine m, holding used now and
 // freeing rel (in releaseOrder) over time, has room for need, and the room left over then. ok is
 // false if that depends on an end that is unknown, or it never has room. The host's memory
-// counts too (roomFor).
+// counts too (roomFor), in the room left over as well.
 func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources) (time.Time, Resources, bool) {
-	c := s.capacity(m)
+	left := func(used Resources) Resources {
+		x := s.capacity(m).sub(used).sub(need)
+		if room, ok := s.hostRoom(m); ok {
+			x.Mem = min(x.Mem, room-(used.Mem-m.Used.Mem)-need.Mem)
+		}
+		return x
+	}
 	if s.roomFor(m, used, need) {
-		return s.Now, c.sub(used).sub(need), true
+		return s.Now, left(used), true
 	}
 	for _, r := range rel {
 		if !r.ok {
@@ -110,7 +116,7 @@ func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources
 		}
 		used = used.sub(r.holds)
 		if s.roomFor(m, used, need) {
-			return later(r.at, s.Now), c.sub(used).sub(need), true
+			return later(r.at, s.Now), left(used), true
 		}
 	}
 	return time.Time{}, Resources{}, false

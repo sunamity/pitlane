@@ -59,7 +59,7 @@ func TestHostMemoryWaitReason(t *testing.T) {
 	other := withHost(mach("mbp-alice", 4, 12), 1)
 	s := state(hostPolicy, []Machine{m, other}, qj("a", 0, 1, res(1, 4)))
 	w := s.Explain()["a"]
-	if w.Reason != "build-box: 3.1GiB free on the host, job needs 4GiB" {
+	if w.Reason != "host of build-box has 3.1GiB free, job needs 4GiB" {
 		t.Fatalf("reason %q", w.Reason)
 	}
 	if !w.Start.IsZero() {
@@ -72,7 +72,7 @@ func TestHostMemoryWaitReason(t *testing.T) {
 	r = withHost(r, 2)
 	s = state(hostPolicy, []Machine{r}, qj("a", 0, 1, res(1, 4)))
 	w = s.Explain()["a"]
-	if !strings.Contains(w.Reason, "free on the host") || !w.Start.Equal(t0.Add(10*time.Minute)) || w.Machine != "build-box" {
+	if !strings.HasPrefix(w.Reason, "host of build-box has") || !w.Start.Equal(t0.Add(10*time.Minute)) || w.Machine != "build-box" {
 		t.Fatalf("wait %+v, want the host reason and a start when r ends", w)
 	}
 }
@@ -131,5 +131,28 @@ func TestHostMemoryOtherMachine(t *testing.T) {
 	}
 	if w := s.Explain()["a"]; w.Reason != "starting" {
 		t.Fatalf("reason %q", w.Reason)
+	}
+}
+
+// A head job the host is short for, whose shadow comes from a Pitlane job ending there: the room
+// left at the shadow time counts the host, so a job behind it that would eat what the head waits
+// for is held back, and one small enough is not.
+func TestHostMemoryShadowLeavesHostRoom(t *testing.T) {
+	m := busy(mach("build-box", 8, 24), "r", res(2, 4), t0, 10*time.Minute)
+	m.Running[0].MemNow = 4 * gib
+	m = withHost(m, 3) // 3 GiB now; 7 once r ends
+	p := hostPolicy
+	p.Backfill = true
+	head := qj("head", 0, 1, res(1, 6))
+	s := state(p, []Machine{m}, head, qj("small", 0, 2, res(1, 1.5)))
+	if sh, ok := s.Shadow(); !ok || sh.Head.ID != "head" || !sh.At.Equal(t0.Add(10*time.Minute)) || sh.Extra.Mem != gib {
+		t.Fatalf("shadow %+v %v, want head at r's end with 1 GiB of host room left", sh, ok)
+	}
+	if got := pickID(t, s, "build-box"); got != "" {
+		t.Fatalf("picked %q: 1.5 GiB would leave the head short at its shadow time", got)
+	}
+	s = state(p, []Machine{m}, head, qj("tiny", 0, 2, res(1, 0.5)))
+	if got := pickID(t, s, "build-box"); got != "tiny" {
+		t.Fatalf("picked %q, want tiny (fits the host room the head leaves)", got)
 	}
 }
