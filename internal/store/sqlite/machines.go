@@ -89,6 +89,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 			info.classes[r.run.Class]++
 		}
 		r.run.Mem = max(r.run.Need.Mem, memNow) // it holds the larger of its scheduled and measured memory
+		r.run.MemNow = memNow
 		if v, ok := views[machine]; ok {
 			v.sched.Used.CPUs += r.run.Need.CPUs
 			v.sched.Used.Mem += r.run.Mem
@@ -107,17 +108,18 @@ func (s *Store) Machines(ctx context.Context, org string) ([]api.Machine, error)
 	now := s.now()
 	out := make([]api.Machine, 0, len(views))
 	for _, v := range views {
-		out = append(out, v.export(now))
+		out = append(out, s.export(org, v, now))
 	}
 	slices.SortFunc(out, func(a, b api.Machine) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
-func (v *machineView) export(now time.Time) api.Machine {
+func (s *Store) export(org string, v *machineView, now time.Time) api.Machine {
 	m := v.api
 	free := v.sched.Free()
 	m.FreeCPUs, m.FreeMem = free.CPUs, free.Mem
 	m.Online = now.Sub(m.LastSeen) < store.OnlineWindow
+	m.Host = s.hostStats(org, m.Name, now)
 	return m
 }
 
@@ -130,7 +132,7 @@ func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.M
 	if !ok {
 		return api.Machine{}, notFound("machine", name, "machines.list")
 	}
-	return v.export(s.now()), nil
+	return s.export(org, v, s.now()), nil
 }
 
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
@@ -289,7 +291,7 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 }
 
 func (s *Store) RemoveMachine(ctx context.Context, org, name, actor string) error {
-	return s.tx(ctx, func(t *txn) error {
+	err := s.tx(ctx, func(t *txn) error {
 		res, err := t.ExecContext(ctx, `DELETE FROM machines WHERE org = ? AND name = ?`, org, name)
 		if err != nil {
 			return err
@@ -314,4 +316,8 @@ func (s *Store) RemoveMachine(ctx context.Context, org, name, actor string) erro
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineRemoved, Actor: actor, Machine: name})
 	})
+	if err == nil {
+		s.forgetHost(org, name)
+	}
+	return err
 }

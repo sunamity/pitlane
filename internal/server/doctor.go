@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/diskspace"
 	"github.com/sunamity/pitlane/internal/gitrelay"
 	"github.com/sunamity/pitlane/internal/sched"
 )
@@ -35,7 +36,7 @@ func (s *Server) doctor(c *call) (any, error) {
 	err := s.store.Ping(ctx)
 	add("database", err == nil, errDetail(err, "writable"), "check that "+s.opts.DataDir+" is writable by the server")
 
-	if free, err := freeBytes(s.opts.DataDir); err != nil {
+	if _, free, err := diskspace.Of(s.opts.DataDir); err != nil {
 		add("disk", false, err.Error(), "check "+s.opts.DataDir)
 	} else {
 		add("disk", free >= minFreeDisk, api.FormatMem(free)+" free in "+s.opts.DataDir, "free space on the data_dir volume (logs and git mirrors live there)")

@@ -85,7 +85,7 @@ var Ops = []Op{
 	{Name: "git.upload", Method: "POST", Path: "/v1/projects/{project}/git/upload", Scope: ScopeSubmit, Summary: "Upload a git bundle (raw body) into the project's mirror.", Query: []Param{{"project", "string", "project name"}}, Body: "raw", Out: UploadResult{}},
 
 	// machines
-	{Name: "machines.list", Method: "GET", Path: "/v1/machines", Scope: ScopeRead, Summary: "Machines with budget, free capacity, labels, state and running jobs.", Out: []Machine{}, MCP: true},
+	{Name: "machines.list", Method: "GET", Path: "/v1/machines", Scope: ScopeRead, Summary: "Machines with budget, free capacity, labels, state, running jobs and the host's latest sample (host: CPU, load, memory, disk; stale after 60 s).", Out: []Machine{}, MCP: true},
 	{Name: "machines.invite", Method: "POST", Path: "/v1/machines/invites", Scope: ScopeAdmin, Summary: "Create a one-time join code for a new machine; returns the one-line install command and the ways onto the server's tailnet.", In: InviteRequest{}, Out: InviteResult{}, MCP: true},
 	{Name: "machines.join", Method: "POST", Path: "/v1/machines/join", Scope: ScopeNone, Summary: "Exchange a join code for a machine token.", In: JoinRequest{}, Out: JoinResult{}},
 	{Name: "machines.request", Method: "POST", Path: "/v1/machines/requests", Scope: ScopeNone, Summary: "Ask to join without a code, for an admin to approve (settings join_requests), with the hash of the machine token the machine made itself. Returns the request id, its secret (for polling only) and a verification code for the machine to show; admins see it without its digits.", In: JoinAsk{}, Out: JoinAskResult{}},
@@ -102,6 +102,7 @@ var Ops = []Op{
 	// machine protocol
 	{Name: "machine.self", Method: "GET", Path: "/v1/machine", Scope: ScopeMachine, Summary: "The calling machine; side-effect free, so it checks a machine token without counting as a heartbeat.", Out: Machine{}},
 	{Name: "machine.lease", Method: "POST", Path: "/v1/machine/lease", Scope: ScopeMachine, Summary: "Long-poll for a job that fits this machine's free capacity.", In: LeaseRequest{}, Out: Lease{}},
+	{Name: "machine.stats", Method: "POST", Path: "/v1/machine/stats", Scope: ScopeMachine, Summary: "Report the whole host (CPU, load, memory, disk; about every 15 s, polling or not); the server keeps the latest in memory for machines.list and the scheduler.", In: HostStats{}},
 	{Name: "machine.log", Method: "POST", Path: "/v1/jobs/{id}/attempt/log", Scope: ScopeMachine, Summary: "Append log bytes (raw body) at offset; also the heartbeat, with the memory the job uses now.", Query: []Param{pathID, qLease, qOffset, qMem}, Body: "raw", Out: LogReply{}},
 	{Name: "machine.bundle", Method: "GET", Path: "/v1/jobs/{id}/attempt/bundle", Scope: ScopeMachine, Summary: "Git bundle of the job's commit without the given haves; 204 if nothing is missing. Single ref refs/pitlane/job/<lease>.", Query: []Param{pathID, qLease, qHave}, Body: "raw"},
 	{Name: "machine.report", Method: "POST", Path: "/v1/jobs/{id}/attempt/report", Scope: ScopeMachine, Summary: "Finish the attempt.", Query: []Param{pathID, qLease}, In: Report{}},

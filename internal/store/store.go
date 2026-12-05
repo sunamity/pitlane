@@ -135,6 +135,11 @@ type Store interface {
 	Machines(ctx context.Context, org string) ([]api.Machine, error)
 	// TouchMachine records a lease poll: last seen, and budget/labels/version when given.
 	TouchMachine(ctx context.Context, org, name string, t Touch) error
+	// SetHostStats keeps a machine's latest host sample (machine.stats), in memory only: it
+	// stamps SampledAt with the store's clock, Machines shows it (Stale once older than
+	// api.HostStatsStale), and with respect_host_memory the scheduler keeps jobs off a host
+	// without the memory for them. A sample that leaves more room is a scheduling change.
+	SetHostStats(ctx context.Context, org, name string, h api.HostStats) error
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 

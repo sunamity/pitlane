@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -356,6 +357,17 @@ func TestCommandsAgainstFake(t *testing.T) {
 	f.Events = []api.Event{{Seq: 1, Type: api.EvJobQueued, JobID: id, At: time.Unix(0, 0)}, {Seq: 2, Type: api.EvJobFinished, JobID: id}}
 	if out := expect(0, "events", "--since", "1", "--json"); strings.Count(out, "\n") != 1 || !strings.Contains(out, `"job.finished"`) {
 		t.Fatalf("events %q", out)
+	}
+	cpu, used := 63.4, int64(41<<30)
+	f.Canned["machines.list"] = []api.Machine{
+		{Name: "build-box", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "12GiB"}, FreeCPUs: 4, FreeMem: 12 << 30,
+			Host: &api.HostStats{CPUPercent: &cpu, MemTotal: 57 << 30, MemUsed: &used}},
+		{Name: "mbp-alice", State: "active", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Host: &api.HostStats{Stale: true}},
+		{Name: "old-agent", State: "active", Budget: api.Budget{CPUs: 2, Memory: "4GiB"}},
+	}
+	if out := expect(0, "machines"); !strings.Contains(out, "HOST") || !strings.Contains(out, "63% cpu, 41GiB/57GiB") ||
+		!strings.Contains(out, "stale") || !regexp.MustCompile(`old-agent\s+active\s+no\s+-\s+2 cpu`).MatchString(out) {
+		t.Fatalf("machines:\n%s", out)
 	}
 	expect(0, "machine", "drain", "m1")
 	if f.CallsOf("machines.drain")[0].Path["name"] != "m1" {

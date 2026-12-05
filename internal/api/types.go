@@ -315,6 +315,12 @@ type Settings struct {
 	// BuildLabels limits who builds images: only machines with every one of these labels get a
 	// build lease (others load what they build). Empty: any machine.
 	BuildLabels []string `json:"build_labels,omitempty"`
+	// RespectHostMemory keeps a job off a machine whose host has less memory available than the
+	// job's scheduling memory, by its latest host sample (machine.stats) less what Pitlane's
+	// running jobs there may still grow into: the machine's other work counts too. Default "on";
+	// "off" counts the budget only. Machines without a recent sample, and macOS machines (jobs
+	// run in a VM), are not held back.
+	RespectHostMemory string `json:"respect_host_memory"`
 	// JoinRequests lets a machine without a join code ask to join, for an admin to approve
 	// (machines.request). Default "on"; "off" refuses such requests (join_requests_disabled).
 	JoinRequests string `json:"join_requests"`
@@ -551,6 +557,57 @@ type Machine struct {
 	FreeCPUs float64   `json:"free_cpus"`
 	FreeMem  int64     `json:"free_memory"` // bytes
 	LastSeen time.Time `json:"last_seen"`
+	// Host is the whole machine as its agent last reported it (machine.stats): Pitlane's jobs and
+	// everything else running there. Absent until a sample arrives (older agents never send one;
+	// the server keeps samples in memory only, so they refill after a restart).
+	Host *HostStats `json:"host,omitempty"`
+}
+
+// HostStatsInterval is how often an agent reports its host (machine.stats), whether or not it
+// polls for jobs. HostStatsStale is the age past which a sample no longer counts: the UI shows
+// it as no recent stats and the scheduler ignores it.
+const (
+	HostStatsInterval = 15 * time.Second
+	HostStatsStale    = 60 * time.Second
+)
+
+// HostStats is one sample of the whole machine, all of its work and not only Pitlane's. A field
+// the agent could not read is absent, never guessed. On macOS jobs run in the container runtime's
+// VM: the host fields describe the Mac, RuntimeCPUs and RuntimeMemTotal the VM that caps the jobs.
+type HostStats struct {
+	// SampledAt is when the server received the sample (the server's clock, so a machine's clock
+	// skew does not matter). Stale is set when it is older than HostStatsStale.
+	SampledAt time.Time `json:"sampled_at"`
+	Stale     bool      `json:"stale,omitempty"`
+	// CPUPercent is the whole machine's CPU use since the agent's previous sample, 0-100 of all
+	// its logical CPUs (absent in an agent's first sample).
+	CPUPercent *float64 `json:"cpu_percent,omitempty"`
+	CPUs       int      `json:"cpus,omitempty"` // logical CPUs
+	Load1      *float64 `json:"load1,omitempty"`
+	Load5      *float64 `json:"load5,omitempty"`
+	Load15     *float64 `json:"load15,omitempty"`
+	// MemUsed is memory in use, bytes: on Linux MemTotal - MemAvailable (/proc/meminfo), so
+	// reclaimable page cache counts as free; on macOS app, wired and compressed memory.
+	MemTotal int64  `json:"mem_total,omitempty"`
+	MemUsed  *int64 `json:"mem_used,omitempty"`
+	// DiskTotal and DiskFree are the volume holding the container runtime's data (Linux, local
+	// Docker) or the agent's work_dir, bytes; DiskFree is what an unprivileged user may still use.
+	DiskTotal int64  `json:"disk_total,omitempty"`
+	DiskFree  *int64 `json:"disk_free,omitempty"`
+	// RuntimeCPUs and RuntimeMemTotal size the container runtime when it is not this host (the
+	// OrbStack or Docker Desktop VM on macOS): what jobs here are capped by.
+	RuntimeCPUs     int   `json:"runtime_cpus,omitempty"`
+	RuntimeMemTotal int64 `json:"runtime_mem_total,omitempty"`
+}
+
+// MemAvailable is the memory the host has left for new work, when the sample says so and jobs
+// run on this host itself: not when they run in a VM (RuntimeMemTotal set), whose free memory
+// the host's numbers do not show.
+func (h HostStats) MemAvailable() (int64, bool) {
+	if h.MemUsed == nil || h.MemTotal <= 0 || h.RuntimeMemTotal > 0 {
+		return 0, false
+	}
+	return max(h.MemTotal-*h.MemUsed, 0), true
 }
 
 // ---- machine protocol (scope machine) ----

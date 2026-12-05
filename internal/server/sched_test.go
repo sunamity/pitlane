@@ -184,3 +184,24 @@ func TestHeartbeatPhase(t *testing.T) {
 		t.Errorf("finished job: state %s phase %q", got.State, got.Phase)
 	}
 }
+
+// machine.stats: a machine reports its host; machines.list shows the latest, within bounds.
+// Only the machine's own token may, and a negative number is refused.
+func TestMachineStats(t *testing.T) {
+	h := newHarness(t)
+	name, mtok := h.joinMachine("build-box")
+	cpu, used, load := 140.0, int64(20<<30), 6.5
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{CPUPercent: &cpu, CPUs: 10, Load1: &load, MemTotal: 16 << 30, MemUsed: &used}, nil)
+	var ms []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	if len(ms) != 1 || ms[0].Name != name || ms[0].Host == nil {
+		t.Fatalf("machines: %+v", ms)
+	}
+	got := ms[0].Host
+	if *got.CPUPercent != 100 || *got.MemUsed != 16<<30 || *got.Load1 != 6.5 || got.CPUs != 10 || got.Stale || got.SampledAt.IsZero() {
+		t.Fatalf("host: %+v", got)
+	}
+	neg := -1.0
+	h.fail("POST", "/v1/machine/stats", mtok, api.HostStats{Load5: &neg}, api.CodeBadRequest)
+	h.fail("POST", "/v1/machine/stats", h.admin, api.HostStats{}, api.CodeForbidden)
+}

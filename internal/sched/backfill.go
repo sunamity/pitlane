@@ -97,19 +97,26 @@ func (s *State) releases(m *Machine) []release {
 
 // roomAt is the one capacity accounting of the scheduler: when machine m, holding used now and
 // freeing rel (in releaseOrder) over time, has room for need, and the room left over then. ok is
-// false if that depends on an end that is unknown, or it never has room.
+// false if that depends on an end that is unknown, or it never has room. The host's memory
+// counts too (roomFor), in the room left over as well.
 func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources) (time.Time, Resources, bool) {
-	c := s.capacity(m)
-	if free := c.sub(used); fitsIn(free, need) {
-		return s.Now, free.sub(need), true
+	left := func(used Resources) Resources {
+		x := s.capacity(m).sub(used).sub(need)
+		if room, ok := s.hostRoom(m); ok {
+			x.Mem = min(x.Mem, room-(used.Mem-m.Used.Mem)-need.Mem)
+		}
+		return x
+	}
+	if s.roomFor(m, used, need) {
+		return s.Now, left(used), true
 	}
 	for _, r := range rel {
 		if !r.ok {
 			break
 		}
 		used = used.sub(r.holds)
-		if free := c.sub(used); fitsIn(free, need) {
-			return later(r.at, s.Now), free.sub(need), true
+		if s.roomFor(m, used, need) {
+			return later(r.at, s.Now), left(used), true
 		}
 	}
 	return time.Time{}, Resources{}, false
@@ -144,7 +151,10 @@ func (s *State) soonest(j Job, used []Resources, rel [][]release) (k int, at tim
 }
 
 // computeShadow finds the head job and its shadow (EASY backfill). If what the head waits on
-// has no predicted end, it falls back to the reserve_after reservation.
+// has no predicted end, it falls back to the reserve_after reservation. A job that only the
+// hosts' other work keeps out (its budget fits some machine now) is no head and reserves
+// nothing: when that work frees memory is unknown, and keeping a machine idle for it would not
+// make it come sooner.
 func (s *State) computeShadow() *Shadow {
 	if s.Policy.Backfill {
 		used, rel := s.current()
@@ -159,6 +169,9 @@ func (s *State) computeShadow() *Shadow {
 			if k >= 0 {
 				return &Shadow{Head: j, Machine: s.Machines[k].Name, At: at, Extra: extra}
 			}
+			if s.budgetFitsSomewhere(j) {
+				continue // held back by host memory only
+			}
 			break // the head waits on unknown ends: fall back
 		}
 	}
@@ -167,8 +180,18 @@ func (s *State) computeShadow() *Shadow {
 
 // fitsSomewhere reports whether some online machine could take j right now.
 func (s *State) fitsSomewhere(j Job) bool {
+	return s.anyOnline(func(m *Machine) bool { return s.fits(m, j) })
+}
+
+// budgetFitsSomewhere reports whether j's budget fits some online machine right now, whatever
+// its host has left.
+func (s *State) budgetFitsSomewhere(j Job) bool {
+	return s.anyOnline(func(m *Machine) bool { return s.fitsBudget(m, j) })
+}
+
+func (s *State) anyOnline(ok func(*Machine) bool) bool {
 	for i := range s.Machines {
-		if m := &s.Machines[i]; m.Online && s.fits(m, j) {
+		if m := &s.Machines[i]; m.Online && ok(m) {
 			return true
 		}
 	}
@@ -190,6 +213,9 @@ func (s *State) reservation() *Shadow {
 		}
 		if s.fitsSomewhere(j) {
 			return nil // a machine can take it now: nothing to reserve
+		}
+		if s.budgetFitsSomewhere(j) {
+			continue // held back by host memory only: reserves nothing
 		}
 		if m := s.closest(j); m != nil {
 			return &Shadow{Head: j, Machine: m.Name, Fallback: true}

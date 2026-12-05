@@ -114,7 +114,7 @@ func testProjects(t *testing.T, e *env) {
 func testSettings(t *testing.T, e *env) {
 	s, err := e.s.Settings(e.ctx, org)
 	e.must(err)
-	if s.LeaseTTL != "30s" || s.MaxAttempts != 2 || s.Limits == nil {
+	if s.LeaseTTL != "30s" || s.MaxAttempts != 2 || s.Limits == nil || s.RespectHostMemory != "on" {
 		t.Fatalf("defaults: %+v", s)
 	}
 	s, err = e.s.PutSettings(e.ctx, org, api.Settings{Limits: map[string]int{"full": 1}, LeaseTTL: "1m"}, "admin")
@@ -127,6 +127,8 @@ func testSettings(t *testing.T, e *env) {
 		t.Fatalf("stored: %+v", got)
 	}
 	_, err = e.s.PutSettings(e.ctx, org, api.Settings{LeaseTTL: "forever"}, "admin")
+	e.wantCode(err, api.CodeBadRequest)
+	_, err = e.s.PutSettings(e.ctx, org, api.Settings{RespectHostMemory: "yes"}, "admin")
 	e.wantCode(err, api.CodeBadRequest)
 	if len(e.events(api.EvSettingsChanged)) != 1 {
 		t.Fatal("settings.changed event")

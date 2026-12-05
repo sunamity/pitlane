@@ -154,6 +154,8 @@ export interface Settings {
   fair_halflife: string
   preempt_after: string
   backfill: string
+  /** on: a job waits while a machine's host, its other work counted, lacks the job's memory. */
+  respect_host_memory: string
   /** on: machines without a join code may ask to join, for an admin to approve. */
   join_requests: string
   // Images built from project repositories.
@@ -359,6 +361,26 @@ export interface Machine {
   free_cpus: number
   free_memory: number // bytes
   last_seen: string
+  /** The whole host by the agent's latest sample (absent from older agents). */
+  host?: HostStats
+}
+
+/** One sample of a machine's whole host, Pitlane's jobs and everything else. Fields the agent could not read are absent. */
+export interface HostStats {
+  sampled_at: string // when the server received it
+  stale?: boolean // older than a minute
+  cpu_percent?: number // 0-100 of all logical CPUs
+  cpus?: number
+  load1?: number
+  load5?: number
+  load15?: number
+  mem_total?: number // bytes
+  mem_used?: number
+  disk_total?: number
+  disk_free?: number
+  /** macOS: the container runtime's VM, which caps the jobs. */
+  runtime_cpus?: number
+  runtime_mem_total?: number
 }
 
 /** A pending join request (machines.requests, admin): a machine without a code asked to join. */

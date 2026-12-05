@@ -1077,6 +1077,10 @@ func TestMainStartsAndStops(t *testing.T) {
 	var mu sync.Mutex
 	var polls []api.LeaseRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/machine/stats" { // the host report runs beside the polls
+			w.WriteHeader(204)
+			return
+		}
 		var req api.LeaseRequest
 		json.NewDecoder(r.Body).Decode(&req)
 		mu.Lock()

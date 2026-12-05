@@ -130,8 +130,15 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 	}
 	blocker, holder := "", ""
 	var ahead *Job
+	var short *Machine // the machine with the most host room among those only the host keeps it off
+	var shortRoom int64
 	for _, m := range labelled {
 		if !s.fits(m, j) {
+			if s.fitsBudget(m, j) { // so the host is short
+				if room, _ := s.hostRoom(m); short == nil || room > shortRoom {
+					short, shortRoom = m, room
+				}
+			}
 			continue
 		}
 		if p, ok := picks[m.Name]; ok && p.ID == j.ID {
@@ -156,6 +163,8 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		return fmt.Sprintf("behind #%d", ahead.Seq) // a machine with room takes that job first
 	case blocker != "":
 		return fmt.Sprintf("held for #%d", s.order[s.pos[blocker]].Seq)
+	case short != nil:
+		return fmt.Sprintf("host of %s has %s free, job needs %s", short.Name, api.FormatMem(max(shortRoom, 0)), api.FormatMem(j.Need.Mem))
 	case behindFair:
 		return "behind fair share"
 	}

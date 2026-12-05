@@ -47,6 +47,7 @@ func (s *Server) handlers() map[string]handler {
 		"machines.reject_source":  s.machinesRejectSource,
 		"machine.self":            s.machineSelf,
 		"machine.lease":           s.lease,
+		"machine.stats":           s.machineStats,
 		"machine.log":             s.machineLog,
 		"machine.bundle":          s.machineBundle,
 		"machine.report":          s.machineReport,

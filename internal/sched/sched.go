@@ -13,7 +13,8 @@
 //     then age.
 //  2. Fit: a job fits a machine if its scheduling cost fits the free budget (CPU may be
 //     overcommitted, memory never; a running job holds the larger of its scheduled and its
-//     measured memory) and the machine has its labels; its class limit must be open.
+//     measured memory), its memory fits what the machine's host has left (respect_host_memory:
+//     other work there counts too) and the machine has its labels; its class limit must be open.
 //  3. Backfill: the head job (the first in serving order that fits no machine right now) gets a
 //     shadow time on the machine that will have room for it first. That machine takes jobs
 //     behind the head only if they are predicted to end by then or fit in the room the head
@@ -71,7 +72,10 @@ type Running struct {
 	Need     Resources // scheduling cost, frozen when it was leased
 	// Mem is the memory it holds: the larger of Need.Mem and what its containers were last
 	// measured to use. The caller sets it.
-	Mem     int64
+	Mem int64
+	// MemNow is what its containers were last measured to use (0: not measured yet). What it
+	// holds beyond that it may still grow into, so the host's room does not count it as free.
+	MemNow  int64
 	Class   string
 	Started time.Time
 	Est     time.Duration // predicted duration (p75); 0 = unknown
@@ -103,6 +107,10 @@ type Machine struct {
 	Waiting bool
 	Warm    map[string]bool // projects it ran recently (cache warmth)
 	Running []Running
+	// HostMem is the memory its host has available by its latest fresh sample, everything
+	// running there counted (Pitlane's jobs and other work); nil: unknown, or jobs run in a VM
+	// the host's numbers do not describe. Used only with Policy.HostMemory.
+	HostMem *int64
 }
 
 // Free is the budget its running jobs leave, without overcommit (never negative). It is what
@@ -145,6 +153,7 @@ type Policy struct {
 	ReserveAfter  time.Duration  // fallback reservation without durations; 0: off
 	PreemptAfter  time.Duration  // 0: no preemption
 	Backfill      bool           // duration-aware (EASY) backfill
+	HostMemory    bool           // a job's memory must also fit what the host has left (HostMem)
 }
 
 // State is a snapshot to decide from. Build it, then call its methods; do not change it after
@@ -334,7 +343,41 @@ func (s *State) free(m *Machine) Resources {
 
 // fits reports whether m can take j right now, class limits aside.
 func (s *State) fits(m *Machine, j Job) bool {
+	return s.fitsBudget(m, j) && s.hostFits(m, m.Used, j.Need)
+}
+
+// fitsBudget is fits without the host: Pitlane's own accounting only.
+func (s *State) fitsBudget(m *Machine, j Job) bool {
 	return m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.free(m), j.Need)
+}
+
+// roomFor is the scheduler's one capacity test: whether m, holding used, has room for need within
+// its capacity and, with the host's memory known, within what the host has left.
+func (s *State) roomFor(m *Machine, used, need Resources) bool {
+	return fitsIn(s.capacity(m).sub(used), need) && s.hostFits(m, used, need)
+}
+
+// hostFits reports whether need fits what m's host has left while m holds used: jobs held
+// beyond what m holds now take from the host's room, and each one gone gives back what it held
+// (the host's other work is taken to stay as it is). True when the host's memory is unknown.
+func (s *State) hostFits(m *Machine, used, need Resources) bool {
+	room, ok := s.hostRoom(m)
+	return !ok || need.Mem <= room-(used.Mem-m.Used.Mem)
+}
+
+// hostRoom is the memory m's host has left for a new job: what it has available, less what
+// Pitlane's running jobs there are scheduled for but do not use yet (they may still grow into
+// it, and a job leased after the sample is not in it at all). ok is false when that is unknown
+// or the policy ignores the host.
+func (s *State) hostRoom(m *Machine) (room int64, ok bool) {
+	if !s.Policy.HostMemory || m.HostMem == nil {
+		return 0, false
+	}
+	room = *m.HostMem
+	for _, r := range m.Running {
+		room -= max(r.Need.Mem-r.MemNow, 0)
+	}
+	return room, true
 }
 
 // everFits reports whether m could take j once idle: active, online, labels, budget.
