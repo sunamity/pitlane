@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -95,15 +96,20 @@ func Main(ctx context.Context, args []string) error {
 type Agent struct {
 	Grace time.Duration // how long running jobs may finish after Run's ctx ends
 
-	cfg        *Config
-	dk         *docker.Client
-	mc         *machineClient
-	labels     []string
-	budgetMem  int64
-	logger     *log.Logger
-	extra      map[string]string // extra labels on everything created (tests)
-	heartbeat  time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
-	statsEvery time.Duration     // container stats interval (0: statsEvery; tests shorten it)
+	cfg              *Config
+	dk               *docker.Client
+	mc               *machineClient
+	labels           []string
+	budgetMem        int64
+	logger           *log.Logger
+	extra            map[string]string // extra labels on everything created (tests)
+	heartbeat        time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
+	statsEvery       time.Duration     // container stats interval (0: statsEvery; tests shorten it)
+	releaseKey       string            // verifies the base image download (default build.ReleaseSigningKey; tests)
+	noBuilderWaitFor time.Duration     // overrides noBuilderWaitDefault when > 0 (tests)
+	vmBuildWarning   sync.Once         // the warning that builds in a VM are bounded by the VM only
+	arch             string            // the container runtime's architecture (Go name), set by Run
+	platform         string            // linux/<arch>: the platform of the images this machine runs
 
 	mu       sync.Mutex
 	running  map[string]*runningJob
@@ -161,6 +167,12 @@ func New(cfg *Config) (*Agent, error) {
 
 func (a *Agent) logf(format string, args ...any) { a.logger.Printf(format, args...) }
 
+// baseLoader loads or builds the base (helper) image, logging to logf.
+func (a *Agent) baseLoader(logf func(string, ...any)) BaseLoader {
+	return BaseLoader{Docker: a.dk, Server: a.cfg.Server, Arch: a.arch, ReleaseKey: a.releaseKey, TmpDir: a.cfg.WorkDir,
+		HTTP: a.mc.hc, Labels: a.baseLabels(), Logf: logf}
+}
+
 // StopJobs stops every running job now (without reporting them).
 func (a *Agent) StopJobs() {
 	a.mu.Lock()
@@ -182,7 +194,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("container runtime: %w", err)
 	}
-	a.labels = machineLabels(a.cfg.Labels, docker.GoArch(info.Architecture))
+	a.arch = docker.GoArch(info.Architecture)
+	a.platform = "linux/" + a.arch
+	a.labels = machineLabels(a.cfg.Labels, a.arch)
 	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
 		return err
 	}
@@ -190,6 +204,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.pruneVolumes(ctx, time.Now()) // no job runs yet
 	if ok, _ := a.dk.ImageExists(ctx, a.cfg.HelperImage); ok {
 		a.checkHelperImage(ctx) // otherwise after the first job pulls it
+	}
+	if a.cfg.AllowUnboundedBuilds && a.cfg.CgroupParent == "" && runtime.GOOS == "linux" {
+		a.logf("WARNING: allow_unbounded_builds is set: image builds on this machine run without a pids limit, " +
+			"capability drop or no-new-privileges, and nothing caps them as a whole; set cgroup_parent to a slice with TasksMax= and MemoryMax= instead")
 	}
 	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)

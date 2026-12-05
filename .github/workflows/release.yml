@@ -1,8 +1,10 @@
 name: release
 
-# On a v* tag: the four pitlane binaries, the machine installer and uninstaller, SHA256SUMS and
-# its signature SHA256SUMS.sig on the GitHub release, and the multi-arch base image tagged with
-# the version and `latest`. SHA256SUMS is signed with the release key (OpenSSH signature,
+# On a v* tag: the four pitlane binaries, the base image as a docker-save tar per platform
+# (pitlane-base-linux-{amd64,arm64}.tar, tagged pitlane-base:<version>; machines load it from
+# their server, no registry involved), the machine installer and uninstaller, SHA256SUMS and its
+# signature SHA256SUMS.sig on the GitHub release; and, for whoever wants it, the multi-arch base
+# image pushed to GHCR, tagged with the version and `latest` (nothing in Pitlane uses that copy). SHA256SUMS is signed with the release key (OpenSSH signature,
 # namespace pitlane-release) from the PITLANE_RELEASE_SIGNING_KEY secret; its public half is
 # internal/build.ReleaseSigningKey and the RELEASE_KEY line of scripts/install.sh.
 # A server puts the release files into its downloads_dir with `pitlane release fetch`.
@@ -45,12 +47,29 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: base image tars
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -eu
+          mkdir -p dist
+          # One docker-save tar per platform, holding exactly the tag pitlane-base:$VERSION:
+          # the agent of this release loads it from its server's /dl/.
+          for arch in amd64 arm64; do
+            tar=dist/pitlane-base-linux-$arch.tar
+            docker buildx build --platform "linux/$arch" --build-arg "VERSION=$VERSION" \
+              --tag "pitlane-base:$VERSION" --output "type=docker,dest=$tar" .
+            tar -xOf "$tar" manifest.json | grep -qF "\"pitlane-base:$VERSION\"" ||
+              { echo "::error::$tar does not carry the tag pitlane-base:$VERSION"; exit 1; }
+          done
+          ls -l dist/pitlane-base-*.tar
       - name: build
         env:
           VERSION: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          mkdir -p dist
           pkg=github.com/sunamity/pitlane/internal/cli
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
             os=${target%/*} arch=${target#*/}
@@ -60,6 +79,7 @@ jobs:
           done
           ./dist/pitlane-linux-amd64 version | grep -qF "pitlane $VERSION "
           cp scripts/install.sh scripts/uninstall.sh dist/
+          # pitlane-* includes the base image tars.
           (cd dist && sha256sum pitlane-* install.sh uninstall.sh > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: sign SHA256SUMS

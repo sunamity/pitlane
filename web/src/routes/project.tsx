@@ -1,9 +1,10 @@
 import * as React from "react"
-import { useNavigate, useParams, useSearch } from "@tanstack/react-router"
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronRightIcon, RotateCcwIcon } from "lucide-react"
 import { toast } from "sonner"
 import { Avatar, CopyButton } from "@/components/bits"
+import { BuildSpecLine, currentImages, ImageState } from "@/components/image-status"
 import { DiffBlock, ProjectEditor } from "@/components/project-editor"
 import { Page } from "@/components/shell"
 import { DataTable } from "@/components/simple-table"
@@ -24,7 +25,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
-import { parseSize, readyLabel, type ProjectVersion } from "@/lib/api/types"
+import { parseSize, readyLabel, type ProjectSpec, type ProjectVersion } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { formatAgo, formatBytes, formatCpus, formatDateTime } from "@/lib/format"
 import { useSession } from "@/lib/session"
@@ -59,6 +60,49 @@ function Version({ v, current, now, canRollback, onRollback }: { v: ProjectVersi
       </div>
       {open && <DiffBlock diff={v.diff} className="mx-4 mb-3 max-h-[420px]" />}
     </li>
+  )
+}
+
+function hasBuild(spec: ProjectSpec): boolean {
+  return !!spec.build || Object.values(spec.scopes ?? {}).some((s) => !!s.build || Object.values(s.services ?? {}).some((v) => !!v.build))
+}
+
+/** The image the project's latest submit asked for, per platform: built, building on a machine, or missing. */
+function ProjectImages({ project, now, builds }: { project: string; now: number; builds: boolean }) {
+  const images = useQuery({ ...q.images(project), enabled: builds })
+  if (!builds) return null
+  const cur = currentImages(images.data ?? [])
+  return (
+    <div className="rounded-lg border bg-card" data-testid="project-images">
+      <div className="flex items-center justify-between border-b px-4 py-2">
+        <span className="text-xs font-medium text-muted-foreground">Image · built by the machines, shared through the server</span>
+        <Link to="/images" search={{ project }} className="text-xs text-muted-foreground hover:text-foreground hover:underline">
+          All images
+        </Link>
+      </div>
+      {images.isPending ? (
+        <Skeleton className="m-4 h-10" />
+      ) : cur.length === 0 ? (
+        <p className="px-4 py-3 text-sm text-muted-foreground">No job has asked for an image yet: the first one builds it.</p>
+      ) : (
+        <ul className="divide-y divide-border/60">
+          {cur.map((im) => (
+            <li key={im.platform} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-sm" data-image-platform={im.platform}>
+              <span className="w-24 text-xs text-muted-foreground">{im.platform}</span>
+              <ImageState im={im} />
+              <span className="font-mono text-xs text-muted-foreground" title={im.tag}>
+                {im.key.slice(0, 12)}
+              </span>
+              {im.built_at && (
+                <span className="text-xs text-muted-foreground">
+                  {formatAgo(im.built_at, now)} on {im.built_by}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }
 
@@ -97,7 +141,9 @@ export function ProjectPage() {
                 <h1 className="flex items-center gap-2 text-base font-semibold">
                   {name} <span className="rounded-[4px] border px-1 text-2xs font-normal text-muted-foreground tabular">v{cur.version}</span>
                 </h1>
-                <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{cur.spec.image}</p>
+                <p className="mt-0.5 truncate text-muted-foreground">
+                  {cur.spec.build ? <BuildSpecLine build={cur.spec.build} /> : <span className="font-mono text-xs">{cur.spec.image ?? "image per scope"}</span>}
+                </p>
               </div>
               <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Avatar name={cur.applied_by} /> {cur.applied_by} applied {formatAgo(cur.applied_at, now)}
@@ -110,11 +156,15 @@ export function ProjectPage() {
                 {can("admin") && <TabsTrigger value="apply">Edit</TabsTrigger>}
               </TabsList>
               <TabsContent value="config" className="grid gap-4">
-                <DataTable head={["Scope", "Command", "Cost", "Services", "Requires"]}>
+                <ProjectImages project={name} now={now} builds={hasBuild(cur.spec)} />
+                <DataTable head={["Scope", "Command", "Image", "Cost", "Services", "Requires"]}>
                   {Object.entries(cur.spec.scopes ?? {}).map(([sname, s]) => (
                     <tr key={sname}>
                       <td className="font-medium">{sname}</td>
                       <td className="max-w-[420px] truncate font-mono text-xs text-muted-foreground">{s.allow_command ? <span className="italic">any command (pitlane run)</span> : s.command}</td>
+                      <td className="max-w-[240px] truncate text-xs text-muted-foreground">
+                        {s.build ? <BuildSpecLine build={s.build} /> : s.image ? <span className="font-mono">{s.image}</span> : "project's"}
+                      </td>
                       <td className="text-xs tabular">
                         {formatCpus(s.cost.cpus)} CPU · {formatBytes(parseSize(s.cost.memory))}
                         {s.cost.class && <span className="ml-1.5 rounded-[4px] bg-muted px-1 text-2xs text-muted-foreground">class {s.cost.class}</span>}

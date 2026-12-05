@@ -22,6 +22,22 @@ export interface Cost {
   class?: string
 }
 
+/** Builds an image from the repository at the job's commit instead of pulling one. */
+export interface ImageBuildSpec {
+  context: string
+  dockerfile?: string
+  args?: Record<string, string> | null
+}
+
+/** A build frozen into a job spec: one image key per platform. */
+export interface ImageBuild {
+  project: string
+  context: string
+  dockerfile: string
+  args?: Record<string, string> | null
+  keys: Record<string, string>
+}
+
 /** A named volume: its path (a shared cache), or {path, per_job} (a fresh volume per job). */
 export type Cache = string | { path: string; per_job?: boolean }
 
@@ -35,12 +51,14 @@ export interface Ready {
 }
 
 export interface Service {
-  image: string
+  image?: string
+  build?: ImageBuildSpec | null
   env?: Record<string, string> | null
   command?: string[] | null
   cost?: Cost | null
   ready?: Ready | null
   caches?: Record<string, Cache> | null
+  image_build?: ImageBuild | null
 }
 
 /** The check a readiness spec runs, in a few words: "tcp 5432", "http /health", "command pg_isready". */
@@ -58,6 +76,8 @@ export function readyLabel(r: Ready): string {
 }
 
 export interface ScopeSpec {
+  image?: string
+  build?: ImageBuildSpec | null
   command?: string
   allow_command?: boolean
   cost: Cost
@@ -71,7 +91,8 @@ export interface ScopeSpec {
 
 export interface ProjectSpec {
   project: string
-  image: string
+  image?: string
+  build?: ImageBuildSpec | null
   caches?: Record<string, Cache> | null
   env?: Record<string, string> | null
   setup?: string[] | null
@@ -135,10 +156,46 @@ export interface Settings {
   backfill: string
   /** on: machines without a join code may ask to join, for an admin to approve. */
   join_requests: string
+  // Images built from project repositories.
+  build_timeout: string
+  image_max: string
+  image_retention: string
+  image_keep: number
+  images_total_max: string
+  /** Machines need every one of these labels to build images (others load them). */
+  build_labels?: string[] | null
+}
+
+/** images.list entry: one image of a project on one platform. */
+export interface ProjectImage {
+  project: string
+  key: string
+  platform: string
+  tag: string
+  state: "built" | "building" | "missing"
+  building_on?: string
+  size?: number
+  sha256?: string
+  /** The stored image's IDs: a machine uses its own copy only when its ID is one of them. */
+  image_ids?: string[] | null
+  built_by?: string
+  built_job?: string
+  built_at?: string | null
+  created_at: string
+  last_used: string
+}
+
+/** Where a job's built image came from. */
+export interface JobImage {
+  tag: string
+  source: "built" | "loaded" | "local"
+  built_by?: string
+  build_ms?: number
 }
 
 export interface JobSpec {
   image: string
+  image_build?: ImageBuild | null
   caches?: Record<string, Cache> | null
   env?: Record<string, string> | null
   setup?: string[] | null
@@ -233,6 +290,8 @@ export interface Job {
   estimate?: Estimate | null
   /** What its last attempt measured. */
   usage?: JobUsage | null
+  /** Where the last attempt's built image came from. */
+  image?: JobImage | null
 }
 
 /** agents.list entry: an agent session and its recent jobs. */
@@ -367,6 +426,9 @@ export const EVENT_TYPES = [
   "settings.changed",
   "token.created",
   "token.revoked",
+  "image.built",
+  "image.loaded",
+  "image.deleted",
   "work.updated",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})

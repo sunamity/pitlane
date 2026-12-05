@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/docker"
@@ -52,6 +53,19 @@ func (a *Agent) saveVolumeState(m map[string]time.Time) error {
 		os.Remove(tmp.Name())
 	}
 	return err
+}
+
+// imageStatePrefix marks the entries of images in the volume state: built and loaded images in
+// Pitlane's namespace (pitlane.local/…) are kept, and pruned, the same way.
+const imageStatePrefix = "image:"
+
+// touchImages records that a job uses these images (tags) now.
+func (a *Agent) touchImages(tags ...string) {
+	names := make([]string, len(tags))
+	for i, t := range tags {
+		names[i] = imageStatePrefix + t
+	}
+	a.touchVolumes(names...)
 }
 
 // touchVolumes records that a job uses these volumes now.
@@ -112,11 +126,29 @@ func (a *Agent) pruneVolumes(ctx context.Context, now time.Time) {
 		}
 		vols = append(vols, vs...)
 	}
+	// Images in Pitlane's namespace, by exact tag, alongside: unused as long, they go too.
+	tags, err := a.dk.OwnedImageTags(ctx, LabelImage)
+	if err != nil {
+		a.logf("image prune: list: %v", err)
+		return
+	}
+	for _, t := range tags {
+		vols = append(vols, docker.Volume{Name: imageStatePrefix + t})
+	}
 	a.volMu.Lock()
 	defer a.volMu.Unlock()
 	remove, next := staleVolumes(vols, a.loadVolumeState(), now, retention)
 	removed := 0
 	for _, name := range remove {
+		if tag, ok := strings.CutPrefix(name, imageStatePrefix); ok {
+			if err := a.dk.ImageUntag(ctx, a.owned(), tag); err != nil {
+				a.logf("image prune: remove %s: %v", tag, err)
+				next[name] = now
+				continue
+			}
+			removed++
+			continue
+		}
 		if err := removeVolume(ctx, a.dk, sels[name], name); err != nil {
 			a.logf("volume prune: remove %s: %v", name, err)
 			next[name] = now // try again after another retention period
@@ -128,7 +160,7 @@ func (a *Agent) pruneVolumes(ctx context.Context, now time.Time) {
 		a.logf("volume state: %v", err)
 	}
 	if removed > 0 {
-		a.logf("removed %d mirror/cache volume(s) unused for %s", removed, retention)
+		a.logf("removed %d mirror/cache volume(s) and image(s) unused for %s", removed, retention)
 	}
 }
 

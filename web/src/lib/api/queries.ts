@@ -20,6 +20,13 @@ export const q = {
   release: (project: string) => queryOptions({ queryKey: ["release", project], queryFn: () => api.releasesNext(project) }),
   agents: (hours = 24) => queryOptions({ queryKey: ["agents", hours], queryFn: () => api.agentsList(hours) }),
   profiles: (project?: string) => queryOptions({ queryKey: ["profiles", project], queryFn: () => api.profilesList(project) }),
+  // While a machine builds, nothing announces a build lease that ends without an upload: poll.
+  images: (project?: string) =>
+    queryOptions({
+      queryKey: ["images", project],
+      queryFn: () => api.imagesList(project),
+      refetchInterval: (query) => (query.state.data?.some((i) => i.state === "building") ? 5_000 : false),
+    }),
   settings: () => queryOptions({ queryKey: ["settings"], queryFn: api.settingsGet }),
   tokens: () => queryOptions({ queryKey: ["tokens"], queryFn: api.tokensList }),
   events: (o: { types?: string[]; job?: string; limit?: number } = {}) =>

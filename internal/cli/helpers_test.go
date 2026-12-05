@@ -43,8 +43,8 @@ type testApp struct {
 	pulls     []string // EnsureImage refs
 	pullsAt   []int    // len(system) at each EnsureImage call, to check the order
 	pullErr   error    // what EnsureImage returns
-	// ImageAccess: the image is present unless imageMissing; then registryErr is the registry's
-	// answer. imageHosts records the hosts it was asked.
+	// ImageAccess: the image is present unless imageMissing; then registryErr is the server's
+	// (or registry's) answer. imageHosts records the hosts it was asked.
 	imageMissing bool
 	registryErr  error
 	imageHosts   []string
@@ -97,22 +97,22 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		},
 		LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
 		SystemUnitDir: t.TempDir(), DockerSockets: []string{"/nonexistent/docker.sock"},
-		EnsureImage: func(ctx context.Context, host, ref string) (bool, error) {
+		EnsureImage: func(ctx context.Context, host, server, ref string) (string, error) {
 			ta.mu.Lock()
 			ta.pulls = append(ta.pulls, ref)
 			ta.pullsAt = append(ta.pullsAt, len(ta.system))
 			err := ta.pullErr
 			ta.mu.Unlock()
-			return false, err
+			return "loaded", err
 		},
-		ImageAccess: func(ctx context.Context, host, ref string) (bool, error) {
+		ImageAccess: func(ctx context.Context, host, server, ref string) (string, error) {
 			ta.mu.Lock()
 			defer ta.mu.Unlock()
 			ta.imageHosts = append(ta.imageHosts, host)
 			if ta.imageMissing {
-				return false, ta.registryErr
+				return "not loaded yet; the server serves it", ta.registryErr
 			}
-			return true, nil
+			return "present", nil
 		},
 		RaceInterval: 20 * time.Millisecond, QueuedPoll: 20 * time.Millisecond, RunningPoll: 200 * time.Millisecond,
 		RetryDelay: 10 * time.Millisecond, RetryMax: 3,

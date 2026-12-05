@@ -14,20 +14,19 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// DefaultHelperImage holds git and the linux pitlane binary; it fills mirror and workspace volumes.
-const DefaultHelperImage = "ghcr.io/sunamity/pitlane-base:latest"
-
 // Config is the machine agent's file (default ~/.config/pitlane/agent.yaml), written by
 // `pitlane machine join`.
 type Config struct {
-	Server      string     `yaml:"server"`                 // server base URL
-	Token       string     `yaml:"token"`                  // machine token from machines.join
-	Name        string     `yaml:"name"`                   // machine name (unique per server)
-	Budget      api.Budget `yaml:"budget"`                 // {cpus, memory} this machine lends to jobs
-	Labels      []string   `yaml:"labels,omitempty"`       // extra labels; linux and the arch are added
-	HelperImage string     `yaml:"helper_image,omitempty"` // default DefaultHelperImage
-	DockerHost  string     `yaml:"docker_host,omitempty"`  // unix:///path or tcp://; default discovered
-	WorkDir     string     `yaml:"work_dir,omitempty"`     // default ~/.pitlane/agent
+	Server string     `yaml:"server"`           // server base URL
+	Token  string     `yaml:"token"`            // machine token from machines.join
+	Name   string     `yaml:"name"`             // machine name (unique per server)
+	Budget api.Budget `yaml:"budget"`           // {cpus, memory} this machine lends to jobs
+	Labels []string   `yaml:"labels,omitempty"` // extra labels; linux and the arch are added
+	// HelperImage fills mirror and workspace volumes, and is the base image builds get as
+	// PITLANE_BASE. Default DefaultHelperImage(), loaded from the server.
+	HelperImage string `yaml:"helper_image,omitempty"`
+	DockerHost  string `yaml:"docker_host,omitempty"` // unix:///path or tcp://; default discovered
+	WorkDir     string `yaml:"work_dir,omitempty"`    // default ~/.pitlane/agent
 	// InstallID is this install's random id, generated at join (or on first start). Everything
 	// the agent creates is labelled dev.pitlane.install=<id>, and it only ever lists or removes
 	// objects carrying both its name and this id, so two installs that share a name and a
@@ -43,6 +42,11 @@ type Config struct {
 	// budget (operations.md) and the jobs together can never take more, whatever each one does
 	// between heartbeats. Default: none (the runtime's default parent).
 	CgroupParent string `yaml:"cgroup_parent,omitempty"`
+	// AllowUnboundedBuilds lets a Linux machine without cgroup_parent build project images.
+	// Image builds run in the runtime's classic builder, which takes no pids limit, capability
+	// drop or no-new-privileges; cgroup_parent (a slice with TasksMax= and MemoryMax=) is what
+	// bounds them. Without either, the machine loads images others build. Logged at start.
+	AllowUnboundedBuilds bool `yaml:"allow_unbounded_builds,omitempty"`
 }
 
 // Defaults for the optional config fields.
@@ -112,7 +116,7 @@ func ReadConfig(path string) (*Config, error) {
 func (c *Config) applyDefaults() {
 	c.Server = strings.TrimRight(c.Server, "/")
 	if c.HelperImage == "" {
-		c.HelperImage = DefaultHelperImage
+		c.HelperImage = DefaultHelperImage()
 	}
 	if c.WorkDir == "" {
 		c.WorkDir = "~/.pitlane/agent"

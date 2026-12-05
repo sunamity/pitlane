@@ -23,7 +23,8 @@ func (s *Server) submit(c *call) (any, error) {
 	if err := validCommit(req.Commit); err != nil {
 		return nil, err
 	}
-	if _, err := s.store.Project(c.r.Context(), c.org(), req.Project); err != nil {
+	p, err := s.store.Project(c.r.Context(), c.org(), req.Project)
+	if err != nil {
 		return nil, err
 	}
 	// Seen now (and given its own ref): the retention task will not prune it before the job
@@ -39,7 +40,13 @@ func (s *Server) submit(c *call) (any, error) {
 		return nil, api.E(api.CodeCommitMissing, "git.negotiate + git.upload",
 			"commit %s is not in the server's mirror of %s", req.Commit, req.Project)
 	}
-	return s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name})
+	// Builds are keyed from the paths of this project version. Should a new version change them
+	// before the store resolves the job, it refuses the job (invalid_spec) and a resubmit works.
+	images, err := s.imageInputs(c.r.Context(), c.org(), p, req.Commit)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images})
 }
 
 func (s *Server) jobsList(c *call) (any, error) {

@@ -131,6 +131,31 @@ test("the Agents page shows a session submitted with PITLANE_SESSION and PITLANE
   pl(["cancel", id])
 })
 
+test("the project page shows its built image per platform; the job says where it came from", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  writeFileSync(`${env("PITLANE_E2E_REPO")}/submission.txt`, `built ${Date.now()}\n`)
+  const project = env("PITLANE_E2E_PROJECT")
+  const out = pl(["run", "--project", project, "--scope", "built", "--title", "E2E: a built image", "--detach"])
+  const id = /\bj[0-9a-v]{16}\b/.exec(out)?.[0]
+  if (!id) throw new Error(`no job id in: ${out}`)
+  pl(["wait", id]) // throws unless the job passed
+
+  await page.goto(`/projects/${project}`)
+  const panel = page.getByTestId("project-images")
+  // Built on this machine's platform; nobody has built the other one.
+  await expect(panel.locator('[data-image-state="built"]')).toHaveCount(1)
+  await expect(panel.locator('[data-image-state="missing"]')).toHaveCount(1)
+  await expect(panel).toContainText(`on ${env("PITLANE_E2E_MACHINE")}`)
+  await expect(page.getByRole("cell", { name: /build context ci/ })).toBeVisible()
+
+  await page.goto(`/jobs/${id}`)
+  await expect(page.getByTestId("job-image")).toContainText(`built on ${env("PITLANE_E2E_MACHINE")}`)
+
+  await page.goto("/images")
+  await expect(page.locator(`[data-image^="${project}/"] [data-image-state="built"]`)).toHaveCount(1)
+  await expect(page.getByRole("button", { name: new RegExp(`^Delete pitlane\\.local/default/${project}:`) })).toBeVisible()
+})
+
 test("a read token sees everything and is offered no action", async ({ page }) => {
   const id = submit("E2E: watched, not touched", "A read token can look at this.")
   await login(page, newToken("read"))

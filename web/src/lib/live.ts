@@ -22,6 +22,7 @@ function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
   if (t === "work.updated") return [["work"], ["release"], ["events"]]
   if (t === "settings.changed") return [["settings"], ["events"], ["jobs"], ["profiles"]]
   if (t.startsWith("token.")) return [["tokens"], ["events"], ["session"]]
+  if (t.startsWith("image.")) return ev.job_id ? [["images"], ["events"], ["job", ev.job_id]] : [["images"], ["events"]]
   return [["events"]]
 }
 

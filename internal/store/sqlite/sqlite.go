@@ -99,6 +99,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
+CREATE TABLE IF NOT EXISTS images (
+	org TEXT NOT NULL, key TEXT NOT NULL, platform TEXT NOT NULL, project TEXT NOT NULL, tag TEXT NOT NULL,
+	size INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', built_by TEXT NOT NULL DEFAULT '',
+	built_job TEXT NOT NULL DEFAULT '', built_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+	last_used INTEGER NOT NULL, lease_machine TEXT NOT NULL DEFAULT '', lease_job TEXT NOT NULL DEFAULT '',
+	lease_id TEXT NOT NULL DEFAULT '', image_ids TEXT NOT NULL DEFAULT '', file TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (org, key, platform));
+CREATE INDEX IF NOT EXISTS images_project ON images (org, project);
 CREATE TABLE IF NOT EXISTS vcs_prs (
 	org TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, state TEXT NOT NULL,
 	closed_at INTEGER, body TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY (org, project, repo, number));
@@ -183,6 +191,7 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "branch", "TEXT NOT NULL DEFAULT ''", ""}, // SubmitRequest.Branch
 	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
 	{"jobs", "phase", "TEXT NOT NULL DEFAULT ''", ""},  // what the running attempt does (api.Phase*)
+	{"jobs", "image", "TEXT NOT NULL DEFAULT ''", ""},  // api.JobImage of the last report
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

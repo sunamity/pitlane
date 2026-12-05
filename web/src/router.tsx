@@ -8,6 +8,7 @@ import { MachinesPage } from "@/routes/machines"
 import { NotFound } from "@/routes/not-found"
 import { ProjectPage, type ProjectSearch } from "@/routes/project"
 import { ProfilesPage } from "@/routes/profiles"
+import { ImagesPage } from "@/routes/images"
 import { ProjectsPage } from "@/routes/projects"
 import { QueuePage, type QueueSearch } from "@/routes/queue"
 import { SettingsPage } from "@/routes/settings"
@@ -73,11 +74,17 @@ const profiles = createRoute({
   component: ProfilesPage,
   validateSearch: (s: Record<string, unknown>): { project?: string } => ({ project: str(s.project) }),
 })
+const images = createRoute({
+  getParentRoute: () => app,
+  path: "/images",
+  component: ImagesPage,
+  validateSearch: (s: Record<string, unknown>): { project?: string } => ({ project: str(s.project) }),
+})
 const settings = createRoute({ getParentRoute: () => app, path: "/settings", component: SettingsPage })
 const tokens = createRoute({ getParentRoute: () => app, path: "/tokens", component: TokensPage })
 const usage = createRoute({ getParentRoute: () => app, path: "/usage", component: UsagePage })
 
-const routeTree = root.addChildren([login, app.addChildren([queue, work, job, agents, machines, projects, project, profiles, events, settings, tokens, usage])])
+const routeTree = root.addChildren([login, app.addChildren([queue, work, job, agents, machines, projects, project, images, profiles, events, settings, tokens, usage])])
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true })
 

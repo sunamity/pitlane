@@ -16,6 +16,7 @@ import type {
   NextRelease,
   PitlaneEvent,
   Project,
+  ProjectImage,
   Profile,
   ProjectVersion,
   SessionInfo,
@@ -98,4 +99,7 @@ export const tokensCreate = (name: string, scopes: string[]) => json<Token>("POS
 export const tokensRevoke = (name: string) => json<void>("DELETE", `/v1/tokens/${enc(name)}`)
 export const eventsList = (o: { since?: number; types?: string[]; job?: string; limit?: number; newest?: boolean } = {}) =>
   json<PitlaneEvent[] | null>("GET", "/v1/events/list", { query: { since: o.since, types: o.types, job: o.job, limit: o.limit, newest: o.newest } }).then((e) => e ?? [])
+export const imagesList = (project?: string) => json<ProjectImage[] | null>("GET", "/v1/images", { query: { project } }).then((i) => i ?? [])
+export const imagesDelete = (key: string, platform?: string) =>
+  json<ProjectImage[] | null>("DELETE", `/v1/images/${enc(key)}`, { query: { platform: platform?.replace("/", "-") } }).then((i) => i ?? [])
 export const usageReport = (from?: string) => json<Usage>("GET", "/v1/usage", { query: { from } })

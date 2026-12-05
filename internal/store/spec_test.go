@@ -37,7 +37,7 @@ func TestValidateSpec(t *testing.T) {
 	if !api.IsCode(err, api.CodeInvalidSpec) {
 		t.Fatalf("want invalid_spec, got %v", err)
 	}
-	for _, want := range []string{"project name", "image is required", "timeout", "command or allow_command", "cpus", "memory", "service db",
+	for _, want := range []string{"project name", "needs an image or a build", "timeout", "command or allow_command", "cpus", "memory", "service db",
 		"service web: cost.cpus", "service web: cost.memory", "service web: cost.class"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should mention %q: %v", want, err)
@@ -158,7 +158,7 @@ func TestResolveFreezesReadyAndCaches(t *testing.T) {
 		"plain": {Image: "plain:1"},
 	}
 	p.Spec.Scopes["unit"] = sc
-	spec, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)})
+	spec, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)}, ImageInputs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestResolveFreezesReadyAndCaches(t *testing.T) {
 	long := api.Project{Name: "example", Spec: validSpec()}
 	long.Spec.Timeout = "5m"
 	setReady(&long.Spec, api.Ready{TCP: 1, Timeout: "1h"})
-	if spec, _, err := Resolve(long, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)}); err != nil ||
+	if spec, _, err := Resolve(long, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)}, ImageInputs{}); err != nil ||
 		spec.Services["svc"].Ready.Timeout != "5m0s" {
 		t.Errorf("ready.timeout not clamped to the job's: %+v %v", spec.Services["svc"].Ready, err)
 	}
@@ -199,7 +199,7 @@ func TestResolveFreezesReadyAndCaches(t *testing.T) {
 	dsc := dup.Spec.Scopes["unit"]
 	dsc.Caches = map[string]api.Cache{"b": {Path: "/c"}}
 	dup.Spec.Scopes["unit"] = dsc
-	if _, _, err := Resolve(dup, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)}); !api.IsCode(err, api.CodeInvalidSpec) {
+	if _, _, err := Resolve(dup, api.SubmitRequest{Scope: "unit", Commit: strings.Repeat("a", 40)}, ImageInputs{}); !api.IsCode(err, api.CodeInvalidSpec) {
 		t.Errorf("duplicate cache paths after the merge: %v", err)
 	}
 	// A spec without the new fields renders as before (change detection depends on it).
@@ -212,7 +212,7 @@ func TestResolve(t *testing.T) {
 	p := api.Project{Name: "example", Version: 3, Spec: validSpec()}
 	commit := strings.Repeat("a", 40)
 
-	spec, key, err := Resolve(p, api.SubmitRequest{Project: "example", Scope: "unit", Commit: commit, Env: map[string]string{"B": "submit"}})
+	spec, key, err := Resolve(p, api.SubmitRequest{Project: "example", Scope: "unit", Commit: commit, Env: map[string]string{"B": "submit"}}, ImageInputs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,22 +225,22 @@ func TestResolve(t *testing.T) {
 	if !strings.HasPrefix(key, "example/unit/"+commit+"/env:") {
 		t.Errorf("key %q", key)
 	}
-	if _, plain, _ := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: commit}); plain != "example/unit/"+commit {
+	if _, plain, _ := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: commit}, ImageInputs{}); plain != "example/unit/"+commit {
 		t.Errorf("key without submit env %q", plain)
 	}
 
-	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Command: "rm -rf /"}); !api.IsCode(err, api.CodeCommandRefused) {
+	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "unit", Command: "rm -rf /"}, ImageInputs{}); !api.IsCode(err, api.CodeCommandRefused) {
 		t.Errorf("custom command on fixed scope: %v", err)
 	}
-	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "nope"}); !api.IsCode(err, api.CodeUnknownScope) {
+	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "nope"}, ImageInputs{}); !api.IsCode(err, api.CodeUnknownScope) {
 		t.Errorf("unknown scope: %v", err)
 	}
-	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "run"}); !api.IsCode(err, api.CodeBadRequest) {
+	if _, _, err := Resolve(p, api.SubmitRequest{Scope: "run"}, ImageInputs{}); !api.IsCode(err, api.CodeBadRequest) {
 		t.Errorf("allow_command scope without command: %v", err)
 	}
 
-	s1, k1, _ := Resolve(p, api.SubmitRequest{Scope: "run", Commit: commit, Command: "go test ./a"})
-	_, k2, _ := Resolve(p, api.SubmitRequest{Scope: "run", Commit: commit, Command: "go test ./b"})
+	s1, k1, _ := Resolve(p, api.SubmitRequest{Scope: "run", Commit: commit, Command: "go test ./a"}, ImageInputs{})
+	_, k2, _ := Resolve(p, api.SubmitRequest{Scope: "run", Commit: commit, Command: "go test ./b"}, ImageInputs{})
 	if k1 == k2 || !strings.HasPrefix(k1, "example/run/"+commit+"/") {
 		t.Errorf("custom command keys %q %q", k1, k2)
 	}
@@ -249,14 +249,14 @@ func TestResolve(t *testing.T) {
 	}
 
 	empty := ""
-	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", DedupeKey: &empty}); k != "" {
+	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", DedupeKey: &empty}, ImageInputs{}); k != "" {
 		t.Errorf("explicit empty key: %q", k)
 	}
 	custom := "mine"
-	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", DedupeKey: &custom}); k != "mine" {
+	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", DedupeKey: &custom}, ImageInputs{}); k != "mine" {
 		t.Errorf("explicit key: %q", k)
 	}
-	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", Handoff: true, DedupeKey: &custom}); k != "" {
+	if _, k, _ := Resolve(p, api.SubmitRequest{Scope: "unit", Handoff: true, DedupeKey: &custom}, ImageInputs{}); k != "" {
 		t.Errorf("handoff key: %q", k)
 	}
 }
@@ -325,7 +325,7 @@ func TestDedupeKeyEnv(t *testing.T) {
 	commit := strings.Repeat("b", 40)
 	key := func(env map[string]string, labels map[string]string) string {
 		t.Helper()
-		_, k, err := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: commit, Env: env, Labels: labels})
+		_, k, err := Resolve(p, api.SubmitRequest{Scope: "unit", Commit: commit, Env: env, Labels: labels}, ImageInputs{})
 		if err != nil {
 			t.Fatal(err)
 		}

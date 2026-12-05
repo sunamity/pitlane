@@ -17,7 +17,7 @@ import { useSession } from "@/lib/session"
 
 type Field = { key: Exclude<keyof Settings, "limits">; help: string; placeholder: string; number?: boolean; nullable?: boolean; off?: string }
 
-/** Every setting but the class limits, in two groups (docs/architecture.md §3 for scheduling). */
+/** Every setting but the class limits, in groups (docs/architecture.md §3 for scheduling). */
 const GROUPS: { title: string; fields: Field[] }[] = [
   {
     title: "Jobs",
@@ -50,6 +50,16 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "preempt_after", help: "A higher-priority job waiting this long may stop preemptible jobs.", placeholder: "2m", off: "0" },
       { key: "backfill", help: "Behind a waiting big job, its machine takes only jobs that end before it can start.", placeholder: "on", off: "off: reservation rule only" },
       { key: "reserve_after", help: "When nothing predicts an end, one machine is held for the first job after this wait.", placeholder: "10m", off: "0" },
+    ],
+  },
+  {
+    title: "Images",
+    fields: [
+      { key: "build_timeout", help: "Longest a machine may take to build a project's image; not part of the job's timeout.", placeholder: "30m" },
+      { key: "image_max", help: "Largest image a machine may upload to the server.", placeholder: "8GiB" },
+      { key: "image_retention", help: "Images not used for this long are deleted from the server.", placeholder: "14d", off: "0 keeps them" },
+      { key: "image_keep", help: "Each project's newest image keys per platform are kept, however old.", placeholder: "3", number: true },
+      { key: "images_total_max", help: "All stored images together; past it the least recently used go (never one a queued or running job needs).", placeholder: "50GiB", off: "0: no cap" },
     ],
   },
 ]

@@ -29,6 +29,8 @@ const MachineTokenPrefix = "machine:"
 type Submission struct {
 	Request api.SubmitRequest
 	Actor   string // token name; owner of the job and the scope of request_id idempotency
+	// Images keys the builds the project declares (Resolve); the server fills it.
+	Images ImageInputs
 }
 
 // WaitingFunc names the machines of an org with an open lease poll right now. A store is given
@@ -98,6 +100,34 @@ type Store interface {
 	Preempt(ctx context.Context, org string) (int, error)
 	// Profiles lists the learned usage per project scope (all projects for "").
 	Profiles(ctx context.Context, org, project string) ([]api.Profile, error)
+
+	// Images built from project repositories (architecture §4, Images). Submit records the keys
+	// a job needs (state missing). One job at a time holds the build lease of a key on a
+	// platform, for as long as it holds its own job lease (lease): it ends with the job, a
+	// requeue or missed heartbeats. Image is one row (code not_found when no job asked for it).
+	Image(ctx context.Context, org, key, platform string) (api.Image, error)
+	// LeaseImage grants machine's job the build lease, or answers code image_building (another
+	// machine holds it) or conflict (already built).
+	LeaseImage(ctx context.Context, org, key, platform, machine, job, lease string) error
+	// ReleaseImage gives up the lease machine's job holds, if it holds it.
+	ReleaseImage(ctx context.Context, org, key, platform, machine, job string) error
+	// ImageBuilt records the upload of the lease holder (conflict when it no longer holds the
+	// lease) and emits image.built.
+	ImageBuilt(ctx context.Context, org, key, platform, machine, job string, up Upload) (api.Image, error)
+	// ImageLoaded records that machine's job downloaded the image and emits image.loaded.
+	ImageLoaded(ctx context.Context, org, key, platform, machine, job string) error
+	// Images lists the images of a project (all for ""), by project and most recently used first.
+	Images(ctx context.Context, org, project string) ([]api.Image, error)
+	// DeleteImages marks the built images of key (one platform, or all for "") missing again and
+	// returns them as they were, so the caller deletes their files.
+	DeleteImages(ctx context.Context, org, key, platform, actor string) ([]api.Image, error)
+	// RetainImages removes the images of each key last used before `before`, except the keep
+	// most recently used keys of each project and keys being built, and returns them.
+	RetainImages(ctx context.Context, org string, before time.Time, keep int) ([]api.Image, error)
+	// EvictImages marks stored images missing, least recently used first, until the built ones
+	// take at most maxTotal bytes, sparing images unfinished jobs need and keepKey/keepPlatform;
+	// it returns them as they were.
+	EvictImages(ctx context.Context, org string, maxTotal int64, keepKey, keepPlatform string) ([]api.Image, error)
 
 	// Machines.
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
@@ -176,6 +206,15 @@ type Store interface {
 type Claimed struct {
 	Lease   *api.Lease
 	Recheck time.Time
+}
+
+// Upload is a stored image upload: its size, sha256, image IDs (imagetar.Info.IDs) and the
+// file it is stored in (unique per upload, so a late upload never replaces a newer one).
+type Upload struct {
+	Size     int64
+	SHA256   string
+	ImageIDs []string
+	File     string
 }
 
 // Touch is what a lease poll tells about the machine. Zero fields are left unchanged.

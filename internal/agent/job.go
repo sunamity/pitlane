@@ -88,6 +88,7 @@ type job struct {
 	persistent []string          // mirror and cache volumes this job uses
 	services   map[string]string // service name -> container id
 	limits     []memLimit        // each container's memory limits, the job container first
+	image      *api.JobImage     // where the job's built image came from (builds only)
 }
 
 // memLimit is a container's hard memory limit and the declared one it may be below.
@@ -143,6 +144,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	go func() { defer close(upDone); up.loop(upCtx, a.logf) }()
 
 	rep := j.execute(ctx)
+	rep.Image = j.image
 	// Why the job ended is decided now: a shutdown that starts during cleanup must not drop a
 	// result that is already complete.
 	cause := context.Cause(ctx)
@@ -239,16 +241,28 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	}
 	os.Chmod(stateDir, 0o777)
 
-	// Images first: the job image's user decides the workspace owner.
-	for _, img := range []string{a.cfg.HelperImage, spec.Image} {
-		if err := j.ensureImage(ctx, img); err != nil {
+	// The helper image first, then the job's image when it is at hand (pulled, or built and
+	// already here): its user owns the workspace from the checkout on. An image still to be
+	// built needs the checkout (it is built from the workspace); its user gets the workspace
+	// after the build.
+	if err := j.ensureHelper(ctx); err != nil {
+		return j.fail(ctx, err)
+	}
+	image, uid, owned, ownedID := spec.Image, "", false, ""
+	if b := spec.ImageBuild; b != nil {
+		image = b.Tag(a.platform)
+		if ii, err := a.dk.ImageInspect(ctx, image); err == nil {
+			owned, ownedID = true, ii.ID
+		}
+	} else {
+		if err := j.ensureImage(ctx, image); err != nil {
 			return j.fail(ctx, err)
 		}
+		owned = true
 	}
-	a.checkHelperImage(ctx)
-	uid, err := j.imageUID(ctx, spec.Image)
-	if err != nil {
-		j.logf("warning: cannot resolve the image user (%v); the workspace stays owned by root", err)
+	a.checkHelperImage(ctx) // the helper image runs services' readiness probes too
+	if owned {
+		uid = j.workspaceOwner(ctx, image)
 	}
 
 	mirrorVol := volumeName("pitlane-git-", j.org(), l.Project)
@@ -295,12 +309,31 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	if err := j.checkout(ctx, mirrorVol, wsVol, uid); err != nil {
 		return j.fail(ctx, err)
 	}
+	if spec.ImageBuild != nil {
+		im, err := j.ensureBuilt(ctx, spec.ImageBuild, wsVol)
+		if err != nil {
+			return j.fail(ctx, err)
+		}
+		j.image = im
+		// The copy that set the owner may have been replaced (the server has another image).
+		if ii, err := a.dk.ImageInspect(ctx, image); err != nil || ii.ID != ownedID {
+			owned = false
+		}
+		if !owned {
+			if uid := j.workspaceOwner(ctx, image); uid != "" {
+				if _, err := j.helper(ctx, []docker.Mount{{Type: "volume", Source: wsVol, Target: pathWorkspace}},
+					"chown", "--workspace", pathWorkspace, "--uid", uid); err != nil {
+					return j.fail(ctx, err)
+				}
+			}
+		}
+	}
 
 	network := ""
 	if len(spec.Services) > 0 {
 		j.phase.Store(api.PhaseServices)
 		network = "pitlane-" + sanitize(l.JobID)
-		if err := j.startServices(ctx, network); err != nil {
+		if err := j.startServices(ctx, network, wsVol); err != nil {
 			if rep := j.serviceOOM(ctx, err); rep != nil {
 				return rep
 			}
@@ -315,7 +348,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	init := true
 	hard := j.hardMem(memory)
 	cfg := docker.ContainerConfig{
-		Image:      spec.Image,
+		Image:      image,
 		Entrypoint: []string{}, // the image needs only a POSIX shell; its entrypoint is not used
 		Cmd:        []string{"sh", "-c", jobScript},
 		Env:        j.env(),
@@ -528,6 +561,33 @@ func (j *job) env() []string {
 	return out
 }
 
+// ensureHelper makes the helper (base) image present: loaded from the server, built for a
+// development build, or pulled for an explicit helper_image (BaseLoader). One at a time.
+func (j *job) ensureHelper(ctx context.Context) error {
+	ref := j.a.cfg.HelperImage
+	mu := j.a.lockFor(j.a.imgLock, ref)
+	mu.Lock()
+	defer mu.Unlock()
+	t := time.Now()
+	how, err := j.a.baseLoader(j.logf).Ensure(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("helper image %s: %w", ref, err)
+	}
+	if how != "present" {
+		j.logf("helper image %s %s in %s", ref, how, time.Since(t).Round(100*time.Millisecond))
+	}
+	return nil
+}
+
+// workspaceOwner is the uid[:gid] the workspace is chowned to for the image's user ("" root).
+func (j *job) workspaceOwner(ctx context.Context, image string) string {
+	uid, err := j.imageUID(ctx, image)
+	if err != nil {
+		j.logf("warning: cannot resolve the image user (%v); the workspace stays owned by root", err)
+	}
+	return uid
+}
+
 // ensureImage pulls an image unless present, one pull per image at a time on this machine.
 func (j *job) ensureImage(ctx context.Context, ref string) error {
 	mu := j.a.lockFor(j.a.imgLock, ref)
@@ -542,23 +602,14 @@ func (j *job) ensureImage(ctx context.Context, ref string) error {
 	}
 	j.logf("pulling image %s", ref)
 	t := time.Now()
-	if _, err := j.a.dk.EnsureImage(ctx, ref, prefixWriter{j}); err != nil {
+	progress := &lineWriter{line: func(s string) { j.logf("  %s", s) }}
+	_, err = j.a.dk.EnsureImage(ctx, ref, progress)
+	progress.Flush()
+	if err != nil {
 		return fmt.Errorf("pull image %s: %w", ref, err)
 	}
 	j.logf("pulled %s in %s", ref, time.Since(t).Round(100*time.Millisecond))
 	return nil
-}
-
-// prefixWriter turns pull progress lines into "[pitlane] " lines of the job log.
-type prefixWriter struct{ j *job }
-
-func (w prefixWriter) Write(p []byte) (int, error) {
-	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
-		if line != "" {
-			w.j.logf("  %s", line)
-		}
-	}
-	return len(p), nil
 }
 
 var numericUser = regexp.MustCompile(`^\d+(:\d+)?$`)
@@ -742,22 +793,34 @@ func (j *job) cacheMounts(caches map[string]api.Cache) []docker.Mount {
 }
 
 // startServices creates the job's network, starts each service on it (reachable by its name), and
-// waits until every service with a readiness check passes it.
-func (j *job) startServices(ctx context.Context, network string) error {
+// waits until every service with a readiness check passes it. A service built from the
+// repository gets its image like the job's (ensureBuilt), from the workspace volume wsVol.
+func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 	a, spec := j.a, j.l.Spec
 	if _, err := a.dk.NetworkCreate(ctx, network, j.labels); err != nil {
 		return fmt.Errorf("create network %s: %w", network, err)
 	}
-	// Pull first, so the services start close together and each readiness timeout measures the
-	// service, not the other services' pulls.
+	// Pull (or build) first, so the services start close together and each readiness timeout
+	// measures the service, not the other services' pulls.
+	built := map[string]string{} // service -> the tag of its built image
 	for _, name := range sortedKeys(spec.Services) {
-		if err := j.ensureImage(ctx, spec.Services[name].Image); err != nil {
+		svc := spec.Services[name]
+		if svc.ImageBuild != nil {
+			im, err := j.ensureBuilt(ctx, svc.ImageBuild, wsVol)
+			if err != nil {
+				return fmt.Errorf("service %s: %w", name, err)
+			}
+			built[name] = im.Tag
+		} else if err := j.ensureImage(ctx, svc.Image); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
 	}
 	started := map[string]startedService{}
 	for _, name := range sortedKeys(spec.Services) {
 		svc := spec.Services[name]
+		if tag := built[name]; tag != "" {
+			svc.Image = tag
+		}
 		var env []string
 		for _, k := range sortedKeys(svc.Env) {
 			env = append(env, k+"="+svc.Env[k])

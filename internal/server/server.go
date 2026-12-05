@@ -59,7 +59,8 @@ type Server struct {
 	handlerMap map[string]handler
 
 	mu      sync.Mutex
-	waiting map[string]int // "org/machine" -> open lease polls
+	waiting map[string]int     // "org/machine" -> open lease polls
+	baseIDs map[string]baseIDs // platform -> the served base image's IDs (baseImageIDs)
 
 	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
 	gitSlots   chan struct{}
@@ -127,7 +128,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if opts.DownloadsDir == "" {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
-	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, gitSlots: make(chan struct{}, gitConcurrency),
+	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, gitSlots: make(chan struct{}, gitConcurrency),
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls)}
 	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
@@ -152,6 +153,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s.store, s.relay = st, relay
 	s.vcs = vcs.New(st, vcs.Options{TokenFile: opts.GitHubTokenFile, APIURL: opts.GitHubAPIURL, Now: opts.Now, Logger: opts.Logger})
 	s.handlerMap = s.handlers()
+	s.sweepUploads(time.Time{}) // no upload runs before the server serves
 	return s, nil
 }
 
@@ -232,6 +234,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 		s.log.Error("retention", "err", err)
 		return
 	}
+	s.retainImages(ctx, org, st, now)
 	keepFor := store.Retention(st)
 	if keepFor == 0 {
 		return

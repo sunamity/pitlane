@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -112,4 +114,36 @@ func mustGit(t *testing.T, r *Relay, args ...string) string {
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestObjects(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	r, err := New(filepath.Join(base, "git"), filepath.Join(base, "tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Objects(ctx, "default", "demo", strings.Repeat("a", 40), []string{"."}); err != nil || len(got) != 0 {
+		t.Fatalf("no mirror: %v %v", got, err)
+	}
+	src := gittest.New(t)
+	os.MkdirAll(filepath.Join(src.Dir, "ci dir"), 0o755)
+	os.WriteFile(filepath.Join(src.Dir, "ci dir", "Dockerfile"), []byte("FROM x\n"), 0o644)
+	src.Git("add", ".")
+	c := src.Commit()
+	if _, err := r.Upload(ctx, "default", "demo", bytes.NewReader(src.Bundle("HEAD"))); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Objects(ctx, "default", "demo", c, []string{".", "ci dir", "ci dir/Dockerfile", "nope", "ci dir/nope x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]Object{
+		".":                 {"tree", src.Git("rev-parse", c+"^{tree}")},
+		"ci dir":            {"tree", src.Git("rev-parse", c+":ci dir")},
+		"ci dir/Dockerfile": {"blob", src.Git("rev-parse", c+":ci dir/Dockerfile")},
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("Objects = %v, want %v", got, want)
+	}
 }

@@ -313,6 +313,23 @@ function AgentProp({ labels }: { labels?: Record<string, string> | null }) {
   )
 }
 
+/** Where the job's built image came from: built here, loaded from the server, or already on the machine. */
+function ImageProp({ job: j }: { job: Job }) {
+  const im = j.image
+  if (!j.spec.image_build) return null
+  let text = "not yet"
+  if (im?.source === "built") text = `built on ${im.built_by ?? j.machine}${im.build_ms ? ` in ${formatDuration(im.build_ms)}` : ""}`
+  if (im?.source === "loaded") text = `loaded from server${im.built_by ? ` (built on ${im.built_by})` : ""}`
+  if (im?.source === "local") text = "local (already on the machine)"
+  return (
+    <Prop k="Image">
+      <span className="text-xs" title={im?.tag} data-testid="job-image">
+        {text}
+      </span>
+    </Prop>
+  )
+}
+
 function Details({ job: j, now }: { job: Job; now: number }) {
   const settings = useQuery(q.settings())
   const dur = j.started_at ? (j.finished_at ? Date.parse(j.finished_at) : now) - Date.parse(j.started_at) : undefined
@@ -333,6 +350,7 @@ function Details({ job: j, now }: { job: Job; now: number }) {
       {j.branch && <Prop k="Branch"><span className="font-mono text-xs">{j.branch}</span></Prop>}
       {j.repo && <Prop k="Repository"><span className="text-xs">{j.repo}</span></Prop>}
       <AgentProp labels={j.labels} />
+      <ImageProp job={j} />
       <Prop k="Project">
         <Link to="/projects" className="hover:underline">
           {j.project} <span className="text-muted-foreground">v{j.project_version}</span>

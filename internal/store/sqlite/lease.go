@@ -179,6 +179,11 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 		if err != nil {
 			return err
 		}
+		if r.Image != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE jobs SET image = ? WHERE id = ?`, toJSON(r.Image), id); err != nil {
+				return err
+			}
+		}
 		if r.State == api.StatePreempted {
 			switch {
 			case l.stop.Reason == sched.StopCancel: // a cancel wins over a preemption

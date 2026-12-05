@@ -2,7 +2,6 @@ package docker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -43,30 +42,13 @@ func (c *Client) ImagePull(ctx context.Context, ref string, progress io.Writer) 
 		return err
 	}
 	defer resp.Body.Close()
-	dec := json.NewDecoder(resp.Body)
-	for {
-		var m struct {
-			Status      string `json:"status"`
-			ID          string `json:"id"`
-			Error       string `json:"error"`
-			ErrorDetail struct {
-				Message string `json:"message"`
-			} `json:"errorDetail"`
-		}
-		if err := dec.Decode(&m); err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return fmt.Errorf("pull %s: %w", ref, err)
-		}
-		if m.Error != "" {
-			return &Error{Status: 500, Message: m.Error}
-		}
+	// The daemon answers 200 and reports a failure inside the stream (an *Error).
+	return readStream(resp.Body, nil, func(m streamLine) {
 		// Only whole-image status lines; per-layer progress would flood the job log.
 		if progress != nil && m.ID == "" && m.Status != "" {
 			fmt.Fprintln(progress, m.Status)
 		}
-	}
+	})
 }
 
 // DistributionInspect asks the registry, through the daemon, for the image's manifest without

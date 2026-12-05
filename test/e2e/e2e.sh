@@ -31,6 +31,10 @@ STEP_TIMEOUT=${E2E_STEP_TIMEOUT:-300}
 RUN_ID=${E2E_RUN_ID:-$$-$RANDOM}
 MACHINE=e2e-$RUN_ID
 PROJECT=e2e-$RUN_ID
+# The binaries run a version of their own, whose default base image is pitlane-base:$VERSION: the
+# image above under that exact tag (only a machine on its release's default base builds images).
+VERSION=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n') # like a commit: machines report a release, dev or a commit
+HELPER=pitlane-base:$VERSION
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pitlane-e2e.XXXXXX")
 PL=$TMP/bin/pitlane
@@ -156,6 +160,12 @@ cleanup() {
   docker ps -aq --filter "$label" | xargs -r docker rm -f >/dev/null
   docker network ls -q --filter "$label" | xargs -r docker network rm >/dev/null
   docker volume ls -q --filter "$label" | xargs -r docker volume rm -f >/dev/null
+  # Images the agent built (labelled the same), and the pitlane-base:latest tag it gave the base
+  # image for `FROM pitlane-base`, only while that tag is still this run's image.
+  docker images -q --filter "$label" | sort -u | xargs -r docker rmi -f >/dev/null 2>&1
+  [[ $(docker image inspect -f '{{.Id}}' pitlane-base:latest 2>/dev/null) == $(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) ]] &&
+    docker rmi pitlane-base:latest >/dev/null 2>&1
+  docker rmi "$HELPER" >/dev/null 2>&1 # this run's exact tag; the image stays under $IMAGE
   if [[ ${E2E_KEEP:-} == 1 ]]; then
     echo "kept $TMP"
   elif ! rm -rf "$TMP" 2>/dev/null; then
@@ -174,13 +184,14 @@ for tool in go docker git python3 curl timeout; do
 done
 
 log "build"
-(cd "$ROOT" && go build -o "$PL" ./cmd/pitlane)
+(cd "$ROOT" && go build -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=$VERSION" -o "$PL" ./cmd/pitlane)
 expect 0 version pl version
 if [[ ${E2E_SKIP_IMAGE_BUILD:-} != 1 ]]; then
   docker build -t "$IMAGE" --build-arg VERSION=e2e "$ROOT"
 fi
 docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE is missing"
-ok "image $IMAGE"
+docker tag "$IMAGE" "$HELPER"
+ok "image $IMAGE (as $HELPER)"
 
 log "server"
 PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -201,7 +212,7 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$LOGS/schema.out" |
 contains schema jobs.submit
 
 log "project"
-sed -e "s|__IMAGE__|$IMAGE|" -e "s|^project: e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
+sed -e "s|^project: e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"
 expect 0 apply-dry-run pl project apply "$TMP/project.yaml" --dry-run
 expect 0 apply pl project apply "$TMP/project.yaml"
 expect 0 project-get pl project get "$PROJECT" --json
@@ -215,9 +226,11 @@ print(d.get("invite", d)["code"])' "$LOGS/invite.out") || die "machine invite: n
 ok "invite code issued"
 # The image built above, not the published one: join pulls nothing, the agent uses it.
 # The code in the environment, as `pitlane machine invite` prints it (never on argv).
-PITLANE_JOIN_CODE="$CODE" expect 0 join pl machine join --server "$URL" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service --helper-image "$IMAGE"
+PITLANE_JOIN_CODE="$CODE" expect 0 join pl machine join --server "$URL" --name "$MACHINE" --cpus 2 --memory 2GiB --no-service --helper-image "$HELPER"
 [[ -s $AGENT_CFG ]] || die "machine join did not write $AGENT_CFG"
-grep -qF "helper_image: $IMAGE" "$AGENT_CFG" || die "machine join did not keep --helper-image"
+grep -qF "helper_image: $HELPER" "$AGENT_CFG" || die "machine join did not keep --helper-image"
+# This throwaway runtime has no cgroup slice to bound image builds with.
+echo "allow_unbounded_builds: true" >>"$AGENT_CFG"
 "${PLENV[@]}" "$PL" agent --config "$AGENT_CFG" >"$LOGS/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_for "machine $MACHINE online" 60 machine_online
@@ -279,6 +292,18 @@ expect 0 run-light in_repo pl run --project "$PROJECT" --scope light --label e2e
 contains run-light "PITLANE_E2E_MARKER=$MARKER"
 contains run-light "[setup] ran"
 contains run-light "E2E_FROM_PROJECT=yes E2E_FROM_SCOPE=light"
+# The project image is built by this machine from ci/ (FROM ${PITLANE_BASE}), and uploaded.
+contains run-light "[pitlane] build: Step 1/"
+contains run-light "image: built by pitlane from ci/"
+contains run-light "[pitlane] uploaded pitlane.local/"
+[[ $(job_field light image | python3 -c 'import ast, sys; print(ast.literal_eval(sys.stdin.read())["source"])') == built ]] ||
+  die "the light job's image was not built on the machine"
+ok "light job: image built on the machine"
+expect 0 images pl images --project "$PROJECT" --json
+python3 -c 'import json, sys
+ims = json.load(sys.stdin)
+sys.exit(0 if any(i["state"] == "built" and i["size"] > 0 for i in ims) else "images: none built: %r" % ims)' <"$LOGS/images.out"
+ok "images: the built image is stored on the server"
 
 expect 7 run-fail in_repo pl run --project "$PROJECT" --scope fail --label e2e-case=fail
 expect 5 run-command in_repo pl run --project "$PROJECT" --label e2e-case=command -- sh -c 'exit 5'
@@ -324,6 +349,10 @@ python3 -c "$JOBS_PY"'
 states = {j["labels"].get("e2e-case"): j["state"] for j in jobs if j.get("labels")}
 want = {"light": "passed", "fail": "failed", "command": "failed", "handoff": "passed",
         "svc": "passed", "term": "cancelled", "cancel": "cancelled"}
+# Every job after the first found the image on the machine.
+srcs = {j["labels"].get("e2e-case"): (j.get("image") or {}).get("source") for j in jobs if j.get("labels") and j["state"] != "cancelled"}
+if srcs.get("fail") != "local":
+    sys.exit("the second job did not use the local image: %r" % srcs)
 bad = {k: (states.get(k), v) for k, v in want.items() if states.get(k) != v}
 sys.exit("unexpected states (got, want): %r" % bad if bad else 0)' <"$LOGS/jobs.out"
 ok "jobs --json: every case in its expected state"

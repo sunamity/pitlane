@@ -7,6 +7,7 @@ import {
   ArrowRightIcon,
   BanIcon,
   BotIcon,
+  BoxIcon,
   CopyIcon,
   FolderGit2Icon,
   GaugeIcon,
@@ -155,6 +156,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               </Item>
               <Item onSelect={() => go("/projects")} value="Go to projects">
                 <FolderGit2Icon /> Go to Projects <Keys keys={["G", "P"]} />
+              </Item>
+              <Item onSelect={() => go("/images")} value="Go to images built project images">
+                <BoxIcon /> Go to Images
               </Item>
               <Item onSelect={() => go("/profiles")} value="Go to profiles learned costs">
                 <GaugeIcon /> Go to Profiles

@@ -95,6 +95,7 @@ func TestLabelGuard(t *testing.T) {
 			"network":   func() error { return c.NetworkRemove(ctx, sel, "n1") },
 			"volume":    func() error { return c.VolumeRemove(ctx, sel, "v1") },
 			"image":     func() error { return c.ImageRemove(ctx, sel, "img:1") },
+			"image tag": func() error { return c.ImageUntag(ctx, sel, "alpine:3.20") }, // outside pitlane.local/
 		} {
 			if err := rm(); !errors.Is(err, ErrNotOwned) {
 				t.Errorf("labels %v: %s remove = %v, want ErrNotOwned", labels, name, err)
@@ -144,6 +145,8 @@ func TestDeletesAreGuardedInSource(t *testing.T) {
 			case *ast.SelectorExpr:
 				hasOwned = hasOwned || x.Sel.Name == "owned"
 				hasFilter = hasFilter || x.Sel.Name == "filter"
+			case *ast.Ident:
+				hasOwned = hasOwned || x.Name == "ownedTag" // a tag in Pitlane's own namespace
 			}
 			return true
 		})
@@ -163,7 +166,7 @@ func TestDeletesAreGuardedInSource(t *testing.T) {
 			t.Errorf("%s lists without a Selector filter", fn.Name.Name)
 		}
 	}
-	if deletes != 4 {
-		t.Errorf("found %d DELETE senders, want 4 (container, image, network, volume): update this test", deletes)
+	if deletes != 5 {
+		t.Errorf("found %d DELETE senders, want 5 (container, image, image tag, network, volume): update this test", deletes)
 	}
 }
