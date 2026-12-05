@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Page } from "@playwright/test"
-import { AccessTeam, accessTeam as runAccessTeam, closeAccessTeam } from "./access"
+import { AccessTeam, accessTeam, closeAccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
 import { env, jobId, login, pl, sessionPost } from "./pitlane"
 
@@ -187,7 +187,6 @@ test("a read token sees everything and is offered no action", async ({ page }) =
   pl(["cancel", id])
 })
 
-const accessTeam = () => runAccessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"), Number(env("PITLANE_E2E_JWKS_PORT")))
 test.afterAll(closeAccessTeam)
 
 test("Cloudflare Access logs people in on ui_listen; the API needs a login there", async ({ browser }) => {

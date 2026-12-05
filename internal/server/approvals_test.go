@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -575,16 +576,16 @@ func TestApprovalDecideWithAccess(t *testing.T) {
 	h.wantError("a token session on ui_listen", resp, data, api.CodePersonRequired)
 	resp, data = owner.do("GET", "/v1/session", nil, nil)
 	var info api.SessionInfo
-	if json.Unmarshal(data, &info); resp.StatusCode != 200 || info.People {
+	if json.Unmarshal(data, &info); resp.StatusCode != 200 || info.People || info.DecideHint != e.Next {
 		t.Fatalf("a token session's session.get: %d %s", resp.StatusCode, data)
 	}
 	resp, data = owner.do("GET", approvalPath("branch:agent/x", ""), nil, nil)
 	wantStatus(t, resp, data, 200)
 
 	// A person through Access (operate): may decide.
-	alice := accessBrowser(h, uiURL, iss.Sign(accesstest.Claims{Email: "alice@example.com", Aud: accessAud, IssuedAt: time.Now()}))
+	alice := accessBrowser(h, uiURL, accessSign(iss, "alice@example.com"))
 	resp, data = alice.do("GET", "/v1/session", nil, nil)
-	if json.Unmarshal(data, &info); resp.StatusCode != 200 || !info.People {
+	if info = (api.SessionInfo{}); json.Unmarshal(data, &info) != nil || resp.StatusCode != 200 || !info.People || info.DecideHint != "" {
 		t.Fatalf("an Access identity's session.get: %d %s", resp.StatusCode, data)
 	}
 	alice.csrf = info.CSRF
@@ -595,23 +596,16 @@ func TestApprovalDecideWithAccess(t *testing.T) {
 	}
 
 	// Doctor: no warning with Access; one without it.
-	var d api.Doctor
-	h.call("GET", "/v1/doctor", h.admin, nil, &d)
-	for _, c := range d.Checks {
-		if c.Name == "approvals" {
-			t.Errorf("a warning with Access: %+v", c)
-		}
+	warning := func(h *harness) bool {
+		var d api.Doctor
+		h.call("GET", "/v1/doctor", h.admin, nil, &d)
+		return slices.ContainsFunc(d.Checks, func(c api.Check) bool {
+			return c.Name == "approvals" && c.OK && c.Warn && strings.Contains(c.Detail, "token-login sessions") && strings.Contains(c.Next, "Cloudflare Access")
+		})
 	}
 	plain := newHarness(t)
-	plain.call("GET", "/v1/doctor", plain.admin, nil, &d)
-	found := false
-	for _, c := range d.Checks {
-		if c.Name == "approvals" {
-			found = c.OK && c.Warn && strings.Contains(c.Detail, "token-login sessions") && strings.Contains(c.Next, "Cloudflare Access")
-		}
-	}
-	if !found {
-		t.Errorf("no approvals warning without Access: %+v", d.Checks)
+	if warning(h) || !warning(plain) {
+		t.Errorf("the approvals warning: with Access %v, without %v", warning(h), warning(plain))
 	}
 	resp, data = plain.login(plain.admin).do("GET", "/v1/session", nil, nil)
 	if json.Unmarshal(data, &info); !info.People {
@@ -619,18 +613,32 @@ func TestApprovalDecideWithAccess(t *testing.T) {
 	}
 }
 
-// With apply_on_main, a person may decide on the main listener too: their Access identity wins
-// over a token session the same browser holds, for a people operation.
+// With apply_on_main, a person may decide on the main listener too, by their Access identity
+// alone; a token session the same browser holds wins there, as for everything on that
+// listener, and is refused, as session.get says.
 func TestApprovalDecideAccessOnMain(t *testing.T) {
 	h, iss, _ := accessHarness(t, func(c *proxyauth.CloudflareAccessConfig) { c.ApplyOnMain = true })
 	h.applyVCS("operate")
 	agent := h.token("agent", "operate")
 	var a api.Approval
 	h.call("POST", approvalPath("branch:agent/x", "/request"), agent, api.ApprovalRequest{Summary: "s", HeadSHA: strings.Repeat("a", 40)}, &a)
+	d := api.DecideRequest{Decision: "approved", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}
+
+	both := accessBrowser(h, h.ts.URL, accessSign(iss, "alice@example.com"))
 	tokenSession := h.login(h.admin)
-	alice := accessBrowser(h, h.ts.URL, iss.Sign(accesstest.Claims{Email: "alice@example.com", Aud: accessAud, IssuedAt: time.Now()}))
-	alice.cookie = tokenSession.cookie
+	both.cookie, both.csrf = tokenSession.cookie, tokenSession.csrf
+	resp, data := both.do("GET", "/v1/session", nil, nil)
+	wantStatus(t, resp, data, 200, `"user":"admin"`, `"decide_hint"`)
+	resp, data = both.decide("branch:agent/x", d)
+	h.wantError("a token session on main", resp, data, api.CodePersonRequired)
+
+	alice := accessBrowser(h, h.ts.URL, accessSign(iss, "alice@example.com"))
 	alice.csrf = h.srv.proxyCSRF("alice@example.com")
-	resp, data := alice.decide("branch:agent/x", api.DecideRequest{Decision: "approved", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA})
+	resp, data = alice.decide("branch:agent/x", d)
 	wantStatus(t, resp, data, 200, `"by":"alice@example.com"`)
+}
+
+// accessSign is a valid Access assertion for email.
+func accessSign(iss *accesstest.Issuer, email string) string {
+	return iss.Sign(accesstest.Claims{Email: email, Aud: accessAud, IssuedAt: time.Now()})
 }

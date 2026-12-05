@@ -87,6 +87,8 @@ type SessionInfo struct {
 	// People: this login may call people operations (approvals.decide): a person's proxy
 	// identity, or any web session where no proxy login is configured.
 	People bool `json:"people,omitempty"`
+	// DecideHint says where this login can decide instead, when it may not (People false).
+	DecideHint string `json:"decide_hint,omitempty"`
 }
 
 // Me is who is calling (session.me).

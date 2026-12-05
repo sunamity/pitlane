@@ -13,6 +13,8 @@ import { q } from "@/lib/api/queries"
 import { useSession } from "@/lib/session"
 import { FilterChip } from "@/routes/queue"
 
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
+
 export interface ApprovalsSearch {
   tab?: "decided"
   project?: string
@@ -47,6 +49,7 @@ export function ApprovalsPage() {
   // Deciding takes the operate scope and a person's own login: where Cloudflare Access is set up,
   // its identity, never a session opened with a token.
   const canDecide = can("operate") && !!session.people
+  const decideNote = !can("operate") ? "Deciding needs the operate scope" : canDecide ? null : cap(session.decide_hint || "decide in the web UI")
   const decided = search.tab === "decided"
   const pending = useQuery(q.approvals())
   const past = useQuery({ ...q.approvals("decided"), enabled: decided })
@@ -89,14 +92,10 @@ export function ApprovalsPage() {
               </DropdownMenuRadioGroup>
             </FilterChip>
           )}
-          {!can("operate") ? (
-            <span className="ml-auto text-2xs text-faint">Deciding needs the operate scope</span>
-          ) : (
-            !canDecide && (
-              <span className="ml-auto text-2xs text-faint" data-decide-elsewhere>
-                Decide from the web UI behind Cloudflare Access, signed in as yourself
-              </span>
-            )
+          {decideNote && (
+            <span className="ml-auto text-2xs text-faint" data-decide-elsewhere={can("operate") || undefined}>
+              {decideNote}
+            </span>
           )}
         </div>
 

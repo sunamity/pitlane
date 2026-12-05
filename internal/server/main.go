@@ -227,8 +227,12 @@ func Main(ctx context.Context, args []string, build Build) error {
 		return err
 	}
 	log := slog.Default()
+	login := cfg.Auth.Login()
 	if a := cfg.Auth.CloudflareAccess; a != nil && cfg.UIListen == "" && !a.ApplyOnMain {
-		log.Warn("auth.cloudflare_access applies to nothing: Access logins count only on ui_listen, which is not set (or set apply_on_main: true)")
+		// It applies nowhere: as if unset, so the rules that depend on it (who decides
+		// approvals) do not lock everyone out, and doctor warns as without it.
+		log.Warn("auth.cloudflare_access applies to nothing: Access logins count only on ui_listen, which is not set (or set apply_on_main: true); running without it")
+		login = nil
 	}
 
 	addr := *unsafeAddr
@@ -242,7 +246,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 
 	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
 		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo),
-		Login: cfg.Auth.Login(), GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL,
+		Login: login, GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL,
 		GitHubWriteTokenFile: cfg.GitHubWriteTokenFile}
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr

@@ -146,6 +146,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
   if (shots) mkdirSync(shots, { recursive: true })
   const head = fake("approvals head")
   let owner: Page | undefined
+  let ownerCtx: BrowserContext | undefined
   try {
     // Pull request #52 on the stand-in GitHub; reading Work makes the server sync it.
     await setGitHub({
@@ -199,20 +200,17 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     await expect(page.locator('[data-approval="branch:feat/queue-group"]')).toBeVisible()
     await expect(page.locator("[data-decide-elsewhere]")).toBeVisible()
     await expect(page.locator("[data-approve]")).toHaveCount(0)
-    const asToken = await (await page.request.get(`/v1/projects/${project()}/approvals/${encodeURIComponent("branch:feat/queue-group")}`)).json()
-    const refused = await sessionPost(page, `/v1/projects/${project()}/approvals/${encodeURIComponent("branch:feat/queue-group")}/decide`,
-      { decision: "approved", request: asToken.request, evidence: asToken.evidence, head_sha: asToken.head_sha })
-    expect(refused.status()).toBe(403)
-    expect((await refused.json()).code).toBe("person_required")
+    const refused = await decideInSession(page, "branch:feat/queue-group", "approved")
+    expect(refused?.status()).toBe(403)
+    expect((await refused?.json()).code).toBe("person_required")
 
     // The owner: a person signed in through Access (operator@example.com, operate) on ui_listen.
-    const team = await accessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"), Number(env("PITLANE_E2E_JWKS_PORT")))
-    const ownerCtx = await browser.newContext({ baseURL: env("PITLANE_E2E_UI_URL"), viewport: { width: 1440, height: 900 },
+    const team = await accessTeam()
+    ownerCtx = await browser.newContext({ baseURL: env("PITLANE_E2E_UI_URL"), viewport: { width: 1440, height: 900 },
       extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("operator@example.com") } })
     owner = hardened(await ownerCtx.newPage())
 
     // The sidebar counts what waits.
-    await owner.setViewportSize({ width: 1440, height: 900 })
     await owner.goto("/approvals")
     await expect(owner.locator("[data-pending-approvals]")).toHaveAttribute("data-pending-approvals", "2")
     const card = owner.locator('[data-approval="branch:feat/queue-group"]')
@@ -342,21 +340,24 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     // Leave the project as run.sh made it, and nothing pending (the other specs' read login
     // must not see Work, and their Work view has no approvals lane).
     pl(["project", "apply", writeTemp(file, original)])
-    if (owner) for (const subject of ["branch:feat/queue-group", "branch:agent/empty-state"]) await declineInSession(owner, subject)
+    for (const subject of ["branch:feat/queue-group", "branch:agent/empty-state"]) {
+      const res = owner && (await decideInSession(owner, subject, "changes_requested", "e2e cleanup"))
+      if (res && !res.ok()) throw new Error(`cleanup of ${subject}: ${res.status()} ${await res.text()}`)
+    }
+    await ownerCtx?.close()
     await closeAccessTeam()
   }
 })
 
-/** Requests changes on subject's pending approval through the page's web session (people decide,
- * never a bearer token); nothing when it is not pending. */
-async function declineInSession(page: Page, subject: string) {
+/** Decides subject's pending approval through the page's web session, naming what it shows (as
+ * the UI does); undefined when it is not pending. */
+async function decideInSession(page: Page, subject: string, decision: "approved" | "changes_requested", comment?: string) {
   const path = `/v1/projects/${project()}/approvals/${encodeURIComponent(subject)}`
   const a = await page.request.get(path)
-  if (!a.ok()) return
+  if (!a.ok()) return undefined
   const ap = (await a.json()) as { state: string; request: number; evidence: number; head_sha?: string }
-  if (ap.state !== "pending") return
-  const res = await sessionPost(page, `${path}/decide`, { decision: "changes_requested", comment: "e2e cleanup", request: ap.request, evidence: ap.evidence, head_sha: ap.head_sha })
-  if (!res.ok()) throw new Error(`cleanup of ${subject}: ${res.status()} ${await res.text()}`)
+  if (ap.state !== "pending") return undefined
+  return sessionPost(page, `${path}/decide`, { decision, comment, request: ap.request, evidence: ap.evidence, head_sha: ap.head_sha })
 }
 
 function writeTemp(file: string, content: string): string {

@@ -522,6 +522,8 @@ export interface SessionInfo {
   logout_url?: string
   /** This login may decide approvals: a person's proxy identity, or any session without one. */
   people?: boolean
+  /** Where this login can decide instead, when it may not. */
+  decide_hint?: string
 }
 
 export interface ApiErrorBody {
