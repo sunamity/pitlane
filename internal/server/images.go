@@ -467,25 +467,34 @@ func (s *Server) enforceImageQuota(ctx context.Context, org string, st api.Setti
 // pass deletes it (an upload of image_max at a slow link still finishes well within it).
 const staleUpload = 6 * time.Hour
 
-// sweepUploads deletes temporary upload files last written before cutoff (zero: all of them,
-// at startup, when no upload runs).
+// sweepUploads deletes temporary upload files (images and attachments) last written before
+// cutoff (zero: all of them, at startup, when no upload runs).
 func (s *Server) sweepUploads(cutoff time.Time) {
-	dir := filepath.Join(s.imagesDir(), ".tmp")
+	sweepFiles(filepath.Join(s.imagesDir(), ".tmp"), cutoff, nil)
+	sweepFiles(filepath.Join(s.attachmentsDir(), ".tmp"), cutoff, nil)
+}
+
+// sweepFiles deletes the regular files in dir last written before cutoff (zero: all), except
+// those keep names.
+func sweepFiles(dir string, cutoff time.Time, keep map[string]bool) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	for _, e := range ents {
-		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && (cutoff.IsZero() || fi.ModTime().Before(cutoff)) {
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && !keep[e.Name()] && (cutoff.IsZero() || fi.ModTime().Before(cutoff)) {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
 }
 
 // imagesUsage is the disk the stored images take.
-func (s *Server) imagesUsage() (int64, error) {
+func (s *Server) imagesUsage() (int64, error) { return dirSize(s.imagesDir()) }
+
+// dirSize is the bytes of the files under dir (0 when it does not exist).
+func dirSize(dir string) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(s.imagesDir(), func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/sunamity/pitlane/internal/diskspace"
 	"github.com/sunamity/pitlane/internal/gitrelay"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 const minFreeDisk = 1 << 30
@@ -68,7 +69,25 @@ func (s *Server) doctor(c *call) (any, error) {
 	}
 
 	checks = append(checks, s.imagesCheck(ctx, org))
+	if used, err := s.attachmentsUsage(); err != nil {
+		add("attachments", false, err.Error(), "check "+s.attachmentsDir())
+	} else {
+		settings, _ := s.store.Settings(ctx, org) // unreadable: the defaults
+		_, _, total := store.AttachmentLimits(settings)
+		limit := "no cap"
+		if total > 0 {
+			limit = "attachments_total_max " + api.FormatSize(total)
+		}
+		add("attachments", true, fmt.Sprintf("approval attachments take %s in %s (%s)", api.FormatSize(used), s.attachmentsDir(), limit), "")
+	}
 
+	if s.opts.Login == nil {
+		// Without a proxy login, a session opened with a token may decide: an agent holding an
+		// operate token could, for others' work.
+		checks = append(checks, api.Check{Name: "approvals", OK: true, Warn: true,
+			Detail: "decisions accept token-login sessions",
+			Next:   "configure Cloudflare Access on ui_listen (serve.yaml auth.cloudflare_access) so only a person's identity can decide"})
+	}
 	add("clock", clockSane(), time.Now().UTC().Format(time.RFC3339), "sync the server clock (NTP)")
 
 	if profiles, err := s.store.Profiles(ctx, org, ""); err == nil {

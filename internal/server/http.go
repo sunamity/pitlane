@@ -124,6 +124,12 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 			}
 			c.who = wh
 		}
+		if op.People {
+			if err := s.personCaller(r, c.who); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
 		out, err := h(c)
 		switch {
 		case err != nil:
@@ -176,6 +182,23 @@ type who struct {
 	csrf string // for session and proxy callers
 	sess *Session
 	via  string // the proxy's name, for auth "proxy"
+}
+
+// personCaller allows a people operation (api.Op.People): never a bearer token, which an agent
+// may hold; where a proxy login is configured, only a person's verified identity (the proxy's
+// assertion, or a session opened from one), never a session opened with a token; without one,
+// any web session. Its error's next says where to go instead, which session.get passes on.
+func (s *Server) personCaller(r *http.Request, c who) error {
+	fromAccess := c.sess != nil && c.sess.Origin == store.SessionFromAccess
+	switch {
+	case c.auth == "proxy", c.auth == "session" && (s.opts.Login == nil || fromAccess):
+		return nil
+	case c.auth == "session":
+		return api.E(api.CodePersonRequired, "decide from the web UI behind "+s.opts.Login.Name()+", signed in as yourself",
+			"a session opened with a token may not do this where %s logs people in: only a person's own identity may", s.opts.Login.Name())
+	}
+	return api.E(api.CodePersonRequired, "do this in the web UI: "+strings.TrimSuffix(s.publicURL(r), "/"),
+		"only a person in the web UI may do this, never with a bearer token")
 }
 
 // browserCaller authenticates a request without a bearer token: by the session cookie or by the

@@ -46,6 +46,10 @@ type Options struct {
 	// Enterprise Server, tests). Without a token file the Work view shows Pitlane's own jobs.
 	GitHubTokenFile string
 	GitHubAPIURL    string
+	// GitHubWriteTokenFile holds a token that may comment on pull requests (serve.yaml
+	// github_write_token_file): a decision on an approval is then posted to its pull request.
+	// Empty (the default): Pitlane never writes to the repository host.
+	GitHubWriteTokenFile string
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
@@ -76,6 +80,12 @@ type Server struct {
 	joinBuckets *buckets
 	joinPolls   *livePolls
 	pollSlots   chan struct{}
+
+	// attachBuckets rate-limits attachment uploads per token.
+	attachBuckets *buckets
+	// httpClient posts decisions to the repository host; bg tracks those posts.
+	httpClient *http.Client
+	bg         sync.WaitGroup
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -130,7 +140,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	}
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, gitSlots: make(chan struct{}, gitConcurrency),
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
-		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls)}
+		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls),
+		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), httpClient: &http.Client{}}
 	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
 	if err != nil {
 		return nil, fmt.Errorf("the CSRF key: %w", err)
@@ -171,8 +182,12 @@ func loadOrCreateKey(path string) ([]byte, error) {
 	return b, os.WriteFile(path, b, 0o600)
 }
 
-// Close closes the store. Stop Run and the HTTP server first.
-func (s *Server) Close() error { return s.store.Close() }
+// Close waits for background posts to the repository host and closes the store. Stop Run and
+// the HTTP server first.
+func (s *Server) Close() error {
+	s.bg.Wait()
+	return s.store.Close()
+}
 
 // How often the retention task runs, and how long after start it first runs.
 const (
@@ -228,6 +243,7 @@ func (s *Server) Run(ctx context.Context) {
 // or submitted within the retention. It logs one summary line, nothing per job.
 func (s *Server) retain(ctx context.Context, now time.Time) {
 	s.joinBuckets.purge(now)
+	s.attachBuckets.purge(now)
 	org := api.DefaultOrg
 	st, err := s.store.Settings(ctx, org)
 	if err != nil {
@@ -235,6 +251,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 		return
 	}
 	s.retainImages(ctx, org, st, now)
+	s.retainApprovals(ctx, org, st, now)
 	keepFor := store.Retention(st)
 	if keepFor == 0 {
 		return

@@ -62,6 +62,9 @@ func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.
 				}
 			}
 		}
+		if err := t.syncApprovals(ctx, org, project, u); err != nil {
+			return err
+		}
 		if changed == 0 && !release {
 			return nil
 		}

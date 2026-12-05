@@ -198,10 +198,7 @@ func (g *GitHub) request(ctx context.Context, path string, query url.Values, out
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "pitlane")
-	req.Header.Set("Authorization", "Bearer "+g.token)
+	g.header(req)
 	g.mu.Lock()
 	c, hit := g.cache[u]
 	g.mu.Unlock()
@@ -240,6 +237,14 @@ func (g *GitHub) request(ctx context.Context, path string, query url.Values, out
 		}
 	}
 	return res.Header, next, nil
+}
+
+// header sets what every request to the API carries.
+func (g *GitHub) header(req *http.Request) {
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "pitlane")
+	req.Header.Set("Authorization", "Bearer "+g.token)
 }
 
 // remember caches an answer, used at now. Entries unused for cacheIdle go first.

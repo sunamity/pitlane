@@ -3,6 +3,7 @@
 import { createPrivateKey, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer, type Server } from "node:http"
+import { env } from "./pitlane"
 
 const TEAM = "example.cloudflareaccess.com"
 const KID = "web-e2e-key"
@@ -62,4 +63,21 @@ export class AccessTeam {
     })}`
     return `${head}.${sign("sha256", Buffer.from(head), this.key).toString("base64url")}`
   }
+}
+
+// One Access team for the whole run (run.sh's), its key kept in a file: the server caches the key
+// by key id, so a second key under the same id (another team, or a retry in a new worker) would
+// not verify. Shared by the specs of a worker; closeAccessTeam ends its key server.
+let team: AccessTeam | undefined
+export async function accessTeam(): Promise<AccessTeam> {
+  if (!team) {
+    team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"))
+    await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
+  }
+  return team
+}
+
+export async function closeAccessTeam() {
+  await team?.close()
+  team = undefined
 }

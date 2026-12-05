@@ -172,6 +172,9 @@ func validateVCS(bad func(string, ...any), v api.VCSSpec) {
 	if v.DefaultBranch != "" && !branchRE.MatchString(v.DefaultBranch) {
 		bad("vcs.default_branch %q is not a branch name", v.DefaultBranch)
 	}
+	if l := v.ApprovalLabel; l != "" && (len(l) > 100 || strings.TrimSpace(l) != l || strings.ContainsFunc(l, unicode.IsControl)) {
+		bad("vcs.approval_label %q must be a label name (at most 100 characters, no control characters or surrounding spaces)", l)
+	}
 	if r := v.Release; r != nil {
 		switch r.Convention {
 		case api.ReleasePlease, api.ReleaseConventional, api.ReleaseTags:
@@ -492,8 +495,43 @@ func settingDurations(s *api.Settings) []struct {
 		{"preempt_after", "2m", &s.PreemptAfter, 0, true, "0 (off) or a duration like 2m"},
 		{"build_timeout", "30m", &s.BuildTimeout, time.Minute, false, "a duration of at least 1m, like 30m"},
 		{"image_retention", "14d", &s.ImageRetention, time.Hour, true, "0 (keep every image) or a duration of at least 1h, like 14d"},
+		{"approval_retention", "14d", &s.ApprovalRetention, time.Hour, true, "0 (keep every approval) or a duration of at least 1h, like 14d"},
 	}
 }
+
+// sizeSetting is a size setting: its default, its least value and whether "0" turns its cap off.
+type sizeSetting struct {
+	name, def string
+	v         *string
+	min       int64
+	off       bool
+	want      string
+}
+
+// settingSizes is every size setting.
+func settingSizes(s *api.Settings) []sizeSetting {
+	return []sizeSetting{
+		{"log_max", "32MiB", &s.LogMax, 64 << 10, false, "a size of at least 64KiB"},
+		{"image_max", "8GiB", &s.ImageMax, 1 << 20, false, "a size of at least 1MiB"},
+		{"images_total_max", "50GiB", &s.ImagesTotalMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
+		{"attachment_max", "25MiB", &s.AttachmentMax, 64 << 10, false, "a size of at least 64KiB, like 25MiB"},
+		{"attachments_project_max", "2GiB", &s.AttachmentsProjectMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
+		{"attachments_total_max", "10GiB", &s.AttachmentsTotalMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
+	}
+}
+
+// AttachmentLimits are the approval settings in bytes: one attachment, one project's, all
+// (0: no cap).
+func AttachmentLimits(s api.Settings) (one, project, total int64) {
+	n := valid(s)
+	one, _ = api.ParseSize(n.AttachmentMax)
+	project, _ = api.ParseSize(n.AttachmentsProjectMax)
+	total, _ = api.ParseSize(n.AttachmentsTotalMax)
+	return one, project, total
+}
+
+// ApprovalRetention is the approval_retention setting (0 keeps every approval).
+func ApprovalRetention(s api.Settings) time.Duration { return duration(valid(s).ApprovalRetention) }
 
 // settingNumbers is every numeric setting: its default and its valid range. A zero value takes
 // the default.
@@ -525,23 +563,19 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.Limits == nil {
 		s.Limits = map[string]int{}
 	}
-	if s.LogMax == "" {
-		s.LogMax = "32MiB"
-	}
 	if s.Backfill == "" {
 		s.Backfill = "on"
-	}
-	if s.ImageMax == "" {
-		s.ImageMax = "8GiB"
-	}
-	if s.ImagesTotalMax == "" {
-		s.ImagesTotalMax = "50GiB"
 	}
 	if s.JoinRequests == "" {
 		s.JoinRequests = "on"
 	}
 	if s.RespectHostMemory == "" {
 		s.RespectHostMemory = "on"
+	}
+	for _, sz := range settingSizes(&s) {
+		if *sz.v == "" {
+			*sz.v = sz.def
+		}
 	}
 	var errs []string
 	if s.MemoryLimitFactor == nil { // absent takes the default; 0 is a value (declared limits)
@@ -585,14 +619,10 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.RespectHostMemory != "on" && s.RespectHostMemory != "off" {
 		errs = append(errs, fmt.Sprintf("respect_host_memory %q must be on or off", s.RespectHostMemory))
 	}
-	if n, err := api.ParseSize(s.LogMax); err != nil || n < 64<<10 {
-		errs = append(errs, fmt.Sprintf("log_max %q must be a size of at least 64KiB", s.LogMax))
-	}
-	if n, err := api.ParseSize(s.ImageMax); err != nil || n < 1<<20 {
-		errs = append(errs, fmt.Sprintf("image_max %q must be a size of at least 1MiB", s.ImageMax))
-	}
-	if n, err := api.ParseSize(s.ImagesTotalMax); err != nil || (n != 0 && n < 1<<20) {
-		errs = append(errs, fmt.Sprintf("images_total_max %q must be 0 (no cap) or a size of at least 1MiB", s.ImagesTotalMax))
+	for _, sz := range settingSizes(&s) {
+		if n, err := api.ParseSize(*sz.v); err != nil || (n == 0 && !sz.off) || (n != 0 && n < sz.min) {
+			errs = append(errs, fmt.Sprintf("%s %q must be %s", sz.name, *sz.v, sz.want))
+		}
 	}
 	for _, l := range s.BuildLabels {
 		if !ValidName(l) {

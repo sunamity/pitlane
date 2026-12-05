@@ -114,6 +114,24 @@ CREATE TABLE IF NOT EXISTS vcs_prs (
 CREATE TABLE IF NOT EXISTS vcs_release (
 	org TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, body TEXT NOT NULL, synced_at INTEGER NOT NULL,
 	PRIMARY KEY (org, project));
+CREATE TABLE IF NOT EXISTS approvals (
+	org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, id TEXT NOT NULL UNIQUE, pr INTEGER NOT NULL,
+	branch TEXT NOT NULL, state TEXT NOT NULL, round INTEGER NOT NULL, request INTEGER NOT NULL, evidence INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL,
+	agent TEXT NOT NULL, pr_state TEXT NOT NULL DEFAULT '', closed_at INTEGER, label_seen INTEGER NOT NULL DEFAULT 0,
+	decided_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (org, project, subject));
+CREATE INDEX IF NOT EXISTS approvals_updated ON approvals (org, updated_at);
+CREATE TABLE IF NOT EXISTS approval_entries (
+	org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+	round INTEGER NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, by_fold TEXT NOT NULL, head_sha TEXT NOT NULL, summary TEXT NOT NULL,
+	decision TEXT NOT NULL, comment TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (org, project, subject, seq));
+CREATE INDEX IF NOT EXISTS approval_entries_by ON approval_entries (org, by_fold) WHERE kind = 'requested';
+CREATE TABLE IF NOT EXISTS attachments (
+	id TEXT PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, round INTEGER NOT NULL,
+	kind TEXT NOT NULL, variant TEXT NOT NULL, role TEXT NOT NULL, caption TEXT NOT NULL, content_type TEXT NOT NULL,
+	size INTEGER NOT NULL, url TEXT NOT NULL, file TEXT NOT NULL, uploaded_by TEXT NOT NULL, uploaded_by_fold TEXT NOT NULL,
+	created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS attachments_by ON attachments (org, uploaded_by_fold);
+CREATE INDEX IF NOT EXISTS attachments_subject ON attachments (org, project, subject, round);
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -193,6 +211,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
 	{"jobs", "phase", "TEXT NOT NULL DEFAULT ''", ""},  // what the running attempt does (api.Phase*)
 	{"jobs", "image", "TEXT NOT NULL DEFAULT ''", ""},  // api.JobImage of the last report
+	// What a web session was opened with (store.SessionFromToken, SessionFromAccess).
+	{"sessions", "origin", "TEXT NOT NULL DEFAULT 'token'", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
@@ -210,6 +230,7 @@ const addedIndexes = `
 DROP INDEX IF EXISTS jobs_profile;
 DROP INDEX IF EXISTS jobs_profile_passed;
 CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
+CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE branch != '';
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 `
 

@@ -70,6 +70,13 @@ type Compare struct {
 	Total   int // default len(Commits)
 }
 
+// IssueComment is a comment posted on a pull request, with the token that posted it.
+type IssueComment struct {
+	Number int
+	Body   string
+	Token  string
+}
+
 // Request is one request the fake answered.
 type Request struct {
 	Path        string // path and query
@@ -97,6 +104,10 @@ type Fake struct {
 	Reset           time.Time
 	RetryAfter      int // when > 0, the next request gets a secondary rate limit with Retry-After
 	Requests        []Request
+	// WriteToken is the token that may post comments (POST /issues/{n}/comments); reads
+	// accept only Token, comments only WriteToken.
+	WriteToken string
+	Comments   []IssueComment
 }
 
 // New starts a fake GitHub for repo, accepting token.
@@ -139,6 +150,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) int {
 
 func (f *Fake) answer(w http.ResponseWriter, r *http.Request) int {
 	h := w.Header()
+	if r.Method == http.MethodPost {
+		return f.comment(w, r)
+	}
 	if r.Header.Get("Authorization") != "Bearer "+f.Token {
 		return writeJSON(w, http.StatusUnauthorized, map[string]string{"message": "Bad credentials"})
 	}
@@ -224,6 +238,26 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) int {
 		return f.send(w, r, http.StatusOK, f.commits(cs))
 	}
 	return f.send(w, r, http.StatusNotFound, map[string]string{"message": "Not Found"})
+}
+
+// comment answers POST /repos/<repo>/issues/<n>/comments, for WriteToken only.
+func (f *Fake) comment(w http.ResponseWriter, r *http.Request) int {
+	path, _ := strings.CutPrefix(r.URL.Path, "/repos/"+f.Repo)
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 3 || parts[0] != "issues" || parts[2] != "comments" {
+		return writeJSON(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+	}
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if f.WriteToken == "" || token != f.WriteToken {
+		return writeJSON(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by personal access token"})
+	}
+	n, _ := strconv.Atoi(parts[1])
+	var body struct{ Body string }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Body == "" {
+		return writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+	}
+	f.Comments = append(f.Comments, IssueComment{Number: n, Body: body.Body, Token: token})
+	return writeJSON(w, http.StatusCreated, map[string]any{"id": len(f.Comments), "body": body.Body})
 }
 
 // send answers with v and an ETag of its body: 304 when If-None-Match matches it (no rate limit

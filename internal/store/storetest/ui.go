@@ -18,7 +18,7 @@ func testSessions(t *testing.T, e *env) {
 	e.must(e.s.CreateSession(e.ctx, org, store.Session{IDHash: "s2", TokenHash: "hash-dev", CreatedAt: now, ExpiresAt: now.Add(time.Minute)}))
 	sess, err := e.s.Session(e.ctx, org, "s1")
 	e.must(err)
-	if sess.TokenHash != "hash-dev" || !sess.ExpiresAt.Equal(now.Add(time.Hour)) || !sess.CreatedAt.Equal(now) {
+	if sess.TokenHash != "hash-dev" || sess.Origin != store.SessionFromToken || !sess.ExpiresAt.Equal(now.Add(time.Hour)) || !sess.CreatedAt.Equal(now) {
 		t.Fatalf("session %+v", sess)
 	}
 	_, err = e.s.Session(e.ctx, org, "nope")

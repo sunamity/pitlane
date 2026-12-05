@@ -63,6 +63,15 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "images_total_max", help: "All stored images together; past it the least recently used go (never one a queued or running job needs).", placeholder: "50GiB", off: "0: no cap" },
     ],
   },
+  {
+    title: "Approvals",
+    fields: [
+      { key: "attachment_max", help: "Largest screenshot or video an agent may attach for approval.", placeholder: "25MiB" },
+      { key: "attachments_project_max", help: "One project's attachments together; an upload past it is refused, nothing is evicted.", placeholder: "2GiB", off: "0: no cap" },
+      { key: "attachments_total_max", help: "Every project's attachments together, refused the same way.", placeholder: "10GiB", off: "0: no cap" },
+      { key: "approval_retention", help: "Approvals decided, or whose pull request closed, this long ago go with their attachments.", placeholder: "14d", off: "0 keeps them" },
+    ],
+  },
 ]
 const FIELDS = GROUPS.flatMap((g) => g.fields)
 

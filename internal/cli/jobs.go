@@ -99,6 +99,15 @@ func addJobContext(cf *cmdFlags) jobContext {
 	}
 }
 
+// readFileArg reads a file named by a flag, "-" for stdin (at most max+1 bytes from stdin: the
+// server refuses what is over max).
+func (a *App) readFileArg(path string, max int64) ([]byte, error) {
+	if path == "-" {
+		return io.ReadAll(io.LimitReader(a.Stdin, max+1))
+	}
+	return os.ReadFile(path)
+}
+
 // resolve returns the title and description, reading --description-file.
 func (jc jobContext) resolve(a *App) (title, description string, err error) {
 	if *jc.desc != "" && *jc.descFile != "" {
@@ -106,12 +115,7 @@ func (jc jobContext) resolve(a *App) (title, description string, err error) {
 	}
 	description = *jc.desc
 	if *jc.descFile != "" {
-		var b []byte
-		if *jc.descFile == "-" {
-			b, err = io.ReadAll(io.LimitReader(a.Stdin, api.DescriptionMax+1))
-		} else {
-			b, err = os.ReadFile(*jc.descFile)
-		}
+		b, err := a.readFileArg(*jc.descFile, api.DescriptionMax)
 		if err != nil {
 			return "", "", fmt.Errorf("--description-file: %w", err)
 		}

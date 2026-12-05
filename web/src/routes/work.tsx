@@ -15,7 +15,8 @@ import {
   TriangleAlertIcon,
   UserIcon,
 } from "lucide-react"
-import { Avatar, httpUrl } from "@/components/bits"
+import { ApprovalRow } from "@/components/approval-card"
+import { Avatar, httpUrl, SubjectRef } from "@/components/bits"
 import { EmptyState, LoadError } from "@/components/load-error"
 import { Page } from "@/components/shell"
 import { stateLabel, StatusIcon } from "@/components/status-icon"
@@ -220,7 +221,7 @@ function Who({ item: it }: { item: WorkItem }) {
 }
 
 function ItemRef({ item: it }: { item: WorkItem }) {
-  return it.number ? <span className="font-mono text-xs text-muted-foreground">#{it.number}</span> : <GitBranchIcon className="size-3.5 text-faint" aria-label="branch" />
+  return <SubjectRef pr={it.number} />
 }
 
 function Title({ item: it }: { item: WorkItem }) {
@@ -536,6 +537,30 @@ function SyncState({ status, now }: { status: VCSStatus; now: number }) {
   )
 }
 
+// ---- approvals lane ----
+
+/** The project's approvals waiting for a decision, above the stages: what needs a person first. */
+function ApprovalsLane({ project, now }: { project: string; now: number }) {
+  const pending = useQuery(q.approvals())
+  const items = (pending.data ?? []).filter((a) => a.project === project)
+  if (items.length === 0) return null
+  return (
+    <section aria-label="Approvals" className="border-b" data-approvals-lane>
+      <div className="flex h-8 items-center gap-2 border-b border-border/60 bg-subtle/95 pr-4 pl-4 md:pl-5">
+        <span className="size-1.5 rounded-full bg-st-lost" />
+        <span className="text-xs font-medium text-foreground">Needs approval</span>
+        <span className="text-xs text-muted-foreground tabular">{items.length}</span>
+        <Link to="/approvals" search={{ project }} className="ml-auto text-2xs text-muted-foreground hover:text-foreground">
+          Review all
+        </Link>
+      </div>
+      {items.map((a) => (
+        <ApprovalRow key={a.subject} a={a} now={now} />
+      ))}
+    </section>
+  )
+}
+
 // ---- page ----
 
 export function WorkPage() {
@@ -652,6 +677,7 @@ export function WorkPage() {
           </div>
         )}
 
+        {project && <ApprovalsLane project={project} now={now} />}
         {status && project && <StatusNotice status={status} project={project} />}
         {release.data && <ReleaseBar r={release.data} />}
 

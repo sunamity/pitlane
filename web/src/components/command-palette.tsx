@@ -3,6 +3,7 @@ import { jobLabel } from "@/components/job-name"
 import { useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import {
+  CircleCheckBigIcon,
   ActivityIcon,
   ArrowRightIcon,
   BanIcon,
@@ -142,6 +143,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             <Group heading="Navigate">
               <Item onSelect={() => go("/")} value="Go to queue">
                 <ListIcon /> Go to Queue <Keys keys={["G", "Q"]} />
+              </Item>
+              <Item onSelect={() => go("/approvals")} value="Go to approvals screenshots review approve">
+                <CircleCheckBigIcon /> Go to Approvals <Keys keys={["G", "O"]} />
               </Item>
               {workVisible && (
                 <Item onSelect={() => go("/work")} value="Go to work pull requests branches release">

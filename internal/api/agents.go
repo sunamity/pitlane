@@ -16,6 +16,15 @@ const (
 	LabelLink         = "link"          // an http(s) URL of the session
 )
 
+// AgentFromLabels is the agent session the standard agent labels name (nil when none of the
+// agent and session labels is set).
+func AgentFromLabels(l map[string]string) *WorkAgent {
+	if l[LabelAgent] == "" && l[LabelSession] == "" {
+		return nil
+	}
+	return &WorkAgent{Agent: l[LabelAgent], Session: l[LabelSession], SessionTitle: l[LabelSessionTitle], Model: l[LabelModel], Link: l[LabelLink]}
+}
+
 // AgentLabelEnv maps each standard agent label to the environment variable it defaults from.
 var AgentLabelEnv = [][2]string{
 	{LabelAgent, "PITLANE_AGENT"},

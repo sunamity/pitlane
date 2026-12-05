@@ -40,12 +40,13 @@ var ReleaseRepo = ""
 
 // Process exit codes (see `pitlane help exit-codes`).
 const (
-	ExitOK        = 0
-	ExitFailed    = 1   // a job failed without an exit code, or doctor checks failed
-	ExitUsage     = 2   // bad usage, or a server/client error (and job state error)
-	ExitDeclined  = 3   // not taken: declined or withdrawn
-	ExitLost      = 4   // the job was lost (lease expired too often)
-	ExitCancelled = 130 // cancelled, or interrupted by SIGINT/SIGTERM
+	ExitOK           = 0
+	ExitFailed       = 1        // a job failed without an exit code, or doctor checks failed
+	ExitUsage        = 2        // bad usage, or a server/client error (and job state error)
+	ExitDeclined     = 3        // not taken: declined or withdrawn
+	ExitLost         = 4        // the job was lost (lease expired too often)
+	ExitApprovalGone = ExitLost // the approval `approvals --wait` waited on was deleted (retention)
+	ExitCancelled    = 130      // cancelled, or interrupted by SIGINT/SIGTERM
 )
 
 // App holds everything a command touches outside the process, so tests can replace it.
@@ -146,6 +147,9 @@ func commands() []command {
 		{"images", "Images built from project repositories (images delete KEY to remove one)", (*App).cmdImages},
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
 		{"work", "Pull requests and branches by stage, synced with the VCS", (*App).cmdWork},
+		{"approvals", "Approvals waiting for a person, or one with --pr/--branch (--wait for the decision)", (*App).cmdApprovals},
+		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
+		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},
@@ -226,6 +230,14 @@ read --result-file instead, which holds exactly one line:
   error <reason>      pitlane or the machine failed (upload, server, job error);
                       "error detached": a signal stopped following a job this
                       submission joined, which keeps running (exit 130)
+
+pitlane approvals --wait (and request-approval --wait), for the round it waits on
+(a person decides it in the web UI):
+  0       approved at the current head
+  1       approved at an older commit: new commits since; request approval again
+  2       error, or nothing to wait for (no request yet: a draft)
+  3       changes requested: read the comment
+  4       the approval was deleted (approval_retention)
 
 Other commands: 0 success, 1 doctor found failing checks, 2 error.
 `

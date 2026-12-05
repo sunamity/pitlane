@@ -1,5 +1,5 @@
 import * as React from "react"
-import { CheckIcon, CopyIcon, GitCommitHorizontalIcon } from "lucide-react"
+import { CheckIcon, CopyIcon, GitBranchIcon, GitCommitHorizontalIcon, GitPullRequestIcon } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -140,6 +140,18 @@ export function CommitChip({ sha, className }: { sha: string; className?: string
       </TooltipTrigger>
       <TooltipContent className="font-mono">{sha}</TooltipContent>
     </Tooltip>
+  )
+}
+
+/** What a work item or approval is: "#42" for a pull request (with the glyph when icon is set),
+ * the branch glyph otherwise. */
+export function SubjectRef({ pr, icon, className }: { pr?: number; icon?: boolean; className?: string }) {
+  return pr ? (
+    <span className={cn("inline-flex shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground", className)}>
+      {icon && <GitPullRequestIcon className="size-3.5" />}#{pr}
+    </span>
+  ) : (
+    <GitBranchIcon className={cn("size-3.5 shrink-0 text-faint", className)} aria-label="branch" />
   )
 }
 

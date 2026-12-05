@@ -4,9 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Page } from "@playwright/test"
-import { AccessTeam } from "./access"
+import { AccessTeam, accessTeam, closeAccessTeam } from "./access"
 import { expect, hardened, test } from "./fixtures"
-import { env, jobId, login, pl } from "./pitlane"
+import { env, jobId, login, pl, sessionPost } from "./pitlane"
 
 /** Submits a job with the CLI, as an agent would, and returns its id. Each submission snapshots a
  * work tree changed just before, so it is a new job rather than joining an identical active one. */
@@ -182,26 +182,12 @@ test("a read token sees everything and is offered no action", async ({ page }) =
     await expect(page.getByRole("heading", { level: 1 }).or(page.getByText("Events")).first()).toBeVisible()
   }
   // The server refuses writes from it, with the cookie and the CSRF token.
-  const csrf = (await (await page.request.get("/v1/session")).json()).csrf as string
-  const res = await page.request.post(`/v1/jobs/${id}/cancel`, { headers: { "X-Pitlane-CSRF": csrf }, data: {} })
+  const res = await sessionPost(page, `/v1/jobs/${id}/cancel`, {})
   expect(res.status()).toBe(403)
   pl(["cancel", id])
 })
 
-// One Access team for the whole run, its key kept in a file: the server caches the key by key
-// id, so a second key under the same id (another team, or a retry in a new worker) would not verify.
-let team: AccessTeam | undefined
-async function accessTeam(): Promise<AccessTeam> {
-  if (!team) {
-    team = new AccessTeam(env("PITLANE_E2E_ACCESS_AUD"), env("PITLANE_E2E_ACCESS_KEY"))
-    await team.listen(Number(env("PITLANE_E2E_JWKS_PORT")))
-  }
-  return team
-}
-test.afterAll(async () => {
-  await team?.close()
-  team = undefined
-})
+test.afterAll(closeAccessTeam)
 
 test("Cloudflare Access logs people in on ui_listen; the API needs a login there", async ({ browser }) => {
   const team = await accessTeam()

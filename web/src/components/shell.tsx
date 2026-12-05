@@ -169,6 +169,7 @@ function AppFrame() {
   useHotkeys([
     { keys: "mod+k", handler: () => setPaletteOpen((o) => !o) },
     { keys: "g q", handler: () => navigate({ to: "/" }) },
+    { keys: "g o", handler: () => navigate({ to: "/approvals" }) },
     ...(workVisible ? [{ keys: "g w", handler: () => navigate({ to: "/work" }) }] : []),
     { keys: "g a", handler: () => navigate({ to: "/agents" }) },
     { keys: "g m", handler: () => navigate({ to: "/machines" }) },

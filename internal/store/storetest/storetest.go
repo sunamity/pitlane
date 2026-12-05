@@ -89,6 +89,11 @@ func Run(t *testing.T, open Factory) {
 		{"JoinCollectRace", testJoinCollectRace},
 		{"Work", testWork},
 		{"HostStats", testHostStats},
+		{"Approvals", testApprovals},
+		{"ApprovalBranch", testApprovalBranch},
+		{"ApprovalLabel", testApprovalLabel},
+		{"ApprovalLimits", testApprovalLimits},
+		{"ApprovalRetention", testApprovalRetention},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

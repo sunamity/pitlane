@@ -31,6 +31,7 @@ type Session struct {
 	ID        string // the cookie value; never logged
 	CSRF      string // required in X-Pitlane-CSRF on every state-changing request
 	Principal store.Principal
+	Origin    string // store.SessionFromToken or SessionFromAccess
 	ExpiresAt time.Time
 	Extended  bool // the expiry moved; the cookie is re-sent
 }
@@ -55,10 +56,11 @@ func (s *Server) Login(ctx context.Context, secret string) (Session, error) {
 	}
 	id := newSecret("pls_")
 	expires := now.Add(SessionTTL)
-	if err := s.store.CreateSession(ctx, api.DefaultOrg, store.Session{IDHash: hashSecret(id), TokenHash: tokenHash, CreatedAt: now, ExpiresAt: expires}); err != nil {
+	if err := s.store.CreateSession(ctx, api.DefaultOrg, store.Session{IDHash: hashSecret(id), TokenHash: tokenHash, Origin: store.SessionFromToken,
+		CreatedAt: now, ExpiresAt: expires}); err != nil {
 		return Session{}, err
 	}
-	return Session{ID: id, CSRF: csrfToken(id), Principal: p, ExpiresAt: expires, Extended: true}, nil
+	return Session{ID: id, CSRF: csrfToken(id), Principal: p, Origin: store.SessionFromToken, ExpiresAt: expires, Extended: true}, nil
 }
 
 // Session resolves a session id from the cookie (code unauthorized when it is unknown, expired
@@ -78,7 +80,7 @@ func (s *Server) Session(ctx context.Context, id string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	sess := Session{ID: id, CSRF: csrfToken(id), Principal: p, ExpiresAt: row.ExpiresAt}
+	sess := Session{ID: id, CSRF: csrfToken(id), Principal: p, Origin: row.Origin, ExpiresAt: row.ExpiresAt}
 	if row.ExpiresAt.Sub(now) < SessionTTL-sessionRefresh {
 		sess.ExpiresAt = now.Add(SessionTTL)
 		if err := s.store.ExtendSession(ctx, api.DefaultOrg, idHash, sess.ExpiresAt); err != nil {
@@ -224,10 +226,19 @@ func (s *Server) sessionGet(c *call) (any, error) {
 		}
 		return nil, err
 	}
+	var info api.SessionInfo
 	if wh.sess != nil {
-		return wh.sess.info(), nil
+		info = wh.sess.info()
+	} else {
+		info = api.SessionInfo{User: wh.p.Name, Scopes: wh.p.Scopes, CSRF: wh.csrf, Via: wh.via, LogoutURL: s.opts.Login.LogoutURL()}
 	}
-	return api.SessionInfo{User: wh.p.Name, Scopes: wh.p.Scopes, CSRF: wh.csrf, Via: wh.via, LogoutURL: s.opts.Login.LogoutURL()}, nil
+	// Whether this login may decide approvals, and else where to go.
+	if err := s.personCaller(c.r, wh); err != nil {
+		info.DecideHint = api.AsError(err).Next
+	} else {
+		info.People = true
+	}
+	return info, nil
 }
 
 func (s *Server) sessionCreate(c *call) (any, error) {

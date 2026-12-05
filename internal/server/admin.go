@@ -74,6 +74,13 @@ func (s *Server) handlers() map[string]handler {
 		"profiles.list":           s.profilesList,
 		"work.list":               s.workList,
 		"releases.next":           s.releasesNext,
+		"approvals.list":          s.approvalsList,
+		"approvals.get":           s.approvalsGet,
+		"approvals.request":       s.approvalsRequest,
+		"approvals.decide":        s.approvalsDecide,
+		"approvals.attach":        s.approvalsAttach,
+		"attachments.get":         s.attachmentsGet,
+		"attachments.delete":      s.attachmentsDelete,
 	}
 	for name, state := range machineStates {
 		h[name] = s.machineState(state)
@@ -94,12 +101,13 @@ type schemaOp struct {
 	Scope   string `json:"scope"`
 	Summary string `json:"summary"`
 	MCP     bool   `json:"mcp"`
+	People  bool   `json:"people,omitempty"`
 }
 
 func (s *Server) schema(c *call) (any, error) {
 	ops := make([]schemaOp, 0, len(api.Ops))
 	for _, o := range api.Ops {
-		ops = append(ops, schemaOp{o.Name, o.Method, o.Path, o.Scope, o.Summary, o.MCP})
+		ops = append(ops, schemaOp{o.Name, o.Method, o.Path, o.Scope, o.Summary, o.MCP, o.People})
 	}
 	return map[string]any{"ops": ops, "event_types": api.EventTypes, "error_codes": api.ErrorCodes}, nil
 }

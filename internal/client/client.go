@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -444,4 +446,109 @@ func ReadSSE(r io.Reader, fn func(data []byte) error) error {
 			return err
 		}
 	}
+}
+
+// ---- approvals ----
+
+func approvalPath(project, subject string) map[string]string {
+	return map[string]string{"project": project, "subject": subject}
+}
+
+// Approvals lists approvals: of a project ("" all), in state (pending, decided, draft, all; ""
+// pending), one subject ("" all).
+func (c *Client) Approvals(ctx context.Context, project, state, subject string) ([]api.Approval, error) {
+	q := url.Values{}
+	for k, v := range map[string]string{"project": project, "state": state, "subject": subject} {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	var out []api.Approval
+	return out, c.Do(ctx, "approvals.list", nil, q, nil, &out)
+}
+
+// Approval is one subject's approval; with waitMs > 0 it waits up to that long until it is
+// decided or moves on.
+func (c *Client) Approval(ctx context.Context, project, subject string, waitMs int64) (api.Approval, error) {
+	return c.approvalIn(ctx, project, subject, 0, waitMs)
+}
+
+// approvalIn is Approval waiting on round only (0: any change).
+func (c *Client) approvalIn(ctx context.Context, project, subject string, round int, waitMs int64) (api.Approval, error) {
+	q := url.Values{}
+	if waitMs > 0 {
+		q.Set("wait_ms", strconv.FormatInt(waitMs, 10))
+		if round > 0 {
+			q.Set("round", strconv.Itoa(round))
+		}
+	}
+	var out api.Approval
+	return out, c.Do(ctx, "approvals.get", approvalPath(project, subject), q, nil, &out)
+}
+
+// RoundDecision is the decision of round in a's history (approvals.get), or nil.
+func RoundDecision(a api.Approval, round int) *api.ApprovalEntry {
+	for i := len(a.History) - 1; i >= 0; i-- {
+		if e := a.History[i]; e.Kind == api.EntryDecided && e.Round == round {
+			return &e
+		}
+	}
+	return nil
+}
+
+// WaitDecision waits until round of a (as approvals.get or approvals.request returned it) is
+// decided, following the requests the round makes meanwhile (a new request, changed evidence),
+// and returns the approval and that decision: also when the next round opened before this call
+// saw it. A round still a draft has nothing to wait for (bad_request); an approval deleted
+// meanwhile answers not_found. With until set, it returns (a, nil, nil) once until passes
+// undecided.
+func (c *Client) WaitDecision(ctx context.Context, a api.Approval, round int, until time.Time) (api.Approval, *api.ApprovalEntry, error) {
+	if a.State == api.ApprovalDraft && a.Round == round {
+		return a, nil, api.E(api.CodeBadRequest, "approvals.request", "%s %s has no request in round %d: nothing to wait for", a.Project, a.Subject, a.Round)
+	}
+	for {
+		if d := RoundDecision(a, round); d != nil {
+			return a, d, nil
+		}
+		wait := int64(60000)
+		if !until.IsZero() {
+			if wait = min(wait, time.Until(until).Milliseconds()); wait <= 0 {
+				return a, nil, nil
+			}
+		}
+		var err error
+		if a, err = c.approvalIn(ctx, a.Project, a.Subject, round, wait); err != nil {
+			return a, nil, err
+		}
+	}
+}
+
+// RoundStale reports whether a's round is round and approved at an older commit than its head:
+// a decision of an earlier round is reported as it was.
+func RoundStale(a api.Approval, round int) bool { return a.Round == round && a.Stale }
+
+func (c *Client) RequestApproval(ctx context.Context, project, subject string, r api.ApprovalRequest) (api.Approval, error) {
+	var out api.Approval
+	return out, c.Do(ctx, "approvals.request", approvalPath(project, subject), nil, r, &out)
+}
+
+// Attach uploads an attachment: file as the body (nil for a link in meta's url), with meta
+// (kind, variant, role, caption, url) in the query.
+func (c *Client) Attach(ctx context.Context, project, subject string, meta url.Values, file io.Reader) (api.Attachment, error) {
+	var out api.Attachment
+	var in any // nil for a link: a nil io.Reader in an interface would not be
+	if file != nil {
+		in = file
+	}
+	return out, c.Do(ctx, "approvals.attach", approvalPath(project, subject), meta, in, &out)
+}
+
+// AttachFile uploads the local file at path as an attachment.
+func (c *Client) AttachFile(ctx context.Context, project, subject string, meta url.Values, path string) (api.Attachment, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return api.Attachment{}, &api.Error{Code: api.CodeBadRequest, Message: err.Error(), Status: 400}
+	}
+	defer f.Close()
+	return c.Attach(ctx, project, subject, meta, f)
 }

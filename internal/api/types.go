@@ -84,6 +84,11 @@ type SessionInfo struct {
 	// in by it rather than with a token; LogoutURL then ends the proxy's session.
 	Via       string `json:"via,omitempty"`
 	LogoutURL string `json:"logout_url,omitempty"`
+	// People: this login may call people operations (approvals.decide): a person's proxy
+	// identity, or any web session where no proxy login is configured.
+	People bool `json:"people,omitempty"`
+	// DecideHint says where this login can decide instead, when it may not (People false).
+	DecideHint string `json:"decide_hint,omitempty"`
 }
 
 // Me is who is calling (session.me).
@@ -321,6 +326,20 @@ type Settings struct {
 	// "off" counts the budget only. Machines without a recent sample, and macOS machines (jobs
 	// run in a VM), are not held back.
 	RespectHostMemory string `json:"respect_host_memory"`
+
+	// Approvals (architecture, "Approvals").
+
+	// AttachmentMax caps one uploaded attachment (an image or a video). Default "25MiB".
+	AttachmentMax string `json:"attachment_max"`
+	// AttachmentsProjectMax caps the attachments of one project together; an upload past it is
+	// refused (stored evidence is never evicted). Default "2GiB"; "0" no cap.
+	AttachmentsProjectMax string `json:"attachments_project_max"`
+	// AttachmentsTotalMax caps every project's attachments together, like
+	// AttachmentsProjectMax. Default "10GiB"; "0" no cap.
+	AttachmentsTotalMax string `json:"attachments_total_max"`
+	// ApprovalRetention: an approval decided longer ago, or whose pull request closed or merged
+	// longer ago, is deleted with its history and attachments. Default "14d"; "0" keeps them.
+	ApprovalRetention string `json:"approval_retention"`
 	// JoinRequests lets a machine without a join code ask to join, for an admin to approve
 	// (machines.request). Default "on"; "off" refuses such requests (join_requests_disabled).
 	JoinRequests string `json:"join_requests"`
