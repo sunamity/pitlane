@@ -334,11 +334,16 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
           <Bar label="Memory" aria={`${m.name} memory reserved`} value={gib(usedMem)} total={gib(mem)} segments={segs((t) => gib(t.memory), "GiB")}>
             <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(mem)} GiB
           </Bar>
-          {m.budget_override && (
-            <p className="text-2xs text-muted-foreground tabular" data-budget-set title="Set on the server: it wins over the machine's own until reset">
-              Set here{m.machine_budget ? `, its own: ${budgetText(m.machine_budget)}` : ""}
-            </p>
-          )}
+          {m.budget_override &&
+            (budgetCapped(m) ? (
+              <p className="text-2xs text-muted-foreground tabular" data-budget-set data-budget-capped title="This machine's agent does not apply a budget set on the server: it takes work up to its own budget until it is upgraded">
+                Set here: {budgetText(m.budget_override)}, held to its own until its agent is upgraded
+              </p>
+            ) : (
+              <p className="text-2xs text-muted-foreground tabular" data-budget-set title="Set on the server: it wins over the machine's own until reset">
+                Set here{m.machine_budget ? `, its own: ${budgetText(m.machine_budget)}` : ""}
+              </p>
+            ))}
         </Panel>
       </div>
       {(jobs.length > 0 || held || m.online) && (
@@ -474,4 +479,10 @@ export function MachinesPage() {
       <AddMachineDialog open={adding} onOpenChange={setOpen} />
     </Page>
   )
+}
+
+/** An older agent takes work only up to its own budget, so a server budget above it shows as held. */
+function budgetCapped(m: Machine): boolean {
+  const o = m.budget_override
+  return !!o && !m.server_budget && (m.budget.cpus < o.cpus || parseSize(m.budget.memory) < parseSize(o.memory))
 }
