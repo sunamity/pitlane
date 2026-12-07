@@ -1,4 +1,7 @@
 @import "tailwindcss";
+/* The build output is committed, so Tailwind would scan it too and keep classes the source no
+   longer uses: a rebuild must depend on the source alone. */
+@source not "../dist";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/inter";
