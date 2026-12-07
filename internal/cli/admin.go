@@ -663,6 +663,10 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 			add(api.Check{Name: "machine token", Detail: "the server does not accept the agent's token: " + e.Message, Next: next})
 		} else {
 			add(api.Check{Name: "machine token", OK: true, Detail: fmt.Sprintf("accepted; the server knows this machine as %q", m.Name)})
+			if b := m.BudgetOverride; b != nil {
+				add(api.Check{Name: "budget", OK: true, Detail: fmt.Sprintf("set on the server: %g cpu / %s, not this machine's own %g cpu / %s, until an admin runs `pitlane machine budget %s --reset`",
+					b.CPUs, b.Memory, acfg.Budget.CPUs, acfg.Budget.Memory, m.Name)})
+			}
 		}
 	case err != nil:
 		add(api.Check{Name: "config", Detail: err.Error(), Next: "pitlane login --server URL --token T"})

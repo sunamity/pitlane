@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -223,9 +224,28 @@ func (c *machineClient) Bundle(ctx context.Context, jobID, lease string, haves [
 	return true, nil
 }
 
-// Stats reports the host (machine.stats).
-func (c *machineClient) Stats(ctx context.Context, h api.HostStats) error {
-	return c.postJSON(ctx, "/v1/machine/stats", nil, h, 30*time.Second)
+// Stats reports the host (machine.stats). It returns the budget set on the server for this
+// machine, nil when none (a 204, also from older servers).
+func (c *machineClient) Stats(ctx context.Context, h api.HostStats) (*api.Budget, error) {
+	b, err := json.Marshal(h)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp, err := c.do(ctx, "POST", "/v1/machine/stats", nil, bytes.NewReader(b), "application/json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var r api.StatsReply
+	if resp.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&r); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("decode stats reply: %w", err)
+	}
+	return r.Budget, nil
 }
 
 // Report finishes the attempt.

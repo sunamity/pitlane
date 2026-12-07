@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs"
-import type { Page } from "@playwright/test"
+import type { Locator, Page } from "@playwright/test"
 import { expect, test } from "./fixtures"
-import { env, login } from "./pitlane"
+import { env, login, sessionPost } from "./pitlane"
 
 const GiB = 1024 ** 3
 
@@ -11,7 +11,8 @@ function fakeMachines(now: number) {
   return [
     {
       org: "default", name: "build-box", platform: "linux/amd64", version: "1.6.0", state: "active", online: true, waiting: false,
-      budget: { cpus: 4, memory: "12GiB" }, labels: ["linux", "amd64"], jobs: ["j00000000000000a1", "j00000000000000a2"],
+      budget: { cpus: 4, memory: "12GiB" }, budget_override: { cpus: 4, memory: "12GiB" }, machine_budget: { cpus: 8, memory: "24GiB" }, server_budget: true,
+      labels: ["linux", "amd64"], jobs: ["j00000000000000a1", "j00000000000000a2"],
       free_cpus: 2, free_memory: 4 * GiB, last_seen: ago(2),
       host: { sampled_at: ago(4), cpu_percent: 71.4, cpus: 10, load1: 6.4, load5: 7.9, load15: 8.8, mem_total: 57 * GiB, mem_used: 41.3 * GiB, disk_total: 480 * GiB, disk_free: 212 * GiB },
     },
@@ -22,7 +23,8 @@ function fakeMachines(now: number) {
     },
     {
       org: "default", name: "ci-arm", platform: "linux/arm64", version: "1.5.2", state: "active", online: false, waiting: false,
-      budget: { cpus: 8, memory: "16GiB" }, labels: ["linux", "arm64"], jobs: [], free_cpus: 8, free_memory: 16 * GiB, last_seen: ago(260),
+      budget: { cpus: 2.75, memory: "7.75GiB" }, machine_budget: { cpus: 2.75, memory: "7.75GiB" },
+      labels: ["linux", "arm64"], jobs: [], free_cpus: 2.75, free_memory: 7.75 * GiB, last_seen: ago(260),
       host: { sampled_at: ago(262), stale: true, cpu_percent: 12, cpus: 8, load1: 0.4, load5: 0.5, load15: 0.6, mem_total: 32 * GiB, mem_used: 6.1 * GiB },
     },
   ]
@@ -67,6 +69,38 @@ test("machines show the whole host above Pitlane's budget", async ({ page }) => 
   await expect(page.locator('[data-machine="mbp-alice"] [data-busy-outside]')).toHaveCount(0)
   await expect(page.locator('[data-machine="ci-arm"] [data-host="stale"]')).toContainText("no recent stats")
   await expect(page.locator("[data-summary-host]")).toContainText("Hosts 42% CPU, 64 of 93 GiB used")
+  // A budget set on the server: marked on the card; the dialog shows the host's size and the machine's own, and warns past the host.
+  await expect(page.locator('[data-machine="build-box"] [data-budget-set]')).toHaveText("Set here, its own: 8 CPU · 24GiB")
+  await expect(page.locator('[data-machine="mbp-alice"] [data-budget-set]')).toHaveCount(0)
+  await page.getByRole("button", { name: "Actions for build-box" }).click()
+  await page.getByRole("menuitem", { name: /Edit budget/ }).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog.getByLabel("CPUs")).toHaveValue("4")
+  await expect(dialog.getByLabel("Memory")).toHaveValue("12GiB")
+  await expect(dialog.locator("[data-budget-hint]")).toContainText("Its host: 10 CPU · 57 GiB")
+  await expect(dialog.locator("[data-budget-hint]")).toContainText("Machine's own: 8 CPU · 24GiB")
+  await expect(dialog.getByRole("button", { name: "Use the machine's own" })).toBeVisible()
+  await expect(dialog.locator("[data-budget-old]")).toHaveCount(0)
+  await expect(dialog.locator("[data-budget-over]")).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled() // nothing changed yet
+  await dialog.getByLabel("CPUs").fill("12")
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled()
+  await expect(dialog.locator("[data-budget-over]")).toContainText("More than the host has")
+  if (process.env.PITLANE_E2E_SHOTS) {
+    mkdirSync(process.env.PITLANE_E2E_SHOTS, { recursive: true })
+    await dialog.screenshot({ path: `${process.env.PITLANE_E2E_SHOTS}/machines-budget-dialog.png` })
+  }
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+  // Exact values, never rounded; an agent that does not apply the server's budget gets the note.
+  await page.getByRole("button", { name: "Actions for ci-arm" }).click()
+  await page.getByRole("menuitem", { name: /Edit budget/ }).click()
+  await expect(dialog.getByLabel("CPUs")).toHaveValue("2.75")
+  await expect(dialog.getByLabel("Memory")).toHaveValue("7.75GiB")
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
+  await expect(dialog.locator("[data-budget-old]")).toContainText("until it is upgraded, a budget set here can only lower it")
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
   await page.setViewportSize({ width: 390, height: 844 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 
@@ -92,3 +126,42 @@ test("machines show the whole host above Pitlane's budget", async ({ page }) => 
   await page.unrouteAll()
   await page.setViewportSize({ width: 1440, height: 900 })
 })
+
+test("an admin sets a machine's budget here, then goes back to the machine's own", async ({ page }) => {
+  await login(page, env("PITLANE_E2E_ADMIN"))
+  await page.goto("/machines")
+  const name = env("PITLANE_E2E_MACHINE")
+  const card = page.locator(`[data-machine="${name}"]`)
+  const edit = async () => {
+    await card.getByRole("button", { name: `Actions for ${name}` }).click()
+    await page.getByRole("menuitem", { name: /Edit budget/ }).click()
+    return page.getByRole("dialog")
+  }
+  // Never leave the shared test machine at 1 CPU for the specs after this one, even on a failure.
+  try {
+    await budgetRoundTrip(page, card, edit)
+  } finally {
+    await sessionPost(page, `/v1/machines/${name}/budget`, { reset: true })
+  }
+})
+
+async function budgetRoundTrip(page: Page, card: Locator, edit: () => Promise<Locator>) {
+  let dialog = await edit()
+  await expect(dialog.locator("[data-budget-hint]")).toContainText("Machine's own:")
+  // The test agent applies a budget set on the server (its lease polls say so): no note.
+  await expect(dialog.locator("[data-budget-old]")).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
+  await expect(dialog.getByRole("button", { name: "Use the machine's own" })).toHaveCount(0)
+  await dialog.getByLabel("CPUs").fill("1")
+  await dialog.getByLabel("Memory").fill("1GiB")
+  await dialog.getByRole("button", { name: "Save" }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(card.locator("[data-budget-set]")).toContainText("Set here, its own: 2 CPU · 2GiB")
+  await expect(card.getByRole("meter", { name: /CPU reserved$/ })).toHaveAttribute("aria-valuemax", "1")
+
+  dialog = await edit()
+  await expect(dialog.getByLabel("CPUs")).toHaveValue("1")
+  await dialog.getByRole("button", { name: "Use the machine's own" }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(card.locator("[data-budget-set]")).toHaveCount(0)
+}

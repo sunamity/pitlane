@@ -86,6 +86,9 @@ export const machinesInvite = (r: { labels: string[]; ttl: string; cpus?: number
 export const machinesDrain = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/drain`)
 export const machinesPause = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/pause`)
 export const machinesResume = (name: string) => json<Machine>("POST", `/v1/machines/${enc(name)}/resume`)
+/** machines.set_budget: both cpus and memory, or reset for the machine's own budget; warnings when more than the host has. */
+export const machinesSetBudget = (name: string, r: { cpus: number; memory: string } | { reset: true }) =>
+  json<Machine & { warnings?: string[] }>("POST", `/v1/machines/${enc(name)}/budget`, { body: r })
 export const machinesRemove = (name: string) => json<void>("DELETE", `/v1/machines/${enc(name)}`)
 export const machinesRequests = () => json<MachineRequest[] | null>("GET", "/v1/machines/requests").then((r) => r ?? [])
 /** Approve by the verification code only (the server refuses request ids). */

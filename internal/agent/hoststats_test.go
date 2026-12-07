@@ -231,3 +231,108 @@ func TestReportHost(t *testing.T) {
 		t.Fatalf("logged %q", logged.String())
 	}
 }
+
+// syncBuf is a log sink the test reads while the agent writes.
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// A budget set on the server (the machine.stats answer) raises what the agent asks work for,
+// wakes a poll loop that was waiting for room, and goes when the server stops sending it; lease
+// polls keep reporting the machine's own budget throughout.
+func TestServerBudget(t *testing.T) {
+	var mu sync.Mutex
+	var srvBudget *api.Budget
+	var leases []api.LeaseRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/machine/stats":
+			mu.Lock()
+			b := srvBudget
+			mu.Unlock()
+			if b == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			json.NewEncoder(w).Encode(api.StatsReply{Budget: b})
+		case "/v1/machine/lease":
+			var req api.LeaseRequest
+			json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			leases = append(leases, req)
+			mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dk, err := docker.New("unix://" + t.TempDir() + "/none.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := api.Budget{CPUs: 1, Memory: "2GiB"}
+	var logged syncBuf
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir(), Budget: own}, dk: dk, mc: newMachineClient(srv.URL, "tok"), budgetMem: 2 << 30,
+		logger: log.New(&logged, "", 0), wake: make(chan struct{}, 1),
+		running: map[string]*runningJob{"j1": {lease: &api.Lease{JobID: "j1", SchedCost: &api.Resources{CPUs: 1, Memory: 1 << 30}}}}}
+	if a.hasCapacity() {
+		t.Fatal("one 1-CPU job fills the machine's own 1 CPU")
+	}
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+	nLeases := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(leases)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); a.poll(ctx, func(*api.Lease) {}) }() // full: waits for a wake
+	mu.Lock()
+	srvBudget = &api.Budget{CPUs: 4, Memory: "8GiB"}
+	mu.Unlock()
+	go func() { defer wg.Done(); a.reportHost(ctx, 10*time.Millisecond) }()
+	waitFor("the raised budget does not wake the poll loop", func() bool { return nLeases() > 0 })
+	if !a.hasCapacity() {
+		t.Fatal("room under the budget set on the server")
+	}
+	mu.Lock()
+	if leases[0].Budget != own || !leases[0].ServerBudget {
+		t.Errorf("lease polls report the machine's own budget and that the agent applies the server's: %+v", leases[0])
+	}
+	srvBudget = nil // reset on the server
+	mu.Unlock()
+	waitFor("a reset does not bring back the machine's own budget", func() bool { return !a.hasCapacity() })
+	cancel()
+	wg.Wait()
+	log := logged.String()
+	if strings.Count(log, "budget set on the server: 4 cpus / 8GiB (own: 1 cpus / 2GiB)") != 1 || !strings.Contains(log, "own again") {
+		t.Fatalf("log: %s", log)
+	}
+	if a.cfg.Budget != own {
+		t.Fatalf("the config's budget changed: %+v", a.cfg.Budget)
+	}
+}

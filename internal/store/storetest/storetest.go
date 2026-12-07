@@ -59,6 +59,7 @@ func Run(t *testing.T, open Factory) {
 		{"Prioritize", testPrioritize},
 		{"ReportOutputs", testReportOutputs},
 		{"Machines", testMachines},
+		{"MachineBudget", testMachineBudget},
 		{"EventsAndChanges", testEventsAndChanges},
 		{"Usage", testUsage},
 		{"IfIdle", testIfIdle},

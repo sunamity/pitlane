@@ -85,6 +85,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `machine.approved`, `machine.rejected` | an admin decided a join request (`machine.joined` follows an approval once the machine collects its token) | `request`, `verify` (digits hidden: `KITE-····`), `name`, `platform`, `source` (`verify` and `source` are `••••` below admin) |
 | `machine.joined` | a machine joined | `budget`, `labels`, `platform`, `version` |
 | `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
+| `machine.budget` | an admin set a machine's budget on the server, or reset it to the machine's own | `budget` (or `reset: true`), `machine_budget` |
 | `machine.removed` | a machine was forgotten | |
 | `project.applied` | a new project version | `version` |
 | `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` and the scheduling knobs (architecture §3) |

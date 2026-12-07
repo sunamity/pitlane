@@ -287,7 +287,9 @@ func TestMachineRequestsApproveReject(t *testing.T) {
 func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 	f := clienttest.New()
 	defer f.Close()
-	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box"}, Token: "t"}
+	// The record carries a budget set on the server: the config takes the machine's own.
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box", Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		BudgetOverride: &api.Budget{CPUs: 1, Memory: "1GiB"}, MachineBudget: &api.Budget{CPUs: 7, Memory: "4GiB"}}, Token: "t"}
 	ta := newTestApp(t, nil)
 	sock := "unix:///run/user/1000/podman/podman.sock"
 	if code := ta.run("machine", "join", "--server", f.URL+"/", "--code", "c", "--memory", "4GiB", "--docker-host", sock, "--skip-if-joined"); code != 0 {
@@ -295,7 +297,7 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 	}
 	cfgPath := ta.Env.AgentConfigPath()
 	first, err := agent.LoadConfig(cfgPath)
-	if err != nil || first.DockerHost != sock || first.Token != "t" || first.InstallID == "" {
+	if err != nil || first.DockerHost != sock || first.Token != "t" || first.InstallID == "" || first.Budget != (api.Budget{CPUs: 7, Memory: "4GiB"}) {
 		t.Fatalf("config %+v %v", first, err)
 	}
 	// The service is installed (and restarted) first, then the helper image is pulled.
@@ -309,8 +311,14 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 	other := strings.Replace(f.URL, "127.0.0.1", "localhost", 1)
 	before := len(ta.commands())
 	ta.out.b.Reset()
+	// The server sets this machine's budget: --cpus changes the machine's own, with a warning.
+	f.Canned["machine.self"] = api.Machine{Name: "box", BudgetOverride: &api.Budget{CPUs: 2, Memory: "4GiB"}}
 	if code := ta.run("machine", "join", "--server", other, "--code", "c2", "--skip-if-joined", "--cpus", "3", "--label", "gpu", "--helper-image", "registry.example.com/base:v2"); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
+	}
+	delete(f.Canned, "machine.self")
+	if !strings.Contains(ta.errb.String(), "the server sets this machine's budget (2 cpu / 4GiB), which wins until an admin resets it") {
+		t.Fatalf("no override warning: %q", ta.errb.String())
 	}
 	if n := len(f.CallsOf("machines.join")); n != 1 || len(f.CallsOf("machine.self")) != 1 {
 		t.Fatalf("joined %d times", n)
@@ -425,6 +433,14 @@ func TestDoctorOnAMachineOnly(t *testing.T) {
 	if len(ta.pulls) != 0 {
 		t.Fatalf("doctor pulled %q", ta.pulls)
 	}
+	// A budget set on the server is mentioned.
+	f.Canned["machine.self"] = api.Machine{Name: "box", BudgetOverride: &api.Budget{CPUs: 2, Memory: "4GiB"}}
+	ta.out.b.Reset()
+	ta.registryErr = nil
+	if ta.run("doctor"); !strings.Contains(ta.out.String(), "ok   budget: set on the server: 2 cpu / 4GiB") {
+		t.Fatalf("doctor, budget set on the server:\n%s", ta.out.String())
+	}
+	delete(f.Canned, "machine.self")
 	// A dead token (machine removed on the server): re-run the installer with a new code.
 	ta.out.b.Reset()
 	ta.imageMissing = false

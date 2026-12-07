@@ -135,7 +135,7 @@ func commands() []command {
 		{"prioritize", "Move a queued job to the front", (*App).cmdPrioritize},
 		{"outputs", "Download a job's output files", (*App).cmdOutputs},
 		{"machines", "List machines", (*App).cmdMachines},
-		{"machine", "invite | join | leave | drain | pause | resume | remove", (*App).cmdMachine},
+		{"machine", "invite | join | leave | drain | pause | resume | budget | remove", (*App).cmdMachine},
 		{"projects", "List projects", (*App).cmdProjects},
 		{"project", "get | apply | history | rollback", (*App).cmdProject},
 		{"settings", "Show or change server settings (settings set ...)", (*App).cmdSettings},

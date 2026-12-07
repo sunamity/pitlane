@@ -221,6 +221,81 @@ func testMachines(t *testing.T, e *env) {
 	}
 }
 
+// A budget set on the server wins over the machine's own until reset, through the machine's later
+// reports, and the scheduler counts by it; the machine's own stays visible.
+func testMachineBudget(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 1, "8GiB")
+	j := e.submit("unit") // 2 CPU / 4GiB: more than the machine's own 1 CPU
+	if l := e.claim(m); l != nil {
+		t.Fatalf("leased beyond the machine's own budget: %+v", l)
+	}
+	own, set := api.Budget{CPUs: 1, Memory: "8GiB"}, api.Budget{CPUs: 2, Memory: "6GiB"}
+	ch := e.s.SchedChanges()
+	got, err := e.s.SetMachineBudget(e.ctx, org, m, &set, "admin")
+	e.must(err)
+	if !fired(ch) {
+		t.Fatal("a budget set on the server is a scheduling change")
+	}
+	// Its agent never said it applies a budget set on the server (an older agent, or one that has
+	// not polled since its upgrade): it is counted at no more than its own, per CPU and memory.
+	if got.ServerBudget || got.Budget != (api.Budget{CPUs: 1, Memory: "6GiB"}) || got.BudgetOverride == nil || *got.BudgetOverride != set ||
+		got.MachineBudget == nil || *got.MachineBudget != own || got.FreeCPUs != 1 || got.FreeMem != 6<<30 {
+		t.Fatalf("set, older agent: %+v", got)
+	}
+	if l := e.claim(m); l != nil {
+		t.Fatalf("an older agent's machine got a lease beyond its own budget: %+v", l)
+	}
+
+	// Its next poll says its agent applies the budget set on the server (and reports its own
+	// budget): the budget set on the server is in force, whole.
+	reported := api.Budget{CPUs: 1, Memory: "4GiB"}
+	ch = e.s.SchedChanges()
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported, Version: "test", ServerBudget: true}))
+	if !fired(ch) {
+		t.Fatal("an agent that applies the server's budget is a scheduling change")
+	}
+	if l := e.claim(m); l == nil || l.JobID != j.ID {
+		t.Fatalf("the scheduler counts by the budget set on the server: %+v", l)
+	}
+	list, err := e.s.Machines(e.ctx, org)
+	e.must(err)
+	if len(list) != 1 || !list[0].ServerBudget || list[0].Budget != set || *list[0].MachineBudget != reported || list[0].FreeCPUs != 0 || list[0].FreeMem != 2<<30 {
+		t.Fatalf("machines: %+v", list)
+	}
+	if b, err := e.s.BudgetOverride(e.ctx, org, m); err != nil || b == nil || *b != set {
+		t.Fatalf("override: %v %v", b, err)
+	}
+	// Back on an older agent (a downgrade): its own budget caps it again.
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported}))
+	if list, _ = e.s.Machines(e.ctx, org); list[0].ServerBudget || list[0].Budget != (api.Budget{CPUs: 1, Memory: "4GiB"}) {
+		t.Fatalf("older agent again: %+v", list[0])
+	}
+
+	// Reset: the machine's own budget, as it last reported it, applies again.
+	got, err = e.s.SetMachineBudget(e.ctx, org, m, nil, "admin")
+	e.must(err)
+	if got.Budget != reported || got.BudgetOverride != nil || *got.MachineBudget != reported {
+		t.Fatalf("reset: %+v", got)
+	}
+	if b, err := e.s.BudgetOverride(e.ctx, org, m); err != nil || b != nil {
+		t.Fatalf("override after reset: %v %v", b, err)
+	}
+
+	for _, b := range []api.Budget{{CPUs: 0, Memory: "8GiB"}, {CPUs: 2, Memory: "lots"}, {CPUs: 2}} {
+		_, err = e.s.SetMachineBudget(e.ctx, org, m, &b, "admin")
+		e.wantCode(err, api.CodeBadRequest)
+	}
+	_, err = e.s.SetMachineBudget(e.ctx, org, "ghost", &set, "admin")
+	e.wantCode(err, api.CodeNotFound)
+	_, err = e.s.BudgetOverride(e.ctx, org, "ghost")
+	e.wantCode(err, api.CodeNotFound)
+	evs := e.events(api.EvMachineBudget)
+	if len(evs) != 2 || evs[0].Machine != m || evs[0].Actor != "admin" || evs[0].Data["budget"] == nil || evs[1].Data["reset"] != true {
+		t.Fatalf("events: %+v", evs)
+	}
+}
+
 func testEventsAndChanges(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m1", 1, "1GiB")
