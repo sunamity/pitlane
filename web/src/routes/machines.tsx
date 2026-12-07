@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CopyIcon, LaptopIcon, MoreHorizontalIcon, PauseIcon, PlayIcon, PlusIcon, ServerIcon, Trash2Icon, LogOutIcon } from "lucide-react"
+import { CopyIcon, LaptopIcon, MoreHorizontalIcon, PauseIcon, PlayIcon, PlusIcon, ServerIcon, SlidersHorizontalIcon, Trash2Icon, LogOutIcon } from "lucide-react"
 import { toast } from "sonner"
 import {
   AlertDialog,
@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { AddMachineDialog } from "@/components/add-machine-dialog"
+import { budgetText, MachineBudgetDialog } from "@/components/machine-budget-dialog"
 import { PendingRequests } from "@/components/pending-requests"
 import { EmptyState, LoadError } from "@/components/load-error"
 import { LabelChip, Labels, useCopy } from "@/components/bits"
@@ -151,6 +152,7 @@ function MachineMenu({ m }: { m: Machine }) {
   const { copy } = useCopy()
   const { can } = useSession()
   const [removing, setRemoving] = React.useState(false)
+  const [editing, setEditing] = React.useState(false)
   const act = useMutation({
     mutationFn: (op: "drain" | "pause" | "resume") => ({ drain: api.machinesDrain, pause: api.machinesPause, resume: api.machinesResume })[op](m.name),
     onSuccess: (r) => {
@@ -203,6 +205,12 @@ function MachineMenu({ m }: { m: Machine }) {
           {can("admin") && (
             <>
               <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setEditing(true)}>
+                <SlidersHorizontalIcon />
+                <span className="grid">
+                  Edit budget…<span className="text-2xs text-muted-foreground">CPUs and memory Pitlane may use here</span>
+                </span>
+              </DropdownMenuItem>
               <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(true)}>
                 <Trash2Icon /> Remove…
               </DropdownMenuItem>
@@ -210,6 +218,7 @@ function MachineMenu({ m }: { m: Machine }) {
           )}
         </DropdownMenuContent>
       </DropdownMenu>
+      <MachineBudgetDialog m={editing ? m : null} onOpenChange={(o) => !o && setEditing(false)} />
       <AlertDialog open={removing} onOpenChange={setRemoving}>
         <AlertDialogContent className="sm:max-w-md">
           <AlertDialogHeader>
@@ -325,6 +334,11 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
           <Bar label="Memory" aria={`${m.name} memory reserved`} value={gib(usedMem)} total={gib(mem)} segments={segs((t) => gib(t.memory), "GiB")}>
             <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(mem)} GiB
           </Bar>
+          {m.budget_override && (
+            <p className="text-2xs text-muted-foreground tabular" data-budget-set title="Set on the server: it wins over the machine's own until reset">
+              Set here{m.machine_budget ? `, its own: ${budgetText(m.machine_budget)}` : ""}
+            </p>
+          )}
         </Panel>
       </div>
       {(jobs.length > 0 || held || m.online) && (

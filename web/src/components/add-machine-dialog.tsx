@@ -47,7 +47,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
         <DialogHeader className="gap-1 border-b px-5 pt-4 pb-3.5">
           <DialogTitle className="text-base">Add a machine</DialogTitle>
           <DialogDescription className="text-sm">
-            Create a one-time join code, then run the command on the machine. It runs jobs on all its CPUs and half its memory; add <code className="font-mono text-2xs">--cpus</code> or <code className="font-mono text-2xs">--memory</code> to the command to change that.
+            Create a one-time join code, then run the command on the machine. It runs jobs on all its CPUs and half its memory; add <code className="font-mono text-2xs">--cpus</code> or <code className="font-mono text-2xs">--memory</code> to the command, or change it on this page later.
             <span data-invite-no-code className="mt-1 block text-xs">
               No code? Or run the installer with only <code className="font-mono text-2xs">--server</code> and approve it here, under Pending, with the verification code it shows (its digits appear only on the machine).
             </span>

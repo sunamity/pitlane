@@ -119,7 +119,12 @@ type Agent struct {
 	killJobs context.CancelCauseFunc
 	done     chan struct{}
 
-	lastPrune time.Time  // last volume prune (guarded by mu)
+	lastPrune time.Time // last volume prune (guarded by mu)
+	// srvBudget is the budget set on the server for this machine (machine.stats), which
+	// hasCapacity counts by instead of the config's; zero when none (guarded by mu). Lease polls
+	// still report the config's budget, the machine's own, for a reset to go back to.
+	srvBudget api.Budget
+	srvMem    int64
 	volMu     sync.Mutex // serialises the volume state file
 
 	helperChecked sync.Once // checkHelperImage ran
@@ -347,7 +352,38 @@ func (a *Agent) hasCapacity() bool {
 		}
 		over = max(over, rj.lease.CPUOvercommit)
 	}
-	return cpus < a.cfg.Budget.CPUs*over && mem < a.budgetMem
+	budgetCPUs, budgetMem := a.cfg.Budget.CPUs, a.budgetMem
+	if a.srvMem > 0 {
+		budgetCPUs, budgetMem = a.srvBudget.CPUs, a.srvMem
+	}
+	return cpus < budgetCPUs*over && mem < budgetMem
+}
+
+// learnBudget takes the budget set on the server from a machine.stats answer (nil: none, the
+// config's applies), logs a change and wakes the poll loop, which may wait for room a raised
+// budget now gives.
+func (a *Agent) learnBudget(b *api.Budget) {
+	var nb api.Budget
+	var mem int64
+	if b != nil {
+		if m, err := api.ParseSize(b.Memory); err == nil && m > 0 && b.CPUs > 0 {
+			nb, mem = *b, m
+		}
+	}
+	a.mu.Lock()
+	changed := nb.CPUs != a.srvBudget.CPUs || mem != a.srvMem
+	a.srvBudget, a.srvMem = nb, mem
+	a.mu.Unlock()
+	if !changed {
+		return
+	}
+	own := a.cfg.Budget
+	if mem == 0 {
+		a.logf("budget: this machine's own again, %g cpus / %s", own.CPUs, own.Memory)
+	} else {
+		a.logf("budget set on the server: %g cpus / %s (own: %g cpus / %s)", nb.CPUs, nb.Memory, own.CPUs, own.Memory)
+	}
+	a.signal()
 }
 
 // memInUse is the memory a running job's containers use, from its latest stats sample (0: not

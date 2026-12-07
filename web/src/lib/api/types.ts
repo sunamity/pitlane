@@ -355,7 +355,12 @@ export type MachineState = "active" | "draining" | "paused" | (string & {})
 export interface Machine {
   org: string
   name: string
+  /** The budget in force: budget_override when set, else machine_budget. */
   budget: Budget
+  /** The machine's own budget (its agent config), as it last reported it. */
+  machine_budget?: Budget
+  /** Set on the server (machines.set_budget): wins over the machine's own until reset. */
+  budget_override?: Budget
   labels: string[] | null
   platform: string
   version: string
@@ -448,6 +453,7 @@ export const EVENT_TYPES = [
   "machine.rejected",
   "machine.invited",
   "machine.state",
+  "machine.budget",
   "machine.removed",
   "project.applied",
   "settings.changed",

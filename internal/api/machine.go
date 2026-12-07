@@ -122,6 +122,26 @@ type MachineRequest struct {
 	DecidedBy string    `json:"decided_by,omitempty"` // the admin token that approved or rejected it
 }
 
+// BudgetRequest sets a machine's budget on the server (machines.set_budget). It wins over the
+// budget the machine's own config gives until reset, online or not. CPUs and Memory are both
+// required (Memory in the plain form: 16GiB, 512MiB); Reset alone clears the override, and the
+// machine's own budget applies again. An agent older than this feature keeps asking for work at
+// its own budget, so for it a budget set here can only lower what it runs.
+type BudgetRequest struct {
+	CPUs   float64 `json:"cpus,omitempty"`
+	Memory string  `json:"memory,omitempty"`
+	Reset  bool    `json:"reset,omitempty"`
+}
+
+// StatsReply answers machine.stats: Budget is the budget set on the server for the calling
+// machine, which its agent uses instead of its own until it is reset. Absent (or a 204, from an
+// older server or when none is set): the machine's own budget applies. Only the override is sent,
+// never the budget in force: that would echo the budget the machine last reported, stale right
+// after its config changed.
+type StatsReply struct {
+	Budget *Budget `json:"budget,omitempty"`
+}
+
 // ApproveRequest approves a join request. Zero fields keep what the machine asked for; labels,
 // when given, replace its labels.
 type ApproveRequest struct {

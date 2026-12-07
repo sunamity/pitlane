@@ -36,7 +36,7 @@ type runningInfo struct {
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, runningInfo, error) {
 	info := runningInfo{classes: map[string]int{}}
-	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, labels, platform, version, state, last_seen
+	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, cpus_override, memory_override, labels, platform, version, state, last_seen
 		FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, info, err
@@ -44,11 +44,20 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 	views := map[string]*machineView{}
 	for rows.Next() {
 		m := api.Machine{Org: org, Jobs: []string{}}
+		var own api.Budget
+		var overCPUs sql.NullFloat64
+		var overMem sql.NullString
 		var labels string
 		var seen int64
-		if err := rows.Scan(&m.Name, &m.Budget.CPUs, &m.Budget.Memory, &labels, &m.Platform, &m.Version, &m.State, &seen); err != nil {
+		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &overCPUs, &overMem, &labels, &m.Platform, &m.Version, &m.State, &seen); err != nil {
 			rows.Close()
 			return nil, info, err
+		}
+		// The budget in force: one set on the server wins over the machine's own.
+		m.Budget, m.MachineBudget = own, &own
+		if overCPUs.Valid && overMem.Valid {
+			m.BudgetOverride = &api.Budget{CPUs: overCPUs.Float64, Memory: overMem.String}
+			m.Budget = *m.BudgetOverride
 		}
 		m.Labels, m.LastSeen = emptyIfNil(fromJSON[[]string](labels)), fromMs(seen)
 		mem, _ := api.ParseSize(m.Budget.Memory)
@@ -288,6 +297,47 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}})
 	})
 	return out, err
+}
+
+func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.Budget, actor string) (api.Machine, error) {
+	var cpus, mem any // NULL: reset
+	data := map[string]any{"reset": true}
+	if b != nil {
+		if err := store.CheckBudget(*b); err != nil {
+			return api.Machine{}, err
+		}
+		cpus, mem = b.CPUs, b.Memory
+		data = map[string]any{"budget": *b}
+	}
+	var out api.Machine
+	err := s.tx(ctx, func(t *txn) error {
+		res, err := t.ExecContext(ctx, `UPDATE machines SET cpus_override = ?, memory_override = ? WHERE org = ? AND name = ?`, cpus, mem, org, name)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return notFound("machine", name, "machines.list")
+		}
+		if out, err = t.s.machine(ctx, t, org, name); err != nil {
+			return err
+		}
+		data["machine_budget"] = out.MachineBudget
+		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineBudget, Actor: actor, Machine: name, Data: data})
+	})
+	return out, err
+}
+
+func (s *Store) BudgetOverride(ctx context.Context, org, name string) (*api.Budget, error) {
+	var cpus sql.NullFloat64
+	var mem sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT cpus_override, memory_override FROM machines WHERE org = ? AND name = ?`, org, name).Scan(&cpus, &mem)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, notFound("machine", name, "machines.list")
+	}
+	if err != nil || !cpus.Valid || !mem.Valid {
+		return nil, err
+	}
+	return &api.Budget{CPUs: cpus.Float64, Memory: mem.String}, nil
 }
 
 func (s *Store) RemoveMachine(ctx context.Context, org, name, actor string) error {

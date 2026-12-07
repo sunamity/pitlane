@@ -293,6 +293,24 @@ func (s *Server) machineState(state string) handler {
 	}
 }
 
+// machinesSetBudget sets a machine's budget on the server, or with reset goes back to its own.
+func (s *Server) machinesSetBudget(c *call) (any, error) {
+	var req api.BudgetRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	var b *api.Budget
+	switch {
+	case req.Reset && (req.CPUs != 0 || req.Memory != ""):
+		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus or memory")
+	case !req.Reset && (req.CPUs == 0 || req.Memory == ""):
+		return nil, api.E(api.CodeBadRequest, "", "give both cpus and memory (e.g. 4 and 8GiB), or reset: true for the machine's own budget")
+	case !req.Reset:
+		b = &api.Budget{CPUs: req.CPUs, Memory: strings.TrimSpace(req.Memory)}
+	}
+	return s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name)
+}
+
 func (s *Server) machinesRemove(c *call) (any, error) {
 	return nil, s.store.RemoveMachine(c.r.Context(), c.org(), c.r.PathValue("name"), c.p.Name)
 }
@@ -348,7 +366,18 @@ func (s *Server) machineStats(c *call) (any, error) {
 	if err := checkHostStats(&h); err != nil {
 		return nil, err
 	}
-	return nil, s.store.SetHostStats(c.r.Context(), c.org(), c.p.Machine, h)
+	if err := s.store.SetHostStats(c.r.Context(), c.org(), c.p.Machine, h); err != nil {
+		return nil, err
+	}
+	// The budget set on the server, for the agent to poll by (a 204 when none: its own applies).
+	b, err := s.store.BudgetOverride(c.r.Context(), c.org(), c.p.Machine)
+	if err != nil || b == nil {
+		if api.IsCode(err, api.CodeNotFound) {
+			err = nil // removed meanwhile: a 404 would read as an older server
+		}
+		return nil, err
+	}
+	return api.StatsReply{Budget: b}, nil
 }
 
 // checkHostStats refuses negative numbers and brings the rest within bounds: CPU to 0-100 %,

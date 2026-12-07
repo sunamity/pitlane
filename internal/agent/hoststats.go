@@ -337,7 +337,7 @@ func (a *Agent) reportHost(ctx context.Context, every time.Duration) {
 	var lastErr string
 	for {
 		wait := every
-		err := a.mc.Stats(ctx, a.hostStats(ctx, hs))
+		budget, err := a.mc.Stats(ctx, a.hostStats(ctx, hs))
 		var ae *api.Error
 		switch {
 		case ctx.Err() != nil:
@@ -354,6 +354,7 @@ func (a *Agent) reportHost(ctx context.Context, every time.Duration) {
 			lastErr = err.Error()
 		default:
 			lastErr = ""
+			a.learnBudget(budget)
 		}
 		select {
 		case <-ctx.Done():

@@ -133,7 +133,8 @@ type Store interface {
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
 	Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error)
 	Machines(ctx context.Context, org string) ([]api.Machine, error)
-	// TouchMachine records a lease poll: last seen, and budget/labels/version when given.
+	// TouchMachine records a lease poll: last seen, and budget/labels/version when given. The
+	// budget is the machine's own (MachineBudget); a budget set on the server stays in force.
 	TouchMachine(ctx context.Context, org, name string, t Touch) error
 	// SetHostStats keeps a machine's latest host sample (machine.stats), in memory only: it
 	// stamps SampledAt with the store's clock, Machines shows it (Stale once older than
@@ -141,6 +142,11 @@ type Store interface {
 	// without the memory for them. A sample that leaves more room is a scheduling change.
 	SetHostStats(ctx context.Context, org, name string, h api.HostStats) error
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
+	// SetMachineBudget sets a budget on the server for a machine (CheckBudget), which wins over the
+	// one it reports until cleared with nil, and emits machine.budget.
+	SetMachineBudget(ctx context.Context, org, name string, b *api.Budget, actor string) (api.Machine, error)
+	// BudgetOverride is the budget set on the server for a machine, nil when none (machine.stats).
+	BudgetOverride(ctx context.Context, org, name string) (*api.Budget, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
 
 	// Join requests (approve-on-join). RequestJoin records a request from a machine without a

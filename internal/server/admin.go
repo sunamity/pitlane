@@ -39,6 +39,7 @@ func (s *Server) handlers() map[string]handler {
 		"machines.invite":         s.machinesInvite,
 		"machines.join":           s.machinesJoin,
 		"machines.remove":         s.machinesRemove,
+		"machines.set_budget":     s.machinesSetBudget,
 		"machines.request":        s.machinesRequest,
 		"machines.request_status": s.machinesRequestStatus,
 		"machines.requests":       s.machinesRequests,

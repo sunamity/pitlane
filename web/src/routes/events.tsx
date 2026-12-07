@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils"
 const GROUPS: { key: string; label: string; types: string[] }[] = [
   { key: "jobs", label: "Jobs", types: ["job.queued", "job.started", "job.requeued", "job.finished", "job.cancel_requested", "job.prioritized", "job.preempted"] },
   { key: "finished", label: "Finished", types: ["job.finished"] },
-  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.removed"] },
+  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.budget", "machine.removed"] },
   { key: "config", label: "Projects & settings", types: ["project.applied", "settings.changed"] },
   { key: "tokens", label: "Tokens", types: ["token.created", "token.revoked"] },
 ]
@@ -52,6 +52,14 @@ function describe(e: PitlaneEvent) {
       return <>preempted <JobRef e={e} /> on {e.machine}</>
     case "machine.state":
       return <>set <b className="font-medium">{e.machine}</b> to {String(d.state)}</>
+    case "machine.budget": {
+      const b = d.budget as { cpus?: number; memory?: string } | undefined
+      return d.reset ? (
+        <>reset the budget of <b className="font-medium">{e.machine}</b> to its own</>
+      ) : (
+        <>set the budget of <b className="font-medium">{e.machine}</b> to {String(b?.cpus ?? "")} CPU · {String(b?.memory ?? "")}</>
+      )
+    }
     case "machine.joined":
       return <><b className="font-medium">{e.machine}</b> joined{d.platform ? ` (${String(d.platform)})` : ""}</>
     case "machine.invited":

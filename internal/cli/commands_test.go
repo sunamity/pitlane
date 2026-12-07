@@ -374,6 +374,24 @@ func TestCommandsAgainstFake(t *testing.T) {
 		t.Fatal("drain path")
 	}
 	expect(0, "machine", "remove", "m1")
+	f.Canned["machines.set_budget"] = api.Machine{Name: "m1", Budget: api.Budget{CPUs: 2, Memory: "4GiB"},
+		MachineBudget: &api.Budget{CPUs: 8, Memory: "16GiB"}, BudgetOverride: &api.Budget{CPUs: 2, Memory: "4GiB"}}
+	if out := expect(0, "machine", "budget", "m1", "--cpus", "2", "--memory", "4GiB"); !strings.Contains(out, "m1: 2 cpu / 4GiB, set on the server") ||
+		!strings.Contains(out, "own: 8 cpu / 16GiB") {
+		t.Fatalf("budget: %q", out)
+	}
+	if c := f.CallsOf("machines.set_budget")[0]; c.Path["name"] != "m1" || string(c.Body) != `{"cpus":2,"memory":"4GiB"}` {
+		t.Fatalf("budget call: %+v %s", c, c.Body)
+	}
+	f.Canned["machines.set_budget"] = api.Machine{Name: "m1", Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, MachineBudget: &api.Budget{CPUs: 8, Memory: "16GiB"}}
+	if out := expect(0, "machine", "budget", "m1", "--reset"); !strings.Contains(out, "m1: 8 cpu / 16GiB, the machine's own") {
+		t.Fatalf("budget reset: %q", out)
+	}
+	if c := f.CallsOf("machines.set_budget")[1]; string(c.Body) != `{"reset":true}` {
+		t.Fatalf("reset call: %s", c.Body)
+	}
+	expect(ExitUsage, "machine", "budget", "m1", "--cpus", "2")
+	expect(ExitUsage, "machine", "budget", "m1", "--reset", "--cpus", "2")
 
 	// errors: JSON shape and exit 2
 	out := expect(ExitUsage, "job", "nope", "--json")
