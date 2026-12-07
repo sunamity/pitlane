@@ -46,7 +46,7 @@ export function FinishedSparkline({ hourly, className }: { hourly: HourStat[]; c
     <ChartContainer config={config} className={className ?? "aspect-auto h-6 w-[132px]"} initialDimension={{ width: 132, height: 24 }}>
       <BarChart data={hourly} margin={{ top: 0, right: 0, bottom: 0, left: 0 }} barCategoryGap={1.5}>
         <XAxis dataKey="hour" hide />
-        <Tooltip content={<Tip />} cursor={{ fill: "var(--hover)" }} isAnimationActive={false} allowEscapeViewBox={{ x: true, y: true }} offset={12} />
+        <Tooltip content={<Tip />} cursor={{ fill: "var(--hover)" }} isAnimationActive={false} allowEscapeViewBox={{ x: true, y: true }} offset={12} wrapperStyle={{ zIndex: 50 }} />
         <Bar dataKey="passed" stackId="a" fill="var(--color-passed)" isAnimationActive={false} />
         <Bar dataKey="other" stackId="a" fill="var(--color-other)" isAnimationActive={false} />
         <Bar dataKey="failed" stackId="a" fill="var(--color-failed)" radius={[1, 1, 0, 0]} isAnimationActive={false} />

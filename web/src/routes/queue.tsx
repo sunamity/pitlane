@@ -472,17 +472,17 @@ export function QueuePage() {
               <span className="font-medium text-foreground">{counts.queued ?? 0}</span> queued
             </span>
             <span className="hidden h-3.5 w-px bg-border md:block" />
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="hidden items-center gap-2.5 md:flex">
-                  {mobile ? null : stats.data ? <FinishedSparkline hourly={stats.data.hourly ?? []} /> : <Skeleton className="h-6 w-[132px]" />}
+            <span className="hidden items-center gap-2.5 md:flex">
+              {mobile ? null : stats.data ? <FinishedSparkline hourly={stats.data.hourly ?? []} /> : <Skeleton className="h-6 w-[132px]" />}
+              <Tooltip>
+                <TooltipTrigger asChild>
                   <span className="tabular">
                     <span className="font-medium text-foreground">{hourlyTotal}</span> in 24h · {passRate}% passed
                   </span>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">Jobs finished per hour, last 24 hours{filtered ? " (filtered)" : ""}</TooltipContent>
-            </Tooltip>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Jobs finished in the last 24 hours{filtered ? " (filtered)" : ""}</TooltipContent>
+              </Tooltip>
+            </span>
           </div>
         </div>
 
