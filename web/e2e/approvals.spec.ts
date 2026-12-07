@@ -222,6 +222,18 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     await expect(tiles.nth(0)).toHaveAttribute("data-role", "before")
     await expect(tiles.nth(1)).toHaveAttribute("data-variant", "light")
     await expect(tiles.nth(2)).toHaveAttribute("data-variant", "dark")
+    // Both roles and both themes are there, so the tags tell them apart, and a filter shows one theme.
+    await expect(tiles.nth(0).locator("[data-tags]")).toHaveText("Before · Light")
+    await expect(tiles.nth(2).locator("[data-tags]")).toHaveText("After · Dark")
+    await card.locator("[data-variant-filter] button", { hasText: "Dark" }).click()
+    await expect(tiles).toHaveCount(1)
+    await card.locator("[data-variant-filter] button", { hasText: "Both" }).click()
+    await expect(tiles).toHaveCount(3)
+    // A lone dark screenshot: no tag says "Dark", and no filter.
+    const lone = owner.locator('[data-approval="branch:agent/empty-state"]')
+    await expect(lone.locator("[data-gallery] [data-attachment]")).toHaveCount(1)
+    await expect(lone.locator("[data-tags]")).toHaveCount(0)
+    await expect(lone.locator("[data-variant-filter]")).toHaveCount(0)
     await expect(card.locator("[data-preview]")).toContainText("preview.example.com/pr-52")
     await expect(card.locator("video")).toHaveCount(1)
     // The video seeks: its file answers Range requests.
@@ -251,7 +263,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
       await owner.evaluate(() => localStorage.removeItem("pitlane-theme"))
     }
 
-    // The owner on a phone: one card per approval, a swipeable gallery, a lightbox, sticky buttons.
+    // The owner on a phone: one card per approval, the contact sheet, a lightbox with a filmstrip, sticky buttons.
     await owner.setViewportSize({ width: 390, height: 844 })
     await owner.goto("/approvals")
     await expect(card).toBeVisible()
@@ -264,9 +276,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
         await owner.waitForFunction(() => Array.from(document.querySelectorAll("[data-gallery] img")).every((i) => (i as HTMLImageElement).complete))
         await owner.screenshot({ path: `${shots}/approvals-${t}-390.png` })
         await card.evaluate((el) => el.scrollIntoView({ block: "start" }))
-        await card.locator("[data-gallery]").evaluate((el) => el.scrollTo({ left: el.scrollWidth }))
         await owner.waitForFunction((sel) => Array.from(document.querySelectorAll(`${sel} [data-gallery] img`)).every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), '[data-approval="branch:feat/queue-group"]')
-        await card.locator("[data-gallery]").evaluate((el) => el.scrollTo({ left: 0 }))
         await owner.waitForTimeout(300)
         await owner.screenshot({ path: `${shots}/approvals-pr-${t}-390.png` })
       }
@@ -283,6 +293,11 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
       el.dispatchEvent(new TouchEvent("touchend", { bubbles: true, touches: [], changedTouches: [touch(120)] }))
     })
     await expect(box.locator("[data-lightbox-count]")).toHaveText("3 / 3")
+    // The filmstrip jumps to any of them.
+    await expect(box.locator("[data-filmstrip] button")).toHaveCount(3)
+    await expect(box.locator("[data-filmstrip] button").nth(2)).toHaveAttribute("aria-current", "true")
+    await box.locator("[data-filmstrip] button").nth(0).click()
+    await expect(box.locator("[data-lightbox-count]")).toHaveText("1 / 3")
     if (shots) await owner.screenshot({ path: `${shots}/lightbox-light-390.png` })
     await owner.keyboard.press("Escape")
     await expect(box).toHaveCount(0)
