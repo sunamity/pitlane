@@ -5,7 +5,7 @@ import { env, login, sessionPost } from "./pitlane"
 
 const GiB = 1024 ** 3
 
-/** Three machines as the API would list them: a Linux box busy with other work, a Mac whose jobs run in a VM, and one that stopped reporting. */
+/** Machines as the API would list them: a Linux box busy with other work, a Mac whose jobs run in a VM, one that stopped reporting, and an older agent held to its own budget. */
 function fakeMachines(now: number) {
   const ago = (s: number) => new Date(now - s * 1000).toISOString()
   return [
@@ -26,6 +26,12 @@ function fakeMachines(now: number) {
       budget: { cpus: 2.75, memory: "7.75GiB" }, machine_budget: { cpus: 2.75, memory: "7.75GiB" },
       labels: ["linux", "arm64"], jobs: [], free_cpus: 2.75, free_memory: 7.75 * GiB, last_seen: ago(260),
       host: { sampled_at: ago(262), stale: true, cpu_percent: 12, cpus: 8, load1: 0.4, load5: 0.5, load15: 0.6, mem_total: 32 * GiB, mem_used: 6.1 * GiB },
+    },
+    {
+      // An older agent with a server budget above its own: the scheduler holds it to its own.
+      org: "default", name: "old-box", platform: "linux/amd64", version: "0.4.0", state: "active", online: false, waiting: false,
+      budget: { cpus: 4, memory: "8GiB" }, budget_override: { cpus: 16, memory: "32GiB" }, machine_budget: { cpus: 4, memory: "8GiB" },
+      labels: ["linux"], jobs: [], free_cpus: 4, free_memory: 8 * GiB, last_seen: ago(600),
     },
   ]
 }
@@ -72,6 +78,8 @@ test("machines show the whole host above Pitlane's budget", async ({ page }) => 
   // A budget set on the server: marked on the card; the dialog shows the host's size and the machine's own, and warns past the host.
   await expect(page.locator('[data-machine="build-box"] [data-budget-set]')).toHaveText("Set here, its own: 8 CPU · 24GiB")
   await expect(page.locator('[data-machine="mbp-alice"] [data-budget-set]')).toHaveCount(0)
+  await expect(page.locator('[data-machine="old-box"] [data-budget-capped]')).toHaveText("Set here: 16 CPU · 32GiB, held to its own until its agent is upgraded")
+  await expect(page.locator('[data-machine="build-box"] [data-budget-capped]')).toHaveCount(0)
   await page.getByRole("button", { name: "Actions for build-box" }).click()
   await page.getByRole("menuitem", { name: /Edit budget/ }).click()
   const dialog = page.getByRole("dialog")
