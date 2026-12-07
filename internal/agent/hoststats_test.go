@@ -320,8 +320,8 @@ func TestServerBudget(t *testing.T) {
 		t.Fatal("room under the budget set on the server")
 	}
 	mu.Lock()
-	if leases[0].Budget != own {
-		t.Errorf("lease polls report the machine's own budget, got %+v", leases[0].Budget)
+	if leases[0].Budget != own || !leases[0].ServerBudget {
+		t.Errorf("lease polls report the machine's own budget and that the agent applies the server's: %+v", leases[0])
 	}
 	srvBudget = nil // reset on the server
 	mu.Unlock()

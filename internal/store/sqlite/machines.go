@@ -36,8 +36,8 @@ type runningInfo struct {
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, runningInfo, error) {
 	info := runningInfo{classes: map[string]int{}}
-	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, cpus_override, memory_override, labels, platform, version, state, last_seen
-		FROM machines WHERE org = ?`, org)
+	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, cpus_override, memory_override, server_budget, labels, platform, version,
+		state, last_seen FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, info, err
 	}
@@ -49,15 +49,15 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var overMem sql.NullString
 		var labels string
 		var seen int64
-		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &overCPUs, &overMem, &labels, &m.Platform, &m.Version, &m.State, &seen); err != nil {
+		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &overCPUs, &overMem, &m.ServerBudget, &labels, &m.Platform, &m.Version,
+			&m.State, &seen); err != nil {
 			rows.Close()
 			return nil, info, err
 		}
-		// The budget in force: one set on the server wins over the machine's own.
 		m.Budget, m.MachineBudget = own, &own
 		if overCPUs.Valid && overMem.Valid {
 			m.BudgetOverride = &api.Budget{CPUs: overCPUs.Float64, Memory: overMem.String}
-			m.Budget = *m.BudgetOverride
+			m.Budget = inForce(*m.BudgetOverride, own, m.ServerBudget)
 		}
 		m.Labels, m.LastSeen = emptyIfNil(fromJSON[[]string](labels)), fromMs(seen)
 		mem, _ := api.ParseSize(m.Budget.Memory)
@@ -107,6 +107,23 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		}
 	}
 	return views, info, rows.Err()
+}
+
+// inForce is the budget a machine is counted at when one is set on the server: that one, if its
+// agent applies it; else no more than the machine's own, per CPU and memory, since that agent
+// asks for work up to its own budget only.
+func inForce(set, own api.Budget, applied bool) api.Budget {
+	if applied {
+		return set
+	}
+	b := set
+	b.CPUs = min(set.CPUs, own.CPUs)
+	setMem, err1 := api.ParseSize(set.Memory)
+	ownMem, err2 := api.ParseSize(own.Memory)
+	if err1 == nil && err2 == nil && ownMem < setMem {
+		b.Memory = own.Memory
+	}
+	return b
 }
 
 func (s *Store) Machines(ctx context.Context, org string) ([]api.Machine, error) {
@@ -244,9 +261,10 @@ func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Tou
 			budget       api.Budget
 			labels, vers string
 			last         int64
+			applied      bool
 		}
-		err := t.QueryRowContext(ctx, `SELECT cpus, memory, labels, version, last_seen FROM machines WHERE org = ? AND name = ?`, org, name).
-			Scan(&old.budget.CPUs, &old.budget.Memory, &old.labels, &old.vers, &old.last)
+		err := t.QueryRowContext(ctx, `SELECT cpus, memory, labels, version, last_seen, server_budget FROM machines WHERE org = ? AND name = ?`, org, name).
+			Scan(&old.budget.CPUs, &old.budget.Memory, &old.labels, &old.vers, &old.last, &old.applied)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("machine", name, "machines.list")
 		}
@@ -265,10 +283,10 @@ func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Tou
 		}
 		// A scheduling change only if something the scheduler uses moved, or the machine is
 		// back online.
-		t.sched = budget != old.budget || labels != old.labels || version != old.vers ||
+		t.sched = budget != old.budget || labels != old.labels || version != old.vers || tm.ServerBudget != old.applied ||
 			t.now.Sub(fromMs(old.last)) >= store.OnlineWindow
-		_, err = t.ExecContext(ctx, `UPDATE machines SET last_seen = ?, cpus = ?, memory = ?, labels = ?, version = ? WHERE org = ? AND name = ?`,
-			ms(t.now), budget.CPUs, budget.Memory, labels, version, org, name)
+		_, err = t.ExecContext(ctx, `UPDATE machines SET last_seen = ?, cpus = ?, memory = ?, labels = ?, version = ?, server_budget = ?
+			WHERE org = ? AND name = ?`, ms(t.now), budget.CPUs, budget.Memory, labels, version, tm.ServerBudget, org, name)
 		return err
 	})
 }

@@ -215,6 +215,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// cpus/memory the machine reports (its own budget, which stay as reported).
 	{"machines", "cpus_override", "REAL", ""},
 	{"machines", "memory_override", "TEXT", ""},
+	// 1: the machine's last lease poll said its agent applies a budget set on the server.
+	{"machines", "server_budget", "INTEGER NOT NULL DEFAULT 0", ""},
 	// What a web session was opened with (store.SessionFromToken, SessionFromAccess).
 	{"sessions", "origin", "TEXT NOT NULL DEFAULT 'token'", ""},
 }

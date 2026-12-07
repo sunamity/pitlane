@@ -126,11 +126,19 @@ type MachineRequest struct {
 // budget the machine's own config gives until reset, online or not. CPUs and Memory are both
 // required (Memory in the plain form: 16GiB, 512MiB); Reset alone clears the override, and the
 // machine's own budget applies again. An agent older than this feature keeps asking for work at
-// its own budget, so for it a budget set here can only lower what it runs.
+// its own budget, so for it a budget set here can only lower what it runs (Machine.ServerBudget).
 type BudgetRequest struct {
 	CPUs   float64 `json:"cpus,omitempty"`
 	Memory string  `json:"memory,omitempty"`
 	Reset  bool    `json:"reset,omitempty"`
+}
+
+// BudgetResult is machines.set_budget's answer: the machine, and warnings when the budget set is
+// more than its host has by its latest sample (the runtime's VM on macOS). They do not refuse it:
+// the sample may be missing or out of date.
+type BudgetResult struct {
+	Machine
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // StatsReply answers machine.stats: Budget is the budget set on the server for the calling

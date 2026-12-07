@@ -309,6 +309,9 @@ type Touch struct {
 	Budget  api.Budget
 	Labels  []string
 	Version string
+	// ServerBudget: the agent applies a budget set on the server (LeaseRequest.ServerBudget).
+	// Always stored, as the latest poll says.
+	ServerBudget bool
 }
 
 // EventQuery selects events: after Since, of the given types (all when empty), about one job

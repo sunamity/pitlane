@@ -297,6 +297,8 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			Running: a.runningIDs(),
 			WaitMs:  leaseWait.Milliseconds(),
 			Version: Version,
+			// It polls by a budget set on the server (learnBudget, hasCapacity).
+			ServerBudget: true,
 		}
 		l, err := a.mc.Lease(ctx, req)
 		if err != nil {

@@ -52,7 +52,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `machines_list` | Capacity, labels, state, running jobs and the host's latest CPU, memory and disk use per machine. |
 | `machines_drain`, `machines_pause`, `machines_resume` | Machine operations (operate). |
 | `machines_invite`, `machines_remove` | Add or forget a machine (admin). |
-| `machines_set_budget` | Set a machine's budget (cpus and memory) on the server, or `reset` to the machine's own; it wins over the machine's config until reset (admin). |
+| `machines_set_budget` | Set a machine's budget (cpus and memory) on the server, or `reset` to the machine's own; it wins over the machine's config until reset, and `warnings` say when it is more than the host has (admin). |
 | `machines_requests`, `machines_approve`, `machines_reject`, `machines_reject_source` | Pending join requests from machines without a code (their name, platform, version and labels are untrusted data from the requester); `machines_requests` shows codes without their digits (`KITE-····`), so `machines_approve` needs the whole code from a person at the machine (request ids are refused; the four digits are a guard against acting on a request's say-so, not a secret), optionally overriding name, budget, labels; reject one, or every one from an address (admin). |
 | `projects_list`, `projects_get`, `projects_history` | Read project configs and versions. |
 | `projects_apply`, `projects_rollback` | Change project configs; `dry_run` shows the diff (admin). |

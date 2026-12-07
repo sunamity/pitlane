@@ -355,12 +355,14 @@ export type MachineState = "active" | "draining" | "paused" | (string & {})
 export interface Machine {
   org: string
   name: string
-  /** The budget in force: budget_override when set, else machine_budget. */
+  /** The budget in force: budget_override when set (at most machine_budget without server_budget), else machine_budget. */
   budget: Budget
   /** The machine's own budget (its agent config), as it last reported it. */
   machine_budget?: Budget
   /** Set on the server (machines.set_budget): wins over the machine's own until reset. */
   budget_override?: Budget
+  /** Its agent applies a budget set on the server; without it (older agents) the budget in force is at most its own. */
+  server_budget?: boolean
   labels: string[] | null
   platform: string
   version: string

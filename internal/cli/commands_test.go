@@ -374,11 +374,12 @@ func TestCommandsAgainstFake(t *testing.T) {
 		t.Fatal("drain path")
 	}
 	expect(0, "machine", "remove", "m1")
-	f.Canned["machines.set_budget"] = api.Machine{Name: "m1", Budget: api.Budget{CPUs: 2, Memory: "4GiB"},
-		MachineBudget: &api.Budget{CPUs: 8, Memory: "16GiB"}, BudgetOverride: &api.Budget{CPUs: 2, Memory: "4GiB"}}
-	if out := expect(0, "machine", "budget", "m1", "--cpus", "2", "--memory", "4GiB"); !strings.Contains(out, "m1: 2 cpu / 4GiB, set on the server") ||
-		!strings.Contains(out, "own: 8 cpu / 16GiB") {
-		t.Fatalf("budget: %q", out)
+	f.Canned["machines.set_budget"] = api.BudgetResult{Machine: api.Machine{Name: "m1", Budget: api.Budget{CPUs: 2, Memory: "4GiB"},
+		MachineBudget: &api.Budget{CPUs: 8, Memory: "16GiB"}, BudgetOverride: &api.Budget{CPUs: 2, Memory: "4GiB"}, ServerBudget: true},
+		Warnings: []string{"2 cpus is more than the host has (1): its jobs could be slowed down"}}
+	if out := expect(0, "machine", "budget", "m1", "--cpus", "2", "--memory", "4GiB"); !strings.Contains(out, "m1: 2 cpu / 4GiB set on the server") ||
+		!strings.Contains(out, "own: 8 cpu / 16GiB") || !strings.Contains(ta.errb.String(), "warning: 2 cpus is more than the host has (1)") {
+		t.Fatalf("budget: %q %q", out, ta.errb.String())
 	}
 	if c := f.CallsOf("machines.set_budget")[0]; c.Path["name"] != "m1" || string(c.Body) != `{"cpus":2,"memory":"4GiB"}` {
 		t.Fatalf("budget call: %+v %s", c, c.Body)

@@ -11,7 +11,7 @@ function fakeMachines(now: number) {
   return [
     {
       org: "default", name: "build-box", platform: "linux/amd64", version: "1.6.0", state: "active", online: true, waiting: false,
-      budget: { cpus: 4, memory: "12GiB" }, budget_override: { cpus: 4, memory: "12GiB" }, machine_budget: { cpus: 8, memory: "24GiB" },
+      budget: { cpus: 4, memory: "12GiB" }, budget_override: { cpus: 4, memory: "12GiB" }, machine_budget: { cpus: 8, memory: "24GiB" }, server_budget: true,
       labels: ["linux", "amd64"], jobs: ["j00000000000000a1", "j00000000000000a2"],
       free_cpus: 2, free_memory: 4 * GiB, last_seen: ago(2),
       host: { sampled_at: ago(4), cpu_percent: 71.4, cpus: 10, load1: 6.4, load5: 7.9, load15: 8.8, mem_total: 57 * GiB, mem_used: 41.3 * GiB, disk_total: 480 * GiB, disk_free: 212 * GiB },
@@ -23,7 +23,8 @@ function fakeMachines(now: number) {
     },
     {
       org: "default", name: "ci-arm", platform: "linux/arm64", version: "1.5.2", state: "active", online: false, waiting: false,
-      budget: { cpus: 8, memory: "16GiB" }, labels: ["linux", "arm64"], jobs: [], free_cpus: 8, free_memory: 16 * GiB, last_seen: ago(260),
+      budget: { cpus: 2.75, memory: "7.75GiB" }, machine_budget: { cpus: 2.75, memory: "7.75GiB" },
+      labels: ["linux", "arm64"], jobs: [], free_cpus: 2.75, free_memory: 7.75 * GiB, last_seen: ago(260),
       host: { sampled_at: ago(262), stale: true, cpu_percent: 12, cpus: 8, load1: 0.4, load5: 0.5, load15: 0.6, mem_total: 32 * GiB, mem_used: 6.1 * GiB },
     },
   ]
@@ -81,12 +82,23 @@ test("machines show the whole host above Pitlane's budget", async ({ page }) => 
   await expect(dialog.getByRole("button", { name: "Use the machine's own" })).toBeVisible()
   await expect(dialog.locator("[data-budget-old]")).toHaveCount(0)
   await expect(dialog.locator("[data-budget-over]")).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled() // nothing changed yet
   await dialog.getByLabel("CPUs").fill("12")
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled()
   await expect(dialog.locator("[data-budget-over]")).toContainText("More than the host has")
   if (process.env.PITLANE_E2E_SHOTS) {
     mkdirSync(process.env.PITLANE_E2E_SHOTS, { recursive: true })
     await dialog.screenshot({ path: `${process.env.PITLANE_E2E_SHOTS}/machines-budget-dialog.png` })
   }
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+  // Exact values, never rounded; an agent that does not apply the server's budget gets the note.
+  await page.getByRole("button", { name: "Actions for ci-arm" }).click()
+  await page.getByRole("menuitem", { name: /Edit budget/ }).click()
+  await expect(dialog.getByLabel("CPUs")).toHaveValue("2.75")
+  await expect(dialog.getByLabel("Memory")).toHaveValue("7.75GiB")
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
+  await expect(dialog.locator("[data-budget-old]")).toContainText("until it is upgraded, a budget set here can only lower it")
   await page.keyboard.press("Escape")
   await expect(dialog).toHaveCount(0)
   await page.setViewportSize({ width: 390, height: 844 })
@@ -136,8 +148,9 @@ test("an admin sets a machine's budget here, then goes back to the machine's own
 async function budgetRoundTrip(page: Page, card: Locator, edit: () => Promise<Locator>) {
   let dialog = await edit()
   await expect(dialog.locator("[data-budget-hint]")).toContainText("Machine's own:")
-  // The test agent runs a commit, not a release: a budget set here may not raise what it asks for.
-  await expect(dialog.locator("[data-budget-old]")).toContainText("can only lower it")
+  // The test agent applies a budget set on the server (its lease polls say so): no note.
+  await expect(dialog.locator("[data-budget-old]")).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
   await expect(dialog.getByRole("button", { name: "Use the machine's own" })).toHaveCount(0)
   await dialog.getByLabel("CPUs").fill("1")
   await dialog.getByLabel("Memory").fill("1GiB")

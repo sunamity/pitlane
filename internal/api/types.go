@@ -566,7 +566,9 @@ type Machine struct {
 	Org  string `json:"org"`
 	Name string `json:"name"`
 	// Budget is the budget in force, the one the scheduler uses: BudgetOverride when an admin set
-	// one, else MachineBudget.
+	// one, else MachineBudget. For a machine whose agent does not apply a budget set on the
+	// server (ServerBudget false), the smaller of BudgetOverride and MachineBudget, per CPU and
+	// memory: that agent still asks for work up to its own.
 	Budget Budget `json:"budget"`
 	// MachineBudget is the machine's own budget, from its agent config (--cpus, --memory at
 	// join), as it last reported it. BudgetOverride is a budget set on the server
@@ -574,6 +576,10 @@ type Machine struct {
 	// Absent from servers older than this field; BudgetOverride is absent when none is set.
 	MachineBudget  *Budget `json:"machine_budget,omitempty"`
 	BudgetOverride *Budget `json:"budget_override,omitempty"`
+	// ServerBudget is set when the machine's agent applies a budget set on the server: its last
+	// lease poll said so (LeaseRequest.ServerBudget). False for older agents, and for one that has
+	// not polled since its upgrade.
+	ServerBudget bool `json:"server_budget,omitempty"`
 
 	Labels   []string  `json:"labels"`
 	Platform string    `json:"platform"`
@@ -648,6 +654,10 @@ type LeaseRequest struct {
 	Running []string `json:"running"` // job ids the agent is still running (lets the server spot drift)
 	WaitMs  int64    `json:"wait_ms"` // <= 60000
 	Version string   `json:"version"`
+	// ServerBudget says the agent asks for work up to a budget set on the server (it learns it
+	// from machine.stats) instead of its own Budget. Without it (older agents) the server counts
+	// the machine at no more than its own budget, whatever is set on the server.
+	ServerBudget bool `json:"server_budget,omitempty"`
 }
 
 // Lease is a job handed to a machine. 204 instead means nothing fit before wait_ms.

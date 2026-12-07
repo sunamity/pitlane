@@ -236,6 +236,30 @@ func TestMachineSetBudget(t *testing.T) {
 		t.Fatalf("machine.self: %+v", self)
 	}
 
+	// More than the host has by its latest sample: set, with warnings.
+	used := int64(2 << 30)
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{CPUs: 10, MemTotal: 16 << 30, MemUsed: &used}, &reply)
+	var res api.BudgetResult
+	h.call("POST", path, h.admin, api.BudgetRequest{CPUs: 12, Memory: "32GiB"}, &res)
+	if len(res.Warnings) != 2 || !strings.Contains(res.Warnings[0], "12 cpus is more than the host has (10)") ||
+		!strings.Contains(res.Warnings[1], "32GiB is more than the host has (16GiB)") {
+		t.Fatalf("warnings: %q", res.Warnings)
+	}
+	// This machine's agent never said it applies a budget set on the server: no more than its own.
+	if res.Budget != own || *res.BudgetOverride != (api.Budget{CPUs: 12, Memory: "32GiB"}) || res.ServerBudget {
+		t.Fatalf("older agent: %+v", res.Machine)
+	}
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: own, WaitMs: 0, Running: []string{}, ServerBudget: true}, nil)
+	h.call("GET", "/v1/machine", mtok, nil, &self)
+	if !self.ServerBudget || self.Budget != (api.Budget{CPUs: 12, Memory: "32GiB"}) {
+		t.Fatalf("an agent that applies it: %+v", self)
+	}
+	res = api.BudgetResult{}
+	h.call("POST", path, h.admin, api.BudgetRequest{CPUs: 8, Memory: "16GiB"}, &res)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("within the host: %q", res.Warnings)
+	}
+
 	var reset api.Machine
 	h.call("POST", path, h.admin, api.BudgetRequest{Reset: true}, &reset)
 	if reset.Budget != own || reset.BudgetOverride != nil {

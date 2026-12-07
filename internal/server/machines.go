@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -308,7 +309,35 @@ func (s *Server) machinesSetBudget(c *call) (any, error) {
 	case !req.Reset:
 		b = &api.Budget{CPUs: req.CPUs, Memory: strings.TrimSpace(req.Memory)}
 	}
-	return s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name)
+	m, err := s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name)
+	if err != nil {
+		return nil, err
+	}
+	res := api.BudgetResult{Machine: m}
+	if b != nil {
+		res.Warnings = budgetWarnings(*b, m.Host)
+	}
+	return res, nil
+}
+
+// budgetWarnings says where a budget is more than the machine has by its latest fresh host
+// sample: the runtime's VM when jobs run in one (macOS), else the host. No sample, no warning.
+func budgetWarnings(b api.Budget, h *api.HostStats) []string {
+	if h == nil || h.Stale {
+		return nil
+	}
+	what, cpus, mem := "host", h.CPUs, h.MemTotal
+	if h.RuntimeMemTotal > 0 {
+		what, cpus, mem = "container runtime's VM", h.RuntimeCPUs, h.RuntimeMemTotal
+	}
+	var out []string
+	if cpus > 0 && b.CPUs > float64(cpus) {
+		out = append(out, fmt.Sprintf("%g cpus is more than the %s has (%d): its jobs could be slowed down", b.CPUs, what, cpus))
+	}
+	if n, err := api.ParseSize(b.Memory); err == nil && mem > 0 && n > mem {
+		out = append(out, fmt.Sprintf("%s is more than the %s has (%s): its jobs could be killed for memory", b.Memory, what, api.FormatMem(mem)))
+	}
+	return out
 }
 
 func (s *Server) machinesRemove(c *call) (any, error) {
@@ -339,7 +368,8 @@ func (s *Server) lease(c *call) (any, error) {
 		return nil, err
 	}
 	ctx, org, machine := c.r.Context(), c.org(), c.p.Machine
-	if err := s.store.TouchMachine(ctx, org, machine, store.Touch{Budget: req.Budget, Labels: req.Labels, Version: req.Version}); err != nil {
+	if err := s.store.TouchMachine(ctx, org, machine, store.Touch{Budget: req.Budget, Labels: req.Labels, Version: req.Version,
+		ServerBudget: req.ServerBudget}); err != nil {
 		return nil, err
 	}
 	defer s.startWaiting(org, machine)()

@@ -237,24 +237,39 @@ func testMachineBudget(t *testing.T, e *env) {
 	if !fired(ch) {
 		t.Fatal("a budget set on the server is a scheduling change")
 	}
-	if got.Budget != set || got.BudgetOverride == nil || *got.BudgetOverride != set || got.MachineBudget == nil || *got.MachineBudget != own ||
-		got.FreeCPUs != 2 || got.FreeMem != 6<<30 {
-		t.Fatalf("set: %+v", got)
+	// Its agent never said it applies a budget set on the server (an older agent, or one that has
+	// not polled since its upgrade): it is counted at no more than its own, per CPU and memory.
+	if got.ServerBudget || got.Budget != (api.Budget{CPUs: 1, Memory: "6GiB"}) || got.BudgetOverride == nil || *got.BudgetOverride != set ||
+		got.MachineBudget == nil || *got.MachineBudget != own || got.FreeCPUs != 1 || got.FreeMem != 6<<30 {
+		t.Fatalf("set, older agent: %+v", got)
+	}
+	if l := e.claim(m); l != nil {
+		t.Fatalf("an older agent's machine got a lease beyond its own budget: %+v", l)
 	}
 
-	// The machine reports its own budget at its next poll: the one set on the server stays.
+	// Its next poll says its agent applies the budget set on the server (and reports its own
+	// budget): the budget set on the server is in force, whole.
 	reported := api.Budget{CPUs: 1, Memory: "4GiB"}
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported, Version: "test"}))
+	ch = e.s.SchedChanges()
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported, Version: "test", ServerBudget: true}))
+	if !fired(ch) {
+		t.Fatal("an agent that applies the server's budget is a scheduling change")
+	}
 	if l := e.claim(m); l == nil || l.JobID != j.ID {
 		t.Fatalf("the scheduler counts by the budget set on the server: %+v", l)
 	}
 	list, err := e.s.Machines(e.ctx, org)
 	e.must(err)
-	if len(list) != 1 || list[0].Budget != set || *list[0].MachineBudget != reported || list[0].FreeCPUs != 0 || list[0].FreeMem != 2<<30 {
+	if len(list) != 1 || !list[0].ServerBudget || list[0].Budget != set || *list[0].MachineBudget != reported || list[0].FreeCPUs != 0 || list[0].FreeMem != 2<<30 {
 		t.Fatalf("machines: %+v", list)
 	}
 	if b, err := e.s.BudgetOverride(e.ctx, org, m); err != nil || b == nil || *b != set {
 		t.Fatalf("override: %v %v", b, err)
+	}
+	// Back on an older agent (a downgrade): its own budget caps it again.
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported}))
+	if list, _ = e.s.Machines(e.ctx, org); list[0].ServerBudget || list[0].Budget != (api.Budget{CPUs: 1, Memory: "4GiB"}) {
+		t.Fatalf("older agent again: %+v", list[0])
 	}
 
 	// Reset: the machine's own budget, as it last reported it, applies again.

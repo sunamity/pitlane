@@ -18,13 +18,18 @@ const PLAIN_SIZE = /^[0-9]+(\.[0-9]+)?(KiB|MiB|GiB|TiB|K|M|G)$/
 
 export const budgetText = (b: Budget) => `${formatCpus(b.cpus)} CPU · ${b.memory}`
 
-/** Whether the machine's agent polls by a budget set on the server: releases after v0.4.0. Older ones, and builds that are not a release, keep to their own. */
-export function learnsServerBudget(version: string): boolean {
-  const v = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version)
-  if (!v) return false
-  const [major, minor, patch] = v.slice(1).map(Number)
-  return major > 0 || minor > 4 || (minor === 4 && patch > 0)
+/** A size exactly, in the form the server takes: as stored when it is in that form already, else in the largest unit that divides it (a decimal of GiB if none does). */
+function exactSize(s: string): string {
+  if (PLAIN_SIZE.test(s)) return s
+  const bytes = parseSize(s)
+  for (const [unit, n] of [["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024]] as const) {
+    if (bytes > 0 && bytes % n === 0) return `${bytes / n}${unit}`
+  }
+  return `${bytes / 1024 ** 3}GiB`
 }
+
+/** The budget the dialog starts from and Save must differ from: the one set here, else the machine's own. */
+const startBudget = (m: Machine): Budget => m.budget_override ?? m.machine_budget ?? m.budget
 
 /** What caps the machine's jobs: the container runtime's VM on macOS, else the host. Unknown before its first host sample. */
 function hostTotals(m: Machine): { what: string; cpus?: number; mem?: number } | undefined {
@@ -43,7 +48,7 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
     mutationFn: (r: { cpus: number; memory: string } | { reset: true }) => api.machinesSetBudget(m!.name, r),
     onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: ["machines"] })
-      toast(res.budget_override ? `${res.name}: ${budgetText(res.budget)}` : `${res.name} uses its own budget`, {
+      toast(res.budget_override ? `${res.name}: ${budgetText(res.budget_override)}` : `${res.name} uses its own budget`, {
         description: res.budget_override ? "Set here, until you reset it." : budgetText(res.budget),
       })
       onOpenChange(false)
@@ -51,9 +56,10 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
   })
   React.useEffect(() => {
     if (m) {
-      setCpus(formatCpus(m.budget.cpus))
-      // Prefill in the form the server takes back (a machine may report e.g. "8 GiB").
-      setMemory(PLAIN_SIZE.test(m.budget.memory) ? m.budget.memory : `${formatGiB(parseSize(m.budget.memory))}GiB`)
+      // Exact values, never rounded: a field left alone must save as it was.
+      const b = startBudget(m)
+      setCpus(String(b.cpus))
+      setMemory(exactSize(b.memory))
       save.reset()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -66,7 +72,11 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
   const valid = cpus.trim() !== "" && nCpus > 0 && PLAIN_SIZE.test(mem)
   const memBytes = valid ? parseSize(mem) : 0
   const over = valid && !!host && ((!!host.cpus && nCpus > host.cpus) || (!!host.mem && memBytes > host.mem))
-  const old = m && !learnsServerBudget(m.version)
+  // Saving the budget it starts from would change nothing, or freeze the machine's own as one set here.
+  const start = m ? startBudget(m) : undefined
+  const unchanged = valid && !!start && nCpus === start.cpus && memBytes === parseSize(start.memory)
+  // Its agent asks for work up to its own budget: older than this feature, or not polled since its upgrade.
+  const old = m && !m.server_budget
   const hostLine = host && [host.cpus && `${host.cpus} CPU`, host.mem && `${formatGiB(host.mem)} GiB`].filter(Boolean).join(" · ")
   return (
     <Dialog open={!!m} onOpenChange={onOpenChange}>
@@ -106,7 +116,7 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
               )}
               {old && (
                 <p data-budget-old className="col-span-2 text-2xs text-pretty text-muted-foreground">
-                  {m.name} runs {/^\d/.test(m.version) ? `v${m.version}` : m.version || "an unknown version"}: until it is upgraded it asks for work only up to its own budget, so a budget set here can only lower it.
+                  {m.name}'s agent asks for work only up to its own budget: until it is upgraded, a budget set here can only lower it.
                 </p>
               )}
               {save.error && (
@@ -124,7 +134,7 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
               <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
                 Cancel
               </Button>
-              <Button type="submit" size="sm" disabled={!valid || save.isPending}>
+              <Button type="submit" size="sm" disabled={!valid || unchanged || save.isPending}>
                 Save
               </Button>
             </DialogFooter>

@@ -650,13 +650,21 @@ func (a *App) machineBudget(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
-	var m api.Machine
+	var res api.BudgetResult
 	req := api.BudgetRequest{CPUs: *cpus, Memory: *memory, Reset: *reset}
-	if err := c.Do(ctx, "machines.set_budget", map[string]string{"name": pos[0]}, nil, req, &m); err != nil {
+	if err := c.Do(ctx, "machines.set_budget", map[string]string{"name": pos[0]}, nil, req, &res); err != nil {
 		return a.fail(cf.c, err)
 	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(a.Stderr, "warning: %s\n", w)
+	}
+	m := res.Machine
+	if m.BudgetOverride != nil && !m.ServerBudget {
+		fmt.Fprintf(a.Stderr, "note: %s's agent does not apply budgets set on the server (older than this feature, or not polled since its upgrade): "+
+			"until it is upgraded it is counted at no more than its own, so this can only lower its budget\n", m.Name)
+	}
 	if cf.c.json {
-		a.printJSON(m)
+		a.printJSON(res)
 		return 0
 	}
 	own := "unknown"
@@ -667,8 +675,9 @@ func (a *App) machineBudget(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.Stdout, "%s: %g cpu / %s, the machine's own.\n", m.Name, m.Budget.CPUs, m.Budget.Memory)
 		return 0
 	}
-	fmt.Fprintf(a.Stdout, "%s: %g cpu / %s, set on the server until `pitlane machine budget %s --reset` (the machine's own: %s).\n",
-		m.Name, m.Budget.CPUs, m.Budget.Memory, m.Name, own)
+	set := m.BudgetOverride
+	fmt.Fprintf(a.Stdout, "%s: %g cpu / %s set on the server until `pitlane machine budget %s --reset` (the machine's own: %s); in force: %g cpu / %s.\n",
+		m.Name, set.CPUs, set.Memory, m.Name, own, m.Budget.CPUs, m.Budget.Memory)
 	return 0
 }
 
