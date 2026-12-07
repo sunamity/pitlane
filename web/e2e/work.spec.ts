@@ -99,6 +99,9 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
       { number: 39, title: "feat: group the queue by branch", author: "dev-a", head_ref: "feat/group", head_sha: fake(0x139), state: "closed", updated_at: ago(2), closed_at: ago(2), merged_at: ago(2), merge_sha: m39 },
       { number: 38, title: "fix: keep the log scrolled to the end", author: "dev-b", head_ref: "fix/scroll", head_sha: fake(0x138), state: "closed", updated_at: ago(30), closed_at: ago(30), merged_at: ago(30), merge_sha: m38 },
       { number: 37, title: "feat: profiles page", author: "dev-c", head_ref: "feat/profiles", head_sha: fake(0x137), state: "closed", updated_at: ago(50), closed_at: ago(50), merged_at: ago(50), merge_sha: m37 },
+      // Older released work: enough that the Released stage shows a page and "Show more".
+      ...Array.from({ length: 22 }, (_, i) => ({ number: 10 + i, title: `chore: older change ${10 + i}`, author: "dev-b", head_ref: `chore/old-${10 + i}`, head_sha: fake(0x200 + i),
+        state: "closed", updated_at: ago(60 + i), closed_at: ago(60 + i), merged_at: ago(60 + i), merge_sha: fake(0x300 + i) })),
     ],
     reviews: { 42: [{ user: "dev-b", state: "APPROVED" }], 40: [{ user: "dev-a", state: "APPROVED" }], 41: [{ user: "dev-a", state: "CHANGES_REQUESTED" }] },
     check_runs: {
@@ -136,7 +139,19 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
   await page.getByRole("link", { name: "Work" }).click()
   await expect(page).toHaveURL(/\/work$/)
   const item = (key: string) => page.locator(`[data-work-item="${key}"]`)
-  await eventually(page, async () => (await item("pr:38").getAttribute("data-stage", { timeout: 2_000 }).catch(() => null)) === "released")
+  // Released work is folded until opened, then shown 20 at a time; the choice outlives a reload.
+  const released = page.locator('[data-stage-toggle="released"]')
+  await eventually(page, async () => /24/.test((await released.textContent({ timeout: 2_000 }).catch(() => "")) ?? ""))
+  await expect(released).toHaveAttribute("aria-expanded", "false")
+  await expect(page.locator('[data-stage-group="released"] [data-work-item]')).toHaveCount(0)
+  await released.click()
+  await expect(page.locator('[data-stage-group="released"] [data-work-item]')).toHaveCount(20)
+  await expect(page.locator('[data-show-more="released"]')).toContainText("Show 4 more")
+  await page.locator('[data-show-more="released"]').click()
+  await expect(page.locator('[data-stage-group="released"] [data-work-item]')).toHaveCount(24)
+  await expect(page.locator('[data-show-more="released"]')).toHaveCount(0)
+  await page.reload()
+  await expect(released).toHaveAttribute("aria-expanded", "true")
 
   // Each pull request is in its stage, joined with its head commit's jobs.
   const stages: Record<string, string> = {
@@ -151,14 +166,14 @@ test("the Work view joins pull requests with jobs by stage, shows the next relea
   await expect(item("pr:38").locator("[data-released]")).toHaveText("v1.4.0")
   await expect(item("branch:agent/retry-backoff")).toContainText("coder")
   await expect(item("branch:agent/flaky-test").locator(`[data-work-job="${queuedJob}"]`)).toBeVisible()
-  await expect(page.locator('[data-stage-tab="released"]')).toContainText("2")
+  await expect(page.locator('[data-stage-tab="released"]')).toContainText("24")
 
   // The next release: release-please's PR names 1.5.0; #39 and two commits wait.
   const bar = page.locator("[data-release-bar]")
   await expect(bar.locator("[data-versions]")).toContainText("v1.4.0")
   await expect(bar.locator("[data-next]")).toHaveText("1.5.0")
   await expect(bar.locator('[data-release-pr="44"]')).toHaveAttribute("href", "https://github.com/example-org/web-e2e/pull/44")
-  await expect(bar.locator('[data-released-marker="v1.4.0"]')).toContainText("2 PRs")
+  await expect(bar.locator('[data-released-marker="v1.4.0"]')).toContainText("24 PRs")
   for (const g of ["feat", "fix", "other"]) await expect(bar.locator(`[data-group="${g}"]`)).toContainText("1")
   await bar.getByRole("button", { name: "Changes waiting" }).click()
   await expect(bar).toContainText("feat: group the queue by branch")
