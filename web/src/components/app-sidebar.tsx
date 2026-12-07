@@ -112,7 +112,7 @@ function NavItem({ to, icon: Icon, label, hint, badge }: { to: string; icon: typ
           <span>{label}</span>
         </Link>
       </SidebarMenuButton>
-      {badge !== undefined && <SidebarMenuBadge className="h-7 text-2xs font-normal text-muted-foreground tabular">{badge}</SidebarMenuBadge>}
+      {badge !== undefined && <SidebarMenuBadge className="h-7 peer-data-[size=default]/menu-button:top-0 text-2xs font-normal text-muted-foreground tabular">{badge}</SidebarMenuBadge>}
     </SidebarMenuItem>
   )
 }

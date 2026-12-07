@@ -23,14 +23,11 @@ export function Field({ label, hint, children, className }: { label: string; hin
 
 export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [labels, setLabels] = React.useState("")
-  const [cpus, setCpus] = React.useState("")
-  const [memory, setMemory] = React.useState("")
   const [ttl, setTtl] = React.useState("24h")
   const { copied, copy } = useCopy()
-  // The server puts the budget into the commands (quoted), for `pitlane machine join`.
   const invite = useMutation({
     // A refusal (e.g. no public_url behind the tunnel) shows in the dialog, next to the button.
-    mutationFn: () => api.machinesInvite({ labels: labelList(labels), ttl, cpus: Number(cpus) || undefined, memory: memory.trim() || undefined }),
+    mutationFn: () => api.machinesInvite({ labels: labelList(labels), ttl }),
   })
 
   React.useEffect(() => {
@@ -50,24 +47,16 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
         <DialogHeader className="gap-1 border-b px-5 pt-4 pb-3.5">
           <DialogTitle className="text-base">Add a machine</DialogTitle>
           <DialogDescription className="text-sm">
-            Create a one-time join code, then run the command on the machine. It pulls jobs that fit the budget you give it.
+            Create a one-time join code, then run the command on the machine. It runs jobs on all its CPUs and half its memory; add <code className="font-mono text-2xs">--cpus</code> or <code className="font-mono text-2xs">--memory</code> to the command to change that.
             <span data-invite-no-code className="mt-1 block text-xs">
               No code? Or run the installer with only <code className="font-mono text-2xs">--server</code> and approve it here, under Pending, with the verification code it shows (its digits appear only on the machine).
             </span>
           </DialogDescription>
         </DialogHeader>
         <div className="flex min-w-0 flex-col gap-4 px-5 py-4">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-[1fr_88px_104px]">
-            <Field label="Labels" hint="Jobs can require these" className="col-span-2 sm:col-span-1">
-              <Input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="mac, arm64" className="h-8 text-sm" disabled={!!inv} />
-            </Field>
-            <Field label="CPUs">
-              <Input value={cpus} onChange={(e) => setCpus(e.target.value)} inputMode="decimal" placeholder="all" className="h-8 text-sm tabular" disabled={!!inv} />
-            </Field>
-            <Field label="Memory">
-              <Input value={memory} onChange={(e) => setMemory(e.target.value)} placeholder="half" className="h-8 text-sm" disabled={!!inv} />
-            </Field>
-          </div>
+          <Field label="Labels" hint="Jobs can require these">
+            <Input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="mac, arm64" className="h-8 text-sm" disabled={!!inv} />
+          </Field>
           <div className="flex items-end gap-3">
             <Field label="Code expires after" className="w-40">
               <Select value={ttl} onValueChange={setTtl} disabled={!!inv}>
@@ -140,7 +129,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                   </div>
                 ))}
               <p className="text-2xs text-muted-foreground">
-                Needs OrbStack, Docker Desktop or Docker Engine on the machine. Leave CPUs and memory empty to use all CPUs and half the RAM. The machine appears in
+                Needs OrbStack, Docker Desktop or Docker Engine on the machine. The machine appears in
                 this list once it has joined.
               </p>
             </div>
