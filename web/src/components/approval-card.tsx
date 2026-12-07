@@ -58,34 +58,46 @@ const ROLE_ORDER: Record<string, number> = { before: 0, after: 1 }
 const VARIANT_ORDER: Record<string, number> = { light: 0, dark: 1 }
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
-/** Screenshots in reading order: before above after, the same screen's light beside its dark. */
+/** Screenshots in the order they were attached, except that befores come before afters and a
+ * screen's (caption's) shots stay together, light before dark. */
 function orderedImages(as: Attachment[]): Attachment[] {
-  return as
+  const images = as.filter((a) => a.kind === "image" && !a.url)
+  const firstOf = new Map<string, number>()
+  images.forEach((a, i) => firstOf.has(a.caption ?? "") || firstOf.set(a.caption ?? "", i))
+  return images
     .map((a, i) => ({ a, i }))
-    .filter(({ a }) => a.kind === "image" && !a.url)
     .sort(
       (x, y) =>
         (ROLE_ORDER[x.a.role ?? ""] ?? 2) - (ROLE_ORDER[y.a.role ?? ""] ?? 2) ||
-        (x.a.caption ?? "").localeCompare(y.a.caption ?? "") ||
+        firstOf.get(x.a.caption ?? "")! - firstOf.get(y.a.caption ?? "")! ||
         (VARIANT_ORDER[x.a.variant ?? ""] ?? 2) - (VARIANT_ORDER[y.a.variant ?? ""] ?? 2) ||
         x.i - y.i,
     )
     .map(({ a }) => a)
 }
 
-const tags = (a: Attachment) => [a.role, a.variant].filter(Boolean).map((t) => cap(t!))
+/** Which tags tell a round's screenshots apart: a role only when there is both a before and an
+ * after, a variant only when there is both a light and a dark. A lone "After" or "Light" says
+ * nothing, so it is not shown. */
+type Distinct = { role: boolean; variant: boolean }
 
-function Tile({ a, onOpen, className }: { a: Attachment; onOpen: () => void; className?: string }) {
+function distinct(images: Attachment[]): Distinct {
+  const has = (k: "role" | "variant", v: string) => images.some((a) => a[k] === v)
+  return { role: has("role", "before") && has("role", "after"), variant: has("variant", "light") && has("variant", "dark") }
+}
+
+const tagsOf = (a: Attachment, d: Distinct) => [d.role ? a.role : "", d.variant ? a.variant : ""].filter(Boolean).map((t) => cap(t!))
+
+function Tile({ a, tags, onOpen }: { a: Attachment; tags: string[]; onOpen: () => void }) {
   const [loaded, setLoaded] = React.useState(false)
-  const t = tags(a)
   return (
-    <figure className={cn("min-w-0", className)} data-attachment={a.id} data-variant={a.variant} data-role={a.role}>
+    <figure className="min-w-0" data-attachment={a.id} data-variant={a.variant} data-role={a.role}>
       <button
         type="button"
         onClick={onOpen}
-        aria-label={`Enlarge ${[...t, a.caption].filter(Boolean).join(" · ") || "screenshot"}`}
+        aria-label={`Enlarge ${[...tags, a.caption].filter(Boolean).join(" · ") || "screenshot"}`}
         className={cn(
-          "group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-lg border bg-subtle outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+          "group relative block aspect-[16/10] w-full overflow-hidden rounded-md border bg-subtle outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
           a.variant === "dark" && "bg-[oklch(0.17_0.004_286)]",
           a.variant === "light" && "bg-[oklch(0.985_0.001_286)]",
         )}
@@ -93,19 +105,23 @@ function Tile({ a, onOpen, className }: { a: Attachment; onOpen: () => void; cla
         {!loaded && <span className="absolute inset-0 animate-pulse bg-muted/50" />}
         <img
           src={api.attachmentUrl(a.id)}
-          alt={a.caption || t.join(" ") || "Screenshot"}
+          alt={a.caption || tags.join(" ") || "Screenshot"}
           loading="lazy"
           decoding="async"
           onLoad={() => setLoaded(true)}
-          className="relative size-full object-contain transition-transform duration-200 group-hover:scale-[1.01]"
+          className="relative size-full object-cover object-top transition-opacity group-hover:opacity-90"
         />
       </button>
-      {(t.length > 0 || a.caption) && (
-        <figcaption className="mt-1.5 flex min-w-0 items-baseline gap-2 text-xs">
-          {t.length > 0 && <span className="shrink-0 font-medium text-foreground/85">{t.join(" · ")}</span>}
+      {(a.caption || tags.length > 0) && (
+        <figcaption className="mt-1.5 min-w-0 text-xs leading-snug">
           {a.caption && (
-            <span className="min-w-0 truncate text-muted-foreground" title={a.caption}>
+            <span className="line-clamp-2 text-foreground/85" title={a.caption}>
               {a.caption}
+            </span>
+          )}
+          {tags.length > 0 && (
+            <span className="mt-0.5 block text-2xs text-muted-foreground" data-tags>
+              {tags.join(" · ")}
             </span>
           )}
         </figcaption>
@@ -114,46 +130,57 @@ function Tile({ a, onOpen, className }: { a: Attachment; onOpen: () => void; cla
   )
 }
 
-/** Screenshots: two columns on a wide screen (a screen's light beside its dark, before above
- * after), a swipeable strip on a phone. A tap opens the lightbox. */
+type VariantFilter = "all" | "light" | "dark"
+
+/** Screenshots as a contact sheet: small tiles of one size, as many per row as fit (larger ones
+ * when there are only a few), each with its caption. A tap opens the lightbox. With both light and
+ * dark screenshots, a filter shows one theme. */
 function Gallery({ images }: { images: Attachment[] }) {
   const [open, setOpen] = React.useState<number | null>(null)
+  const [variant, setVariant] = React.useState<VariantFilter>("all")
   if (images.length === 0) return null
+  const d = distinct(images)
+  const shown = d.variant && variant !== "all" ? images.filter((a) => !a.variant || a.variant === variant) : images
+  const tags = (a: Attachment) => tagsOf(a, d)
   return (
-    <>
+    <section>
+      {(images.length > 3 || d.variant) && (
+        <div className="mb-2 flex min-h-6 items-center gap-2 text-xs text-muted-foreground">
+          <span className="tabular" data-gallery-count>
+            {plural(images.length, "screenshot")}
+          </span>
+          {d.variant && (
+            <span className="ml-auto inline-flex overflow-hidden rounded-md border" role="group" aria-label="Theme" data-variant-filter>
+              {(["all", "light", "dark"] as const).map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  aria-pressed={variant === v}
+                  onClick={() => setVariant(v)}
+                  className={cn("px-2 py-0.5 text-2xs outline-none hover:text-foreground focus-visible:bg-hover", variant === v ? "bg-muted text-foreground" : "text-muted-foreground")}
+                >
+                  {v === "all" ? "Both" : cap(v)}
+                </button>
+              ))}
+            </span>
+          )}
+        </div>
+      )}
       <div
         data-gallery
-        className={cn(
-          "-mx-4 flex snap-x snap-mandatory gap-3 overflow-x-auto scroll-px-4 px-4 pb-1 [scrollbar-width:none] md:mx-0 md:grid md:snap-none md:overflow-visible md:px-0",
-          images.length > 1 ? "md:grid-cols-2" : "md:max-w-xl",
-        )}
+        className={cn("grid gap-x-3 gap-y-4", images.length > 3 ? "grid-cols-[repeat(auto-fill,minmax(8rem,1fr))]" : "grid-cols-[repeat(auto-fill,minmax(14rem,1fr))]")}
       >
-        {images.map((a, i) => {
-          // A new role or screen starts a new row: a screen's light beside its dark, before above after.
-          const prev = images[i - 1]
-          const newRow = prev && (prev.role !== a.role || (prev.caption ?? "") !== (a.caption ?? ""))
-          return (
-            <Tile
-              key={a.id}
-              a={a}
-              onOpen={() => setOpen(i)}
-              className={cn("snap-start", images.length > 1 ? "w-[84%] shrink-0 md:w-auto" : "w-full", newRow && "md:col-start-1")}
-            />
-          )
-        })}
+        {shown.map((a, i) => (
+          <Tile key={a.id} a={a} tags={tags(a)} onOpen={() => setOpen(i)} />
+        ))}
       </div>
-      {images.length > 1 && (
-        <p className="mt-1 text-2xs text-faint md:hidden" aria-hidden>
-          Swipe for {images.length - 1} more · tap to enlarge
-        </p>
-      )}
-      <Lightbox images={images} index={open} onIndex={setOpen} />
-    </>
+      <Lightbox images={shown} tags={tags} index={open} onIndex={setOpen} />
+    </section>
   )
 }
 
 /** Full-screen view of one screenshot: arrows, ← → keys and swipes move between them, Esc closes. */
-function Lightbox({ images, index, onIndex }: { images: Attachment[]; index: number | null; onIndex: (i: number | null) => void }) {
+function Lightbox({ images, tags, index, onIndex }: { images: Attachment[]; tags: (a: Attachment) => string[]; index: number | null; onIndex: (i: number | null) => void }) {
   const a = index === null ? undefined : images[index]
   const go = React.useCallback((d: number) => index !== null && onIndex((index + d + images.length) % images.length), [index, images.length, onIndex])
   const touch = React.useRef<{ x: number; y: number } | null>(null)
@@ -187,7 +214,7 @@ function Lightbox({ images, index, onIndex }: { images: Attachment[]; index: num
             <span className="tabular text-white/70" data-lightbox-count>
               {index !== null ? index + 1 : 0} / {images.length}
             </span>
-            {a && <span className="font-medium">{tags(a).join(" · ")}</span>}
+            {a && <span className="min-w-0 truncate font-medium">{tags(a).join(" · ")}</span>}
             <span className="ml-auto flex items-center gap-1">
               {a && (
                 <a href={api.attachmentUrl(a.id)} target="_blank" rel="noreferrer" className="rounded-md px-2 py-1 text-xs text-white/70 hover:bg-white/10 hover:text-white">
@@ -212,7 +239,29 @@ function Lightbox({ images, index, onIndex }: { images: Attachment[]; index: num
               </>
             )}
           </div>
-          <div className="min-h-12 shrink-0 px-4 pt-2 pb-[max(env(safe-area-inset-bottom),12px)] text-center text-sm text-white/80">{a?.caption}</div>
+          <div className="shrink-0 px-4 pt-2 pb-[max(env(safe-area-inset-bottom),12px)]">
+            <p className="min-h-5 text-center text-sm text-white/80">{a?.caption}</p>
+            {images.length > 1 && (
+              <div className="mx-auto mt-2 flex max-w-full gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] sm:justify-center" data-filmstrip>
+                {images.map((x, i) => (
+                  <button
+                    key={x.id}
+                    type="button"
+                    ref={i === index ? (el) => el?.scrollIntoView({ block: "nearest", inline: "nearest" }) : undefined}
+                    onClick={() => onIndex(i)}
+                    aria-label={`Screenshot ${i + 1}${x.caption ? `: ${x.caption}` : ""}`}
+                    aria-current={i === index || undefined}
+                    className={cn(
+                      "h-10 w-16 shrink-0 overflow-hidden rounded border border-white/10 outline-none focus-visible:ring-2 focus-visible:ring-white/60",
+                      i === index ? "opacity-100 ring-2 ring-white" : "opacity-50 hover:opacity-80",
+                    )}
+                  >
+                    <img src={api.attachmentUrl(x.id)} alt="" loading="lazy" className="size-full object-cover object-top" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
