@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -23,6 +25,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/proxyauth/accesstest"
+	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/internal/vcs/vcstest"
 )
 
@@ -406,12 +409,12 @@ func TestApprovalUploadLimits(t *testing.T) {
 	h.attach(agent, "pr:1", url.Values{"variant": {"dark"}}, mid)                               // 4
 	resp, data = h.upload(agent, "pr:2", url.Values{"variant": {"dark"}}, bytes.NewReader(mid)) // 5: over the project's cap
 	h.wantError("over attachments_project_max", resp, data, api.CodeTooLarge)
-	h.attach(agent, "pr:1", url.Values{"variant": {"dark"}}, pngOf(color.Black)) // 6: replaces a 400 KiB one
+	h.attach(agent, "pr:1", url.Values{"variant": {"dark"}}, pngOf(color.Black)) // 6: kept beside the 400 KiB dark one
 	resp, data = h.upload(agent, "pr:1", nil, bytes.NewReader(pngOf(color.Black)))
 	h.wantError("rate limit", resp, data, api.CodeBusy)
-	// The replaced file is gone from the disk; the two stored remain.
+	// Every stored upload keeps its file.
 	files, _ := filepath.Glob(filepath.Join(h.srv.attachmentsDir(), api.DefaultOrg, "demo", "*"))
-	if len(files) != 2 {
+	if len(files) != 3 {
 		t.Fatalf("files on disk: %v", files)
 	}
 }
@@ -641,4 +644,55 @@ func TestApprovalDecideAccessOnMain(t *testing.T) {
 // accessSign is a valid Access assertion for email.
 func accessSign(iss *accesstest.Issuer, email string) string {
 	return iss.Sign(accesstest.Claims{Email: email, Aud: accessAud, IssuedAt: time.Now()})
+}
+
+// TestAttachmentsKeptAndDeleted: uploads with the same metadata are all kept; a submit token
+// deletes its own from a round not yet decided, never another's, and not once the round is
+// decided; operate deletes any. Every deletion removes the file and is recorded.
+func TestAttachmentsKeptAndDeleted(t *testing.T) {
+	h, _ := newApprovalHarness(t, nil)
+	h.applyVCS("read")
+	agent := h.token("agent", "submit")
+	other := h.token("other-agent", "submit")
+	ops := h.token("owner", "operate")
+	const subject = "branch:agent/fix"
+	same := url.Values{"caption": {"Queue"}}
+	a := h.attach(agent, subject, same, pngOf(color.White))
+	b := h.attach(agent, subject, same, pngOf(color.Black))
+	c := h.attach(agent, subject, nil, pngOf(color.Gray{Y: 128}))
+	var ap api.Approval
+	h.call("GET", approvalPath(subject, ""), agent, nil, &ap)
+	if len(ap.Attachments) != 3 || ap.Attachments[0].ID != a.ID || ap.Attachments[1].ID != b.ID || ap.Attachments[2].ID != c.ID {
+		t.Fatalf("attachments: %+v", ap.Attachments)
+	}
+
+	h.fail("DELETE", "/v1/attachments/"+a.ID, other, nil, api.CodeForbidden)
+	file := h.srv.attachmentFile(api.DefaultOrg, a)
+	var gone api.Attachment
+	h.call("DELETE", "/v1/attachments/"+a.ID, agent, nil, &gone)
+	if gone.ID != a.ID {
+		t.Fatalf("deleted: %+v", gone)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the file stays: %v", err)
+	}
+	h.fail("DELETE", "/v1/attachments/"+a.ID, agent, nil, api.CodeNotFound)
+
+	// Decided: the round is a record; only operate deletes from it.
+	ctx := context.Background()
+	r, err := h.srv.store.RequestApproval(ctx, api.DefaultOrg, store.ApprovalInput{Project: "demo", Subject: subject, Summary: "s", Actor: "agent", HeadSHA: strings.Repeat("b", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.store.DecideApproval(ctx, api.DefaultOrg, "demo", subject, api.DecideRequest{Decision: api.ApprovalApproved, Request: r.Request, Evidence: r.Evidence, HeadSHA: r.HeadSHA}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	h.fail("DELETE", "/v1/attachments/"+b.ID, agent, nil, api.CodeConflict)
+	h.call("DELETE", "/v1/attachments/"+b.ID, ops, nil, &gone)
+
+	var evs []api.Event
+	h.call("GET", "/v1/events/list?types="+api.EvAttachmentDeleted, h.admin, nil, &evs)
+	if len(evs) != 2 || evs[0].Actor != "agent" || evs[1].Actor != "owner" || evs[1].Data["uploaded_by"] != "agent" {
+		t.Fatalf("events: %+v", evs)
+	}
 }

@@ -423,7 +423,7 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 		if a.Kind == "" {
 			a.Kind = api.AttachPreview
 		}
-		stored, _, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
+		stored, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
 		return stored, err
 	}
 
@@ -484,12 +484,11 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 	if err := os.Rename(f.Name(), dst); err != nil {
 		return nil, err
 	}
-	stored, replaced, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
+	stored, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
 	if err != nil {
 		os.Remove(dst)
 		return nil, err
 	}
-	s.removeAttachmentFiles(org, replaced)
 	return stored, nil
 }
 
@@ -558,10 +557,13 @@ func (s *Server) attachmentsDelete(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !api.SameSubmitter(a.UploadedBy, c.p.Name) && !api.ScopeAllows(c.p.Scopes, api.ScopeOperate) {
+	// submit deletes its own uploads from a round not yet decided; operate deletes any, also
+	// from a decided round (a screenshot that shows what it should not).
+	operate := api.ScopeAllows(c.p.Scopes, api.ScopeOperate)
+	if !api.SameSubmitter(a.UploadedBy, c.p.Name) && !operate {
 		return nil, api.E(api.CodeForbidden, "ask its uploader or someone with operate scope", "attachment %s was uploaded by %s; deleting another's needs operate scope", a.ID, a.UploadedBy)
 	}
-	if a, err = s.store.DeleteAttachment(c.r.Context(), c.org(), a.ID, c.p.Name); err != nil {
+	if a, err = s.store.DeleteAttachment(c.r.Context(), c.org(), a.ID, c.p.Name, !operate); err != nil {
 		return nil, err
 	}
 	s.removeAttachmentFiles(c.org(), []api.Attachment{a})

@@ -131,6 +131,47 @@ func (a *App) cmdAttach(ctx context.Context, args []string) int {
 	return 0
 }
 
+const attachmentUsage = "Usage: pitlane attachment delete ID"
+
+func (a *App) cmdAttachment(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(a.Stderr, attachmentUsage)
+		return ExitUsage
+	}
+	switch args[0] {
+	case "delete":
+		return a.attachmentDelete(ctx, args[1:])
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.Stdout, attachmentUsage)
+		return 0
+	}
+	fmt.Fprintf(a.Stderr, "pitlane: unknown attachment command %q\n", args[0])
+	return ExitUsage
+}
+
+// attachmentDelete removes an attachment: submit its own from a round not yet decided, operate any.
+func (a *App) attachmentDelete(ctx context.Context, args []string) int {
+	cf := a.newFlags("attachment delete", "ID")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var at api.Attachment
+	if err := c.Do(ctx, "attachments.delete", map[string]string{"id": pos[0]}, nil, nil, &at); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(at)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "deleted %s from %s %s (round %d): %s\n", attachmentText(at), at.Project, at.Subject, at.Round, at.ID)
+	return 0
+}
+
 // subjectFlag is the flag that names subject on the command line.
 func subjectFlag(subject string) string {
 	if pr, branch, err := api.ParseSubject(subject); err == nil && pr > 0 {

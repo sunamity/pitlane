@@ -17,12 +17,12 @@ func (e *env) vcsProject(label string) {
 	e.must(err)
 }
 
-func (e *env) attach(subject, kind, variant, by string, size int64) (api.Attachment, []api.Attachment) {
+func (e *env) attach(subject, kind, variant, by string, size int64) api.Attachment {
 	e.t.Helper()
-	a, replaced, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: kind, Variant: variant,
+	a, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: kind, Variant: variant,
 		ContentType: "image/png", Size: size, File: "f-" + e.commit()[32:], UploadedBy: by}, store.AttachLimits{}, "")
 	e.must(err)
-	return a, replaced
+	return a
 }
 
 func (e *env) approval(subject string) api.Approval {
@@ -58,7 +58,7 @@ func testApprovals(t *testing.T, e *env) {
 		t.Fatalf("no approval yet: %v", err)
 	}
 	sched := e.s.SchedChanges()
-	light, _ := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
+	light := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
 	select {
 	case <-sched:
 		t.Fatal("an attachment woke lease polls")
@@ -69,15 +69,12 @@ func testApprovals(t *testing.T, e *env) {
 		a.Title != "feat: dark mode" || a.Branch != "feat/dark" || a.HeadSHA != head1 || a.URL == "" || a.Notice == "" {
 		t.Fatalf("draft: %+v", a)
 	}
-	// The same slot (kind, variant, role, caption) replaces; another variant adds.
-	again, replaced := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 120)
-	if len(replaced) != 1 || replaced[0].ID != light.ID {
-		t.Fatalf("replaced: %+v", replaced)
-	}
-	dark, _ := e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 100)
-	_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "https://preview.example.com/7", UploadedBy: "agent-tok"}, store.AttachLimits{}, "")
+	// Every upload is kept, also one with the same kind, variant, role and caption.
+	again := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 120)
+	dark := e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 100)
+	_, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:7", Kind: api.AttachPreview, URL: "https://preview.example.com/7", UploadedBy: "agent-tok"}, store.AttachLimits{}, "")
 	e.must(err)
-	if a = e.approval("pr:7"); len(a.Attachments) != 3 || a.Attachments[0].ID != again.ID || a.Attachments[1].ID != dark.ID || a.Attachments[2].URL == "" {
+	if a = e.approval("pr:7"); len(a.Attachments) != 4 || a.Attachments[0].ID != light.ID || a.Attachments[1].ID != again.ID || a.Attachments[2].ID != dark.ID || a.Attachments[3].URL == "" {
 		t.Fatalf("attachments: %+v", a.Attachments)
 	}
 	for _, bad := range []api.Attachment{
@@ -88,11 +85,11 @@ func testApprovals(t *testing.T, e *env) {
 		{Project: "demo", Subject: "pr:x", Kind: api.AttachImage, Size: 10},
 		{Project: "demo", Subject: "pr:7", Kind: api.AttachImage, Variant: "sepia", Size: 10},
 	} {
-		if _, _, err := e.s.Attach(e.ctx, org, bad, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeBadRequest) {
+		if _, err := e.s.Attach(e.ctx, org, bad, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeBadRequest) {
 			t.Errorf("%+v: %v", bad, err)
 		}
 	}
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "nope", Subject: "pr:7", Kind: api.AttachImage, Size: 1}, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeUnknownProject) {
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "nope", Subject: "pr:7", Kind: api.AttachImage, Size: 1}, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeUnknownProject) {
 		t.Errorf("unknown project: %v", err)
 	}
 
@@ -104,7 +101,7 @@ func testApprovals(t *testing.T, e *env) {
 	a, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: "**Dark mode** for the queue", Actor: "agent-tok"})
 	e.must(err)
 	if a.State != api.ApprovalPending || a.Request == first || a.Summary != "**Dark mode** for the queue" || a.RequestedBy != "agent-tok" ||
-		a.RequestSHA != head1 || a.Agent == nil || a.Agent.Agent != "coder" || len(a.Attachments) != 3 || a.Stale {
+		a.RequestSHA != head1 || a.Agent == nil || a.Agent.Agent != "coder" || len(a.Attachments) != 4 || a.Stale {
 		t.Fatalf("pending: %+v", a)
 	}
 	if _, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: strings.Repeat("x", api.ApprovalSummaryMax+1)}); !api.IsCode(err, api.CodeBadRequest) {
@@ -130,7 +127,7 @@ func testApprovals(t *testing.T, e *env) {
 	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "AGENT-tok"); !api.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("the requester approves its own request: %v", err)
 	}
-	// Evidence that changes while the request is pending (here replaced) counts: a decision on
+	// Evidence that changes while the request is pending (here one more) counts: a decision on
 	// what the decider saw before is refused. The request stays the agent's.
 	seen := a.Evidence
 	e.attach("pr:7", api.AttachImage, api.VariantDark, "agent-tok", 90)
@@ -168,9 +165,9 @@ func testApprovals(t *testing.T, e *env) {
 	}
 
 	// The next round: an attachment after the decision opens it; earlier evidence moves to Earlier.
-	next, _ := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
+	next := e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
 	a = e.approval("pr:7")
-	if a.State != api.ApprovalDraft || a.Round != 2 || a.Decision != nil || len(a.Attachments) != 1 || a.Attachments[0].ID != next.ID || len(a.Earlier) != 3 {
+	if a.State != api.ApprovalDraft || a.Round != 2 || a.Decision != nil || len(a.Attachments) != 1 || a.Attachments[0].ID != next.ID || len(a.Earlier) != 5 {
 		t.Fatalf("round 2: %+v", a)
 	}
 	a, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: "again", Actor: "agent-tok"})
@@ -213,12 +210,28 @@ func testApprovals(t *testing.T, e *env) {
 		}
 	}
 
-	// Deleting an attachment.
-	if _, err := e.s.DeleteAttachment(e.ctx, org, next.ID, "agent-tok"); err != nil {
+	// Deleting an attachment: openOnly (a submit caller) only from a round not yet decided.
+	if _, err := e.s.DeleteAttachment(e.ctx, org, next.ID, "agent-tok", true); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("from a decided round: %v", err)
+	}
+	if _, err := e.s.DeleteAttachment(e.ctx, org, next.ID, "owner", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.AttachmentByID(e.ctx, org, next.ID); !api.IsCode(err, api.CodeNotFound) {
 		t.Fatalf("deleted: %v", err)
+	}
+	third := e.attach("pr:7", api.AttachImage, "", "agent-tok", 10) // opens round 3
+	keep := e.attach("pr:7", api.AttachImage, "", "agent-tok", 10)
+	before := e.approval("pr:7").Evidence
+	if _, err := e.s.DeleteAttachment(e.ctx, org, third.ID, "agent-tok", true); err != nil {
+		t.Fatal(err)
+	}
+	if a = e.approval("pr:7"); a.Round != 3 || len(a.Attachments) != 1 || a.Attachments[0].ID != keep.ID || a.Evidence != before+1 {
+		t.Fatalf("after deleting from the open round: %+v", a)
+	}
+	if evs := e.events(api.EvAttachmentDeleted); len(evs) != 2 || evs[1].Actor != "agent-tok" || evs[1].Data["attachment"] != third.ID ||
+		evs[1].Data["uploaded_by"] != "agent-tok" || evs[0].Actor != "owner" {
+		t.Fatalf("deletion events: %+v", evs)
 	}
 }
 
@@ -242,7 +255,7 @@ func testApprovalBranch(t *testing.T, e *env) {
 	}
 	// A caller below vcs.expose writes only to what it alone takes part in (checked in the
 	// transaction; names compare without case).
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "branch:agent/fix", Kind: api.AttachPreview, URL: "https://p.example.com",
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "branch:agent/fix", Kind: api.AttachPreview, URL: "https://p.example.com",
 		UploadedBy: "stranger"}, store.AttachLimits{}, "stranger"); !api.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("a stranger joins: %v", err)
 	}
@@ -304,16 +317,16 @@ func testApprovalLabel(t *testing.T, e *env) {
 }
 
 // testApprovalLimits: attachments count against a project's and the server's caps, checked
-// when the row is stored; a replaced attachment no longer counts.
+// when the row is stored; every kept attachment counts.
 func testApprovalLimits(t *testing.T, e *env) {
 	e.vcsProject("")
 	lim := store.AttachLimits{Project: 1000, Total: 1500}
 	add := func(subject, variant string, size int64) error {
-		_, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: api.AttachImage, Variant: variant, Size: size, File: "f" + e.commit()[30:]}, lim, "")
+		_, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: subject, Kind: api.AttachImage, Variant: variant, Size: size, File: "f" + e.commit()[30:]}, lim, "")
 		return err
 	}
 	e.must(add("pr:1", "light", 600))
-	e.must(add("pr:1", "light", 900)) // replaces the 600
+	e.must(add("pr:1", "light", 300)) // kept beside the 600
 	if err := add("pr:1", "dark", 200); !api.IsCode(err, api.CodeTooLarge) {
 		t.Fatalf("over the project cap: %v", err)
 	}
@@ -321,16 +334,16 @@ func testApprovalLimits(t *testing.T, e *env) {
 	other.Project = "other"
 	_, err := e.s.ApplyProject(e.ctx, org, other, false, "admin")
 	e.must(err)
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "other", Subject: "pr:1", Kind: api.AttachImage, Size: 700, File: "g"}, lim, ""); !api.IsCode(err, api.CodeTooLarge) {
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "other", Subject: "pr:1", Kind: api.AttachImage, Size: 700, File: "g"}, lim, ""); !api.IsCode(err, api.CodeTooLarge) {
 		t.Fatalf("over the total cap: %v", err)
 	}
 	// Links take no space.
-	if _, _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:1", Kind: api.AttachPreview, URL: "https://p.example.com"}, lim, ""); err != nil {
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:1", Kind: api.AttachPreview, URL: "https://p.example.com"}, lim, ""); err != nil {
 		t.Fatal(err)
 	}
 	files, err := e.s.AttachmentFiles(e.ctx, org)
 	e.must(err)
-	if len(files["demo"]) != 1 {
+	if len(files["demo"]) != 2 {
 		t.Fatalf("files: %v", files)
 	}
 }

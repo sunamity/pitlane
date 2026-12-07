@@ -87,15 +87,10 @@ func (t *txn) evidenceChanged(ctx context.Context, org, id string) error {
 	return err
 }
 
-// attachmentSlot matches the attachment an upload replaces: same round, kind, variant, role and
-// caption.
-const attachmentSlot = `org = ? AND project = ? AND subject = ? AND round = ? AND kind = ? AND variant = ? AND role = ? AND caption = ?`
-
-func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim store.AttachLimits, only string) (api.Attachment, []api.Attachment, error) {
+func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim store.AttachLimits, only string) (api.Attachment, error) {
 	if err := store.CheckAttachment(a); err != nil {
-		return a, nil, err
+		return a, err
 	}
-	var replaced []api.Attachment
 	err := s.tx(ctx, func(t *txn) error {
 		if err := t.onlyParticipant(ctx, org, a.Project, a.Subject, only); err != nil {
 			return err
@@ -105,13 +100,6 @@ func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim st
 			return err
 		}
 		a.Round = r.round
-		slot := []any{org, a.Project, a.Subject, a.Round, a.Kind, a.Variant, a.Role, a.Caption}
-		if replaced, err = attachments(ctx, t, `WHERE `+attachmentSlot, slot...); err != nil {
-			return err
-		}
-		if _, err := t.ExecContext(ctx, `DELETE FROM attachments WHERE `+attachmentSlot, slot...); err != nil {
-			return err
-		}
 		var inRound int
 		if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE org = ? AND project = ? AND subject = ? AND round = ?`,
 			org, a.Project, a.Subject, a.Round).Scan(&inRound); err != nil {
@@ -148,7 +136,7 @@ func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim st
 			Data: map[string]any{"approval": r.id, "attachment": a.ID, "kind": a.Kind, "round": a.Round}})
 	})
 	a.CreatedAt = a.CreatedAt.UTC()
-	return a, replaced, err
+	return a, err
 }
 
 func (s *Store) RequestApproval(ctx context.Context, org string, in store.ApprovalInput) (api.Approval, error) {
@@ -457,7 +445,7 @@ func (s *Store) AttachmentByID(ctx context.Context, org, id string) (api.Attachm
 	return as[0], nil
 }
 
-func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string) (api.Attachment, error) {
+func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string, openOnly bool) (api.Attachment, error) {
 	var a api.Attachment
 	err := s.tx(ctx, func(t *txn) error {
 		as, err := attachments(ctx, t, `WHERE org = ? AND id = ?`, org, id)
@@ -468,12 +456,19 @@ func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string) (ap
 			return notFound("attachment", id, "approvals.get")
 		}
 		a = as[0]
+		r, ok, err := getApproval(ctx, t, org, a.Project, a.Subject)
+		if err != nil {
+			return err
+		}
+		if openOnly && (!ok || a.Round != r.round || api.Decided(r.state)) {
+			return api.E(api.CodeConflict, "attach anew: the next round starts empty; deleting from a decided round needs operate scope",
+				"attachment %s belongs to %s's round %d, which is decided", a.ID, a.Subject, a.Round)
+		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM attachments WHERE org = ? AND id = ?`, org, id); err != nil {
 			return err
 		}
-		r, ok, err := getApproval(ctx, t, org, a.Project, a.Subject)
-		if err != nil || !ok {
-			return err
+		if !ok {
+			return nil
 		}
 		if a.Round == r.round {
 			if err := t.evidenceChanged(ctx, org, r.id); err != nil {
@@ -481,7 +476,7 @@ func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string) (ap
 			}
 		}
 		return t.record(ctx, api.Event{Org: org, Type: api.EvAttachmentDeleted, Actor: actor, Project: a.Project,
-			Data: map[string]any{"approval": r.id, "attachment": a.ID}})
+			Data: map[string]any{"approval": r.id, "attachment": a.ID, "kind": a.Kind, "round": a.Round, "uploaded_by": a.UploadedBy}})
 	})
 	return a, err
 }

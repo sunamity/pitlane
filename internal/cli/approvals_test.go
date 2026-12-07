@@ -121,6 +121,20 @@ func TestApprovalCommands(t *testing.T) {
 		t.Fatalf("--head: %+v", req)
 	}
 
+	f.Canned["attachments.delete"] = api.Attachment{ID: "at0000000000000001", Project: "app", Subject: "pr:7", Kind: api.AttachImage, Round: 1, Size: 10, Caption: "Queue"}
+	ta = newTestApp(t, f)
+	if code := ta.run("attachment", "delete", "at0000000000000001"); code != 0 || !strings.Contains(ta.out.String(), `deleted image 10 "Queue" from app pr:7 (round 1): at0000000000000001`) {
+		t.Fatalf("attachment delete: %d %q %s", code, ta.out.String(), ta.errb.String())
+	}
+	if calls := f.CallsOf("attachments.delete"); len(calls) != 1 || calls[0].Path["id"] != "at0000000000000001" {
+		t.Fatalf("delete calls: %+v", calls)
+	}
+	for _, args := range [][]string{{"attachment"}, {"attachment", "delete"}, {"attachment", "remove", "x"}} {
+		if code := newTestApp(t, f).run(args...); code != ExitUsage {
+			t.Errorf("%v: %d", args, code)
+		}
+	}
+
 	for _, cmd := range []string{"approve", "decline"} {
 		if code := newTestApp(t, f).run(cmd, "--project", "app", "--pr", "7"); code != ExitUsage {
 			t.Errorf("pitlane %s exists: %d", cmd, code)
