@@ -188,13 +188,12 @@ type Store interface {
 	//
 	// Attach stores an attachment's row in the subject's current round (opening the next round
 	// after a decision; creating the subject as a draft), refusing past the limits (code
-	// too_large), and replacing the round's attachment of the same kind, variant, role and caption,
-	// which it returns so the caller deletes its file.
+	// too_large). Every attachment is kept: nothing replaces an earlier one.
 	// A change to the current round's attachments counts in its evidence (Approval.Evidence),
 	// so a decision naming what was shown before is refused. only, when set, is a caller below the project's
 	// vcs.expose: it may not write to a subject another name takes part in (forbidden), checked in
 	// the transaction.
-	Attach(ctx context.Context, org string, a api.Attachment, lim AttachLimits, only string) (api.Attachment, []api.Attachment, error)
+	Attach(ctx context.Context, org string, a api.Attachment, lim AttachLimits, only string) (api.Attachment, error)
 	// RequestApproval makes or replaces the pending request of a subject.
 	RequestApproval(ctx context.Context, org string, in ApprovalInput) (api.Approval, error)
 	// DecideApproval decides the pending request: conflict when nothing is pending, or when
@@ -212,8 +211,10 @@ type Store interface {
 	// below vcs.expose).
 	Participants(ctx context.Context, org, project, subject string) ([]string, error)
 	AttachmentByID(ctx context.Context, org, id string) (api.Attachment, error)
-	// DeleteAttachment deletes an attachment's row and returns it.
-	DeleteAttachment(ctx context.Context, org, id, actor string) (api.Attachment, error)
+	// DeleteAttachment deletes an attachment's row and returns it, recording who deleted it.
+	// With openOnly it deletes only from a round not yet decided (conflict otherwise), checked in
+	// the transaction.
+	DeleteAttachment(ctx context.Context, org, id, actor string, openOnly bool) (api.Attachment, error)
 	// PurgeApprovals deletes approvals decided before `before`, or whose pull request closed or
 	// merged before it, with their history and attachments; it returns the stored attachments
 	// it deleted, whose files the caller removes, and how many approvals went.
