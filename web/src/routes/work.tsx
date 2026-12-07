@@ -333,13 +333,79 @@ function Row({ item: it, now, phone }: { item: WorkItem; now: number; phone: boo
   )
 }
 
-function StageHeader({ stage, count }: { stage: Stage; count: number }) {
-  return (
-    <div role="row" className="sticky top-0 z-10 flex h-8 items-center gap-2 border-b border-border/60 bg-subtle/95 pr-4 pl-4 backdrop-blur-sm md:pl-5">
+/** A stage's header; a button that folds the stage when onToggle is given (not while a filter
+ * picks what is shown). */
+function StageHeader({ stage, count, open, onToggle }: { stage: Stage; count: number; open: boolean; onToggle?: () => void }) {
+  const body = (
+    <>
+      {onToggle && <ChevronDownIcon className={cn("-ml-1 size-3.5 shrink-0 text-faint transition-transform", !open && "-rotate-90")} />}
       <StageIcon stage={stage} />
       <span className="text-xs font-medium text-foreground">{STAGE_LABEL[stage] ?? stage}</span>
       <span className="text-xs text-muted-foreground tabular">{count}</span>
       <span className="ml-auto hidden truncate text-2xs text-faint sm:block">{STAGE_NOTE[stage]}</span>
+    </>
+  )
+  const cls = "sticky top-0 z-10 flex h-8 w-full items-center gap-2 border-b border-border/60 bg-subtle/95 pr-4 pl-4 text-left backdrop-blur-sm md:pl-5"
+  return (
+    <div role="row">
+      {onToggle ? (
+        <button type="button" onClick={onToggle} aria-expanded={open} className={cn(cls, "outline-none hover:bg-hover focus-visible:bg-hover")} data-stage-toggle={stage}>
+          {body}
+        </button>
+      ) : (
+        <div className={cls}>{body}</div>
+      )}
+    </div>
+  )
+}
+
+// A stage shows this many items, then a row that shows more.
+const STAGE_PAGE = 20
+// Stages folded until the viewer opens them: released work only grows.
+const FOLDED_BY_DEFAULT = new Set<Stage>(["released"])
+const FOLD_KEY = "pitlane-work-folded"
+
+function readFolds(): Record<string, boolean> {
+  try {
+    return JSON.parse(localStorage.getItem(FOLD_KEY) ?? "{}") as Record<string, boolean>
+  } catch {
+    return {}
+  }
+}
+
+/** A stage's items: folded by default for released work (the viewer's choice is remembered),
+ * opened while a filter or search picks the items, and shown STAGE_PAGE at a time. */
+function StageGroup({ stage, items, filtered, now, phone }: { stage: Stage; items: WorkItem[]; filtered: boolean; now: number; phone: boolean }) {
+  const [folded, setFolded] = React.useState(() => readFolds()[stage] ?? FOLDED_BY_DEFAULT.has(stage))
+  const [limit, setLimit] = React.useState(STAGE_PAGE)
+  const open = filtered || !folded
+  const toggle = () => {
+    const next = !folded
+    setFolded(next)
+    try {
+      localStorage.setItem(FOLD_KEY, JSON.stringify({ ...readFolds(), [stage]: next }))
+    } catch {
+      /* remembered for this page only */
+    }
+  }
+  const left = items.length - limit
+  return (
+    <div role="rowgroup" data-stage-group={stage} data-open={open || undefined}>
+      <StageHeader stage={stage} count={items.length} open={open} onToggle={filtered ? undefined : toggle} />
+      {open && items.slice(0, limit).map((it) => <Row key={it.key} item={it} now={now} phone={phone} />)}
+      {open && left > 0 && (
+        <div role="row" className="border-b border-border/60">
+          <button
+            type="button"
+            onClick={() => setLimit((n) => n + STAGE_PAGE)}
+            className="flex h-9 w-full items-center gap-2 pr-4 pl-4 text-left text-xs text-muted-foreground outline-none hover:bg-hover hover:text-foreground focus-visible:bg-hover md:pl-5"
+            data-show-more={stage}
+          >
+            Show {Math.min(STAGE_PAGE, left)} more
+            <span className="text-faint tabular">· {left} not shown</span>
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -721,14 +787,7 @@ export function WorkPage() {
               </EmptyState>
             </div>
           ) : (
-            visible.map((s) => (
-              <div key={s.stage} role="rowgroup" data-stage-group={s.stage}>
-                <StageHeader stage={s.stage} count={s.items.length} />
-                {s.items.map((it) => (
-                  <Row key={it.key} item={it} now={now} phone={phone} />
-                ))}
-              </div>
-            ))
+            visible.map((s) => <StageGroup key={s.stage} stage={s.stage} items={s.items} filtered={filtered} now={now} phone={phone} />)
           )}
         </div>
       </div>
