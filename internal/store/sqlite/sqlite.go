@@ -132,6 +132,25 @@ CREATE TABLE IF NOT EXISTS attachments (
 	created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS attachments_by ON attachments (org, uploaded_by_fold);
 CREATE INDEX IF NOT EXISTS attachments_subject ON attachments (org, project, subject, round);
+CREATE TABLE IF NOT EXISTS issue_projects (
+	org TEXT NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, next_number INTEGER NOT NULL,
+	PRIMARY KEY (org, project), UNIQUE (org, key));
+CREATE TABLE IF NOT EXISTS issues (
+	org TEXT NOT NULL, project TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+	status TEXT NOT NULL, priority TEXT NOT NULL, labels TEXT NOT NULL, assignee TEXT NOT NULL, created_by TEXT NOT NULL,
+	created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER, ext_system TEXT NOT NULL, ext_id TEXT NOT NULL,
+	ext_url TEXT NOT NULL, revision INTEGER NOT NULL, comments INTEGER NOT NULL, seq INTEGER NOT NULL,
+	PRIMARY KEY (org, project, number));
+CREATE INDEX IF NOT EXISTS issues_status ON issues (org, project, status);
+CREATE UNIQUE INDEX IF NOT EXISTS issues_external ON issues (org, project, ext_system, ext_id) WHERE ext_id != '';
+CREATE TABLE IF NOT EXISTS issue_activity (
+	org TEXT NOT NULL, project TEXT NOT NULL, number INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+	by TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL, data TEXT NOT NULL, external_id TEXT NOT NULL,
+	PRIMARY KEY (org, project, number, seq));
+CREATE UNIQUE INDEX IF NOT EXISTS issue_activity_external ON issue_activity (org, project, number, external_id) WHERE external_id != '';
+CREATE TABLE IF NOT EXISTS issue_links (
+	org TEXT NOT NULL, project TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
+	source TEXT NOT NULL, by TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (org, project, number, kind, ref));
 `
 
 // Open opens (creating if needed) the database in WAL mode.

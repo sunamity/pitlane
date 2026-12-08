@@ -80,6 +80,40 @@ func (t *txn) subject(ctx context.Context, org, project, subject string) (approv
 	return r, err
 }
 
+// insertAttachment stores a's row in its subject's round, refusing past
+// api.MaxAttachmentsPerRound (with next, and where saying which round) and past the project's
+// and the server's caps (lim), and fills in its id and time.
+func (t *txn) insertAttachment(ctx context.Context, org string, a *api.Attachment, lim store.AttachLimits, next, where string) error {
+	var inRound int
+	if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE org = ? AND project = ? AND subject = ? AND round = ?`,
+		org, a.Project, a.Subject, a.Round).Scan(&inRound); err != nil {
+		return err
+	}
+	if inRound >= api.MaxAttachmentsPerRound {
+		return api.E(api.CodeTooLarge, next, "%s already has %d attachments %s", a.Subject, inRound, where)
+	}
+	if a.Stored() {
+		var project, total int64
+		if err := t.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN project = ? THEN size END), 0), COALESCE(SUM(size), 0) FROM attachments WHERE org = ?`,
+			a.Project, org).Scan(&project, &total); err != nil {
+			return err
+		}
+		if lim.Project > 0 && project+a.Size > lim.Project {
+			return api.E(api.CodeTooLarge, "delete attachments, or raise attachments_project_max (settings.put)",
+				"project %s's attachments would take %s, over attachments_project_max (%s)", a.Project, api.FormatSize(project+a.Size), api.FormatSize(lim.Project))
+		}
+		if lim.Total > 0 && total+a.Size > lim.Total {
+			return api.E(api.CodeTooLarge, "delete attachments, or raise attachments_total_max (settings.put)",
+				"the server's attachments would take %s, over attachments_total_max (%s)", api.FormatSize(total+a.Size), api.FormatSize(lim.Total))
+		}
+	}
+	a.ID, a.CreatedAt = newID("at"), t.now
+	_, err := t.ExecContext(ctx, `INSERT INTO attachments (id, org, project, subject, round, kind, variant, role, caption, content_type, size, url, file,
+		uploaded_by, uploaded_by_fold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, org, a.Project, a.Subject, a.Round, a.Kind,
+		a.Variant, a.Role, a.Caption, a.ContentType, a.Size, a.URL, a.File, a.UploadedBy, api.FoldName(a.UploadedBy), ms(t.now))
+	return err
+}
+
 // evidenceChanged records a change to the current round's attachments: a decision on what was
 // shown before is refused (DecideApproval).
 func (t *txn) evidenceChanged(ctx context.Context, org, id string) error {
@@ -91,6 +125,9 @@ func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim st
 	if err := store.CheckAttachment(a); err != nil {
 		return a, err
 	}
+	if _, issue := api.ParseIssueSubject(a.Subject); issue {
+		return a, api.E(api.CodeBadRequest, "issues.attach", "%s is an issue's subject, not an approval's", a.Subject)
+	}
 	err := s.tx(ctx, func(t *txn) error {
 		if err := t.onlyParticipant(ctx, org, a.Project, a.Subject, only); err != nil {
 			return err
@@ -100,33 +137,7 @@ func (s *Store) Attach(ctx context.Context, org string, a api.Attachment, lim st
 			return err
 		}
 		a.Round = r.round
-		var inRound int
-		if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE org = ? AND project = ? AND subject = ? AND round = ?`,
-			org, a.Project, a.Subject, a.Round).Scan(&inRound); err != nil {
-			return err
-		}
-		if inRound >= api.MaxAttachmentsPerRound {
-			return api.E(api.CodeTooLarge, "attachments.delete some, or ask for approval with fewer", "%s already has %d attachments in this round", a.Subject, inRound)
-		}
-		if a.Stored() {
-			var project, total int64
-			if err := t.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN project = ? THEN size END), 0), COALESCE(SUM(size), 0) FROM attachments WHERE org = ?`,
-				a.Project, org).Scan(&project, &total); err != nil {
-				return err
-			}
-			if lim.Project > 0 && project+a.Size > lim.Project {
-				return api.E(api.CodeTooLarge, "delete attachments, or raise attachments_project_max (settings.put)",
-					"project %s's attachments would take %s, over attachments_project_max (%s)", a.Project, api.FormatSize(project+a.Size), api.FormatSize(lim.Project))
-			}
-			if lim.Total > 0 && total+a.Size > lim.Total {
-				return api.E(api.CodeTooLarge, "delete attachments, or raise attachments_total_max (settings.put)",
-					"the server's attachments would take %s, over attachments_total_max (%s)", api.FormatSize(total+a.Size), api.FormatSize(lim.Total))
-			}
-		}
-		a.ID, a.CreatedAt = newID("at"), t.now
-		if _, err := t.ExecContext(ctx, `INSERT INTO attachments (id, org, project, subject, round, kind, variant, role, caption, content_type, size, url, file,
-			uploaded_by, uploaded_by_fold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, org, a.Project, a.Subject, a.Round, a.Kind,
-			a.Variant, a.Role, a.Caption, a.ContentType, a.Size, a.URL, a.File, a.UploadedBy, api.FoldName(a.UploadedBy), ms(t.now)); err != nil {
+		if err := t.insertAttachment(ctx, org, &a, lim, "attachments.delete some, or ask for approval with fewer", "in this round"); err != nil {
 			return err
 		}
 		if err := t.evidenceChanged(ctx, org, r.id); err != nil {
@@ -456,6 +467,10 @@ func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string, ope
 			return notFound("attachment", id, "approvals.get")
 		}
 		a = as[0]
+		if number, issue := api.ParseIssueSubject(a.Subject); issue {
+			// An issue's attachment: no rounds to decide, so openOnly does not apply.
+			return t.deleteIssueAttachment(ctx, org, number, a, actor)
+		}
 		r, ok, err := getApproval(ctx, t, org, a.Project, a.Subject)
 		if err != nil {
 			return err

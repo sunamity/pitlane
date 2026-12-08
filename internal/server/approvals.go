@@ -10,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -362,6 +363,19 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.receiveAttachment(c, api.Attachment{Project: p.Name, Subject: subject}, nil,
+		func(ctx context.Context, a api.Attachment, lim store.AttachLimits) (api.Attachment, error) {
+			return s.store.Attach(ctx, c.org(), a, lim, only)
+		})
+}
+
+// receiveAttachment reads an upload (approvals.attach, issues.attach) into an attachment of
+// base's project and subject: its metadata from the query or the multipart fields before the
+// file (fill reads what else the operation takes), the file checked by its first bytes and
+// stored under a random name, or an external link; save records its row, and the file is
+// removed when that fails.
+func (s *Server) receiveAttachment(c *call, base api.Attachment, fill func(meta url.Values, a *api.Attachment) error,
+	save func(ctx context.Context, a api.Attachment, lim store.AttachLimits) (api.Attachment, error)) (any, error) {
 	if !s.attachBuckets.take(c.p.Name, s.now()) {
 		return nil, api.E(api.CodeBusy, "retry in a few seconds", "%s uploads too fast: at most %d at once, then one every %s", c.p.Name, attachBurst, attachRefill)
 	}
@@ -414,8 +428,14 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 		body = http.MaxBytesReader(c.w, c.r.Body, one)
 	}
 
-	a := api.Attachment{Project: p.Name, Subject: subject, Kind: meta.Get("kind"), Variant: meta.Get("variant"), Role: meta.Get("role"),
+	a := api.Attachment{Project: base.Project, Subject: base.Subject, Kind: meta.Get("kind"), Variant: meta.Get("variant"), Role: meta.Get("role"),
 		Caption: meta.Get("caption"), URL: meta.Get("url"), UploadedBy: c.p.Name}
+	if fill != nil {
+		if err := fill(meta, &a); err != nil {
+			return nil, err
+		}
+	}
+	lim := store.AttachLimits{Project: projectMax, Total: totalMax}
 	if a.URL != "" {
 		if n, _ := io.ReadFull(body, make([]byte, 1)); n > 0 {
 			return nil, api.E(api.CodeBadRequest, "", "send a file or a url, not both")
@@ -423,8 +443,7 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 		if a.Kind == "" {
 			a.Kind = api.AttachPreview
 		}
-		stored, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
-		return stored, err
+		return save(ctx, a, lim)
 	}
 
 	head := make([]byte, 512)
@@ -451,7 +470,7 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 		return nil, err
 	}
 
-	dir := filepath.Join(s.attachmentsDir(), org, p.Name)
+	dir := filepath.Join(s.attachmentsDir(), org, base.Project)
 	tmpDir := filepath.Join(s.attachmentsDir(), ".tmp")
 	for _, d := range []string{dir, tmpDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
@@ -484,7 +503,7 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 	if err := os.Rename(f.Name(), dst); err != nil {
 		return nil, err
 	}
-	stored, err := s.store.Attach(ctx, org, a, store.AttachLimits{Project: projectMax, Total: totalMax}, only)
+	stored, err := save(ctx, a, lim)
 	if err != nil {
 		os.Remove(dst)
 		return nil, err
@@ -516,6 +535,9 @@ func (s *Server) attachment(c *call) (api.Attachment, error) {
 	p, err := s.store.Project(c.r.Context(), c.org(), a.Project)
 	if err != nil {
 		return a, err
+	}
+	if _, issue := api.ParseIssueSubject(a.Subject); issue {
+		return a, issuesHidden(c, p)
 	}
 	return a, s.approvalHidden(c, p, a.Subject)
 }
@@ -557,8 +579,9 @@ func (s *Server) attachmentsDelete(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// submit deletes its own uploads from a round not yet decided; operate deletes any, also
-	// from a decided round (a screenshot that shows what it should not).
+	// submit deletes its own uploads from a round not yet decided (of an issue: any time);
+	// operate deletes any, also from a decided round (a screenshot that shows what it should
+	// not). The store tells issues' from approvals'.
 	operate := api.ScopeAllows(c.p.Scopes, api.ScopeOperate)
 	if !api.SameSubmitter(a.UploadedBy, c.p.Name) && !operate {
 		return nil, api.E(api.CodeForbidden, "ask its uploader or someone with operate scope", "attachment %s was uploaded by %s; deleting another's needs operate scope", a.ID, a.UploadedBy)

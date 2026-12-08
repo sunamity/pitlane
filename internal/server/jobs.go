@@ -46,7 +46,13 @@ func (s *Server) submit(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images})
+	res, err := s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images})
+	if err != nil {
+		return nil, err
+	}
+	// The request's labels: a submission that joined an existing job is linked too.
+	s.linkSubmittedJob(c.r.Context(), c, res.Job, req.Labels[api.LabelIssue])
+	return res, nil
 }
 
 func (s *Server) jobsList(c *call) (any, error) {

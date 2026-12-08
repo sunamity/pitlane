@@ -95,6 +95,11 @@ func Run(t *testing.T, open Factory) {
 		{"ApprovalLabel", testApprovalLabel},
 		{"ApprovalLimits", testApprovalLimits},
 		{"ApprovalRetention", testApprovalRetention},
+		{"Issues", testIssues},
+		{"IssueKeys", testIssueKeys},
+		{"IssueLinks", testIssueLinks},
+		{"IssueAttachments", testIssueAttachments},
+		{"IssueImport", testIssueImport},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

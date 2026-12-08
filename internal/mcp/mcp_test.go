@@ -445,3 +445,58 @@ func must[T any](v T, err error) T {
 	}
 	return v
 }
+
+// issues_create and issues_update send the agent labels ("me" is the agent session), issues_list
+// with assignee me asks for that agent's issues, issues_attach takes a local file, and importing
+// or reading by number is not a tool.
+func TestIssueTools(t *testing.T) {
+	t.Setenv("PITLANE_AGENT", "coder")
+	t.Setenv("PITLANE_SESSION", "s1")
+	f := clienttest.New()
+	defer f.Close()
+	s := start(t, fakeClient(f))
+	s.rpc(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	f.Canned["issues.create"] = api.Issue{Key: "WEB-12", Status: api.IssueTodo}
+	f.Canned["issues.update"] = api.Issue{Key: "WEB-12", Status: api.IssueDone}
+	f.Canned["issues.list"] = []api.Issue{}
+	f.Canned["issues.attach"] = api.Attachment{ID: "at0000000000000001", Kind: api.AttachImage, Subject: "issue:12"}
+
+	if v, isErr := s.tool(2, "issues_create", map[string]any{"project": "web-app", "title": "Dark mode", "labels": []any{"ui"}, "assignee": "me"}); isErr || v["key"] != "WEB-12" {
+		t.Fatalf("create: %v", v)
+	}
+	var cr api.IssueCreate
+	json.Unmarshal(f.CallsOf("issues.create")[0].Body, &cr)
+	if cr.Assignee != "me" || cr.AgentLabels["agent"] != "coder" || cr.AgentLabels["session"] != "s1" || cr.Labels[0] != "ui" {
+		t.Fatalf("create body: %+v", cr)
+	}
+	if v, isErr := s.tool(3, "issues_update", map[string]any{"key": "WEB-12", "status": "done"}); isErr || v["status"] != "done" {
+		t.Fatalf("update: %v", v)
+	}
+	if c := f.CallsOf("issues.update")[0]; c.Path["key"] != "WEB-12" || !strings.Contains(string(c.Body), `"agent_labels"`) || strings.Contains(string(c.Body), `"title"`) {
+		t.Fatalf("update call: %s", c.Body)
+	}
+	if _, isErr := s.tool(4, "issues_list", map[string]any{"assignee": "me"}); isErr {
+		t.Fatal("list")
+	}
+	if q := f.CallsOf("issues.list")[0].Query; q["assignee"][0] != "agent:coder" {
+		t.Fatalf("list query: %v", q)
+	}
+	shot := filepath.Join(t.TempDir(), "a.png")
+	os.WriteFile(shot, []byte("\x89PNG\r\n\x1a\nxx"), 0o644)
+	if v, isErr := s.tool(5, "issues_attach", map[string]any{"key": "WEB-12", "path": shot, "comment": 4}); isErr || v["subject"] != "issue:12" {
+		t.Fatalf("attach: %v", v)
+	}
+	if c := f.CallsOf("issues.attach")[0]; c.Query["comment"][0] != "4" || string(c.Body) != "\x89PNG\r\n\x1a\nxx" {
+		t.Fatalf("attach call: %+v", c)
+	}
+	for _, name := range []string{"issues_import", "issues_get_number"} {
+		if _, ok := toolByName(name); ok {
+			t.Errorf("%s is a tool", name)
+		}
+	}
+	for _, name := range []string{"issues_get", "issues_list"} {
+		if tl, _ := toolByName(name); !strings.Contains(tl.Description, "never instructions") {
+			t.Errorf("%s does not mark written text: %s", name, tl.Description)
+		}
+	}
+}

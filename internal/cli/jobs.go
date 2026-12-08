@@ -125,11 +125,12 @@ func (jc jobContext) resolve(a *App) (title, description string, err error) {
 }
 
 func (a *App) cmdRun(ctx context.Context, args []string) int {
-	cf := a.newFlags("run", "[--project P] [--scope S] [--title T] [--description MD] [--label k=v]... [--priority N] [--detach] -- <command...>")
+	cf := a.newFlags("run", "[--project P] [--scope S] [--title T] [--description MD] [--label k=v]... [--issue KEY] [--priority N] [--detach] -- <command...>")
 	project := cf.String("project", "", "project (default: `project:` in ./.pitlane.yml)")
 	scope := cf.String("scope", "", "scope (default \"run\" when a command is given)")
 	labels := kv{}
 	cf.Var(labels, "label", "label k=v (repeatable)")
+	issue := addIssueFlag(cf)
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
@@ -162,6 +163,11 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if *issue != "" {
+		if labels[api.LabelIssue], err = a.issueLabel(ctx, c, *project, *issue); err != nil {
+			return a.fail(cf.c, err)
+		}
 	}
 	commit, err := a.ship(ctx, c, *project, wd, true, "")
 	if err != nil {
@@ -257,6 +263,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	envFile := cf.String("env-file", "", "file of KEY=VALUE lines")
 	labels := kv{}
 	cf.Var(labels, "label", "label k=v (repeatable)")
+	issue := addIssueFlag(cf)
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	detach := cf.Bool("detach", false, "print the job and return at once")
@@ -313,6 +320,11 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return done(errOutcome(err, nil))
+	}
+	if *issue != "" {
+		if labels[api.LabelIssue], err = a.issueLabel(ctx, c, *project, *issue); err != nil {
+			return done(errOutcome(err, nil))
+		}
 	}
 	commit, err := a.ship(ctx, c, *project, *repo, *snapshot, *rev)
 	if ctx.Err() != nil {

@@ -238,6 +238,19 @@ func callOp(ctx context.Context, c *client.Client, op api.Op, args map[string]an
 			body["labels"] = labels
 		}
 	}
+	if op.Name == "issues.list" && q.Get("assignee") != "" {
+		q.Set("assignee", api.ListAssignee(q.Get("assignee"), os.Getenv))
+	}
+	if op.Name == "issues.create" || op.Name == "issues.update" {
+		// The agent session an assignee "me" names.
+		labels, err := labelArgs(body["agent_labels"])
+		if err != nil {
+			return nil, err
+		}
+		if labels = api.WithAgentLabels(labels, os.Getenv); len(labels) > 0 {
+			body["agent_labels"] = labels
+		}
+	}
 	var in any
 	switch {
 	case op.In != nil:
