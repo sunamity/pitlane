@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 )
@@ -144,55 +145,35 @@ func maskMarkdown(s string) string {
 		hide(fenceFrom, len(b))
 	}
 	maskIndentedCode(b, hide)
-	// Inline code: a run of backticks to the next run of as many.
+	// Inline code spans and HTML comments, left to right outside code blocks: whichever opens
+	// first wins (as in CommonMark), so a backtick inside a comment pairs with nothing past its
+	// "-->", and a "<!--" inside a code span opens no comment. A span is a run of backticks to the
+	// next run of as many; a comment "<!--" to the next "-->", also over several lines (a pull
+	// request template's "<!-- Closes WEB-123 -->" is no closing). An unclosed one hides nothing.
 	for i := 0; i < len(b); {
-		if b[i] != '`' {
+		switch {
+		case b[i] == '`':
+			j := i
+			for j < len(b) && b[j] == '`' {
+				j++
+			}
+			if closeAt := closingRun(b, j, j-i); closeAt >= 0 {
+				hide(i, closeAt)
+				i = closeAt
+			} else {
+				i = j
+			}
+		case b[i] == '<' && bytes.HasPrefix(b[i:], []byte("<!--")):
+			if e := bytes.Index(b[i+4:], []byte("-->")); e >= 0 {
+				end := i + 4 + e + 3
+				hide(i, end)
+				i = end
+			} else {
+				i += 4
+			}
+		default:
 			i++
-			continue
 		}
-		j := i
-		for j < len(b) && b[j] == '`' {
-			j++
-		}
-		n := j - i
-		closeAt := -1
-		for k := j; k < len(b); {
-			if b[k] != '`' {
-				k++
-				continue
-			}
-			m := k
-			for m < len(b) && b[m] == '`' {
-				m++
-			}
-			if m-k == n {
-				closeAt = m
-				break
-			}
-			k = m
-		}
-		if closeAt < 0 {
-			i = j
-			continue
-		}
-		hide(i, closeAt)
-		i = closeAt
-	}
-	// HTML comments closed by "-->", also over several lines, outside code (a pull request
-	// template's "<!-- Closes WEB-123 -->" is no closing). An unclosed "<!--" hides nothing.
-	for i := 0; i < len(b); {
-		k := strings.Index(string(b[i:]), "<!--")
-		if k < 0 {
-			break
-		}
-		k += i
-		e := strings.Index(string(b[k+4:]), "-->")
-		if e < 0 {
-			break
-		}
-		end := k + 4 + e + 3
-		hide(k, end)
-		i = end
 	}
 	// URLs: http:// or https:// to the next space.
 	lower := strings.ToLower(string(b))
@@ -215,6 +196,25 @@ func maskMarkdown(s string) string {
 		i = end
 	}
 	return string(b)
+}
+
+// closingRun is the end of the first run of exactly n backticks in b from i, or -1.
+func closingRun(b []byte, i, n int) int {
+	for i < len(b) {
+		if b[i] != '`' {
+			i++
+			continue
+		}
+		m := i
+		for m < len(b) && b[m] == '`' {
+			m++
+		}
+		if m-i == n {
+			return m
+		}
+		i = m
+	}
+	return -1
 }
 
 // blank reports a space or tab: what may stand between a closing word and its id (not a line
