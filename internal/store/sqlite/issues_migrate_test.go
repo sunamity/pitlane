@@ -148,7 +148,7 @@ func TestOpenMigratesIssues(t *testing.T) {
 	}
 }
 
-// A key v0.6.0 claimed counts as claimed at the upgrade: no pull request merged before it closes
+// A key v0.6.0 claimed, and an issue it imported, count from the upgrade: no pull request merged before it closes
 // issues. A key claimed later records its time.
 func TestOpenMigratesIssueClaims(t *testing.T) {
 	ctx := context.Background()
@@ -161,7 +161,12 @@ func TestOpenMigratesIssueClaims(t *testing.T) {
 	for _, q := range []string{`DROP TABLE issue_projects`,
 		`CREATE TABLE issue_projects (org TEXT NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, next_number INTEGER NOT NULL,
 			PRIMARY KEY (org, project), UNIQUE (org, key))`,
-		`INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 4)`} {
+		`INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 4)`,
+		`DROP TABLE issues`, issuesV060,
+		`INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by, created_at, updated_at,
+			closed_at, ext_system, ext_id, ext_url, revision, comments, seq) VALUES
+			('default', 'web-app', 1, 'native', '', 'todo', 'none', '[]', '', 'dev-a', 1000, 1000, NULL, '', '', '', 1, 0, 1),
+			('default', 'web-app', 2, 'imported', '', 'todo', 'none', '[]', '', 'dev-a', 1000, 1000, NULL, 'tracker', 'x2', '', 1, 0, 1)`} {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -179,6 +184,118 @@ func TestOpenMigratesIssueClaims(t *testing.T) {
 	if at := fromMs(claimed); at.Before(before) || at.After(time.Now().Add(time.Second)) {
 		t.Fatalf("claimed_at after the upgrade: %v", at)
 	}
+	// An issue imported before counts as imported at the upgrade; one filed in Pitlane has none.
+	var native, imported int64
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT imported_at FROM issues WHERE number = 1), (SELECT imported_at FROM issues WHERE number = 2)`).
+		Scan(&native, &imported); err != nil {
+		t.Fatal(err)
+	}
+	if at := fromMs(imported); native != 0 || at.Before(before) || at.After(time.Now().Add(time.Second)) {
+		t.Fatalf("imported_at after the upgrade: native %d, imported %v", native, at)
+	}
 }
 
 func ptrTo[T any](v T) *T { return &v }
+
+// An issue row whose project has no key row (an orphan) never fails the open: it is indexed
+// from its own fields.
+func TestBackfillOrphanIssue(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by,
+		created_at, updated_at, ext_system, ext_id, ext_url, revision, comments, seq) VALUES ('default', 'gone', 1, 'Orphan', '', 'todo', 'high',
+		'["UI"]', '', 'x', 1000, 1000, '', '', '', 1, 0, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatalf("an orphan issue failed the open: %v", err)
+	}
+	defer s.Close()
+	var search, labels string
+	var rank int
+	if err := s.db.QueryRowContext(ctx, `SELECT search, labels_fold, priority_rank FROM issues WHERE project = 'gone'`).Scan(&search, &labels, &rank); err != nil {
+		t.Fatal(err)
+	}
+	_, wantRank := store.IssueRank(api.IssueTodo, api.PriorityHigh)
+	if search != store.IssueSearchText("", "Orphan", []string{"UI"}) || labels != toJSON(store.FoldLabels([]string{"UI"})) || rank != wantRank {
+		t.Fatalf("orphan indexed: %q %s %d", search, labels, rank)
+	}
+}
+
+// Stored ranks follow the order of api.IssueStatuses and api.IssuePriorities they were written
+// in (meta issue_ranks): an open by a build with another order, or by one that recorded none
+// (v0.6.1), recomputes them all; one with the same order leaves them.
+func TestRerankIssues(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 3)`)
+	for n, st := range map[int][2]string{1: {api.IssueBacklog, api.PriorityLow}, 2: {api.IssueInReview, api.PriorityUrgent}} {
+		exec(`INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by, created_at, updated_at,
+			ext_system, ext_id, ext_url, revision, comments, seq, status_rank, priority_rank, search) VALUES ('default', 'web-app', ?, 't', '', ?, ?,
+			'[]', '', 'x', 1000, 1000, '', '', '', 1, 0, 1, 77, 77, 'indexed')`, n, st[0], st[1])
+	}
+	ranks := func() map[int][2]int {
+		t.Helper()
+		rows, err := s.db.QueryContext(ctx, `SELECT number, status_rank, priority_rank FROM issues`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[int][2]int{}
+		for rows.Next() {
+			var n, sr, pr int
+			rows.Scan(&n, &sr, &pr)
+			out[n] = [2]int{sr, pr}
+		}
+		return out
+	}
+	reopen := func() {
+		t.Helper()
+		s.Close()
+		if s, err = Open(ctx, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The same order recorded: stale ranks stay (nothing says they are stale).
+	reopen()
+	if r := ranks(); r[1] != [2]int{77, 77} {
+		t.Fatalf("recomputed without a change of order: %v", r)
+	}
+	// Another order recorded, then none (as v0.6.1 left it): recomputed each time.
+	for _, set := range []string{`UPDATE meta SET v = 'done,todo;none' WHERE k = 'issue_ranks'`, `DELETE FROM meta WHERE k = 'issue_ranks'`} {
+		exec(`UPDATE issues SET status_rank = 77, priority_rank = 77`)
+		exec(set)
+		reopen()
+		s1, p1 := store.IssueRank(api.IssueBacklog, api.PriorityLow)
+		s2, p2 := store.IssueRank(api.IssueInReview, api.PriorityUrgent)
+		if r := ranks(); r[1] != [2]int{s1, p1} || r[2] != [2]int{s2, p2} {
+			t.Fatalf("%s: %v", set, r)
+		}
+		var v string
+		if err := s.db.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'issue_ranks'`).Scan(&v); err != nil || v != issueRanks() {
+			t.Fatalf("recorded order: %q %v", v, err)
+		}
+	}
+	defer s.Close()
+	l, err := s.Issues(ctx, "default", store.IssueFilter{})
+	if err != nil || len(l.Issues) != 2 || l.Issues[0].Key != "WEB-2" {
+		t.Fatalf("listed in the new order: %+v %v", l, err)
+	}
+}

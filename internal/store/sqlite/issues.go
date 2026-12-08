@@ -114,36 +114,40 @@ func (t *txn) indexIssue(ctx context.Context, org string, r issueRow) error {
 }
 
 // backfillIssues indexes the issues written before lists were filtered in the store (v0.6.0):
-// those whose search text is still empty. It runs at every open and finds none once done.
+// those whose search text is still empty. It runs at every open and finds none once done. It
+// reads the rows themselves, so an issue whose project's key row is missing is indexed too
+// (without its id in the search text) rather than failing the open.
 func (s *Store) backfillIssues(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT org, project, number FROM issues WHERE search = ''`)
+	rows, err := s.db.QueryContext(ctx, `SELECT i.org, i.project, i.number, COALESCE(k.key, ''), i.title, i.status, i.priority, i.labels, i.assignee
+		FROM issues i LEFT JOIN issue_projects k ON k.org = i.org AND k.project = i.project WHERE i.search = ''`)
 	if err != nil {
 		return err
 	}
-	type ref struct {
-		org, project string
-		number       int
+	type todo struct {
+		org string
+		r   issueRow
 	}
-	var todo []ref
+	var all []todo
 	for rows.Next() {
-		var r ref
-		if err := rows.Scan(&r.org, &r.project, &r.number); err != nil {
+		var d todo
+		var key, labels, assignee string
+		if err := rows.Scan(&d.org, &d.r.Project, &d.r.Number, &key, &d.r.Title, &d.r.Status, &d.r.Priority, &labels, &assignee); err != nil {
 			rows.Close()
 			return err
 		}
-		todo = append(todo, r)
+		if key != "" {
+			d.r.Key = api.IssueID(key, d.r.Number)
+		}
+		d.r.Labels, d.r.Assignee = emptyIfNil(fromJSON[[]string](labels)), fromJSON[*api.Assignee](assignee)
+		all = append(all, d)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(todo) == 0 {
+	if err := rows.Err(); err != nil || len(all) == 0 {
 		return err
 	}
 	return s.tx(ctx, func(t *txn) error {
-		for _, ref := range todo {
-			r, err := getIssue(ctx, t, ref.org, ref.project, ref.number)
-			if err != nil {
-				return err
-			}
-			if err := t.indexIssue(ctx, ref.org, r); err != nil {
+		for _, d := range all {
+			if err := t.indexIssue(ctx, d.org, d.r); err != nil {
 				return err
 			}
 		}
@@ -699,6 +703,12 @@ func (s *Store) ImportIssue(ctx context.Context, org, project string, in api.Iss
 			if err := t.insertIssue(ctx, org, r); err != nil {
 				return err
 			}
+			// When it came into Pitlane, its created_at being the other tracker's: no pull
+			// request merged before closes it (syncIssues).
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET imported_at = ? WHERE org = ? AND project = ? AND number = ?`,
+				ms(t.now), org, project, number); err != nil {
+				return err
+			}
 			if err := t.issueEvent(ctx, org, api.EvIssueCreated, actor, r, map[string]any{"imported": true}); err != nil {
 				return err
 			}
@@ -984,9 +994,9 @@ func (t *txn) issueKey(ctx context.Context, org, project string) (string, time.T
 //     at the pull request's next change.
 //   - A link is added once: the sync never links an issue again to a pull request it was linked
 //     to before, so issues.unlink holds.
-//   - A pull request closes only issues filed before it merged, and only when it merged after
-//     the project's first issue: an older merge (the first sync of a repository, an import that
-//     keeps numbers) only links.
+//   - A pull request closes only issues filed (or imported) before it merged, and only when it
+//     merged after the project's first issue: an older merge (the first sync of a repository,
+//     an import that keeps numbers) only links.
 //   - An issue that is already closed stays as it is, and one that was closed by a pull request
 //     is never closed by it again (reopened, it stays open).
 func (t *txn) syncIssues(ctx context.Context, org, project, key string, claimed time.Time, u store.WorkUpdate, before map[int]storedPR) error {
@@ -1016,14 +1026,34 @@ func (t *txn) syncIssues(ctx context.Context, org, project, key string, claimed 
 					return err
 				}
 			}
-			if merged && m.Closes && pr.MergedAt.After(r.CreatedAt) {
-				if err := t.closeByPR(ctx, org, &r, pr); err != nil {
+			if merged && m.Closes {
+				filed, err := t.filedAt(ctx, org, r)
+				if err != nil {
 					return err
+				}
+				if pr.MergedAt.After(filed) {
+					if err := t.closeByPR(ctx, org, &r, pr); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// filedAt is when r came into Pitlane: its created_at, or when it was imported if later (an
+// imported issue keeps the other tracker's created_at).
+func (t *txn) filedAt(ctx context.Context, org string, r issueRow) (time.Time, error) {
+	var imported int64
+	if err := t.QueryRowContext(ctx, `SELECT imported_at FROM issues WHERE org = ? AND project = ? AND number = ?`,
+		org, r.Project, r.Number).Scan(&imported); err != nil {
+		return time.Time{}, err
+	}
+	if at := fromMs(imported); imported > 0 && at.After(r.CreatedAt) {
+		return at, nil
+	}
+	return r.CreatedAt, nil
 }
 
 // activityData is the data of r's activity entries of a kind, oldest first.
