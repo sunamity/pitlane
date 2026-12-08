@@ -250,6 +250,32 @@ func TestSyncIssuesNoRetroactiveClose(t *testing.T) {
 	}
 }
 
+// An issue imported after a pull request merged is not closed by it, though the project had
+// issues then and the issue's created_at (the other tracker's) is older still.
+func TestSyncIssuesImportedLater(t *testing.T) {
+	e := newEnv(t, api.ReleaseTags)
+	e.clock.set(now0.Add(-30 * 24 * time.Hour))
+	e.withIssues(1) // WEB-1 claims the key a month ago
+	e.clock.set(now0)
+	in := api.IssueImport{Number: 2, Title: "imported", CreatedBy: "dev-a", CreatedAt: now0.Add(-365 * 24 * time.Hour),
+		External: api.IssueExternal{System: "tracker", ID: "x2"}}
+	if _, err := e.st.ImportIssue(e.ctx, api.DefaultOrg, "app", in, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	e.gh.Do(func(f *vcstest.Fake) {
+		f.PRs = []vcstest.PR{{Number: 40, Title: "fix: a", Body: "Fixes WEB-1\nFixes WEB-2", HeadRef: "fix/a", HeadSHA: sha(40), BaseRef: "main",
+			State: "open", Updated: now0.Add(-8 * 24 * time.Hour)}}
+		merge(f, now0.Add(-7*24*time.Hour), 40)
+	})
+	e.mustSync()
+	if is := e.issue(1); is.Status != api.IssueDone || len(closedBy(is)) != 1 {
+		t.Errorf("WEB-1, filed before the merge: %s %+v", is.Status, is.Activity)
+	}
+	if is := e.issue(2); is.Status != api.IssueTodo || len(closedBy(is)) != 0 || !slices.Equal(linkRefs(is), []string{"pr pr:40 auto vcs"}) {
+		t.Errorf("WEB-2, imported after the merge: %s %v %+v", is.Status, linkRefs(is), is.Activity)
+	}
+}
+
 // Only a merge into the default branch closes issues, by a closing word or by the branch; a
 // merge into another base only links.
 func TestSyncIssuesOtherBase(t *testing.T) {

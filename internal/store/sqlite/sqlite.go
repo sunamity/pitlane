@@ -253,6 +253,10 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// older merge closes anything.
 	{"issue_projects", "claimed_at", "INTEGER NOT NULL DEFAULT 0",
 		"UPDATE issue_projects SET claimed_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"},
+	// When an imported issue was imported (0: filed in Pitlane): the VCS sync closes it only by
+	// pull requests merged after. Issues imported before (v0.6.1) count from the upgrade.
+	{"issues", "imported_at", "INTEGER NOT NULL DEFAULT 0",
+		"UPDATE issues SET imported_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) WHERE ext_id != ''"},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

@@ -23,8 +23,8 @@ var closingWords = map[string]bool{
 	"resolve": true, "resolves": true, "resolved": true,
 }
 
-// negations, right before a closing word, make it no closing: "doesn't fix WEB-12", "won't fix",
-// "does not close".
+// negations, earlier in a closing word's clause, make it no closing: "doesn't fix WEB-12",
+// "won't fix", "does not close", "I don't think this fixes". Any word ending in "n't" is one too.
 var negations = map[string]bool{
 	"not": true, "no": true, "never": true, "cannot": true,
 	"don't": true, "doesn't": true, "didn't": true, "won't": true, "wouldn't": true, "can't": true, "couldn't": true,
@@ -34,9 +34,10 @@ var negations = map[string]bool{
 
 // IssueMentions finds the ids of a project's issues (its key) in a pull request's title, body
 // and head branch, in the order first mentioned. In the title and body the key is matched with
-// its case, outside URLs, inline code and fenced code blocks; it closes the issue when a closing
-// word (not negated), an optional colon and spaces come right before it on its line. In the head
-// branch the key is matched without case and always closes (feat/WEB-12-login). The id must
+// its case, outside URLs, HTML comments and code (inline, fenced or indented); it closes the
+// issue when a closing word (not negated in its clause), an optional colon and spaces come
+// right before it on its line. In the head branch the key is matched without case and always
+// closes (feat/WEB-12-login). The id must
 // stand apart: no letter or digit right before or after it, and in the title and body no "-"
 // or "_" right before it either (PRE-WEB-12); in a branch those separate (fix-web-12-login).
 func IssueMentions(key, title, body, branch string) []IssueMention {
@@ -101,8 +102,8 @@ func findIssueIDs(text, key string, strict bool) []issueIDAt {
 // masked replaces what maskMarkdown hides: neither a separator nor part of a word.
 const masked = '\x00'
 
-// maskMarkdown hides the URLs, inline code spans and fenced code blocks of markdown, keeping
-// every other byte where it was: ids in them are no mentions.
+// maskMarkdown hides the URLs, HTML comments, inline code spans and fenced and indented code
+// blocks of markdown, keeping every other byte where it was: ids in them are no mentions.
 func maskMarkdown(s string) string {
 	b := []byte(s)
 	hide := func(from, to int) {
@@ -141,6 +142,22 @@ func maskMarkdown(s string) string {
 	if fence != "" {
 		hide(fenceFrom, len(b))
 	}
+	// HTML comments, also over several lines; one left open runs to the end (a pull request
+	// template's "<!-- Closes WEB-123 -->" is no closing).
+	for i := 0; i < len(b); {
+		k := strings.Index(string(b[i:]), "<!--")
+		if k < 0 {
+			break
+		}
+		k += i
+		end := len(b)
+		if e := strings.Index(string(b[k+4:]), "-->"); e >= 0 {
+			end = k + 4 + e + 3
+		}
+		hide(k, end)
+		i = end
+	}
+	maskIndentedCode(b, hide)
 	// Inline code: a run of backticks to the next run of as many.
 	for i := 0; i < len(b); {
 		if b[i] != '`' {
@@ -209,18 +226,19 @@ func trimBlank(s string) string {
 	return s
 }
 
-// lastWord splits off the letters (and apostrophes, for negations) that text ends with.
-func lastWord(text string, apostrophes bool) (rest, word string) {
+// lastWord splits off the letters that text ends with.
+func lastWord(text string) (rest, word string) {
 	i := len(text)
-	for i > 0 && (letter(text[i-1]) || apostrophes && text[i-1] == '\'') {
+	for i > 0 && letter(text[i-1]) {
 		i--
 	}
 	return text[:i], text[i:]
 }
 
 // closingBefore reports whether text (what comes before an id) ends, on the id's line, with a
-// closing word that no negation precedes, then an optional colon, then spaces: "Fixes ",
-// "closes: ", "Resolved:"; not "doesn't fix ", "won't fix ".
+// closing word, then an optional colon, then spaces: "Fixes ", "closes: ", "Resolved:"; not when
+// a negation comes earlier in the word's clause (bounded by . ! ? ; or a line break): "doesn't
+// fix ", "I don't think this fixes ".
 func closingBefore(text string) bool {
 	t := trimBlank(text)
 	spaced := len(t) < len(text)
@@ -230,16 +248,81 @@ func closingBefore(text string) bool {
 	if !spaced {
 		return false
 	}
-	rest, word := lastWord(t, false)
+	rest, word := lastWord(t)
 	if !closingWords[strings.ToLower(word)] || rest != "" && (alnum(rest[len(rest)-1]) || rest[len(rest)-1] == '\'') {
 		return false // no closing word, or part of a longer one: "prefixes", "v2fix"
 	}
-	// A negation right before it, on the same line: "doesn't fix", "does not close".
-	before := trimBlank(rest)
-	if len(before) == len(rest) && rest != "" {
-		return true // no space before the word: "(fixes WEB-1" or the start of a line
+	return !negated(rest)
+}
+
+// negated reports whether the clause text ends in (since the last . ! ? ; or line break) has a
+// negation.
+func negated(text string) bool {
+	clause := text[strings.LastIndexAny(text, ".!?;\n")+1:]
+	clause = strings.ToLower(strings.ReplaceAll(clause, "\u2019", "'"))
+	words := strings.FieldsFunc(clause, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r == '\'') })
+	for _, w := range words {
+		if w = strings.Trim(w, "'"); negations[w] || strings.HasSuffix(w, "n't") {
+			return true
+		}
 	}
-	before = strings.ReplaceAll(before, "’", "'")
-	_, prev := lastWord(before, true)
-	return !negations[strings.ToLower(prev)]
+	return false
+}
+
+// maskIndentedCode hides indented code blocks (CommonMark, for the common cases): lines indented
+// by 4 spaces or a tab, after a blank line or at the start, that do not continue a list item; the
+// block runs on over blank lines while lines stay indented.
+func maskIndentedCode(b []byte, hide func(from, to int)) {
+	prevBlank, inCode, inList := true, false, false
+	for start := 0; start < len(b); {
+		end := start
+		for end < len(b) && b[end] != '\n' {
+			end++
+		}
+		line := string(b[start:end])
+		trimmed := strings.TrimLeft(line, " \t")
+		blankLine := trimmed == ""
+		indented := !blankLine && codeIndent(line)
+		switch {
+		case blankLine:
+		case inCode && indented:
+			hide(start, end)
+		case indented && prevBlank && !inList:
+			inCode = true
+			hide(start, end)
+		case indented: // a list item's continuation, or a paragraph's
+		default:
+			inCode = false
+			inList = listItem(trimmed) && len(line)-len(trimmed) < 4 || inList && !prevBlank
+		}
+		prevBlank = blankLine
+		start = end + 1
+	}
+}
+
+// codeIndent reports whether a line is indented as code: 4 spaces, or a tab after up to 3.
+func codeIndent(line string) bool {
+	for i := 0; i < len(line) && i < 4; i++ {
+		switch line[i] {
+		case '\t':
+			return true
+		case ' ':
+		default:
+			return false
+		}
+	}
+	return len(line) >= 4
+}
+
+// listItem reports whether a line (without its indent) starts a list item: "- ", "* ", "+ ",
+// "1. " or "1) ".
+func listItem(line string) bool {
+	if len(line) >= 2 && strings.ContainsRune("-*+", rune(line[0])) && (line[1] == ' ' || line[1] == '\t') {
+		return true
+	}
+	i := 0
+	for i < len(line) && i < 9 && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	return i > 0 && i+1 < len(line) && (line[i] == '.' || line[i] == ')') && (line[i+1] == ' ' || line[i+1] == '\t')
 }

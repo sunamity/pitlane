@@ -148,7 +148,7 @@ func TestOpenMigratesIssues(t *testing.T) {
 	}
 }
 
-// A key v0.6.0 claimed counts as claimed at the upgrade: no pull request merged before it closes
+// A key v0.6.0 claimed, and an issue it imported, count from the upgrade: no pull request merged before it closes
 // issues. A key claimed later records its time.
 func TestOpenMigratesIssueClaims(t *testing.T) {
 	ctx := context.Background()
@@ -161,7 +161,12 @@ func TestOpenMigratesIssueClaims(t *testing.T) {
 	for _, q := range []string{`DROP TABLE issue_projects`,
 		`CREATE TABLE issue_projects (org TEXT NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, next_number INTEGER NOT NULL,
 			PRIMARY KEY (org, project), UNIQUE (org, key))`,
-		`INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 4)`} {
+		`INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 4)`,
+		`DROP TABLE issues`, issuesV060,
+		`INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by, created_at, updated_at,
+			closed_at, ext_system, ext_id, ext_url, revision, comments, seq) VALUES
+			('default', 'web-app', 1, 'native', '', 'todo', 'none', '[]', '', 'dev-a', 1000, 1000, NULL, '', '', '', 1, 0, 1),
+			('default', 'web-app', 2, 'imported', '', 'todo', 'none', '[]', '', 'dev-a', 1000, 1000, NULL, 'tracker', 'x2', '', 1, 0, 1)`} {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -178,6 +183,15 @@ func TestOpenMigratesIssueClaims(t *testing.T) {
 	}
 	if at := fromMs(claimed); at.Before(before) || at.After(time.Now().Add(time.Second)) {
 		t.Fatalf("claimed_at after the upgrade: %v", at)
+	}
+	// An issue imported before counts as imported at the upgrade; one filed in Pitlane has none.
+	var native, imported int64
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT imported_at FROM issues WHERE number = 1), (SELECT imported_at FROM issues WHERE number = 2)`).
+		Scan(&native, &imported); err != nil {
+		t.Fatal(err)
+	}
+	if at := fromMs(imported); native != 0 || at.Before(before) || at.After(time.Now().Add(time.Second)) {
+		t.Fatalf("imported_at after the upgrade: native %d, imported %v", native, at)
 	}
 }
 

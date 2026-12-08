@@ -703,6 +703,12 @@ func (s *Store) ImportIssue(ctx context.Context, org, project string, in api.Iss
 			if err := t.insertIssue(ctx, org, r); err != nil {
 				return err
 			}
+			// When it came into Pitlane, its created_at being the other tracker's: no pull
+			// request merged before closes it (syncIssues).
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET imported_at = ? WHERE org = ? AND project = ? AND number = ?`,
+				ms(t.now), org, project, number); err != nil {
+				return err
+			}
 			if err := t.issueEvent(ctx, org, api.EvIssueCreated, actor, r, map[string]any{"imported": true}); err != nil {
 				return err
 			}
@@ -988,9 +994,9 @@ func (t *txn) issueKey(ctx context.Context, org, project string) (string, time.T
 //     at the pull request's next change.
 //   - A link is added once: the sync never links an issue again to a pull request it was linked
 //     to before, so issues.unlink holds.
-//   - A pull request closes only issues filed before it merged, and only when it merged after
-//     the project's first issue: an older merge (the first sync of a repository, an import that
-//     keeps numbers) only links.
+//   - A pull request closes only issues filed (or imported) before it merged, and only when it
+//     merged after the project's first issue: an older merge (the first sync of a repository,
+//     an import that keeps numbers) only links.
 //   - An issue that is already closed stays as it is, and one that was closed by a pull request
 //     is never closed by it again (reopened, it stays open).
 func (t *txn) syncIssues(ctx context.Context, org, project, key string, claimed time.Time, u store.WorkUpdate, before map[int]storedPR) error {
@@ -1020,14 +1026,34 @@ func (t *txn) syncIssues(ctx context.Context, org, project, key string, claimed 
 					return err
 				}
 			}
-			if merged && m.Closes && pr.MergedAt.After(r.CreatedAt) {
-				if err := t.closeByPR(ctx, org, &r, pr); err != nil {
+			if merged && m.Closes {
+				filed, err := t.filedAt(ctx, org, r)
+				if err != nil {
 					return err
+				}
+				if pr.MergedAt.After(filed) {
+					if err := t.closeByPR(ctx, org, &r, pr); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// filedAt is when r came into Pitlane: its created_at, or when it was imported if later (an
+// imported issue keeps the other tracker's created_at).
+func (t *txn) filedAt(ctx context.Context, org string, r issueRow) (time.Time, error) {
+	var imported int64
+	if err := t.QueryRowContext(ctx, `SELECT imported_at FROM issues WHERE org = ? AND project = ? AND number = ?`,
+		org, r.Project, r.Number).Scan(&imported); err != nil {
+		return time.Time{}, err
+	}
+	if at := fromMs(imported); imported > 0 && at.After(r.CreatedAt) {
+		return at, nil
+	}
+	return r.CreatedAt, nil
 }
 
 // activityData is the data of r's activity entries of a kind, oldest first.
