@@ -133,6 +133,16 @@ const (
 	IssueLabelMax   = 50       // bytes of a label
 	AssigneeMax     = 200      // bytes of an assignee's name and of each agent field
 	ExternalIDMax   = 200      // bytes of an imported issue's or comment's external id
+	// IssueNumberMax is the highest number an issue may have (an import keeps its number): far
+	// above any tracker's, far below where the next number would overflow.
+	IssueNumberMax = 1_000_000_000
+	// IssuesPageMax bounds a page of issues.list (default IssuesPageDefault).
+	IssuesPageMax     = 500
+	IssuesPageDefault = 100
+	// ActivityPageMax bounds the activity entries issues.get returns (default
+	// ActivityPageDefault): the latest ones, and earlier ones with before.
+	ActivityPageMax     = 500
+	ActivityPageDefault = 100
 )
 
 // Assignee kinds.
@@ -182,11 +192,14 @@ type Issue struct {
 	Revision int         `json:"revision"`
 	Comments int         `json:"comments"` // how many
 	Links    []IssueLink `json:"links"`
-	// Activity is every change and comment, oldest first; Attachments the files and links of the
-	// body (round 0) and of comments (round: the comment's seq). issues.get only.
-	Activity    []IssueActivity `json:"activity,omitempty"`
-	Attachments []Attachment    `json:"attachments,omitempty"`
-	Notice      string          `json:"notice,omitempty"`
+	// Activity is the latest changes and comments (at most activity_limit), oldest first;
+	// EarlierActivity says there are entries before them: issues.get with before set to the
+	// first one's seq reads those. Attachments are the files and links of the body (round 0) and
+	// of comments (round: the comment's seq). issues.get only.
+	Activity        []IssueActivity `json:"activity,omitempty"`
+	EarlierActivity bool            `json:"earlier_activity,omitempty"`
+	Attachments     []Attachment    `json:"attachments,omitempty"`
+	Notice          string          `json:"notice,omitempty"`
 }
 
 // IssueNotice goes with every issue read in full.
@@ -285,6 +298,12 @@ func ListAssignee(v string, getenv func(string) string) string {
 	return v
 }
 
+// IssueList is a page of issues.list: next, when set, is the cursor of the next page.
+type IssueList struct {
+	Issues []Issue `json:"issues"`
+	Next   string  `json:"next,omitempty"`
+}
+
 // IssueCreate is what issues.create takes.
 type IssueCreate struct {
 	Title    string   `json:"title"`
@@ -334,7 +353,7 @@ type IssueLinkRequest struct {
 // external id. It keeps the given number (refused when another issue has it), authors and
 // dates; comments already imported (by external id) are skipped.
 type IssueImport struct {
-	Number    int             `json:"number,omitempty"` // default: the next free one
+	Number    int             `json:"number,omitempty"` // at most IssueNumberMax; default: the next free one
 	Title     string          `json:"title"`
 	Body      string          `json:"body,omitempty"`
 	Status    string          `json:"status,omitempty"`

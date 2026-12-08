@@ -2,6 +2,8 @@ package store
 
 import (
 	"cmp"
+	"encoding/base64"
+	"encoding/json"
 	"slices"
 	"strings"
 	"unicode"
@@ -33,9 +35,11 @@ type IssueChange struct {
 }
 
 // IssueFilter selects issues: of Projects (nil: all), in Statuses (none: all), with one of
-// Priorities (none: any), with every one of Labels, assigned as Assignee says ("" anyone,
-// "none" nobody, "agent:<agent>" that agent, else a person's name), matching every word of Q in
-// the title, key or labels; at most Limit (default 200, maximum 1000).
+// Priorities (none: any), with every one of Labels (without case), assigned as Assignee says (""
+// anyone, "none" nobody, "agent:<agent>" that agent, else a person's name; without case),
+// matching every word of Q in the id, title or labels; ordered by status group, priority (urgent
+// first, none last), most recently updated, project and number; a page of at most Limit
+// (default api.IssuesPageDefault, at most api.IssuesPageMax) after Cursor.
 type IssueFilter struct {
 	Projects   []string
 	Statuses   []string
@@ -44,6 +48,13 @@ type IssueFilter struct {
 	Assignee   string
 	Q          string
 	Limit      int
+	Cursor     *IssueCursor
+}
+
+// ActivityPage selects an issue's activity: the latest Limit entries (default
+// api.ActivityPageDefault, at most api.ActivityPageMax) before seq Before (0: all).
+type ActivityPage struct {
+	Before, Limit int
 }
 
 // IssueStatuses reads issues.list's status filter.
@@ -221,8 +232,8 @@ func CheckImport(in api.IssueImport) (api.IssueImport, error) {
 		return in, err
 	}
 	in.Title, in.Status, in.Priority, in.Labels = n.Title, n.Status, n.Priority, n.Labels
-	if in.Number < 0 {
-		return in, badIssue("number %d: want a positive number, or none for the next", in.Number)
+	if in.Number < 0 || in.Number > api.IssueNumberMax {
+		return in, badIssue("number %d: want 1 to %d, or none for the next", in.Number, api.IssueNumberMax)
 	}
 	if _, err := oneLine("external.system", in.External.System, 50); err != nil {
 		return in, err
@@ -258,52 +269,63 @@ func CheckImport(in api.IssueImport) (api.IssueImport, error) {
 	return in, nil
 }
 
-// IssueMatches reports whether an issue passes f's priority, label, assignee and text filters
-// (the store selects projects and statuses).
-func IssueMatches(is api.Issue, f IssueFilter) bool {
-	if len(f.Priorities) > 0 && !slices.Contains(f.Priorities, is.Priority) {
-		return false
-	}
-	for _, l := range f.Labels {
-		if !HasLabel(is.Labels, l) {
-			return false
-		}
-	}
-	a := is.Assignee
-	switch agent, isAgent := strings.CutPrefix(f.Assignee, "agent:"); {
-	case f.Assignee == "":
-	case f.Assignee == "none":
-		if a != nil {
-			return false
-		}
-	case isAgent:
-		if a == nil || a.Kind != api.AssignAgent || !strings.EqualFold(a.Agent, agent) {
-			return false
-		}
-	default:
-		if a == nil || a.Kind != api.AssignPerson || !api.SameSubmitter(a.Name, f.Assignee) {
-			return false
-		}
-	}
-	text := strings.ToLower(is.Key + " " + is.Title + " " + strings.Join(is.Labels, " "))
-	for _, w := range strings.Fields(strings.ToLower(f.Q)) {
-		if !strings.Contains(text, w) {
-			return false
-		}
-	}
-	return true
+// IssueSearchText is what issues.list's q searches, folded (api.FoldName) as the words are:
+// the issue's id, title and labels.
+func IssueSearchText(key, title string, labels []string) string {
+	return api.FoldName(key + " " + title + " " + strings.Join(labels, " "))
 }
 
-// SortIssues orders issues as lists show them: by status group (api.IssueStatuses), then by
-// priority (urgent first, none last), then most recently updated, then by project and number.
-func SortIssues(is []api.Issue) {
-	slices.SortStableFunc(is, func(a, b api.Issue) int {
-		return cmp.Or(
-			cmp.Compare(slices.Index(api.IssueStatuses, a.Status), slices.Index(api.IssueStatuses, b.Status)),
-			cmp.Compare(slices.Index(api.IssuePriorities, a.Priority), slices.Index(api.IssuePriorities, b.Priority)),
-			b.UpdatedAt.Compare(a.UpdatedAt),
-			cmp.Compare(a.Project, b.Project),
-			cmp.Compare(b.Number, a.Number),
-		)
-	})
+// AssigneeIndex is how an assignee is filtered: its kind and its folded name (a person's) or
+// agent (an agent session's); "" and "" for none.
+func AssigneeIndex(a *api.Assignee) (kind, fold string) {
+	switch {
+	case a == nil:
+		return "", ""
+	case a.Kind == api.AssignAgent:
+		return a.Kind, api.FoldName(a.Agent)
+	}
+	return a.Kind, api.FoldName(a.Name)
+}
+
+// FoldLabels are labels as a label filter compares them (api.FoldName).
+func FoldLabels(ls []string) []string {
+	out := make([]string, len(ls))
+	for i, l := range ls {
+		out[i] = api.FoldName(l)
+	}
+	return out
+}
+
+// IssueRank is an issue's place in lists: its status group (api.IssueStatuses), then its
+// priority (api.IssuePriorities).
+func IssueRank(status, priority string) (int, int) {
+	return slices.Index(api.IssueStatuses, status), slices.Index(api.IssuePriorities, priority)
+}
+
+// IssueCursor is where a page of issues.list ended: the sort key of its last issue (status and
+// priority rank, updated_at in ms, project, number).
+type IssueCursor struct {
+	Status, Priority int
+	Updated          int64
+	Project          string
+	Number           int
+}
+
+// String is the cursor as issues.list hands it out: opaque, URL-safe.
+func (c IssueCursor) String() string {
+	b, _ := json.Marshal([]any{c.Status, c.Priority, c.Updated, c.Project, c.Number})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ParseIssueCursor reads a cursor issues.list handed out.
+func ParseIssueCursor(s string) (IssueCursor, error) {
+	var c IssueCursor
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err == nil {
+		err = json.Unmarshal(b, &[]any{&c.Status, &c.Priority, &c.Updated, &c.Project, &c.Number})
+	}
+	if err != nil {
+		return c, badIssue("cursor %q: pass next from the previous page as it is", s)
+	}
+	return c, nil
 }

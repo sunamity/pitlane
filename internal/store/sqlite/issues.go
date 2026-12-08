@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,22 +80,75 @@ func (t *txn) insertIssue(ctx context.Context, org string, r issueRow) error {
 	if r.External != nil {
 		ext = *r.External
 	}
-	_, err := t.ExecContext(ctx, `INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by, created_at,
-		updated_at, closed_at, ext_system, ext_id, ext_url, revision, comments, seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		org, r.Project, r.Number, r.Title, r.Body, r.Status, r.Priority, toJSON(r.Labels), assigneeJSON(r.Assignee), r.CreatedBy, ms(r.CreatedAt),
-		ms(r.UpdatedAt), nullMs(r.ClosedAt), ext.System, ext.ID, ext.URL, r.Revision, r.Comments, r.seq)
-	return err
+	if _, err := t.ExecContext(ctx, `INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by, created_at,
+		updated_at, ext_system, ext_id, ext_url, revision, comments, seq) VALUES (?, ?, ?, '', '', '', '', '[]', '', ?, ?, 0, ?, ?, '', 0, 0, 0)`,
+		org, r.Project, r.Number, r.CreatedBy, ms(r.CreatedAt), ext.System, ext.ID); err != nil {
+		return err
+	}
+	return t.saveIssue(ctx, org, r)
 }
 
+// saveIssue writes r's fields, and what lists filter and sort it by: its status and priority
+// rank, folded labels and assignee, and the text q searches.
 func (t *txn) saveIssue(ctx context.Context, org string, r issueRow) error {
 	var url string
 	if r.External != nil {
 		url = r.External.URL
 	}
-	_, err := t.ExecContext(ctx, `UPDATE issues SET title = ?, body = ?, status = ?, priority = ?, labels = ?, assignee = ?, updated_at = ?, closed_at = ?,
+	if _, err := t.ExecContext(ctx, `UPDATE issues SET title = ?, body = ?, status = ?, priority = ?, labels = ?, assignee = ?, updated_at = ?, closed_at = ?,
 		ext_url = ?, revision = ?, comments = ?, seq = ? WHERE org = ? AND project = ? AND number = ?`, r.Title, r.Body, r.Status, r.Priority,
-		toJSON(r.Labels), assigneeJSON(r.Assignee), ms(r.UpdatedAt), nullMs(r.ClosedAt), url, r.Revision, r.Comments, r.seq, org, r.Project, r.Number)
+		toJSON(r.Labels), assigneeJSON(r.Assignee), ms(r.UpdatedAt), nullMs(r.ClosedAt), url, r.Revision, r.Comments, r.seq, org, r.Project, r.Number); err != nil {
+		return err
+	}
+	return t.indexIssue(ctx, org, r)
+}
+
+// indexIssue writes what lists filter and sort r by.
+func (t *txn) indexIssue(ctx context.Context, org string, r issueRow) error {
+	statusRank, priorityRank := store.IssueRank(r.Status, r.Priority)
+	kind, fold := store.AssigneeIndex(r.Assignee)
+	_, err := t.ExecContext(ctx, `UPDATE issues SET status_rank = ?, priority_rank = ?, labels_fold = ?, assignee_kind = ?, assignee_fold = ?, search = ?
+		WHERE org = ? AND project = ? AND number = ?`, statusRank, priorityRank, toJSON(store.FoldLabels(r.Labels)), kind, fold,
+		store.IssueSearchText(r.Key, r.Title, r.Labels), org, r.Project, r.Number)
 	return err
+}
+
+// backfillIssues indexes the issues written before lists were filtered in the store (v0.6.0):
+// those whose search text is still empty. It runs at every open and finds none once done.
+func (s *Store) backfillIssues(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT org, project, number FROM issues WHERE search = ''`)
+	if err != nil {
+		return err
+	}
+	type ref struct {
+		org, project string
+		number       int
+	}
+	var todo []ref
+	for rows.Next() {
+		var r ref
+		if err := rows.Scan(&r.org, &r.project, &r.number); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(todo) == 0 {
+		return err
+	}
+	return s.tx(ctx, func(t *txn) error {
+		for _, ref := range todo {
+			r, err := getIssue(ctx, t, ref.org, ref.project, ref.number)
+			if err != nil {
+				return err
+			}
+			if err := t.indexIssue(ctx, ref.org, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // addActivity appends an entry to r's activity (at now unless e.At is set) and returns it.
@@ -123,7 +177,7 @@ func (t *txn) issueEvent(ctx context.Context, org, typ, actor string, r issueRow
 }
 
 // claimIssueKey is the project's issue key, claimed at its first issue: invalid_spec when its
-// spec gives none, conflict when another project claimed it.
+// spec gives none, conflict when another project claimed it or names it as its issues.key.
 func (t *txn) claimIssueKey(ctx context.Context, org, project string) (string, error) {
 	var key string
 	err := t.QueryRowContext(ctx, `SELECT key FROM issue_projects WHERE org = ? AND project = ?`, org, project).Scan(&key)
@@ -149,12 +203,19 @@ func (t *txn) claimIssueKey(ctx context.Context, org, project string) (string, e
 	case !errors.Is(err, sql.ErrNoRows):
 		return "", err
 	}
+	// Another project's spec reserves the key it names, though it has no issues yet.
+	if other, err = keyNamedBy(ctx, t, org, key, project); err != nil || other != "" {
+		if err == nil {
+			err = api.E(api.CodeConflict, next, "issue key %s is named by project %s's issues.key", key, other)
+		}
+		return "", err
+	}
 	_, err = t.ExecContext(ctx, `INSERT INTO issue_projects (org, project, key, next_number) VALUES (?, ?, ?, 1)`, org, project, key)
 	return key, err
 }
 
 // checkIssueKey refuses a project spec whose issue key differs from the one its issues have, or
-// whose issues.key another project's issues have.
+// whose issues.key another project's issues have or another project's spec names.
 func (t *txn) checkIssueKey(ctx context.Context, org string, spec api.ProjectSpec) error {
 	key := spec.IssueKey()
 	var claimed string
@@ -174,10 +235,25 @@ func (t *txn) checkIssueKey(ctx context.Context, org string, spec api.ProjectSpe
 	if err == nil {
 		return api.E(api.CodeConflict, "choose another issues.key", "issue key %s is project %s's", key, other)
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if other, err = keyNamedBy(ctx, t, org, key, spec.Project); err == nil && other != "" {
+		err = api.E(api.CodeConflict, "choose another issues.key", "issue key %s is named by project %s's issues.key", key, other)
 	}
 	return err
+}
+
+// keyNamedBy is the project, other than except, whose current spec names key as its issues.key
+// ("" when none does): an explicit key is reserved from the apply on, issues or not.
+func keyNamedBy(ctx context.Context, q querier, org, key, except string) (string, error) {
+	var name string
+	err := q.QueryRowContext(ctx, `SELECT name FROM projects p WHERE org = ? AND name != ? AND json_extract(spec, '$.issues.key') = ?
+		AND version = (SELECT MAX(version) FROM projects WHERE org = p.org AND name = p.name) LIMIT 1`, org, except, key).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return name, err
 }
 
 // takeNumber takes the project's next issue number, or want (> 0) and moves the next one past it.
@@ -647,21 +723,21 @@ func importClosedAt(in api.IssueImport, status string) *time.Time {
 	return &c
 }
 
-func (s *Store) Issue(ctx context.Context, org, project string, number int) (api.Issue, error) {
+func (s *Store) Issue(ctx context.Context, org, project string, number int, page store.ActivityPage) (api.Issue, error) {
 	r, err := getIssue(ctx, s.db, org, project, number)
 	if err != nil {
 		return api.Issue{}, err
 	}
-	return issueView(ctx, s.db, org, r)
+	return issueView(ctx, s.db, org, r, page)
 }
 
-// fullIssue reads an issue back in a transaction, as Issue does.
+// fullIssue reads an issue back in a transaction, as Issue does with the default page.
 func (t *txn) fullIssue(ctx context.Context, org, project string, number int) (api.Issue, error) {
 	r, err := getIssue(ctx, t, org, project, number)
 	if err != nil {
 		return api.Issue{}, err
 	}
-	return issueView(ctx, t, org, r)
+	return issueView(ctx, t, org, r, store.ActivityPage{})
 }
 
 func (s *Store) IssueProject(ctx context.Context, org, key string) (string, error) {
@@ -698,8 +774,8 @@ func issueLinks(ctx context.Context, q querier, where string, args ...any) ([]li
 	return out, rows.Err()
 }
 
-// issueView assembles an issue in full: its links, activity and attachments.
-func issueView(ctx context.Context, q querier, org string, r issueRow) (api.Issue, error) {
+// issueView assembles an issue in full: its links, a page of its activity and its attachments.
+func issueView(ctx context.Context, q querier, org string, r issueRow, page store.ActivityPage) (api.Issue, error) {
 	is := r.Issue
 	links, err := issueLinks(ctx, q, `WHERE org = ? AND project = ? AND number = ?`, org, r.Project, r.Number)
 	if err != nil {
@@ -708,8 +784,15 @@ func issueView(ctx context.Context, q querier, org string, r issueRow) (api.Issu
 	for _, l := range links {
 		is.Links = append(is.Links, l.IssueLink)
 	}
-	rows, err := q.QueryContext(ctx, `SELECT seq, kind, by, at, body, data, external_id FROM issue_activity WHERE org = ? AND project = ? AND number = ? ORDER BY seq`,
-		org, r.Project, r.Number)
+	limit := page.Limit
+	if limit <= 0 {
+		limit = api.ActivityPageDefault
+	}
+	limit = min(limit, api.ActivityPageMax)
+	// The latest entries before page.Before, newest first, one more than shown to tell whether
+	// there are earlier ones.
+	rows, err := q.QueryContext(ctx, `SELECT seq, kind, by, at, body, data, external_id FROM issue_activity WHERE org = ?1 AND project = ?2 AND number = ?3
+		AND (?4 <= 0 OR seq < ?4) ORDER BY seq DESC LIMIT ?5`, org, r.Project, r.Number, page.Before, limit+1)
 	if err != nil {
 		return is, err
 	}
@@ -729,6 +812,10 @@ func issueView(ctx context.Context, q querier, org string, r issueRow) (api.Issu
 		return is, err
 	}
 	rows.Close()
+	if len(is.Activity) > limit {
+		is.Activity, is.EarlierActivity = is.Activity[:limit], true
+	}
+	slices.Reverse(is.Activity)
 	if is.Attachments, err = attachments(ctx, q, `WHERE org = ? AND project = ? AND subject = ? ORDER BY round, created_at, rowid`,
 		org, r.Project, api.IssueSubject(r.Number)); err != nil {
 		return is, err
@@ -737,65 +824,94 @@ func issueView(ctx context.Context, q querier, org string, r issueRow) (api.Issu
 	return is, nil
 }
 
-func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) ([]api.Issue, error) {
+func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (api.IssueList, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = api.IssuesPageDefault
+	}
+	limit = min(limit, api.IssuesPageMax)
 	q := `SELECT ` + issueListCols + issueFrom + ` WHERE i.org = ?`
 	args := []any{org}
-	var projects string
+	in := func(column string, vals []string) {
+		q += ` AND ` + column + ` IN (SELECT value FROM json_each(?))`
+		args = append(args, toJSON(emptyIfNil(vals)))
+	}
 	if f.Projects != nil {
-		projects = toJSON(f.Projects)
-		q += ` AND i.project IN (SELECT value FROM json_each(?))`
-		args = append(args, projects)
+		in("i.project", f.Projects)
 	}
 	if len(f.Statuses) > 0 {
-		q += ` AND i.status IN (` + placeholders(len(f.Statuses)) + `)`
-		for _, st := range f.Statuses {
-			args = append(args, st)
-		}
+		in("i.status", f.Statuses)
 	}
+	if len(f.Priorities) > 0 {
+		in("i.priority", f.Priorities)
+	}
+	for _, l := range f.Labels {
+		q += ` AND EXISTS (SELECT 1 FROM json_each(i.labels_fold) WHERE value = ?)`
+		args = append(args, api.FoldName(strings.TrimSpace(l)))
+	}
+	switch agent, isAgent := strings.CutPrefix(f.Assignee, "agent:"); {
+	case f.Assignee == "":
+	case f.Assignee == "none":
+		q += ` AND i.assignee_kind = ''`
+	case isAgent:
+		q += ` AND i.assignee_kind = ? AND i.assignee_fold = ?`
+		args = append(args, api.AssignAgent, api.FoldName(agent))
+	default:
+		q += ` AND i.assignee_kind = ? AND i.assignee_fold = ?`
+		args = append(args, api.AssignPerson, api.FoldName(f.Assignee))
+	}
+	for _, w := range strings.Fields(f.Q) {
+		q += ` AND instr(i.search, ?) > 0`
+		args = append(args, api.FoldName(w))
+	}
+	if c := f.Cursor; c != nil {
+		// After the cursor in the list's order (updated_at and number descending).
+		q += ` AND (i.status_rank, i.priority_rank, -i.updated_at, i.project, -i.number) > (?, ?, ?, ?, ?)`
+		args = append(args, c.Status, c.Priority, -c.Updated, c.Project, -c.Number)
+	}
+	q += ` ORDER BY i.status_rank, i.priority_rank, i.updated_at DESC, i.project, i.number DESC LIMIT ?`
+	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return api.IssueList{}, err
 	}
-	out := []api.Issue{}
+	out := api.IssueList{Issues: []api.Issue{}}
 	for rows.Next() {
 		r, err := scanIssue(rows)
 		if err != nil {
 			rows.Close()
-			return nil, err
+			return out, err
 		}
-		if store.IssueMatches(r.Issue, f) {
-			out = append(out, r.Issue)
-		}
+		out.Issues = append(out.Issues, r.Issue)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return out, err
 	}
-	store.SortIssues(out)
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 200
+	if len(out.Issues) > limit {
+		out.Issues = out.Issues[:limit]
+		last := out.Issues[limit-1]
+		status, priority := store.IssueRank(last.Status, last.Priority)
+		out.Next = store.IssueCursor{Status: status, Priority: priority, Updated: ms(last.UpdatedAt), Project: last.Project, Number: last.Number}.String()
 	}
-	out = out[:min(len(out), limit, 1000)]
-	if len(out) == 0 {
+	if len(out.Issues) == 0 {
 		return out, nil
 	}
-	where, largs := `WHERE org = ?`, []any{org}
-	if f.Projects != nil {
-		where += ` AND project IN (SELECT value FROM json_each(?))`
-		largs = append(largs, projects)
-	}
-	links, err := issueLinks(ctx, s.db, where, largs...)
-	if err != nil {
-		return nil, err
-	}
+	// The links of this page's issues only.
 	at := map[string]int{}
-	for i, is := range out {
-		at[fmt.Sprintf("%s\x00%d", is.Project, is.Number)] = i
+	var ids []string
+	for i, is := range out.Issues {
+		id := fmt.Sprintf("%s/%d", is.Project, is.Number) // project names hold no "/"
+		at[id] = i
+		ids = append(ids, id)
+	}
+	links, err := issueLinks(ctx, s.db, `WHERE org = ? AND project || '/' || number IN (SELECT value FROM json_each(?))`, org, toJSON(ids))
+	if err != nil {
+		return out, err
 	}
 	for _, l := range links {
-		if i, ok := at[fmt.Sprintf("%s\x00%d", l.project, l.number)]; ok {
-			out[i].Links = append(out[i].Links, l.IssueLink)
+		if i, ok := at[fmt.Sprintf("%s/%d", l.project, l.number)]; ok {
+			out.Issues[i].Links = append(out.Issues[i].Links, l.IssueLink)
 		}
 	}
 	return out, nil

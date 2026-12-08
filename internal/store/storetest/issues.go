@@ -2,6 +2,8 @@ package storetest
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -143,7 +145,7 @@ func testIssues(t *testing.T, e *env) {
 	if _, err := e.s.CommentIssue(e.ctx, org, "demo", 2, "  ", "x"); !api.IsCode(err, api.CodeBadRequest) {
 		t.Errorf("an empty comment: %v", err)
 	}
-	if got, _ := e.s.Issue(e.ctx, org, "demo", 2); got.Comments != 1 || got.Activity[1].Body != cm.Body {
+	if got, _ := e.s.Issue(e.ctx, org, "demo", 2, store.ActivityPage{}); got.Comments != 1 || got.Activity[1].Body != cm.Body {
 		t.Fatalf("after a comment: %+v", got)
 	}
 
@@ -155,7 +157,7 @@ func testIssues(t *testing.T, e *env) {
 		is, err := e.s.Issues(e.ctx, org, f)
 		e.must(err)
 		var keys []string
-		for _, i := range is {
+		for _, i := range is.Issues {
 			if i.Body != "" || i.Activity != nil {
 				t.Fatalf("a list carries the body or activity: %+v", i)
 			}
@@ -275,6 +277,106 @@ func testIssueKeys(t *testing.T, e *env) {
 	if err := e.applySpec(short); !api.IsCode(err, api.CodeInvalidSpec) {
 		t.Errorf("expose admin: %v", err)
 	}
+
+	// An explicit issues.key is reserved from the apply on: another project's derived key may not
+	// claim it first, nor another explicit one name it.
+	named := demoSpec()
+	named.Project, named.Issues = "web", &api.IssuesSpec{Key: "SHOP"}
+	e.must(e.applySpec(named))
+	derived := demoSpec()
+	derived.Project = "shop"
+	e.must(e.applySpec(derived))
+	if _, err := e.s.CreateIssue(e.ctx, org, store.IssueInput{Project: "shop", Title: "t", Actor: "x"}); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("a derived key another project names: %v", err)
+	}
+	again := demoSpec()
+	again.Project, again.Issues = "store", &api.IssuesSpec{Key: "SHOP"}
+	if err := e.applySpec(again); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("an explicit key another project names: %v", err)
+	}
+	if is := e.issue(store.IssueInput{Project: "web", Title: "t"}); is.Key != "SHOP-1" {
+		t.Fatalf("the project that names the key: %s", is.Key)
+	}
+	e.must(e.applySpec(named)) // unchanged: its own key
+}
+
+// testIssuePaging: lists come a page at a time in the list's order, every issue once, each page
+// with only its own issues' links; issues.get returns the latest activity and earlier pages on
+// request.
+func testIssuePaging(t *testing.T, e *env) {
+	e.project()
+	for i, st := range []string{api.IssueTodo, api.IssueInReview, api.IssueTodo, api.IssueBacklog, api.IssueDone, api.IssueTodo, api.IssueInProgress} {
+		e.clock.Advance(time.Minute)
+		e.issue(store.IssueInput{Title: fmt.Sprintf("issue %d", i+1), Status: st, Priority: api.IssuePriorities[i%len(api.IssuePriorities)]})
+	}
+	_, err := e.s.LinkIssue(e.ctx, org, "demo", 6, api.IssueLink{Kind: api.LinkPR, Ref: "6", By: "x"})
+	e.must(err)
+	whole, err := e.s.Issues(e.ctx, org, store.IssueFilter{})
+	e.must(err)
+	if len(whole.Issues) != 7 || whole.Next != "" {
+		t.Fatalf("one page: %+v", whole)
+	}
+	var paged []string
+	var cursor *store.IssueCursor
+	for pages := 0; ; pages++ {
+		page, err := e.s.Issues(e.ctx, org, store.IssueFilter{Limit: 3, Cursor: cursor})
+		e.must(err)
+		for _, is := range page.Issues {
+			paged = append(paged, is.Key)
+			if (len(is.Links) == 1) != (is.Number == 6) {
+				t.Fatalf("%s's links: %+v", is.Key, is.Links)
+			}
+		}
+		if page.Next == "" {
+			if pages != 2 || len(page.Issues) != 1 {
+				t.Fatalf("pages: %d, last %d", pages, len(page.Issues))
+			}
+			break
+		}
+		c, err := store.ParseIssueCursor(page.Next)
+		e.must(err)
+		cursor = &c
+	}
+	var want []string
+	for _, is := range whole.Issues {
+		want = append(want, is.Key)
+	}
+	if !slices.Equal(paged, want) {
+		t.Fatalf("paged %v, whole %v", paged, want)
+	}
+	if _, err := store.ParseIssueCursor("not-a-cursor"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("a bad cursor: %v", err)
+	}
+	if page, _ := e.s.Issues(e.ctx, org, store.IssueFilter{Limit: 10000}); len(page.Issues) != 7 {
+		t.Fatalf("a large limit: %d", len(page.Issues))
+	}
+
+	// Activity: the latest entries, then earlier ones before the first seq.
+	for i := range 4 {
+		_, err := e.s.CommentIssue(e.ctx, org, "demo", 1, fmt.Sprintf("comment %d", i+1), "x")
+		e.must(err)
+	}
+	seqs := func(page store.ActivityPage) ([]int, bool) {
+		is, err := e.s.Issue(e.ctx, org, "demo", 1, page)
+		e.must(err)
+		var out []int
+		for _, a := range is.Activity {
+			out = append(out, a.Seq)
+		}
+		return out, is.EarlierActivity
+	}
+	if got, more := seqs(store.ActivityPage{}); !slices.Equal(got, []int{1, 2, 3, 4, 5}) || more {
+		t.Fatalf("all activity: %v %v", got, more)
+	}
+	if got, more := seqs(store.ActivityPage{Limit: 2}); !slices.Equal(got, []int{4, 5}) || !more {
+		t.Fatalf("the latest: %v %v", got, more)
+	}
+	if got, more := seqs(store.ActivityPage{Limit: 2, Before: 4}); !slices.Equal(got, []int{2, 3}) || !more {
+		t.Fatalf("earlier: %v %v", got, more)
+	}
+	if got, more := seqs(store.ActivityPage{Limit: 2, Before: 2}); !slices.Equal(got, []int{1}) || more {
+		t.Fatalf("the first: %v %v", got, more)
+	}
 }
 
 // testIssueLinks: links to pull requests, branches, the project's jobs and approvals, normalized,
@@ -310,20 +412,20 @@ func testIssueLinks(t *testing.T, e *env) {
 	if _, err := link(api.LinkJob, "jnope"); !api.IsCode(err, api.CodeNotFound) {
 		t.Errorf("an unknown job: %v", err)
 	}
-	is, err := e.s.Issue(e.ctx, org, "demo", 1)
+	is, err := e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{})
 	e.must(err)
 	if len(is.Links) != 4 || is.Links[2].Kind != api.LinkJob || is.Links[2].Source != api.LinkAuto ||
 		!slices.Equal(kinds(is), []string{api.ActCreated, api.ActLinked, api.ActLinked, api.ActLinked, api.ActLinked}) {
 		t.Fatalf("links: %+v %v", is.Links, kinds(is))
 	}
-	if ls, _ := e.s.Issues(e.ctx, org, store.IssueFilter{}); len(ls[0].Links) != 4 {
-		t.Fatalf("a list's links: %+v", ls[0].Links)
+	if ls, _ := e.s.Issues(e.ctx, org, store.IssueFilter{}); len(ls.Issues[0].Links) != 4 {
+		t.Fatalf("a list's links: %+v", ls.Issues)
 	}
 	e.must(e.s.UnlinkIssue(e.ctx, org, "demo", 1, api.LinkPR, "1941", "owner"))
 	if err := e.s.UnlinkIssue(e.ctx, org, "demo", 1, api.LinkPR, "1941", "owner"); !api.IsCode(err, api.CodeNotFound) {
 		t.Fatalf("unlinking again: %v", err)
 	}
-	is, _ = e.s.Issue(e.ctx, org, "demo", 1)
+	is, _ = e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{})
 	if len(is.Links) != 3 || is.Activity[len(is.Activity)-1].Kind != api.ActUnlinked {
 		t.Fatalf("after unlink: %+v", is)
 	}
@@ -371,7 +473,7 @@ func testIssueAttachments(t *testing.T, e *env) {
 	if _, err := e.s.Approval(e.ctx, org, "demo", "issue:1"); !api.IsCode(err, api.CodeNotFound) {
 		t.Errorf("an approval of an issue: %v", err)
 	}
-	is, err := e.s.Issue(e.ctx, org, "demo", 1)
+	is, err := e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{})
 	e.must(err)
 	if len(is.Attachments) != 2 || is.Attachments[0].ID != body.ID || is.Attachments[1].ID != onComment.ID {
 		t.Fatalf("issue attachments: %+v", is.Attachments)
@@ -389,7 +491,7 @@ func testIssueAttachments(t *testing.T, e *env) {
 	if files, n, err := e.s.PurgeApprovals(e.ctx, org, e.clock.Now().Add(time.Hour)); err != nil || n != 0 || len(files) != 0 {
 		t.Fatalf("approval retention touched an issue: %v %d %v", files, n, err)
 	}
-	is, _ = e.s.Issue(e.ctx, org, "demo", 1)
+	is, _ = e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{})
 	if len(is.Attachments) != 1 {
 		t.Fatalf("after delete: %+v", is.Attachments)
 	}
@@ -447,6 +549,24 @@ func testIssueImport(t *testing.T, e *env) {
 	}
 	if next := e.issue(store.IssueInput{Title: "new"}); next.Key != "DEMO-14" {
 		t.Fatalf("numbers are never reused: %s", next.Key)
+	}
+	// Numbers stop at api.IssueNumberMax, so the next one never overflows.
+	for _, n := range []int{api.IssueNumberMax + 1, math.MaxInt64, math.MaxInt64 - 1} {
+		in.External.ID, in.Number = fmt.Sprint("big", n), n
+		if _, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer"); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("number %d: %v", n, err)
+		}
+	}
+	in.External.ID, in.Number = "max", api.IssueNumberMax
+	if res, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer"); err != nil || res.Issue.Number != api.IssueNumberMax {
+		t.Fatalf("the highest number: %+v %v", res.Issue.Key, err)
+	}
+	if next := e.issue(store.IssueInput{Title: "after the highest"}); next.Number != api.IssueNumberMax+1 {
+		t.Fatalf("after the highest: %s", next.Key)
+	}
+	in.External.ID, in.Number = "free", 0
+	if res, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer"); err != nil || res.Issue.Number != api.IssueNumberMax+2 {
+		t.Fatalf("a create after the highest collides: %+v %v", res.Issue.Key, err)
 	}
 	for _, bad := range []api.IssueImport{{Title: "t", CreatedBy: "x", CreatedAt: created}, {Title: "t", CreatedAt: created, External: in.External},
 		{Title: "t", CreatedBy: "x", External: in.External}} {
