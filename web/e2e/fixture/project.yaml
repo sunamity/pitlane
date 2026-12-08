@@ -32,6 +32,8 @@ scopes:
         ready: { command: [test, -f, /tmp/ready], interval: 200ms }
         caches:
           db-data: { path: /data, per_job: true }   # a fresh volume per job: concurrent jobs never share it
+# Issues are WEB-1, WEB-2, … (the derived key would carry the run's random project name).
+issues: { key: WEB }
 # The Work view: pull requests of a stand-in GitHub (e2e/fake-github.mjs).
 vcs:
   provider: github

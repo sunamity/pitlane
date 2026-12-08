@@ -17,6 +17,7 @@ const queryClient = new QueryClient({
     onError: (err, query) => {
       if (err instanceof ApiError && err.status === 401) return
       if (query.meta?.showsForbidden && isForbidden(err)) return // the page explains it
+      if (query.meta?.showsNotFound && err instanceof ApiError && err.status === 404) return // so does this one
       toastError(err, "Could not load data", JSON.stringify(query.queryKey))
     },
   }),

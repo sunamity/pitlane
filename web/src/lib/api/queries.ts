@@ -1,6 +1,9 @@
-import { queryOptions } from "@tanstack/react-query"
+import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query"
 import * as api from "./client"
-import type { JobFilter } from "./types"
+import type { IssueFilter, JobFilter } from "./types"
+
+/** Issues per page of issues.list (the server's default). */
+export const ISSUE_PAGE = 100
 
 // Query keys start with the resource, so the live event stream can invalidate by prefix.
 export const q = {
@@ -20,6 +23,22 @@ export const q = {
   // Under "approvals", so every approval.* and attachment.* event refreshes them.
   approvals: (state: "pending" | "decided" = "pending") => queryOptions({ queryKey: ["approvals", state], queryFn: () => api.approvalsList(state) }),
   approval: (project: string, subject: string) => queryOptions({ queryKey: ["approvals", "one", project, subject], queryFn: () => api.approvalsGet(project, subject) }),
+  // Under "issues", so every issue.* and attachment.* event refreshes them. Pages of ISSUE_PAGE,
+  // read on as the viewer asks for more; the unfiltered open issues are shared by the sidebar's
+  // count, the palette and the pickers.
+  issues: (f: IssueFilter = {}) =>
+    infiniteQueryOptions({
+      queryKey: ["issues", "list", { project: f.project ?? "", status: f.status ?? "open", priority: f.priority ?? "", label: f.label ?? "", assignee: f.assignee ?? "", q: f.q ?? "" }],
+      queryFn: ({ pageParam }) => api.issuesList(f, { cursor: pageParam || undefined, limit: ISSUE_PAGE }),
+      initialPageParam: "",
+      getNextPageParam: (last) => last.next,
+      meta: { showsForbidden: true },
+    }),
+  // What the Label and Assignee filters and the pickers offer: every open issue's, not a page's.
+  issueFacets: (project?: string) => queryOptions({ queryKey: ["issues", "facets", project ?? ""], queryFn: () => api.issuesFacets(project), staleTime: 30_000 }),
+  // An issue of a project the login may not read answers not_found, as a missing one does: the
+  // page says which it is.
+  issue: (key: string) => queryOptions({ queryKey: ["issues", "one", key.toUpperCase()], queryFn: () => api.issuesGet(key), meta: { showsForbidden: true, showsNotFound: true } }),
   release: (project: string) => queryOptions({ queryKey: ["release", project], queryFn: () => api.releasesNext(project) }),
   agents: (hours = 24) => queryOptions({ queryKey: ["agents", hours], queryFn: () => api.agentsList(hours) }),
   profiles: (project?: string) => queryOptions({ queryKey: ["profiles", project], queryFn: () => api.profilesList(project) }),

@@ -123,27 +123,47 @@ func (s *Server) issuesList(c *call) (any, error) {
 		}
 		f.Cursor = &cur
 	}
-	if name := q.Get("project"); name != "" {
+	if f.Projects, err = s.listedIssueProjects(c); err != nil {
+		return nil, err
+	}
+	return s.store.Issues(ctx, org, f)
+}
+
+// listedIssueProjects is the projects a list of issues covers: the one ?project= names (forbidden
+// when the caller may not read its issues), else every project whose issues the caller may read.
+func (s *Server) listedIssueProjects(c *call) ([]string, error) {
+	ctx, org := c.r.Context(), c.org()
+	if name := c.r.URL.Query().Get("project"); name != "" {
 		p, err := s.store.Project(ctx, org, name)
 		if err != nil {
 			return nil, err
 		}
-		if err := issuesHidden(c, p); err != nil {
-			return nil, err
-		}
-		f.Projects = append(f.Projects, p.Name)
-	} else {
-		ps, err := s.store.Projects(ctx, org)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range ps {
-			if issuesVisible(c, p) {
-				f.Projects = append(f.Projects, p.Name)
-			}
+		return []string{p.Name}, issuesHidden(c, p)
+	}
+	ps, err := s.store.Projects(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	for _, p := range ps {
+		if issuesVisible(c, p) {
+			out = append(out, p.Name)
 		}
 	}
-	return s.store.Issues(ctx, org, f)
+	return out, nil
+}
+
+// issuesFacets counts the labels and assignees of the issues issues.list would list.
+func (s *Server) issuesFacets(c *call) (any, error) {
+	statuses, err := store.IssueStatuses(c.r.URL.Query().Get("status"))
+	if err != nil {
+		return nil, err
+	}
+	projects, err := s.listedIssueProjects(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.IssueFacets(c.r.Context(), c.org(), projects, statuses)
 }
 
 func (s *Server) issuesGet(c *call) (any, error) {

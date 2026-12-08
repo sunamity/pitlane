@@ -305,6 +305,29 @@ func ListAssignee(v string, getenv func(string) string) string {
 	return v
 }
 
+// IssueFacets is what issues.facets returns: the labels and assignees of the issues, each with
+// how many issues have it, most first (at most IssueFacetsMax of each). An agent assignee is
+// counted by its agent, without a session.
+type IssueFacets struct {
+	Labels    []LabelCount    `json:"labels"`
+	Assignees []AssigneeCount `json:"assignees"`
+}
+
+// LabelCount is a label and how many issues have it.
+type LabelCount struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+// AssigneeCount is an assignee and how many issues have it.
+type AssigneeCount struct {
+	Assignee Assignee `json:"assignee"`
+	Count    int      `json:"count"`
+}
+
+// IssueFacetsMax caps the labels and the assignees issues.facets returns.
+const IssueFacetsMax = 500
+
 // IssueList is a page of issues.list: next, when set, is the cursor of the next page.
 type IssueList struct {
 	Issues []Issue `json:"issues"`

@@ -254,6 +254,8 @@ type Store interface {
 	// Issues is a page of issues (IssueFilter) with their links, without body, activity or
 	// attachments, and the cursor of the next page.
 	Issues(ctx context.Context, org string, f IssueFilter) (api.IssueList, error)
+	// IssueFacets counts the labels and assignees of the projects' issues in the statuses.
+	IssueFacets(ctx context.Context, org string, projects, statuses []string) (api.IssueFacets, error)
 
 	// Events and usage. Events returns events after since, oldest first; LatestEvents returns the
 	// newest limit events after since, newest first.
