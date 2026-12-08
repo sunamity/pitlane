@@ -213,7 +213,7 @@ type Store interface {
 	AttachmentByID(ctx context.Context, org, id string) (api.Attachment, error)
 	// DeleteAttachment deletes an attachment's row and returns it, recording who deleted it.
 	// With openOnly it deletes only from a round not yet decided (conflict otherwise), checked in
-	// the transaction.
+	// the transaction; an issue's attachment has no rounds to decide.
 	DeleteAttachment(ctx context.Context, org, id, actor string, openOnly bool) (api.Attachment, error)
 	// PurgeApprovals deletes approvals decided before `before`, or whose pull request closed or
 	// merged before it, with their history and attachments; it returns the stored attachments
@@ -222,6 +222,36 @@ type Store interface {
 	// AttachmentFiles lists every stored attachment's project and file, for sweeping files
 	// no row names.
 	AttachmentFiles(ctx context.Context, org string) (map[string]map[string]bool, error)
+
+	// Issues (architecture, "Issues"): per project, numbered from 1 and never reused, each with
+	// an activity stream, links and attachments (in the approvals' attachment store, subject
+	// issue:<number>). A project's first issue claims its issue key (ProjectSpec.IssueKey) for
+	// good: ApplyProject then refuses changing it (conflict), and refuses another project's
+	// issues.key naming it. Writes record issue.* (attachments: attachment.*) events, which wake
+	// event streams but never lease polls.
+	//
+	// CreateIssue files an issue (CheckIssueInput); code invalid_spec when the project has no
+	// key, conflict when another project claimed it.
+	CreateIssue(ctx context.Context, org string, in IssueInput) (api.Issue, error)
+	// UpdateIssue applies a change, one activity entry per field that changed, and returns the
+	// issue; conflict when ch.Revision names an older revision.
+	UpdateIssue(ctx context.Context, org, project string, number int, ch IssueChange, actor string) (api.Issue, error)
+	CommentIssue(ctx context.Context, org, project string, number int, body, actor string) (api.IssueActivity, error)
+	// LinkIssue adds a link (NormalizeLink; a job must be the project's) and returns it, or the
+	// one that exists. UnlinkIssue removes one (not_found when there is none).
+	LinkIssue(ctx context.Context, org, project string, number int, l api.IssueLink) (api.IssueLink, error)
+	UnlinkIssue(ctx context.Context, org, project string, number int, kind, ref, actor string) error
+	// AttachIssue stores an attachment's row on an issue's body (Round 0) or one of its comments
+	// (Round: the comment's seq), within the limits Attach applies.
+	AttachIssue(ctx context.Context, org string, a api.Attachment, lim AttachLimits) (api.Attachment, error)
+	// ImportIssue upserts an issue by its external id (CheckImport).
+	ImportIssue(ctx context.Context, org, project string, in api.IssueImport, actor string) (api.IssueImportResult, error)
+	// Issue is one issue with its activity, links and attachments (not_found when none).
+	Issue(ctx context.Context, org, project string, number int) (api.Issue, error)
+	// IssueProject is the project that claimed an issue key (not_found when none did).
+	IssueProject(ctx context.Context, org, key string) (string, error)
+	// Issues lists issues (SortIssues) with their links, without body, activity or attachments.
+	Issues(ctx context.Context, org string, f IssueFilter) ([]api.Issue, error)
 
 	// Events and usage. Events returns events after since, oldest first; LatestEvents returns the
 	// newest limit events after since, newest first.

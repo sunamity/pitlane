@@ -118,6 +118,16 @@ func ValidateSpec(s api.ProjectSpec) error {
 	if s.VCS != nil {
 		validateVCS(bad, *s.VCS)
 	}
+	if is := s.Issues; is != nil {
+		if is.Key != "" && !api.ValidIssueKey(is.Key) {
+			bad("issues.key %q must be 2-10 of A-Z and 0-9, starting with a letter", is.Key)
+		}
+		switch is.Expose {
+		case "", api.ScopeRead, api.ScopeSubmit, api.ScopeOperate:
+		default:
+			bad("issues.expose %q must be read, submit or operate (default submit)", is.Expose)
+		}
+	}
 	if len(errs) > 0 {
 		return api.E(api.CodeInvalidSpec, "fix the spec and apply again", "%s", strings.Join(errs, "; "))
 	}

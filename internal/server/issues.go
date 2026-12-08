@@ -1,0 +1,266 @@
+package server
+
+import (
+	"context"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+// Issues (architecture, "Issues"). Every operation, writes included, is for callers at or above
+// the project's issues.expose (default submit): a caller writes only what it may read back.
+
+// issuesVisible reports whether the caller may read a project's issues.
+func issuesVisible(c *call, p api.Project) bool {
+	return api.ScopeAllows(c.p.Scopes, p.Spec.IssuesExpose())
+}
+
+// issuesHidden is forbidden unless issuesVisible.
+func issuesHidden(c *call, p api.Project) error {
+	if issuesVisible(c, p) {
+		return nil
+	}
+	scope := p.Spec.IssuesExpose()
+	next := "use a token with " + scope + " scope"
+	if api.ScopeAllows(c.p.Scopes, api.ScopeRead) && !api.ScopeAllows(c.p.Scopes, api.ScopeSubmit) {
+		next = "ask an admin to set issues.expose: read in project " + p.Name
+	}
+	return api.E(api.CodeForbidden, next, "the issues of project %s are visible to %s and above; %s has %s", p.Name, scope, c.p.Name, strings.Join(c.p.Scopes, ","))
+}
+
+// issueProject reads the project of a /v1/projects/{project}/issues path, if the caller may see
+// its issues.
+func (s *Server) issueProject(c *call) (api.Project, error) {
+	p, err := s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
+	if err != nil {
+		return p, err
+	}
+	return p, issuesHidden(c, p)
+}
+
+// issueOf reads the project and number of a /v1/issues/{key} path, if the caller may see its
+// issues.
+func (s *Server) issueOf(c *call) (api.Project, int, error) {
+	id := c.r.PathValue("key")
+	key, n, err := api.ParseIssueID(id)
+	if err != nil {
+		return api.Project{}, 0, err
+	}
+	project, err := s.store.IssueProject(c.r.Context(), c.org(), key)
+	if api.IsCode(err, api.CodeNotFound) {
+		return api.Project{}, 0, api.E(api.CodeNotFound, "issues.list", "issue %s not found", id)
+	}
+	if err != nil {
+		return api.Project{}, 0, err
+	}
+	p, err := s.store.Project(c.r.Context(), c.org(), project)
+	if err != nil {
+		return p, 0, err
+	}
+	return p, n, issuesHidden(c, p)
+}
+
+// assigneeArg resolves an assignee argument: "me" is the caller's agent session when the request's
+// agent labels name one, else the caller's name; "none" or "" nobody; anything else a person.
+func assigneeArg(c *call, v string, labels map[string]string) *api.Assignee {
+	switch v = strings.TrimSpace(v); v {
+	case "", "none":
+		return nil
+	case "me":
+		if ag := agentOf(labels); ag != nil {
+			return &api.Assignee{Kind: api.AssignAgent, Agent: ag.Agent, Session: ag.Session, SessionTitle: ag.SessionTitle, Link: ag.Link}
+		}
+		return &api.Assignee{Kind: api.AssignPerson, Name: c.p.Name}
+	}
+	return &api.Assignee{Kind: api.AssignPerson, Name: v}
+}
+
+func (s *Server) issuesList(c *call) (any, error) {
+	ctx, org, q := c.r.Context(), c.org(), c.r.URL.Query()
+	statuses, err := store.IssueStatuses(q.Get("status"))
+	if err != nil {
+		return nil, err
+	}
+	priorities, err := store.IssuePriorities(q.Get("priority"))
+	if err != nil {
+		return nil, err
+	}
+	limit, err := queryInt(c, "limit", 200)
+	if err != nil {
+		return nil, err
+	}
+	f := store.IssueFilter{Projects: []string{}, Statuses: statuses, Priorities: priorities, Labels: list(c, "label"),
+		Assignee: strings.TrimSpace(q.Get("assignee")), Q: q.Get("q"), Limit: int(limit)}
+	if f.Assignee == "me" {
+		f.Assignee = c.p.Name
+	}
+	if name := q.Get("project"); name != "" {
+		p, err := s.store.Project(ctx, org, name)
+		if err != nil {
+			return nil, err
+		}
+		if err := issuesHidden(c, p); err != nil {
+			return nil, err
+		}
+		f.Projects = append(f.Projects, p.Name)
+	} else {
+		ps, err := s.store.Projects(ctx, org)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range ps {
+			if issuesVisible(c, p) {
+				f.Projects = append(f.Projects, p.Name)
+			}
+		}
+	}
+	return s.store.Issues(ctx, org, f)
+}
+
+func (s *Server) issuesGet(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.Issue(c.r.Context(), c.org(), p.Name, n)
+}
+
+func (s *Server) issuesGetNumber(c *call) (any, error) {
+	p, err := s.issueProject(c)
+	if err != nil {
+		return nil, err
+	}
+	n, err := strconv.Atoi(c.r.PathValue("number"))
+	if err != nil || n <= 0 {
+		return nil, api.E(api.CodeBadRequest, "issues.list", "issue number %q is not a positive number", c.r.PathValue("number"))
+	}
+	return s.store.Issue(c.r.Context(), c.org(), p.Name, n)
+}
+
+func (s *Server) issuesCreate(c *call) (any, error) {
+	p, err := s.issueProject(c)
+	if err != nil {
+		return nil, err
+	}
+	var req api.IssueCreate
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	return s.store.CreateIssue(c.r.Context(), c.org(), store.IssueInput{Project: p.Name, Title: req.Title, Body: req.Body, Status: req.Status,
+		Priority: req.Priority, Labels: req.Labels, Assignee: assigneeArg(c, req.Assignee, req.AgentLabels), Actor: c.p.Name})
+}
+
+func (s *Server) issuesUpdate(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	var req api.IssueUpdate
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	ch := store.IssueChange{Title: req.Title, Body: req.Body, Status: req.Status, Priority: req.Priority, Labels: req.Labels,
+		AddLabels: req.AddLabels, RemoveLabels: req.RemoveLabels, Revision: req.Revision}
+	if req.Assignee != nil {
+		ch.SetAssignee, ch.Assignee = true, assigneeArg(c, *req.Assignee, req.AgentLabels)
+	}
+	return s.store.UpdateIssue(c.r.Context(), c.org(), p.Name, n, ch, c.p.Name)
+}
+
+func (s *Server) issuesComment(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	var req api.IssueComment
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	return s.store.CommentIssue(c.r.Context(), c.org(), p.Name, n, req.Body, c.p.Name)
+}
+
+// issuesAttach stores an attachment of an issue's body, or with comment of one of its comments,
+// as approvals.attach does.
+func (s *Server) issuesAttach(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	comment := func(meta url.Values, a *api.Attachment) error {
+		v := meta.Get("comment")
+		if v == "" {
+			return nil
+		}
+		seq, err := strconv.Atoi(v)
+		if err != nil || seq <= 0 {
+			return api.E(api.CodeBadRequest, "issues.get", "comment %q: want the seq of one of the issue's comments", v)
+		}
+		a.Round = seq
+		return nil
+	}
+	return s.receiveAttachment(c, api.Attachment{Project: p.Name, Subject: api.IssueSubject(n)}, comment,
+		func(ctx context.Context, a api.Attachment, lim store.AttachLimits) (api.Attachment, error) {
+			return s.store.AttachIssue(ctx, c.org(), a, lim)
+		})
+}
+
+func (s *Server) issuesLink(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	var req api.IssueLinkRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	return s.store.LinkIssue(c.r.Context(), c.org(), p.Name, n, api.IssueLink{Kind: req.Kind, Ref: req.Ref, Source: api.LinkManual, By: c.p.Name})
+}
+
+func (s *Server) issuesUnlink(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	q := c.r.URL.Query()
+	return nil, s.store.UnlinkIssue(c.r.Context(), c.org(), p.Name, n, q.Get("kind"), q.Get("ref"), c.p.Name)
+}
+
+func (s *Server) issuesImport(c *call) (any, error) {
+	p, err := s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
+	if err != nil {
+		return nil, err
+	}
+	var req api.IssueImport
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	return s.store.ImportIssue(c.r.Context(), c.org(), p.Name, req, c.p.Name)
+}
+
+// linkSubmittedJob links a job submitted with the label issue=<KEY-N> (id) to that issue of the
+// job's project (source auto), when the caller may write the project's issues. Best-effort: the
+// label may mean something else to whoever set it, and the job is queued either way.
+func (s *Server) linkSubmittedJob(ctx context.Context, c *call, j api.Job, id string) {
+	if id == "" {
+		return
+	}
+	key, n, err := api.ParseIssueID(id)
+	if err != nil {
+		return
+	}
+	project, err := s.store.IssueProject(ctx, c.org(), key)
+	if err != nil || project != j.Project {
+		return
+	}
+	p, err := s.store.Project(ctx, c.org(), project)
+	if err != nil || !issuesVisible(c, p) {
+		return
+	}
+	if _, err := s.store.LinkIssue(ctx, c.org(), project, n, api.IssueLink{Kind: api.LinkJob, Ref: j.ID, Source: api.LinkAuto, By: c.p.Name}); err != nil &&
+		!api.IsCode(err, api.CodeNotFound) {
+		s.log.Warn("issues: linking a submitted job", "job", j.ID, "issue", id, "err", err)
+	}
+}

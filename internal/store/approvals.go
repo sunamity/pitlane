@@ -50,12 +50,14 @@ func CheckDecision(d api.DecideRequest) (api.DecideRequest, error) {
 	return d, nil
 }
 
-// CheckAttachment validates an attachment's metadata: kind, variant and role for images, a
-// caption of at most api.CaptionMax bytes, and either a stored file (a known type) or an
-// external https URL.
+// CheckAttachment validates an attachment's metadata: an approval's subject or an issue's
+// (issue:<number>), kind, variant and role for images, a caption of at most api.CaptionMax
+// bytes, and either a stored file (a known type) or an external https URL.
 func CheckAttachment(a api.Attachment) error {
-	if _, _, err := api.ParseSubject(a.Subject); err != nil {
-		return err
+	if _, issue := api.ParseIssueSubject(a.Subject); !issue {
+		if _, _, err := api.ParseSubject(a.Subject); err != nil {
+			return err
+		}
 	}
 	bad := func(format string, args ...any) error { return api.E(api.CodeBadRequest, "", format, args...) }
 	switch a.Kind {

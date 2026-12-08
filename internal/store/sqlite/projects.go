@@ -106,6 +106,9 @@ func (t *txn) apply(ctx context.Context, org string, spec api.ProjectSpec, dryRu
 	if err := store.ValidateSpec(spec); err != nil {
 		return api.ApplyResult{}, err
 	}
+	if err := t.checkIssueKey(ctx, org, spec); err != nil {
+		return api.ApplyResult{}, err
+	}
 	cur, exists, err := currentProject(ctx, t, org, spec.Project)
 	if err != nil {
 		return api.ApplyResult{}, err

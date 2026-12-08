@@ -95,13 +95,14 @@ func ValidBranch(b string) bool {
 	return true
 }
 
-// Attachment is a file or link of evidence for an approval. Files are served by
+// Attachment is a file or link of evidence for an approval, or of an issue. Files are served by
 // attachments.get (GET /v1/attachments/{id}) with the subject's visibility.
 type Attachment struct {
 	ID      string `json:"id"`
 	Project string `json:"project"`
-	Subject string `json:"subject"` // pr:<n> or branch:<name>
-	// Round is the subject's round the attachment belongs to (Approval.Round).
+	Subject string `json:"subject"` // pr:<n> or branch:<name> (an approval's), issue:<n> (an issue's)
+	// Round is the subject's round the attachment belongs to (Approval.Round); for an issue, the
+	// seq of the comment it belongs to, 0 for the issue's body.
 	Round   int    `json:"round"`
 	Kind    string `json:"kind"`              // image | video | preview
 	Variant string `json:"variant,omitempty"` // light | dark (images)

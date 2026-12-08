@@ -17,7 +17,8 @@ func secretProject(t *testing.T, h *harness) string {
 		Scopes: map[string]api.ScopeSpec{"unit": {Command: "make unit", Cost: api.Cost{CPUs: 1, Memory: "1GiB"},
 			Env: map[string]string{"SCOPE_TOKEN": "sentinel-scope"},
 			Services: map[string]api.Service{"db": {Image: "registry.example.com/postgres:16",
-				Env: map[string]string{"POSTGRES_PASSWORD": "sentinel-service"}}}}}}
+				Env: map[string]string{"POSTGRES_PASSWORD": "sentinel-service"}}}}},
+		Issues: &api.IssuesSpec{Expose: api.ScopeRead}}
 	h.call("POST", "/v1/projects/demo/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
 	spec.Env["PROJECT_TOKEN"] = "sentinel-project-v2"
 	h.call("POST", "/v1/projects/demo/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
@@ -37,9 +38,11 @@ func TestReadScopeRedactsEnv(t *testing.T) {
 	id := secretProject(t, h)
 	reader := h.token("viewer", "read")
 	submitter := h.token("dev", "submit")
-	path := strings.NewReplacer("{id}", id, "{project}", "demo", "{name}", "nope", "{subject}", "pr:1")
+	path := strings.NewReplacer("{id}", id, "{project}", "demo", "{name}", "nope", "{subject}", "pr:1", "{key}", "DEMO-1", "{number}", "1")
 	// An approval of project demo (no vcs: read sees it) for approvals.list and approvals.get.
 	h.call("POST", "/v1/projects/demo/approvals/pr:1/request", submitter, api.ApprovalRequest{Summary: "s"}, &api.Approval{})
+	// An issue of project demo (issues.expose read) for issues.get.
+	h.call("POST", "/v1/projects/demo/issues", submitter, api.IssueCreate{Title: "t"}, &api.Issue{})
 
 	// Every operation a read token may call: no sentinel in any answer.
 	swept := 0

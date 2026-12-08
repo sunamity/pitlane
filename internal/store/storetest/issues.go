@@ -1,0 +1,457 @@
+package storetest
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/store"
+)
+
+func (e *env) applySpec(spec api.ProjectSpec) error {
+	_, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	return err
+}
+
+func (e *env) issue(in store.IssueInput) api.Issue {
+	e.t.Helper()
+	in.Project = or(in.Project, "demo")
+	in.Actor = or(in.Actor, "agent-tok")
+	is, err := e.s.CreateIssue(e.ctx, org, in)
+	e.must(err)
+	return is
+}
+
+func or(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+func (e *env) update(n int, ch store.IssueChange, actor string) (api.Issue, error) {
+	return e.s.UpdateIssue(e.ctx, org, "demo", n, ch, actor)
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func kinds(is api.Issue) []string {
+	var out []string
+	for _, a := range is.Activity {
+		out = append(out, a.Kind)
+	}
+	return out
+}
+
+// testIssues: issues are numbered per project from 1 with the project's key, take defaults,
+// record one activity entry per changed field, close and reopen with their status, refuse an
+// update against an older revision, take comments, and are listed by status group, priority and
+// age, with filters; events carry no text and never wake lease polls.
+func testIssues(t *testing.T, e *env) {
+	e.project()
+	sched := e.s.SchedChanges()
+	a := e.issue(store.IssueInput{Title: "  Dark mode toggle  ", Body: "**secret plan**", Labels: []string{"ui", "UI", " web "}})
+	select {
+	case <-sched:
+		t.Fatal("an issue woke lease polls")
+	default:
+	}
+	if a.Key != "DEMO-1" || a.Number != 1 || a.Title != "Dark mode toggle" || a.Status != api.IssueTodo || a.Priority != api.PriorityNone ||
+		!slices.Equal(a.Labels, []string{"ui", "web"}) || a.Assignee != nil || a.CreatedBy != "agent-tok" || a.Revision != 1 || a.ClosedAt != nil ||
+		a.Notice == "" || !slices.Equal(kinds(a), []string{api.ActCreated}) || a.Activity[0].Seq != 1 || len(a.Links) != 0 {
+		t.Fatalf("created: %+v", a)
+	}
+	b := e.issue(store.IssueInput{Title: "Crash on login", Status: api.IssueInProgress, Priority: api.PriorityUrgent,
+		Assignee: &api.Assignee{Kind: api.AssignAgent, Agent: "coder", Session: "s1"}})
+	c := e.issue(store.IssueInput{Title: "Old idea", Status: api.IssueBacklog, Priority: api.PriorityLow})
+	if b.Key != "DEMO-2" || c.Key != "DEMO-3" {
+		t.Fatalf("numbers: %s %s", b.Key, c.Key)
+	}
+	for _, bad := range []store.IssueInput{
+		{Title: ""}, {Title: "two\nlines"}, {Title: strings.Repeat("x", api.IssueTitleMax+1)}, {Title: "t", Status: "doing"},
+		{Title: "t", Priority: "p0"}, {Title: "t", Labels: []string{strings.Repeat("l", api.IssueLabelMax+1)}},
+		{Title: "t", Assignee: &api.Assignee{Kind: "robot"}}, {Title: "t", Assignee: &api.Assignee{Kind: api.AssignPerson}},
+	} {
+		if _, err := e.s.CreateIssue(e.ctx, org, store.IssueInput{Project: "demo", Title: bad.Title, Status: bad.Status, Priority: bad.Priority,
+			Labels: bad.Labels, Assignee: bad.Assignee, Actor: "agent-tok"}); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	if _, err := e.s.CreateIssue(e.ctx, org, store.IssueInput{Project: "demo", Title: "t", Body: strings.Repeat("b", api.IssueBodyMax+1), Actor: "x"}); !api.IsCode(err, api.CodeTooLarge) {
+		t.Errorf("a long body: %v", err)
+	}
+	if _, err := e.s.CreateIssue(e.ctx, org, store.IssueInput{Project: "nope", Title: "t", Actor: "x"}); !api.IsCode(err, api.CodeUnknownProject) {
+		t.Errorf("unknown project: %v", err)
+	}
+
+	// One entry per changed field; unchanged fields record nothing.
+	e.clock.Advance(time.Minute)
+	u, err := e.update(1, store.IssueChange{Title: ptr("Dark mode toggle"), Status: ptr(api.IssueDone), Priority: ptr(api.PriorityHigh),
+		AddLabels: []string{"a11y", "Web"}, RemoveLabels: []string{"UI"}, SetAssignee: true, Assignee: &api.Assignee{Kind: api.AssignPerson, Name: "dev@example.com"},
+		Body: ptr("new body")}, "owner")
+	e.must(err)
+	if !slices.Equal(kinds(u), []string{api.ActCreated, api.ActBodyEdited, api.ActStatus, api.ActPriority, api.ActLabels, api.ActAssignee}) ||
+		u.Revision != 2 || u.Status != api.IssueDone || u.ClosedAt == nil || !u.ClosedAt.Equal(e.clock.Now()) || !slices.Equal(u.Labels, []string{"web", "a11y"}) ||
+		u.Assignee.Name != "dev@example.com" || !u.UpdatedAt.Equal(e.clock.Now()) || u.Body != "new body" {
+		t.Fatalf("updated: %+v", u)
+	}
+	st := u.Activity[2]
+	if st.By != "owner" || st.Data["from"] != api.IssueTodo || st.Data["to"] != api.IssueDone || u.Activity[1].Data != nil {
+		t.Fatalf("status entry: %+v, body %+v", st, u.Activity[1])
+	}
+	if l := u.Activity[4].Data; len(l["added"].([]any)) != 1 || l["added"].([]any)[0] != "a11y" || l["removed"].([]any)[0] != "ui" {
+		t.Fatalf("labels entry: %+v", l)
+	}
+	// Nothing changed: no entry, no new revision.
+	if same, err := e.update(1, store.IssueChange{Status: ptr(api.IssueDone), Labels: &[]string{"WEB", "a11y"}}, "owner"); err != nil || same.Revision != 2 || len(same.Activity) != 6 {
+		t.Fatalf("no change: %+v %v", same, err)
+	}
+	// done -> cancelled keeps closed_at; reopening clears it.
+	closed := *u.ClosedAt
+	e.clock.Advance(time.Minute)
+	if u, err = e.update(1, store.IssueChange{Status: ptr(api.IssueCancelled)}, "owner"); err != nil || !u.ClosedAt.Equal(closed) {
+		t.Fatalf("cancelled: %+v %v", u.ClosedAt, err)
+	}
+	if u, err = e.update(1, store.IssueChange{Status: ptr(api.IssueInReview), SetAssignee: true}, "owner"); err != nil || u.ClosedAt != nil || u.Assignee != nil {
+		t.Fatalf("reopened: %+v %v", u, err)
+	}
+	// Lost updates.
+	if _, err := e.update(1, store.IssueChange{Title: ptr("x"), Revision: 2}, "agent-tok"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("an older revision: %v", err)
+	}
+	if u, err = e.update(1, store.IssueChange{Title: ptr("Dark mode"), Revision: u.Revision}, "agent-tok"); err != nil || u.Title != "Dark mode" {
+		t.Fatalf("the current revision: %+v %v", u, err)
+	}
+	for _, bad := range []store.IssueChange{{Status: ptr("")}, {Title: ptr(" ")}, {Priority: ptr("p1")}, {AddLabels: []string{"a\tb"}}} {
+		if _, err := e.update(1, bad, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	if _, err := e.update(99, store.IssueChange{Title: ptr("x")}, "owner"); !api.IsCode(err, api.CodeNotFound) {
+		t.Errorf("no such issue: %v", err)
+	}
+
+	// Comments.
+	cm, err := e.s.CommentIssue(e.ctx, org, "demo", 2, "Reproduced on **mbp-alice**", "dev@example.com")
+	e.must(err)
+	if cm.Kind != api.ActComment || cm.By != "dev@example.com" || cm.Body != "Reproduced on **mbp-alice**" || cm.Seq != 2 {
+		t.Fatalf("comment: %+v", cm)
+	}
+	if _, err := e.s.CommentIssue(e.ctx, org, "demo", 2, "  ", "x"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Errorf("an empty comment: %v", err)
+	}
+	if got, _ := e.s.Issue(e.ctx, org, "demo", 2); got.Comments != 1 || got.Activity[1].Body != cm.Body {
+		t.Fatalf("after a comment: %+v", got)
+	}
+
+	// Lists: in_review first, then in_progress, todo, backlog; then urgent first; closed only
+	// when asked.
+	e.issue(store.IssueInput{Title: "Second todo", Priority: api.PriorityUrgent, Labels: []string{"web"}})
+	list := func(f store.IssueFilter) []string {
+		t.Helper()
+		is, err := e.s.Issues(e.ctx, org, f)
+		e.must(err)
+		var keys []string
+		for _, i := range is {
+			if i.Body != "" || i.Activity != nil {
+				t.Fatalf("a list carries the body or activity: %+v", i)
+			}
+			keys = append(keys, i.Key)
+		}
+		return keys
+	}
+	open, _ := store.IssueStatuses("open")
+	if got := list(store.IssueFilter{Statuses: open}); !slices.Equal(got, []string{"DEMO-1", "DEMO-2", "DEMO-4", "DEMO-3"}) {
+		t.Fatalf("open: %v", got)
+	}
+	if _, err := e.update(3, store.IssueChange{Status: ptr(api.IssueDone)}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	closedOnly, _ := store.IssueStatuses("closed")
+	for _, c := range []struct {
+		f    store.IssueFilter
+		want []string
+	}{
+		{store.IssueFilter{Statuses: closedOnly}, []string{"DEMO-3"}},
+		{store.IssueFilter{}, []string{"DEMO-1", "DEMO-2", "DEMO-4", "DEMO-3"}},
+		{store.IssueFilter{Labels: []string{"WEB"}}, []string{"DEMO-1", "DEMO-4"}},
+		{store.IssueFilter{Labels: []string{"web", "a11y"}}, []string{"DEMO-1"}},
+		{store.IssueFilter{Priorities: []string{api.PriorityUrgent}}, []string{"DEMO-2", "DEMO-4"}},
+		{store.IssueFilter{Assignee: "agent:CODER"}, []string{"DEMO-2"}},
+		{store.IssueFilter{Assignee: "none"}, []string{"DEMO-1", "DEMO-4", "DEMO-3"}},
+		{store.IssueFilter{Assignee: "nobody@example.com"}, nil},
+		{store.IssueFilter{Q: "demo-2"}, []string{"DEMO-2"}},
+		{store.IssueFilter{Q: "dark A11Y"}, []string{"DEMO-1"}},
+		{store.IssueFilter{Projects: []string{}}, nil},
+		{store.IssueFilter{Projects: []string{"demo"}, Limit: 2}, []string{"DEMO-1", "DEMO-2"}},
+	} {
+		if got := list(c.f); !slices.Equal(got, c.want) {
+			t.Errorf("%+v: %v, want %v", c.f, got, c.want)
+		}
+	}
+
+	// Events: what happened to which issue, never its text.
+	evs := e.events(api.EvIssueCreated, api.EvIssueUpdated, api.EvIssueCommented)
+	if len(evs) != 10 || evs[0].Type != api.EvIssueCreated || evs[0].Data["key"] != "DEMO-1" || evs[0].Actor != "agent-tok" || evs[0].Project != "demo" {
+		t.Fatalf("events: %+v", evs)
+	}
+	for _, ev := range evs {
+		b, _ := json.Marshal(ev)
+		for _, text := range []string{"Dark", "secret", "mbp-alice", "a11y", "Crash"} {
+			if strings.Contains(string(b), text) {
+				t.Errorf("event %s carries %q: %s", ev.Type, text, b)
+			}
+		}
+	}
+}
+
+// testIssueKeys: a project's key is issues.key or derived from its name, claimed by its first
+// issue; once claimed it cannot change (dry runs and rollbacks too), and no other project may
+// take it.
+func testIssueKeys(t *testing.T, e *env) {
+	spec := demoSpec()
+	spec.Project = "web-app"
+	e.must(e.applySpec(spec))
+	is := e.issue(store.IssueInput{Project: "web-app", Title: "first"})
+	if is.Key != "WEBAPP-1" {
+		t.Fatalf("derived key: %s", is.Key)
+	}
+	if p, err := e.s.IssueProject(e.ctx, org, "WEBAPP"); err != nil || p != "web-app" {
+		t.Fatalf("IssueProject: %q %v", p, err)
+	}
+	if _, err := e.s.IssueProject(e.ctx, org, "NOPE"); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("unknown key: %v", err)
+	}
+	// The same key, given explicitly: no change.
+	spec.Issues = &api.IssuesSpec{Key: "WEBAPP", Expose: api.ScopeRead}
+	e.must(e.applySpec(spec))
+	spec.Issues.Key = "WEB"
+	if err := e.applySpec(spec); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("changing a claimed key: %v", err)
+	}
+	if _, err := e.s.ApplyProject(e.ctx, org, spec, true, "admin"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("a dry run changing a claimed key: %v", err)
+	}
+	spec.Issues = nil
+	e.must(e.applySpec(spec)) // v3: derived again
+	if _, err := e.s.RollbackProject(e.ctx, org, "web-app", 1, "admin"); err != nil {
+		t.Fatalf("a rollback keeping the key: %v", err)
+	}
+
+	// Another project: a derived key that collides is refused at its first issue, an explicit
+	// one already at apply; a free explicit one works.
+	other := demoSpec()
+	other.Project = "webapp"
+	e.must(e.applySpec(other))
+	if _, err := e.s.CreateIssue(e.ctx, org, store.IssueInput{Project: "webapp", Title: "t", Actor: "x"}); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("a colliding derived key: %v", err)
+	}
+	other.Issues = &api.IssuesSpec{Key: "WEBAPP"}
+	if err := e.applySpec(other); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("another project's key: %v", err)
+	}
+	other.Issues.Key = "APP2"
+	e.must(e.applySpec(other))
+	if is := e.issue(store.IssueInput{Project: "webapp", Title: "t"}); is.Key != "APP2-1" {
+		t.Fatalf("explicit key: %s", is.Key)
+	}
+	// A name that gives no key.
+	short := demoSpec()
+	short.Project = "x"
+	e.must(e.applySpec(short))
+	if _, err := e.s.CreateIssue(e.ctx, org, store.IssueInput{Project: "x", Title: "t", Actor: "x"}); !api.IsCode(err, api.CodeInvalidSpec) {
+		t.Fatalf("no key: %v", err)
+	}
+	for _, bad := range []string{"W", "1WEB", "web", "WEB-1", "ABCDEFGHIJK"} {
+		short.Issues = &api.IssuesSpec{Key: bad}
+		if err := e.applySpec(short); !api.IsCode(err, api.CodeInvalidSpec) {
+			t.Errorf("key %q: %v", bad, err)
+		}
+	}
+	short.Issues = &api.IssuesSpec{Expose: api.ScopeAdmin}
+	if err := e.applySpec(short); !api.IsCode(err, api.CodeInvalidSpec) {
+		t.Errorf("expose admin: %v", err)
+	}
+}
+
+// testIssueLinks: links to pull requests, branches, the project's jobs and approvals, normalized,
+// unique per kind and ref, recorded in the activity; unlinking a missing one is not_found.
+func testIssueLinks(t *testing.T, e *env) {
+	e.project()
+	e.issue(store.IssueInput{Title: "t"})
+	link := func(kind, ref string) (api.IssueLink, error) {
+		return e.s.LinkIssue(e.ctx, org, "demo", 1, api.IssueLink{Kind: kind, Ref: ref, By: "agent-tok"})
+	}
+	l, err := link(api.LinkPR, "1941")
+	if err != nil || l.Ref != "pr:1941" || l.Source != api.LinkManual || l.By != "agent-tok" {
+		t.Fatalf("pr: %+v %v", l, err)
+	}
+	if again, err := link(api.LinkPR, "pr:1941"); err != nil || !again.CreatedAt.Equal(l.CreatedAt) {
+		t.Fatalf("again: %+v %v", again, err)
+	}
+	if l, err = link(api.LinkBranch, "agent/dark-mode"); err != nil || l.Ref != "branch:agent/dark-mode" {
+		t.Fatalf("branch: %+v %v", l, err)
+	}
+	j := e.submit("unit")
+	if _, err := e.s.LinkIssue(e.ctx, org, "demo", 1, api.IssueLink{Kind: api.LinkJob, Ref: j.ID, Source: api.LinkAuto, By: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := link(api.LinkApproval, "branch:agent/dark-mode"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][2]string{{"pr", "x"}, {"branch", "a b"}, {"approval", "issue:1"}, {"commit", "abc"}} {
+		if _, err := link(bad[0], bad[1]); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+	if _, err := link(api.LinkJob, "jnope"); !api.IsCode(err, api.CodeNotFound) {
+		t.Errorf("an unknown job: %v", err)
+	}
+	is, err := e.s.Issue(e.ctx, org, "demo", 1)
+	e.must(err)
+	if len(is.Links) != 4 || is.Links[2].Kind != api.LinkJob || is.Links[2].Source != api.LinkAuto ||
+		!slices.Equal(kinds(is), []string{api.ActCreated, api.ActLinked, api.ActLinked, api.ActLinked, api.ActLinked}) {
+		t.Fatalf("links: %+v %v", is.Links, kinds(is))
+	}
+	if ls, _ := e.s.Issues(e.ctx, org, store.IssueFilter{}); len(ls[0].Links) != 4 {
+		t.Fatalf("a list's links: %+v", ls[0].Links)
+	}
+	e.must(e.s.UnlinkIssue(e.ctx, org, "demo", 1, api.LinkPR, "1941", "owner"))
+	if err := e.s.UnlinkIssue(e.ctx, org, "demo", 1, api.LinkPR, "1941", "owner"); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("unlinking again: %v", err)
+	}
+	is, _ = e.s.Issue(e.ctx, org, "demo", 1)
+	if len(is.Links) != 3 || is.Activity[len(is.Activity)-1].Kind != api.ActUnlinked {
+		t.Fatalf("after unlink: %+v", is)
+	}
+	if evs := e.events(api.EvIssueLinked); len(evs) != 5 || evs[4].Data["removed"] != true || evs[0].Data["kind"] != api.LinkPR {
+		t.Fatalf("events: %+v", evs)
+	}
+}
+
+// testIssueAttachments: an issue's attachments share the approvals' store and limits, belong to
+// its body (round 0) or a comment (its seq), are deleted by their uploader at any time, and never
+// make an approval.
+func testIssueAttachments(t *testing.T, e *env) {
+	e.project()
+	e.issue(store.IssueInput{Title: "t"})
+	cm, err := e.s.CommentIssue(e.ctx, org, "demo", 1, "see screenshot", "agent-tok")
+	e.must(err)
+	shot := func(round int, size int64) (api.Attachment, error) {
+		return e.s.AttachIssue(e.ctx, org, api.Attachment{Project: "demo", Subject: api.IssueSubject(1), Round: round, Kind: api.AttachImage,
+			ContentType: "image/png", Size: size, File: "f-" + e.commit()[32:], UploadedBy: "agent-tok"}, store.AttachLimits{Project: 1000})
+	}
+	body, err := shot(0, 100)
+	e.must(err)
+	onComment, err := shot(cm.Seq, 100)
+	e.must(err)
+	if body.Round != 0 || onComment.Round != cm.Seq || body.Subject != "issue:1" {
+		t.Fatalf("attached: %+v %+v", body, onComment)
+	}
+	for _, round := range []int{1, 99} { // the created entry; no entry
+		if _, err := shot(round, 1); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("round %d: %v", round, err)
+		}
+	}
+	if _, err := shot(0, 900); !api.IsCode(err, api.CodeTooLarge) {
+		t.Errorf("past the project's cap: %v", err)
+	}
+	if _, err := e.s.AttachIssue(e.ctx, org, api.Attachment{Project: "demo", Subject: api.IssueSubject(7), Kind: api.AttachPreview,
+		URL: "https://preview.example.com", UploadedBy: "x"}, store.AttachLimits{}); !api.IsCode(err, api.CodeNotFound) {
+		t.Errorf("no such issue: %v", err)
+	}
+	// An approval never takes an issue's subject.
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: api.IssueSubject(1), Kind: api.AttachPreview,
+		URL: "https://preview.example.com", UploadedBy: "x"}, store.AttachLimits{}, ""); !api.IsCode(err, api.CodeBadRequest) {
+		t.Errorf("approvals.attach to an issue: %v", err)
+	}
+	if _, err := e.s.Approval(e.ctx, org, "demo", "issue:1"); !api.IsCode(err, api.CodeNotFound) {
+		t.Errorf("an approval of an issue: %v", err)
+	}
+	is, err := e.s.Issue(e.ctx, org, "demo", 1)
+	e.must(err)
+	if len(is.Attachments) != 2 || is.Attachments[0].ID != body.ID || is.Attachments[1].ID != onComment.ID {
+		t.Fatalf("issue attachments: %+v", is.Attachments)
+	}
+	if got, err := e.s.AttachmentByID(e.ctx, org, body.ID); err != nil || got.Subject != "issue:1" {
+		t.Fatalf("by id: %+v %v", got, err)
+	}
+	if files, _ := e.s.AttachmentFiles(e.ctx, org); !files["demo"][body.File] {
+		t.Fatalf("files: %v", files)
+	}
+	// openOnly applies to approvals' rounds only.
+	if _, err := e.s.DeleteAttachment(e.ctx, org, body.ID, "agent-tok", true); err != nil {
+		t.Fatal(err)
+	}
+	if files, n, err := e.s.PurgeApprovals(e.ctx, org, e.clock.Now().Add(time.Hour)); err != nil || n != 0 || len(files) != 0 {
+		t.Fatalf("approval retention touched an issue: %v %d %v", files, n, err)
+	}
+	is, _ = e.s.Issue(e.ctx, org, "demo", 1)
+	if len(is.Attachments) != 1 {
+		t.Fatalf("after delete: %+v", is.Attachments)
+	}
+	evs := e.events(api.EvAttachmentAdded, api.EvAttachmentDeleted)
+	if len(evs) != 3 || evs[0].Data["issue"] != "DEMO-1" || evs[2].Type != api.EvAttachmentDeleted || evs[2].Data["uploaded_by"] != "agent-tok" {
+		t.Fatalf("events: %+v", evs)
+	}
+}
+
+// testIssueImport: an import keeps the given number, author, dates and comments, moves the next
+// number past it, refuses a number another issue has, and a second identical import changes
+// nothing.
+func testIssueImport(t *testing.T, e *env) {
+	e.project()
+	created := e.clock.Now().Add(-48 * time.Hour)
+	closed := created.Add(time.Hour)
+	in := api.IssueImport{Number: 12, Title: "Imported", Body: "from elsewhere", Status: api.IssueDone, Priority: api.PriorityHigh, Labels: []string{"bug"},
+		Assignee: &api.Assignee{Kind: api.AssignPerson, Name: "dev@example.com"}, CreatedBy: "lead@example.com", CreatedAt: created, ClosedAt: &closed,
+		External: api.IssueExternal{System: "tracker", ID: "abc-123", URL: "https://tracker.example.com/WEB-12"},
+		Comments: []api.ImportComment{{ExternalID: "c1", By: "dev@example.com", At: created.Add(time.Minute), Body: "first"}}}
+	res, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	e.must(err)
+	is := res.Issue
+	if !res.Created || res.Comments != 1 || is.Key != "DEMO-12" || is.CreatedBy != "lead@example.com" || !is.CreatedAt.Equal(created) ||
+		!is.ClosedAt.Equal(closed) || is.External.ID != "abc-123" || is.Comments != 1 || !slices.Equal(kinds(is), []string{api.ActCreated, api.ActComment}) ||
+		is.Activity[0].By != "lead@example.com" || is.Activity[1].ExternalID != "c1" || !is.Activity[1].At.Equal(created.Add(time.Minute)) {
+		t.Fatalf("imported: %+v", res)
+	}
+	before := len(e.events())
+	again, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	if err != nil || again.Created || again.Comments != 0 || again.Issue.Revision != is.Revision || len(again.Issue.Activity) != 2 || len(e.events()) != before {
+		t.Fatalf("an identical import: %+v %v", again, err)
+	}
+	// A new comment and a changed status.
+	in.Comments = append(in.Comments, api.ImportComment{ExternalID: "c2", By: "lead@example.com", At: created.Add(2 * time.Minute), Body: "second"})
+	in.Status, in.ClosedAt = api.IssueTodo, nil
+	again, err = e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	if err != nil || again.Comments != 1 || again.Issue.Status != api.IssueTodo || again.Issue.ClosedAt != nil || again.Issue.Revision != 2 {
+		t.Fatalf("an import with changes: %+v %v", again, err)
+	}
+	if next := e.issue(store.IssueInput{Title: "new"}); next.Key != "DEMO-13" {
+		t.Fatalf("after an import: %s", next.Key)
+	}
+	in.External.ID, in.Number = "other", 13
+	if _, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("a taken number: %v", err)
+	}
+	in.External.ID, in.Number = "abc-123", 5
+	if _, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("another number for the same issue: %v", err)
+	}
+	in.External.ID, in.Number = "low", 2
+	if res, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer"); err != nil || res.Issue.Key != "DEMO-2" {
+		t.Fatalf("a free lower number: %+v %v", res, err)
+	}
+	if next := e.issue(store.IssueInput{Title: "new"}); next.Key != "DEMO-14" {
+		t.Fatalf("numbers are never reused: %s", next.Key)
+	}
+	for _, bad := range []api.IssueImport{{Title: "t", CreatedBy: "x", CreatedAt: created}, {Title: "t", CreatedAt: created, External: in.External},
+		{Title: "t", CreatedBy: "x", External: in.External}} {
+		if _, err := e.s.ImportIssue(e.ctx, org, "demo", bad, "importer"); !api.IsCode(err, api.CodeBadRequest) {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+}

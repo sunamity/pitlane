@@ -208,6 +208,9 @@ type ProjectSpec struct {
 	// VCS connects the project to its repository host for the Work view (work.list,
 	// releases.next). Optional.
 	VCS *VCSSpec `json:"vcs,omitempty" yaml:"vcs,omitempty"`
+	// Issues configures the project's issues: their key and who reads them. Optional: every
+	// project has issues.
+	Issues *IssuesSpec `json:"issues,omitempty" yaml:"issues,omitempty"`
 }
 
 type Project struct {

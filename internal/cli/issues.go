@@ -1,0 +1,518 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/client"
+)
+
+// ---- issues: issue create|list|view|update|comment|attach|link|unlink ----
+
+const issueUsage = `Usage: pitlane issue <command> [flags]   (pitlane issue <command> --help)
+
+  create   file an issue
+  list     list issues (open ones by default)
+  view     show an issue with its body, links, attachments and activity
+  update   change an issue's title, body, status, priority, labels or assignee
+  comment  comment on an issue
+  attach   attach screenshots, videos or preview links to an issue or a comment
+  link     link an issue to a pull request, branch, job or approval
+  unlink   remove such a link`
+
+func (a *App) cmdIssue(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(a.Stderr, issueUsage)
+		return ExitUsage
+	}
+	sub := map[string]func(context.Context, []string) int{
+		"create": a.issueCreate, "list": a.issueList, "view": a.issueView, "update": a.issueUpdate,
+		"comment": a.issueComment, "attach": a.issueAttach, "link": a.issueLink(false), "unlink": a.issueLink(true),
+	}
+	if run, ok := sub[args[0]]; ok {
+		return run(ctx, args[1:])
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.Stdout, issueUsage)
+		return 0
+	}
+	fmt.Fprintf(a.Stderr, "pitlane: unknown issue command %q\n", args[0])
+	return ExitUsage
+}
+
+func issuePath(key string) map[string]string { return map[string]string{"key": key} }
+
+// bodyFlags are --body and --body-file (- for stdin).
+type bodyFlags struct{ body, file *string }
+
+func addBodyFlags(cf *cmdFlags, what string) bodyFlags {
+	return bodyFlags{
+		body: cf.String("body", "", what+" (markdown)"),
+		file: cf.String("body-file", "", "read the "+what+" from a file (- for stdin)"),
+	}
+}
+
+// read returns the text and whether either flag was given.
+func (bf bodyFlags) read(a *App, max int) (string, bool, error) {
+	switch {
+	case *bf.body != "" && *bf.file != "":
+		return "", false, fmt.Errorf("--body and --body-file are exclusive")
+	case *bf.file != "":
+		b, err := a.readFileArg(*bf.file, int64(max))
+		if err != nil {
+			return "", false, fmt.Errorf("--body-file: %w", err)
+		}
+		return string(b), true, nil
+	}
+	return *bf.body, *bf.body != "", nil
+}
+
+// given reports which flags were set on the command line.
+func given(cf *cmdFlags) map[string]bool {
+	set := map[string]bool{}
+	cf.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	return set
+}
+
+func (a *App) issueCreate(ctx context.Context, args []string) int {
+	cf := a.newFlags("issue create", "[--project P] --title T [--body MD | --body-file FILE] [--status S] [--priority P] [--label L]... [--assignee me|none|NAME]")
+	project := cf.String("project", "", "project (default: `project:` in ./.pitlane.yml)")
+	title := cf.String("title", "", "one line, at most 200 bytes")
+	bf := addBodyFlags(cf, "body")
+	status := cf.String("status", "", "backlog, todo (default), in_progress, in_review, done or cancelled")
+	priority := cf.String("priority", "", "urgent, high, medium, low or none (default)")
+	labels := &multi{split: true}
+	cf.Var(labels, "label", "a label (repeatable or comma-separated)")
+	assignee := cf.String("assignee", "", "me (your agent session, from PITLANE_AGENT/PITLANE_SESSION, else your token), a person's name or email, or none")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	body, _, err := bf.read(a, api.IssueBodyMax)
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
+	}
+	if strings.TrimSpace(*title) == "" {
+		return a.usageErr(cf, "--title is required")
+	}
+	if *project == "" {
+		wd, _ := a.Getwd()
+		*project = repoProject(ctx, wd)
+	}
+	if *project == "" {
+		return a.usageErr(cf, "--project is required (or set `project:` in .pitlane.yml)")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	req := api.IssueCreate{Title: *title, Body: body, Status: *status, Priority: *priority, Labels: labels.vals, Assignee: *assignee,
+		AgentLabels: api.WithAgentLabels(nil, a.Env.Getenv)}
+	var is api.Issue
+	if err := c.Do(ctx, "issues.create", map[string]string{"project": *project}, nil, req, &is); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(is)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "created %s: %s\n", is.Key, is.Title)
+	fmt.Fprintf(a.Stdout, "mention %s in the branch, commits and pull request; pitlane run --issue %s links jobs\n", is.Key, is.Key)
+	return 0
+}
+
+func (a *App) issueList(ctx context.Context, args []string) int {
+	cf := a.newFlags("issue list", "[--project P] [--status open|closed|all|S,S] [--priority P,P] [--label L]... [--assignee me|none|agent:A|NAME] [--search WORDS] [--limit N]")
+	project := cf.String("project", "", "only this project (default: every project you may read)")
+	status := cf.String("status", "", "open (default), closed, all, or comma-separated statuses")
+	priority := cf.String("priority", "", "comma-separated priorities")
+	labels := &multi{split: true}
+	cf.Var(labels, "label", "only issues with this label (repeatable: all must match)")
+	assignee := cf.String("assignee", "", "me, none, agent:<agent> or a person's name")
+	search := cf.String("search", "", "words that must all appear in the title, id or labels")
+	limit := cf.Int("limit", 0, "max issues (default 200)")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	q := url.Values{}
+	for k, v := range map[string]string{"project": *project, "status": *status, "priority": *priority, "assignee": api.ListAssignee(*assignee, a.Env.Getenv), "q": *search} {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	if len(labels.vals) > 0 {
+		q.Set("label", strings.Join(labels.vals, ","))
+	}
+	if *limit > 0 {
+		q.Set("limit", strconv.Itoa(*limit))
+	}
+	var list []api.Issue
+	if err := c.Do(ctx, "issues.list", nil, q, nil, &list); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(list)
+		return 0
+	}
+	tw := a.table()
+	fmt.Fprintln(tw, "ID\tSTATUS\tPRIORITY\tTITLE\tLABELS\tASSIGNEE\tUPDATED")
+	for _, is := range list {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", is.Key, is.Status, is.Priority, truncate(is.Title, 60), dash(strings.Join(is.Labels, ",")),
+			assigneeText(is.Assignee), ago(is.UpdatedAt))
+	}
+	tw.Flush()
+	return 0
+}
+
+// assigneeText is an assignee as a table shows it: a person's name, or agent/session.
+func assigneeText(as *api.Assignee) string {
+	switch {
+	case as == nil:
+		return "-"
+	case as.Kind == api.AssignAgent:
+		return strings.Trim(as.Agent+"/"+as.Session, "/")
+	}
+	return as.Name
+}
+
+func (a *App) issueView(ctx context.Context, args []string) int {
+	cf := a.newFlags("issue view", "KEY")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var is api.Issue
+	if err := c.Do(ctx, "issues.get", issuePath(pos[0]), nil, nil, &is); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(is)
+		return 0
+	}
+	a.printIssue(is)
+	return 0
+}
+
+func (a *App) printIssue(is api.Issue) {
+	w := a.Stdout
+	fmt.Fprintf(w, "%s · %s\n", is.Key, is.Title)
+	fmt.Fprintf(w, "status %s · priority %s · labels %s · assignee %s\n", is.Status, is.Priority, dash(strings.Join(is.Labels, ", ")), assigneeText(is.Assignee))
+	line := fmt.Sprintf("created by %s %s ago · updated %s ago · revision %d", is.CreatedBy, ago(is.CreatedAt), ago(is.UpdatedAt), is.Revision)
+	if is.ClosedAt != nil {
+		line += fmt.Sprintf(" · closed %s ago", ago(*is.ClosedAt))
+	}
+	fmt.Fprintln(w, line)
+	if x := is.External; x != nil {
+		fmt.Fprintf(w, "imported from %s %s %s\n", x.System, x.ID, x.URL)
+	}
+	if is.Body != "" {
+		fmt.Fprintf(w, "\n%s\n", indent(is.Body))
+	}
+	if len(is.Links) > 0 {
+		fmt.Fprintln(w, "\nlinks:")
+		for _, l := range is.Links {
+			fmt.Fprintf(w, "  %s %s (%s, by %s)\n", l.Kind, l.Ref, l.Source, l.By)
+		}
+	}
+	if len(is.Attachments) > 0 {
+		fmt.Fprintln(w, "\nattachments:")
+		for _, at := range is.Attachments {
+			where := "body"
+			if at.Round > 0 {
+				where = "comment #" + strconv.Itoa(at.Round)
+			}
+			fmt.Fprintf(w, "  %s  %s (%s)\n", at.ID, attachmentText(at), where)
+		}
+	}
+	if len(is.Activity) > 0 {
+		fmt.Fprintln(w, "\nactivity:")
+		for _, e := range is.Activity {
+			fmt.Fprintf(w, "  #%d %s by %s %s ago\n", e.Seq, activityText(e), e.By, ago(e.At))
+			if e.Body != "" {
+				fmt.Fprintf(w, "%s\n", indent(indent(e.Body)))
+			}
+		}
+	}
+}
+
+// activityText says what an activity entry did.
+func activityText(e api.IssueActivity) string {
+	str := func(k string) string {
+		switch v := e.Data[k].(type) {
+		case nil:
+			return "-"
+		case string:
+			return v
+		case map[string]any:
+			if v["kind"] == api.AssignAgent {
+				return strings.Trim(fmt.Sprint(v["agent"])+"/"+fmt.Sprint(v["session"]), "/")
+			}
+			return fmt.Sprint(v["name"])
+		case []any:
+			parts := make([]string, len(v))
+			for i, x := range v {
+				parts[i] = fmt.Sprint(x)
+			}
+			return dash(strings.Join(parts, ","))
+		}
+		return fmt.Sprint(e.Data[k])
+	}
+	switch e.Kind {
+	case api.ActStatus, api.ActPriority, api.ActAssignee, api.ActTitle:
+		return fmt.Sprintf("%s %s → %s", e.Kind, str("from"), str("to"))
+	case api.ActLabels:
+		return fmt.Sprintf("labels +%s -%s", str("added"), str("removed"))
+	case api.ActLinked, api.ActUnlinked:
+		return fmt.Sprintf("%s %s %s", e.Kind, str("kind"), str("ref"))
+	case api.ActClosedBy:
+		return "closed by " + str("ref")
+	}
+	return e.Kind
+}
+
+func (a *App) issueUpdate(ctx context.Context, args []string) int {
+	cf := a.newFlags("issue update", "KEY [--title T] [--body MD | --body-file FILE] [--status S] [--priority P] [--label L]... [--add-label L]... [--remove-label L]... [--assignee me|none|NAME]")
+	title := cf.String("title", "", "a new title")
+	bf := addBodyFlags(cf, "new body")
+	status := cf.String("status", "", "backlog, todo, in_progress, in_review, done or cancelled")
+	priority := cf.String("priority", "", "urgent, high, medium, low or none")
+	labels, add, remove := &multi{split: true}, &multi{split: true}, &multi{split: true}
+	cf.Var(labels, "label", "replace the labels with these (repeatable or comma-separated)")
+	cf.Var(add, "add-label", "add a label (repeatable)")
+	cf.Var(remove, "remove-label", "remove a label (repeatable)")
+	assignee := cf.String("assignee", "", "me, a person's name or email, or none")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	set := given(cf)
+	body, hasBody, err := bf.read(a, api.IssueBodyMax)
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
+	}
+	req := api.IssueUpdate{AddLabels: add.vals, RemoveLabels: remove.vals, AgentLabels: api.WithAgentLabels(nil, a.Env.Getenv)}
+	// Only the flags given change the issue.
+	if set["title"] {
+		req.Title = title
+	}
+	if set["status"] {
+		req.Status = status
+	}
+	if set["priority"] {
+		req.Priority = priority
+	}
+	if set["assignee"] {
+		req.Assignee = assignee
+	}
+	if hasBody || set["body"] {
+		req.Body = &body
+	}
+	if set["label"] {
+		req.Labels = &labels.vals
+	}
+	if req.Title == nil && req.Body == nil && req.Status == nil && req.Priority == nil && req.Assignee == nil && req.Labels == nil && len(add.vals)+len(remove.vals) == 0 {
+		return a.usageErr(cf, "nothing to change: give --title, --body, --status, --priority, --label, --add-label, --remove-label or --assignee")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var is api.Issue
+	if err := c.Do(ctx, "issues.update", issuePath(pos[0]), nil, req, &is); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(is)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "updated %s: %s · %s · %s (revision %d)\n", is.Key, is.Status, is.Priority, assigneeText(is.Assignee), is.Revision)
+	return 0
+}
+
+func (a *App) issueComment(ctx context.Context, args []string) int {
+	cf := a.newFlags("issue comment", "KEY (--body MD | --body-file FILE)")
+	bf := addBodyFlags(cf, "comment")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	body, _, err := bf.read(a, api.IssueCommentMax)
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
+	}
+	if strings.TrimSpace(body) == "" {
+		return a.usageErr(cf, "give --body or --body-file")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var e api.IssueActivity
+	if err := c.Do(ctx, "issues.comment", issuePath(pos[0]), nil, api.IssueComment{Body: body}, &e); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(e)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "commented on %s: #%d\n", pos[0], e.Seq)
+	fmt.Fprintf(a.Stdout, "attach screenshots to it: pitlane issue attach %s --comment %d --image FILE\n", pos[0], e.Seq)
+	return 0
+}
+
+func (a *App) issueAttach(ctx context.Context, args []string) int {
+	cf := a.newFlags("issue attach", "KEY (--image FILE | --video FILE | --preview-url URL)... [--variant light|dark] [--role before|after] [--caption TEXT] [--comment SEQ]")
+	var images, videos, previews multi
+	cf.Var(&images, "image", "a screenshot (png, jpeg, webp or gif); repeat for several")
+	cf.Var(&videos, "video", "a video (mp4 or webm); repeat for several")
+	cf.Var(&previews, "preview-url", "an https link to a running preview; repeat for several")
+	variant := cf.String("variant", "", "light or dark: the theme the screenshots show")
+	role := cf.String("role", "", "before or after: the screenshots show the change's before or after")
+	caption := cf.String("caption", "", "what the attachments show (plain text)")
+	comment := cf.Int("comment", 0, "attach to this comment (its #seq) instead of the issue's body")
+	pos, code, ok := a.parseExact(cf, args, 1)
+	if !ok {
+		return code
+	}
+	if len(images.vals)+len(videos.vals)+len(previews.vals) == 0 {
+		return a.usageErr(cf, "give --image, --video or --preview-url")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var out []api.Attachment
+	for _, g := range []struct {
+		kind string
+		vals []string
+	}{{api.AttachImage, images.vals}, {api.AttachVideo, videos.vals}, {api.AttachPreview, previews.vals}} {
+		for _, v := range g.vals {
+			q := url.Values{"kind": {g.kind}}
+			for k, val := range map[string]string{"variant": *variant, "role": *role, "caption": *caption} {
+				if val != "" {
+					q.Set(k, val)
+				}
+			}
+			if *comment > 0 {
+				q.Set("comment", strconv.Itoa(*comment))
+			}
+			at, err := a.attachToIssue(ctx, c, pos[0], q, g.kind, v)
+			if err != nil {
+				return a.fail(cf.c, fmt.Errorf("%s: %w", v, err))
+			}
+			out = append(out, at)
+		}
+	}
+	if cf.c.json {
+		a.printJSON(out)
+		return 0
+	}
+	for _, at := range out {
+		fmt.Fprintf(a.Stdout, "attached %s to %s: %s\n", attachmentText(at), pos[0], at.ID)
+	}
+	return 0
+}
+
+// attachToIssue uploads one file, or sends one link, to an issue.
+func (a *App) attachToIssue(ctx context.Context, c *client.Client, key string, q url.Values, kind, v string) (api.Attachment, error) {
+	var at api.Attachment
+	if kind == api.AttachPreview {
+		q.Set("url", v)
+		return at, c.Do(ctx, "issues.attach", issuePath(key), q, nil, &at)
+	}
+	f, err := os.Open(v)
+	if err != nil {
+		return at, api.E(api.CodeBadRequest, "", "%v", err)
+	}
+	defer f.Close()
+	return at, c.Do(ctx, "issues.attach", issuePath(key), q, f, &at)
+}
+
+// issueLink is issue link (or with remove, issue unlink).
+func (a *App) issueLink(remove bool) func(context.Context, []string) int {
+	return func(ctx context.Context, args []string) int {
+		name := "issue link"
+		if remove {
+			name = "issue unlink"
+		}
+		cf := a.newFlags(name, "KEY (--pr N | --branch B | --job ID | --approval SUBJECT)")
+		pr := cf.Int("pr", 0, "a pull request number")
+		branch := cf.String("branch", "", "a branch")
+		job := cf.String("job", "", "a job id of the issue's project")
+		approval := cf.String("approval", "", "an approval's subject: pr:<number> or branch:<name>")
+		pos, code, ok := a.parseExact(cf, args, 1)
+		if !ok {
+			return code
+		}
+		var l api.IssueLinkRequest
+		n := 0
+		if *pr > 0 {
+			l, n = api.IssueLinkRequest{Kind: api.LinkPR, Ref: api.PRSubject(*pr)}, n+1
+		}
+		for _, k := range [][2]string{{api.LinkBranch, *branch}, {api.LinkJob, *job}, {api.LinkApproval, *approval}} {
+			if k[1] != "" {
+				l, n = api.IssueLinkRequest{Kind: k[0], Ref: k[1]}, n+1
+			}
+		}
+		if n != 1 {
+			return a.usageErr(cf, "give one of --pr, --branch, --job or --approval")
+		}
+		c, err := a.client(cf.c)
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		if remove {
+			if err := c.Do(ctx, "issues.unlink", issuePath(pos[0]), url.Values{"kind": {l.Kind}, "ref": {l.Ref}}, nil, nil); err != nil {
+				return a.fail(cf.c, err)
+			}
+			if cf.c.json {
+				a.printJSON(map[string]any{"unlinked": l})
+			} else {
+				fmt.Fprintf(a.Stdout, "unlinked %s from %s %s\n", pos[0], l.Kind, l.Ref)
+			}
+			return 0
+		}
+		var out api.IssueLink
+		if err := c.Do(ctx, "issues.link", issuePath(pos[0]), nil, l, &out); err != nil {
+			return a.fail(cf.c, err)
+		}
+		if cf.c.json {
+			a.printJSON(out)
+		} else {
+			fmt.Fprintf(a.Stdout, "linked %s to %s %s\n", pos[0], out.Kind, out.Ref)
+		}
+		return 0
+	}
+}
+
+// addIssueFlag adds --issue to run and submit.
+func addIssueFlag(cf *cmdFlags) *string {
+	return cf.String("issue", "", "the issue the job is for (e.g. WEB-12): the job carries the label issue and is linked to it")
+}
+
+// issueLabel checks --issue of run and submit: the issue exists, is project's and the caller may
+// see it. It returns the issue's id for the job's issue label, which links the job to it.
+func (a *App) issueLabel(ctx context.Context, c *client.Client, project, key string) (string, error) {
+	var is api.Issue
+	if err := c.Do(ctx, "issues.get", issuePath(key), nil, nil, &is); err != nil {
+		return "", err
+	}
+	if is.Project != project {
+		return "", api.E(api.CodeBadRequest, "issue list --project "+project, "%s is project %s's issue, not %s's: only jobs of its project link to it", is.Key, is.Project, project)
+	}
+	return is.Key, nil
+}
