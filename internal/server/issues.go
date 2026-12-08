@@ -32,7 +32,8 @@ func issuesHidden(c *call, p api.Project) error {
 }
 
 // issueProject reads the project of a /v1/projects/{project}/issues path, if the caller may see
-// its issues.
+// its issues. A caller that may not is told so (forbidden): every caller of these operations may
+// read the projects, so naming one reveals nothing.
 func (s *Server) issueProject(c *call) (api.Project, error) {
 	p, err := s.store.Project(c.r.Context(), c.org(), c.r.PathValue("project"))
 	if err != nil {
@@ -42,7 +43,8 @@ func (s *Server) issueProject(c *call) (api.Project, error) {
 }
 
 // issueOf reads the project and number of a /v1/issues/{key} path, if the caller may see its
-// issues.
+// issues. An issue the caller may not see is not_found like one that does not exist: a key must
+// not tell which project it belongs to.
 func (s *Server) issueOf(c *call) (api.Project, int, error) {
 	id := c.r.PathValue("key")
 	key, n, err := api.ParseIssueID(id)
@@ -51,7 +53,7 @@ func (s *Server) issueOf(c *call) (api.Project, int, error) {
 	}
 	project, err := s.store.IssueProject(c.r.Context(), c.org(), key)
 	if api.IsCode(err, api.CodeNotFound) {
-		return api.Project{}, 0, api.E(api.CodeNotFound, "issues.list", "issue %s not found", id)
+		return api.Project{}, 0, issueNotFound(id)
 	}
 	if err != nil {
 		return api.Project{}, 0, err
@@ -60,7 +62,24 @@ func (s *Server) issueOf(c *call) (api.Project, int, error) {
 	if err != nil {
 		return p, 0, err
 	}
-	return p, n, issuesHidden(c, p)
+	if !issuesVisible(c, p) {
+		return p, 0, issueNotFound(id)
+	}
+	return p, n, nil
+}
+
+func issueNotFound(id string) error {
+	return api.E(api.CodeNotFound, "issues.list", "issue %s not found", id)
+}
+
+// activityPage reads issues.get's before and activity_limit.
+func activityPage(c *call) (store.ActivityPage, error) {
+	before, err := queryInt(c, "before", 0)
+	if err != nil {
+		return store.ActivityPage{}, err
+	}
+	limit, err := queryInt(c, "activity_limit", 0)
+	return store.ActivityPage{Before: int(before), Limit: int(limit)}, err
 }
 
 // assigneeArg resolves an assignee argument: "me" is the caller's agent session when the request's
@@ -88,7 +107,7 @@ func (s *Server) issuesList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	limit, err := queryInt(c, "limit", 200)
+	limit, err := queryInt(c, "limit", api.IssuesPageDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +115,13 @@ func (s *Server) issuesList(c *call) (any, error) {
 		Assignee: strings.TrimSpace(q.Get("assignee")), Q: q.Get("q"), Limit: int(limit)}
 	if f.Assignee == "me" {
 		f.Assignee = c.p.Name
+	}
+	if v := q.Get("cursor"); v != "" {
+		cur, err := store.ParseIssueCursor(v)
+		if err != nil {
+			return nil, err
+		}
+		f.Cursor = &cur
 	}
 	if name := q.Get("project"); name != "" {
 		p, err := s.store.Project(ctx, org, name)
@@ -125,7 +151,11 @@ func (s *Server) issuesGet(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.store.Issue(c.r.Context(), c.org(), p.Name, n)
+	page, err := activityPage(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.Issue(c.r.Context(), c.org(), p.Name, n, page)
 }
 
 func (s *Server) issuesGetNumber(c *call) (any, error) {
@@ -137,7 +167,11 @@ func (s *Server) issuesGetNumber(c *call) (any, error) {
 	if err != nil || n <= 0 {
 		return nil, api.E(api.CodeBadRequest, "issues.list", "issue number %q is not a positive number", c.r.PathValue("number"))
 	}
-	return s.store.Issue(c.r.Context(), c.org(), p.Name, n)
+	page, err := activityPage(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.Issue(c.r.Context(), c.org(), p.Name, n, page)
 }
 
 func (s *Server) issuesCreate(c *call) (any, error) {

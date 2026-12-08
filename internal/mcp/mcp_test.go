@@ -458,7 +458,7 @@ func TestIssueTools(t *testing.T) {
 	s.rpc(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
 	f.Canned["issues.create"] = api.Issue{Key: "WEB-12", Status: api.IssueTodo}
 	f.Canned["issues.update"] = api.Issue{Key: "WEB-12", Status: api.IssueDone}
-	f.Canned["issues.list"] = []api.Issue{}
+	f.Canned["issues.list"] = api.IssueList{Issues: []api.Issue{}, Next: "c2"}
 	f.Canned["issues.attach"] = api.Attachment{ID: "at0000000000000001", Kind: api.AttachImage, Subject: "issue:12"}
 
 	if v, isErr := s.tool(2, "issues_create", map[string]any{"project": "web-app", "title": "Dark mode", "labels": []any{"ui"}, "assignee": "me"}); isErr || v["key"] != "WEB-12" {
@@ -475,10 +475,10 @@ func TestIssueTools(t *testing.T) {
 	if c := f.CallsOf("issues.update")[0]; c.Path["key"] != "WEB-12" || !strings.Contains(string(c.Body), `"agent_labels"`) || strings.Contains(string(c.Body), `"title"`) {
 		t.Fatalf("update call: %s", c.Body)
 	}
-	if _, isErr := s.tool(4, "issues_list", map[string]any{"assignee": "me"}); isErr {
+	if v, isErr := s.tool(4, "issues_list", map[string]any{"assignee": "me", "cursor": "c1"}); isErr || v["next"] != "c2" {
 		t.Fatal("list")
 	}
-	if q := f.CallsOf("issues.list")[0].Query; q["assignee"][0] != "agent:coder" {
+	if q := f.CallsOf("issues.list")[0].Query; q["assignee"][0] != "agent:coder" || q["cursor"][0] != "c1" {
 		t.Fatalf("list query: %v", q)
 	}
 	shot := filepath.Join(t.TempDir(), "a.png")

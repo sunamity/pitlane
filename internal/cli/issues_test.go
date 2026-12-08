@@ -33,7 +33,7 @@ func TestIssueCommands(t *testing.T) {
 	f.Canned["issues.create"] = cannedIssue()
 	f.Canned["issues.update"] = cannedIssue()
 	f.Canned["issues.get"] = cannedIssue()
-	f.Canned["issues.list"] = []api.Issue{cannedIssue()}
+	f.Canned["issues.list"] = api.IssueList{Issues: []api.Issue{cannedIssue()}, Next: "c2"}
 	f.Canned["issues.comment"] = api.IssueActivity{Seq: 4, Kind: api.ActComment}
 	f.Canned["issues.attach"] = api.Attachment{ID: "at0000000000000001", Kind: api.AttachImage, Subject: "issue:12", Round: 4, Size: 10}
 	f.Canned["issues.link"] = api.IssueLink{Kind: api.LinkPR, Ref: "pr:12", Source: api.LinkManual}
@@ -90,6 +90,37 @@ func TestIssueCommands(t *testing.T) {
 	}
 	if q := f.CallsOf("issues.list")[0].Query; q["status"][0] != "all" || q["label"][0] != "ui" || q["assignee"][0] != "me" || q["q"][0] != "dark" {
 		t.Fatalf("list query: %v", q)
+	}
+	if !strings.Contains(ta.out.String(), "--cursor c2") {
+		t.Errorf("list does not say there is more: %s", ta.out.String())
+	}
+	// --all follows the cursors; --cursor asks for one page.
+	g := clienttest.New()
+	defer g.Close()
+	second := cannedIssue()
+	second.Key = "WEB-13"
+	g.Sequences["issues.list"] = []any{api.IssueList{Issues: []api.Issue{cannedIssue()}, Next: "c2"}, api.IssueList{Issues: []api.Issue{second}}}
+	ta = newTestApp(t, g)
+	if code := ta.run("issue", "list", "--all", "--json"); code != 0 {
+		t.Fatalf("list --all: %d %s", code, ta.errb.String())
+	}
+	var all api.IssueList
+	json.Unmarshal([]byte(ta.out.String()), &all)
+	calls := g.CallsOf("issues.list")
+	if len(all.Issues) != 2 || all.Next != "" || len(calls) != 2 || calls[0].Query["cursor"] != nil || calls[1].Query["cursor"][0] != "c2" {
+		t.Fatalf("list --all: %+v %+v", all, calls)
+	}
+	if code := newTestApp(t, f).run("issue", "list", "--cursor", "c2"); code != 0 || f.CallsOf("issues.list")[1].Query["cursor"][0] != "c2" {
+		t.Fatalf("list --cursor: %d", code)
+	}
+	if code := newTestApp(t, f).run("issue", "list", "--cursor", "c2", "--all"); code != ExitUsage {
+		t.Errorf("--cursor with --all: %d", code)
+	}
+	if code := newTestApp(t, f).run("issue", "view", "WEB-12", "--before", "3", "--activity-limit", "2"); code != 0 {
+		t.Fatal(code)
+	}
+	if q := f.CallsOf("issues.get")[1].Query; q["before"][0] != "3" || q["activity_limit"][0] != "2" {
+		t.Fatalf("view paging: %v", q)
 	}
 
 	ta = newTestApp(t, f)

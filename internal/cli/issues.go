@@ -128,7 +128,7 @@ func (a *App) issueCreate(ctx context.Context, args []string) int {
 }
 
 func (a *App) issueList(ctx context.Context, args []string) int {
-	cf := a.newFlags("issue list", "[--project P] [--status open|closed|all|S,S] [--priority P,P] [--label L]... [--assignee me|none|agent:A|NAME] [--search WORDS] [--limit N]")
+	cf := a.newFlags("issue list", "[--project P] [--status open|closed|all|S,S] [--priority P,P] [--label L]... [--assignee me|none|agent:A|NAME] [--search WORDS] [--limit N] [--cursor C | --all]")
 	project := cf.String("project", "", "only this project (default: every project you may read)")
 	status := cf.String("status", "", "open (default), closed, all, or comma-separated statuses")
 	priority := cf.String("priority", "", "comma-separated priorities")
@@ -136,9 +136,14 @@ func (a *App) issueList(ctx context.Context, args []string) int {
 	cf.Var(labels, "label", "only issues with this label (repeatable: all must match)")
 	assignee := cf.String("assignee", "", "me, none, agent:<agent> or a person's name")
 	search := cf.String("search", "", "words that must all appear in the title, id or labels")
-	limit := cf.Int("limit", 0, "max issues (default 200)")
+	limit := cf.Int("limit", 0, "issues per page (default 100, at most 500)")
+	cursor := cf.String("cursor", "", "the page after this cursor (next, from the page before)")
+	all := cf.Bool("all", false, "every page")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
+	}
+	if *all && *cursor != "" {
+		return a.usageErr(cf, "--cursor and --all are exclusive")
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
@@ -156,9 +161,23 @@ func (a *App) issueList(ctx context.Context, args []string) int {
 	if *limit > 0 {
 		q.Set("limit", strconv.Itoa(*limit))
 	}
-	var list []api.Issue
-	if err := c.Do(ctx, "issues.list", nil, q, nil, &list); err != nil {
-		return a.fail(cf.c, err)
+	if *cursor != "" {
+		q.Set("cursor", *cursor)
+	}
+	var list api.IssueList
+	for {
+		var page api.IssueList
+		if err := c.Do(ctx, "issues.list", nil, q, nil, &page); err != nil {
+			return a.fail(cf.c, err)
+		}
+		list.Issues, list.Next = append(list.Issues, page.Issues...), page.Next
+		if !*all || page.Next == "" {
+			break
+		}
+		q.Set("cursor", page.Next)
+	}
+	if list.Issues == nil {
+		list.Issues = []api.Issue{}
 	}
 	if cf.c.json {
 		a.printJSON(list)
@@ -166,11 +185,14 @@ func (a *App) issueList(ctx context.Context, args []string) int {
 	}
 	tw := a.table()
 	fmt.Fprintln(tw, "ID\tSTATUS\tPRIORITY\tTITLE\tLABELS\tASSIGNEE\tUPDATED")
-	for _, is := range list {
+	for _, is := range list.Issues {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", is.Key, is.Status, is.Priority, truncate(is.Title, 60), dash(strings.Join(is.Labels, ",")),
 			assigneeText(is.Assignee), ago(is.UpdatedAt))
 	}
 	tw.Flush()
+	if list.Next != "" {
+		fmt.Fprintf(a.Stdout, "\nmore: the same with --cursor %s, or --all\n", list.Next)
+	}
 	return 0
 }
 
@@ -186,7 +208,9 @@ func assigneeText(as *api.Assignee) string {
 }
 
 func (a *App) issueView(ctx context.Context, args []string) int {
-	cf := a.newFlags("issue view", "KEY")
+	cf := a.newFlags("issue view", "KEY [--before SEQ] [--activity-limit N]")
+	before := cf.Int("before", 0, "activity before this entry (#seq) only: the earlier entries")
+	activity := cf.Int("activity-limit", 0, "activity entries (default 100, at most 500)")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
@@ -195,8 +219,15 @@ func (a *App) issueView(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
+	q := url.Values{}
+	if *before > 0 {
+		q.Set("before", strconv.Itoa(*before))
+	}
+	if *activity > 0 {
+		q.Set("activity_limit", strconv.Itoa(*activity))
+	}
 	var is api.Issue
-	if err := c.Do(ctx, "issues.get", issuePath(pos[0]), nil, nil, &is); err != nil {
+	if err := c.Do(ctx, "issues.get", issuePath(pos[0]), q, nil, &is); err != nil {
 		return a.fail(cf.c, err)
 	}
 	if cf.c.json {
@@ -240,6 +271,9 @@ func (a *App) printIssue(is api.Issue) {
 	}
 	if len(is.Activity) > 0 {
 		fmt.Fprintln(w, "\nactivity:")
+		if is.EarlierActivity {
+			fmt.Fprintf(w, "  (earlier entries: pitlane issue view %s --before %d)\n", is.Key, is.Activity[0].Seq)
+		}
 		for _, e := range is.Activity {
 			fmt.Fprintf(w, "  #%d %s by %s %s ago\n", e.Seq, activityText(e), e.By, ago(e.At))
 			if e.Body != "" {

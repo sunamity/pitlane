@@ -246,12 +246,14 @@ type Store interface {
 	AttachIssue(ctx context.Context, org string, a api.Attachment, lim AttachLimits) (api.Attachment, error)
 	// ImportIssue upserts an issue by its external id (CheckImport).
 	ImportIssue(ctx context.Context, org, project string, in api.IssueImport, actor string) (api.IssueImportResult, error)
-	// Issue is one issue with its activity, links and attachments (not_found when none).
-	Issue(ctx context.Context, org, project string, number int) (api.Issue, error)
+	// Issue is one issue with a page of its activity, its links and attachments (not_found when
+	// none).
+	Issue(ctx context.Context, org, project string, number int, page ActivityPage) (api.Issue, error)
 	// IssueProject is the project that claimed an issue key (not_found when none did).
 	IssueProject(ctx context.Context, org, key string) (string, error)
-	// Issues lists issues (SortIssues) with their links, without body, activity or attachments.
-	Issues(ctx context.Context, org string, f IssueFilter) ([]api.Issue, error)
+	// Issues is a page of issues (IssueFilter) with their links, without body, activity or
+	// attachments, and the cursor of the next page.
+	Issues(ctx context.Context, org string, f IssueFilter) (api.IssueList, error)
 
 	// Events and usage. Events returns events after since, oldest first; LatestEvents returns the
 	// newest limit events after since, newest first.

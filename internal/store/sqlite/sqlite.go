@@ -238,6 +238,15 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"machines", "server_budget", "INTEGER NOT NULL DEFAULT 0", ""},
 	// What a web session was opened with (store.SessionFromToken, SessionFromAccess).
 	{"sessions", "origin", "TEXT NOT NULL DEFAULT 'token'", ""},
+	// What issues.list filters, orders and pages by (v0.6.0 did it in Go): the status and priority
+	// rank, folded labels and assignee, and the text q searches. backfillIssues fills them for
+	// rows written before (search is never empty once filled: it holds the id).
+	{"issues", "status_rank", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"issues", "priority_rank", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"issues", "labels_fold", "TEXT NOT NULL DEFAULT '[]'", ""},
+	{"issues", "assignee_kind", "TEXT NOT NULL DEFAULT ''", ""},
+	{"issues", "assignee_fold", "TEXT NOT NULL DEFAULT ''", ""},
+	{"issues", "search", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
@@ -257,6 +266,7 @@ DROP INDEX IF EXISTS jobs_profile_passed;
 CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
 CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE branch != '';
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
+CREATE INDEX IF NOT EXISTS issues_list ON issues (org, status_rank, priority_rank, updated_at);
 `
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -298,8 +308,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
-	_, err := s.db.ExecContext(ctx, repairs+addedIndexes)
-	return err
+	if _, err := s.db.ExecContext(ctx, repairs+addedIndexes); err != nil {
+		return err
+	}
+	return s.backfillIssues(ctx)
 }
 
 func (s *Store) Close() error                  { return s.db.Close() }

@@ -61,10 +61,18 @@ func TestIssues(t *testing.T) {
 	}
 
 	// Read logins: below issues.expose (submit) nothing; never a write.
-	h.fail("GET", "/v1/issues/DEMO-1", reader, nil, api.CodeForbidden)
+	// By key, an issue it may not see does not exist for it, as one that does not exist at all:
+	// the key does not tell its project. Where it names the project (which every login may
+	// read), it is told why.
+	hidden, _ := h.fail("GET", "/v1/issues/DEMO-1", reader, nil, api.CodeNotFound)
+	missing, _ := h.fail("GET", "/v1/issues/DEMO-99", agent, nil, api.CodeNotFound)
+	if hidden.Message != "issue DEMO-1 not found" || hidden.Next != missing.Next {
+		t.Fatalf("hidden %+v, missing %+v", hidden, missing)
+	}
 	h.fail("GET", "/v1/issues?project=demo", reader, nil, api.CodeForbidden)
-	var none []api.Issue
-	if h.call("GET", "/v1/issues", reader, nil, &none); len(none) != 0 {
+	h.fail("GET", "/v1/projects/demo/issues/1", reader, nil, api.CodeForbidden)
+	var none api.IssueList
+	if h.call("GET", "/v1/issues", reader, nil, &none); len(none.Issues) != 0 {
 		t.Fatalf("read lists: %+v", none)
 	}
 	h.fail("POST", "/v1/projects/demo/issues", reader, api.IssueCreate{Title: "x"}, api.CodeForbidden)
@@ -114,7 +122,9 @@ func TestIssues(t *testing.T) {
 	if resp, data := h.uploadIssue(agent, "DEMO-1", url.Values{"comment": {"1"}}, shot); resp.StatusCode != 400 {
 		t.Fatalf("attach to the created entry: %d %s", resp.StatusCode, data)
 	}
-	if resp, data := h.uploadIssue(agent, "DEMO-1", url.Values{"url": {"https://preview.example.com/1"}}, nil); resp.StatusCode != 200 {
+	resp, data = h.uploadIssue(agent, "DEMO-1", url.Values{"url": {"https://preview.example.com/1"}}, nil)
+	var preview api.Attachment
+	if resp.StatusCode != 200 || json.Unmarshal(data, &preview) != nil {
 		t.Fatalf("a link on the body: %d %s", resp.StatusCode, data)
 	}
 	if resp, _ := h.uploadIssue(reader, "DEMO-1", nil, shot); resp.StatusCode != 403 {
@@ -128,7 +138,7 @@ func TestIssues(t *testing.T) {
 	if resp.StatusCode != 200 || !bytes.Equal(data, shot) || resp.Header.Get("Content-Security-Policy") != attachmentCSP {
 		t.Fatalf("attachments.get: %d", resp.StatusCode)
 	}
-	h.fail("GET", "/v1/attachments/"+at.ID, reader, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/attachments/"+at.ID, reader, nil, api.CodeNotFound)
 	h.fail("DELETE", "/v1/attachments/"+at.ID, other, nil, api.CodeForbidden)
 	h.call("DELETE", "/v1/attachments/"+at.ID, agent, nil, &api.Attachment{})
 
@@ -143,16 +153,36 @@ func TestIssues(t *testing.T) {
 	h.fail("DELETE", "/v1/issues/DEMO-1/links?kind=pr&ref=pr:12", agent, nil, api.CodeNotFound)
 
 	// Lists, filtered.
-	var list []api.Issue
+	var list api.IssueList
 	h.call("GET", "/v1/issues?project=demo&assignee=me", other, nil, &list)
-	if len(list) != 1 || list[0].Key != "DEMO-2" || list[0].Body != "" {
+	if len(list.Issues) != 1 || list.Issues[0].Key != "DEMO-2" || list.Issues[0].Body != "" {
 		t.Fatalf("assignee=me: %+v", list)
 	}
 	h.call("GET", "/v1/issues?label=a11y&status=in_progress,todo", agent, nil, &list)
-	if len(list) != 1 || list[0].Key != "DEMO-1" {
+	if len(list.Issues) != 1 || list.Issues[0].Key != "DEMO-1" {
 		t.Fatalf("label filter: %+v", list)
 	}
 	h.fail("GET", "/v1/issues?status=doing", agent, nil, api.CodeBadRequest)
+	// Pages, and the latest activity.
+	var first, second api.IssueList
+	h.call("GET", "/v1/issues?limit=1", agent, nil, &first)
+	if len(first.Issues) != 1 || first.Next == "" {
+		t.Fatalf("first page: %+v", first)
+	}
+	h.call("GET", "/v1/issues?limit=1&cursor="+first.Next, agent, nil, &second)
+	if len(second.Issues) != 1 || second.Issues[0].Key == first.Issues[0].Key || second.Next != "" {
+		t.Fatalf("second page: %+v", second)
+	}
+	h.fail("GET", "/v1/issues?cursor=nope", agent, nil, api.CodeBadRequest)
+	var latest api.Issue
+	h.call("GET", "/v1/issues/DEMO-1?activity_limit=2", agent, nil, &latest)
+	if len(latest.Activity) != 2 || !latest.EarlierActivity {
+		t.Fatalf("latest activity: %+v", latest.Activity)
+	}
+	h.call("GET", "/v1/projects/demo/issues/1?activity_limit=2&before="+itoa(latest.Activity[0].Seq), agent, nil, &latest)
+	if len(latest.Activity) != 2 || latest.Activity[1].Seq != latest.Activity[0].Seq+1 {
+		t.Fatalf("earlier activity: %+v", latest.Activity)
+	}
 
 	// Import is for admins.
 	imp := api.IssueImport{Title: "Imported", CreatedBy: "lead@example.com", CreatedAt: time.Now(), External: api.IssueExternal{System: "tracker", ID: "x1"}}
@@ -180,14 +210,17 @@ func TestIssues(t *testing.T) {
 	h.applyIssues("read")
 	h.call("GET", "/v1/issues/DEMO-1", reader, nil, &got)
 	h.call("GET", "/v1/issues", reader, nil, &list)
-	if len(list) != 3 {
+	if len(list.Issues) != 3 {
 		t.Fatalf("read lists with expose read: %+v", list)
 	}
 	h.fail("POST", "/v1/issues/DEMO-1/comments", reader, api.IssueComment{Body: "x"}, api.CodeForbidden)
 	h.applyIssues("operate")
-	h.fail("GET", "/v1/issues/DEMO-1", agent, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/issues/DEMO-1", agent, nil, api.CodeNotFound)
+	h.fail("POST", "/v1/issues/DEMO-1/comments", agent, api.IssueComment{Body: "x"}, api.CodeNotFound)
+	h.fail("DELETE", "/v1/issues/DEMO-1/links?kind=pr&ref=pr:1", agent, nil, api.CodeNotFound)
+	h.fail("GET", "/v1/attachments/"+preview.ID, agent, nil, api.CodeNotFound)
 	h.fail("POST", "/v1/projects/demo/issues", agent, api.IssueCreate{Title: "x"}, api.CodeForbidden)
-	h.fail("POST", "/v1/issues/DEMO-1/comments", agent, api.IssueComment{Body: "x"}, api.CodeForbidden)
+	h.fail("GET", "/v1/projects/demo/issues/1", agent, nil, api.CodeForbidden)
 }
 
 // A job submitted with the label issue=<KEY-N> is linked to that issue (source auto); a label

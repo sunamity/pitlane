@@ -537,7 +537,11 @@ func (s *Server) attachment(c *call) (api.Attachment, error) {
 		return a, err
 	}
 	if _, issue := api.ParseIssueSubject(a.Subject); issue {
-		return a, issuesHidden(c, p)
+		if !issuesVisible(c, p) {
+			// As issues.get: a hidden issue's attachment does not exist for the caller.
+			return a, api.E(api.CodeNotFound, "issues.get", "attachment %q not found", id)
+		}
+		return a, nil
 	}
 	return a, s.approvalHidden(c, p, a.Subject)
 }
