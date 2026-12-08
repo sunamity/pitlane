@@ -870,6 +870,12 @@ export interface IssueFilter {
   q?: string
 }
 
+/** issues.facets: labels and assignees with how many issues have each, most first. */
+export interface IssueFacets {
+  labels: { label: string; count: number }[] | null
+  assignees: { assignee: Assignee; count: number }[] | null
+}
+
 /** A page of issues.list: next is the cursor of the page after it, when there is one. */
 export interface IssuePage {
   issues: Issue[]

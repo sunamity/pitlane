@@ -14,6 +14,8 @@ export interface Pending {
   /** A data: URL of an image, for its preview (the page's CSP allows data: images, not blob:);
    * empty while it is read, and for a video. */
   url: string
+  /** Why its upload failed, when it did: it stays to be retried. */
+  error?: string
 }
 
 /** The images and videos of a paste or drop (anything else is left to the text field). */
@@ -45,7 +47,19 @@ export function usePendingFiles() {
     },
     remove: (id: number) => setFiles((cur) => cur.filter((p) => p.id !== id)),
     clear: () => setFiles([]),
+    /** Keeps only the files that failed to upload, each with why; the others are attached. */
+    keepFailed: (failed: { file: Pending; error: unknown }[]) => {
+      const why = new Map(failed.map((f) => [f.file.id, f.error instanceof Error ? f.error.message : String(f.error)]))
+      setFiles((cur) => cur.filter((p) => why.has(p.id)).map((p) => ({ ...p, error: why.get(p.id) })))
+    },
   }
+}
+
+/** What to say about files that were not attached: their names and the first reason. */
+export function failedText(failed: { file: Pending; error: unknown }[]): string {
+  const names = failed.map((f) => f.file.file.name).join(", ")
+  const why = failed[0]?.error instanceof Error ? (failed[0].error as Error).message : String(failed[0]?.error ?? "")
+  return `${names} ${failed.length === 1 ? "was" : "were"} not attached: ${why}`
 }
 
 /** Uploads the files to the issue (to the comment with that seq, else its body), one at a time:
@@ -68,7 +82,12 @@ export function PendingFiles({ files, onRemove, className }: { files: Pending[];
   return (
     <div className={cn("flex flex-wrap gap-2", className)} data-pending-files>
       {files.map((p) => (
-        <figure key={p.id} className="group relative h-14 w-20 overflow-hidden rounded-md border bg-subtle" title={`${p.file.name} · ${formatBytes(p.file.size)}`}>
+        <figure
+          key={p.id}
+          className={cn("group relative h-14 w-20 overflow-hidden rounded-md border bg-subtle", p.error && "border-st-failed/60 ring-1 ring-st-failed/40")}
+          title={p.error ? `${p.file.name}: ${p.error}` : `${p.file.name} · ${formatBytes(p.file.size)}`}
+          data-pending-failed={p.error ? true : undefined}
+        >
           {p.url ? (
             <img src={p.url} alt={p.file.name} className="size-full object-cover object-top" />
           ) : (
@@ -126,7 +145,10 @@ export function useFileDrop(onFiles: (fs: File[]) => void, enabled = true) {
         }
       : {},
     onPaste: (e: React.ClipboardEvent) => {
-      if (!enabled) return
+      // A copy with text (cells from a spreadsheet, a passage from a page) often brings a picture
+      // of it too: the text is what was meant, and pastes as usual. Only a paste of files alone
+      // (a screenshot) attaches them.
+      if (!enabled || Array.from(e.clipboardData.types).includes("text/plain")) return
       const fs = mediaFiles(e.clipboardData)
       if (fs.length) {
         e.preventDefault()

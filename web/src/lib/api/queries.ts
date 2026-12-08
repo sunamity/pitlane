@@ -34,6 +34,8 @@ export const q = {
       getNextPageParam: (last) => last.next,
       meta: { showsForbidden: true },
     }),
+  // What the Label and Assignee filters and the pickers offer: every open issue's, not a page's.
+  issueFacets: (project?: string) => queryOptions({ queryKey: ["issues", "facets", project ?? ""], queryFn: () => api.issuesFacets(project), staleTime: 30_000 }),
   // An issue of a project the login may not read answers not_found, as a missing one does: the
   // page says which it is.
   issue: (key: string) => queryOptions({ queryKey: ["issues", "one", key.toUpperCase()], queryFn: () => api.issuesGet(key), meta: { showsForbidden: true, showsNotFound: true } }),

@@ -2,11 +2,11 @@
 // pasted or dropped into the description are attached to the new issue's body.
 import * as React from "react"
 import { useNavigate } from "@tanstack/react-router"
-import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronDownIcon, FolderGit2Icon, TagIcon } from "lucide-react"
 import { toast } from "sonner"
 import { Avatar } from "@/components/bits"
-import { PendingFiles, uploadAll, useFileDrop, usePendingFiles } from "@/components/issue-composer"
+import { failedText, PendingFiles, uploadAll, useFileDrop, usePendingFiles } from "@/components/issue-composer"
 import { IssueStatusIcon, PriorityIcon } from "@/components/issue-icons"
 import { AssigneePicker, LabelsPicker, PriorityMenu, StatusMenu } from "@/components/issue-pickers"
 import { Button } from "@/components/ui/button"
@@ -16,8 +16,11 @@ import { Input } from "@/components/ui/input"
 import { Kbd } from "@/components/ui/kbd"
 import { Textarea } from "@/components/ui/textarea"
 import * as api from "@/lib/api/client"
+import { q } from "@/lib/api/queries"
+import type { Issue } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
-import { priorityLabel, statusLabel, useIssueList, useIssueProjects } from "@/lib/issues"
+import { plural } from "@/lib/format"
+import { priorityLabel, refreshIssues, statusLabel, useIssueProjects } from "@/lib/issues"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
@@ -29,15 +32,18 @@ export interface NewIssueDefaults {
 /** A field's button in the dialog: an outlined chip like the filter bars'. */
 export const chipClass = "inline-flex h-7 max-w-48 min-w-0 items-center gap-1.5 rounded-md border px-2 text-xs text-foreground/90 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-hover"
 
-/** Labels and people seen on the open issues, for the pickers. */
+/** The labels of the project's open issues and the people they are assigned to (all of them,
+ * issues.facets), for the pickers: most used first. */
 export function useKnown(project?: string) {
-  const open = useIssueList({}).issues
-  return React.useMemo(() => {
-    const is = open.filter((i) => !project || i.project === project)
-    const labels = [...new Set(is.flatMap((i) => i.labels ?? []))].sort((a, b) => a.localeCompare(b))
-    const people = [...new Set(open.flatMap((i) => (i.assignee?.kind === "person" && i.assignee.name ? [i.assignee.name] : [])))].sort((a, b) => a.localeCompare(b))
-    return { labels, people }
-  }, [open, project])
+  const labels = useQuery({ ...q.issueFacets(project), enabled: !!project })
+  const people = useQuery(q.issueFacets())
+  return React.useMemo(
+    () => ({
+      labels: (labels.data?.labels ?? []).map((l) => l.label),
+      people: (people.data?.assignees ?? []).flatMap((a) => (a.assignee.kind === "person" && a.assignee.name ? [a.assignee.name] : [])),
+    }),
+    [labels.data, people.data],
+  )
 }
 
 export function NewIssueDialog({ defaults, onClose }: { defaults: NewIssueDefaults | null; onClose: () => void }) {
@@ -67,30 +73,39 @@ export function NewIssueDialog({ defaults, onClose }: { defaults: NewIssueDefaul
     setAssignee("none")
     setLabels([])
     pending.clear()
+    setCreated(null)
     create.reset()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [defaults])
 
+  // The issue, once created while some screenshots failed to attach: the dialog stays open with
+  // those, to retry them on it (or close and leave them).
+  const [created, setCreated] = React.useState<Issue | null>(null)
+  const done = (issue: Issue, failed: Awaited<ReturnType<typeof uploadAll>>) => {
+    void refreshIssues(qc, [issue.key])
+    if (failed.length) {
+      pending.keepFailed(failed)
+      setCreated(issue)
+      toastError(failed[0]!.error, failedText(failed))
+      return
+    }
+    toast(`Created ${issue.key}`, {
+      description: issue.title,
+      action: { label: "Open", onClick: () => void navigate({ to: "/issues/$key", params: { key: issue.key } }) },
+    })
+    onClose()
+  }
   const create = useMutation({
     mutationFn: async () => {
-      const issue = await api.issuesCreate(project, { title: title.trim(), body: body.trim() || undefined, status, priority, labels, assignee })
-      const failed = await uploadAll(issue.key, pending.files)
-      return { issue, failed }
+      const issue = created ?? (await api.issuesCreate(project, { title: title.trim(), body: body.trim() || undefined, status, priority, labels, assignee }))
+      return { issue, failed: await uploadAll(issue.key, pending.files) }
     },
-    onSuccess: ({ issue, failed }) => {
-      void qc.invalidateQueries({ queryKey: ["issues"] })
-      toast(`Created ${issue.key}`, {
-        description: issue.title,
-        action: { label: "Open", onClick: () => void navigate({ to: "/issues/$key", params: { key: issue.key } }) },
-      })
-      for (const f of failed) toastError(f.error, `${f.file.file.name} was not attached`)
-      onClose()
-    },
+    onSuccess: ({ issue, failed }) => done(issue, failed),
     onError: (e) => toastError(e, "Could not create the issue"),
   })
 
   const valid = !!project && title.trim().length > 0 && !title.includes("\n")
-  const submit = () => valid && !create.isPending && create.mutate()
+  const submit = () => (valid || created) && !create.isPending && create.mutate()
   const toggleLabel = (l: string, on: boolean) => setLabels((cur) => (on ? [...cur, l] : cur.filter((x) => x.toLowerCase() !== l.toLowerCase())))
 
   return (
@@ -188,16 +203,34 @@ export function NewIssueDialog({ defaults, onClose }: { defaults: NewIssueDefaul
             </div>
           </div>
           <DialogFooter className="mx-0 mb-0 items-center rounded-b-xl border-t bg-subtle px-5 py-3">
-            <span className="mr-auto hidden items-center gap-1 text-2xs text-muted-foreground sm:flex">
-              <Kbd>⌘</Kbd>
-              <Kbd>↵</Kbd> to create
-            </span>
-            <Button type="button" variant="ghost" size="sm" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" size="sm" disabled={!valid || create.isPending} data-create-issue>
-              {create.isPending ? "Creating…" : "Create issue"}
-            </Button>
+            {!created && (
+              <span className="mr-auto hidden items-center gap-1 text-2xs text-muted-foreground sm:flex">
+                <Kbd>⌘</Kbd>
+                <Kbd>↵</Kbd> to create
+              </span>
+            )}
+            {created ? (
+              <>
+                <span role="alert" className="mr-auto min-w-0 text-xs text-foreground/90" data-upload-failed>
+                  Created {created.key}; {plural(pending.files.length, "file")} could not be attached.
+                </span>
+                <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+                  Close
+                </Button>
+                <Button type="submit" size="sm" disabled={create.isPending || pending.files.length === 0} data-retry-upload>
+                  {create.isPending ? "Attaching…" : "Retry"}
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={!valid || create.isPending} data-create-issue>
+                  {create.isPending ? "Creating…" : "Create issue"}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </form>
       </DialogContent>

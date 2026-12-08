@@ -4,6 +4,7 @@ import * as React from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import * as api from "@/lib/api/client"
 import { EVENT_TYPES, type PitlaneEvent } from "@/lib/api/types"
+import { refreshIssues } from "@/lib/issues"
 
 function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
   const t = String(ev.type)
@@ -22,13 +23,20 @@ function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
   // A sync can ask for an approval (vcs.approval_label) or move a subject's head (stale).
   if (t === "work.updated") return [["work"], ["release"], ["events"], ["approvals"]]
   if (t.startsWith("approval.")) return [["approvals"], ["events"]]
-  // An attachment belongs to an approval or an issue; the event says which only by its subject.
-  if (t.startsWith("attachment.")) return [["approvals"], ["issues"], ["events"]]
-  if (t.startsWith("issue.")) return [["issues"], ["events"]]
+  // An issue's attachment names its issue (refreshed by issueKeyOf below); others are approvals'.
+  if (t.startsWith("attachment.")) return ev.data?.issue ? [["events"]] : [["approvals"], ["events"]]
+  if (t.startsWith("issue.")) return [["events"]]
   if (t === "settings.changed") return [["settings"], ["events"], ["jobs"], ["profiles"]]
   if (t.startsWith("token.")) return [["tokens"], ["events"], ["session"]]
   if (t.startsWith("image.")) return ev.job_id ? [["images"], ["events"], ["job", ev.job_id]] : [["images"], ["events"]]
   return [["events"]]
+}
+
+/** The issue an event is about: issue.* events carry its key, an issue attachment's its issue. */
+function issueKeyOf(ev: PitlaneEvent): string | undefined {
+  const t = String(ev.type)
+  const v = t.startsWith("issue.") ? ev.data?.key : t.startsWith("attachment.") ? ev.data?.issue : undefined
+  return typeof v === "string" && v ? v : undefined
 }
 
 export type LiveState = "connecting" | "live" | "offline"
@@ -40,15 +48,22 @@ export function useLiveEvents(): LiveState {
     let es: EventSource | null = null
     let closed = false
     const pending = new Map<string, readonly unknown[]>()
+    const issues = new Set<string>()
     let timer: number | undefined
     const flush = () => {
       timer = undefined
       for (const key of pending.values()) void qc.invalidateQueries({ queryKey: key })
       pending.clear()
+      // Issues: each changed one read once and the lists from their first page, not every page.
+      if (issues.size) void refreshIssues(qc, [...issues])
+      issues.clear()
     }
     const onEvent = (e: MessageEvent<string>) => {
       try {
-        for (const k of keysFor(JSON.parse(e.data) as PitlaneEvent)) pending.set(JSON.stringify(k), k)
+        const ev = JSON.parse(e.data) as PitlaneEvent
+        for (const k of keysFor(ev)) pending.set(JSON.stringify(k), k)
+        const issue = issueKeyOf(ev)
+        if (issue) issues.add(issue)
       } catch {
         return
       }

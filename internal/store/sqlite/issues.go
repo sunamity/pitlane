@@ -1009,6 +1009,53 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 	return out, nil
 }
 
+func (s *Store) IssueFacets(ctx context.Context, org string, projects, statuses []string) (api.IssueFacets, error) {
+	out := api.IssueFacets{Labels: []api.LabelCount{}, Assignees: []api.AssigneeCount{}}
+	where := ` WHERE i.org = ? AND i.project IN (SELECT value FROM json_each(?)) AND i.status IN (SELECT value FROM json_each(?))`
+	args := []any{org, toJSON(emptyIfNil(projects)), toJSON(emptyIfNil(statuses))}
+	// A label counts once per issue whatever its case (labels_fold holds labels' folded forms in
+	// their order); the form shown is one of those used.
+	rows, err := s.db.QueryContext(ctx, `SELECT min(l.value), count(*) FROM issues i, json_each(i.labels) l, json_each(i.labels_fold) f`+where+
+		` AND l.key = f.key GROUP BY f.value ORDER BY count(*) DESC, f.value LIMIT ?`, append(args, api.IssueFacetsMax)...)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var c api.LabelCount
+		if err := rows.Scan(&c.Label, &c.Count); err != nil {
+			rows.Close()
+			return out, err
+		}
+		out.Labels = append(out.Labels, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	// An agent's sessions count as the agent.
+	rows, err = s.db.QueryContext(ctx, `SELECT min(i.assignee), count(*) FROM issues i`+where+
+		` AND i.assignee_kind != '' GROUP BY i.assignee_kind, i.assignee_fold ORDER BY count(*) DESC, i.assignee_fold LIMIT ?`, append(args, api.IssueFacetsMax)...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		var c api.AssigneeCount
+		if err := rows.Scan(&raw, &c.Count); err != nil {
+			return out, err
+		}
+		if err := json.Unmarshal([]byte(raw), &c.Assignee); err != nil {
+			return out, err
+		}
+		if c.Assignee.Kind == api.AssignAgent {
+			c.Assignee = api.Assignee{Kind: api.AssignAgent, Agent: c.Assignee.Agent}
+		}
+		out.Assignees = append(out.Assignees, c)
+	}
+	return out, rows.Err()
+}
+
 // withApprovals adds to an issue's links the approvals of its linked pull requests and branches
 // (their subjects), resolved now rather than stored: an approval requested before or after the
 // link shows, and one that retention deleted goes. Only that the approval exists shows, not its

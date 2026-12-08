@@ -34,7 +34,7 @@ import { isActive, type Job } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 import { useWorkVisible } from "@/lib/work"
 import { IssueStatusIcon } from "@/components/issue-icons"
-import { textMatch, useIssueList, useIssueProjects } from "@/lib/issues"
+import { useIssueList, useIssueProjects } from "@/lib/issues"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
@@ -83,8 +83,14 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   const workVisible = useWorkVisible()
   const [search, setSearch] = React.useState("")
   const issuesVisible = (useIssueProjects()?.length ?? 0) > 0
-  const issues = useIssueList({}, open && issuesVisible)
-  const issueHits = search.trim() ? issues.issues.filter((i) => textMatch(i, search.trim())).slice(0, 8) : []
+  // Issues are searched on the server (issues.list q=, every status), once typing pauses.
+  const [words, setWords] = React.useState("")
+  React.useEffect(() => {
+    const t = window.setTimeout(() => setWords(search.trim()), 200)
+    return () => window.clearTimeout(t)
+  }, [search])
+  const issues = useIssueList({ q: words, status: "all" }, open && issuesVisible && !!words)
+  const issueHits = words && search.trim() ? issues.issues.slice(0, 8) : []
 
   React.useEffect(() => {
     if (!open) setSearch("")

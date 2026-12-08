@@ -85,6 +85,7 @@ func (s *Server) handlers() map[string]handler {
 		"issues.list":             s.issuesList,
 		"issues.get":              s.issuesGet,
 		"issues.get_number":       s.issuesGetNumber,
+		"issues.facets":           s.issuesFacets,
 		"issues.create":           s.issuesCreate,
 		"issues.update":           s.issuesUpdate,
 		"issues.comment":          s.issuesComment,

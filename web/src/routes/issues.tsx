@@ -1,5 +1,6 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
+import { useQuery } from "@tanstack/react-query"
 import { BotIcon, ChevronDownIcon, CircleDashedIcon, CircleDotIcon, Columns3Icon, EyeOffIcon, FolderGit2Icon, ListIcon, PlusIcon, SearchIcon, SignalHighIcon, TagIcon, UserIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { Avatar } from "@/components/bits"
@@ -16,7 +17,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { isForbidden } from "@/lib/api/http"
-import { ISSUE_PRIORITIES, ISSUE_STATUSES, OPEN_STATUSES, type Issue, type IssueStatus } from "@/lib/api/types"
+import { q } from "@/lib/api/queries"
+import { ISSUE_PRIORITIES, ISSUE_STATUSES, OPEN_STATUSES, type Issue, type IssueFacets, type IssueStatus } from "@/lib/api/types"
 import { formatAge, formatDateTime } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { assigneeName, assigneeValue, countText, priorityLabel, statusLabel, useIssueList, useIssueProjects, useIssueUpdate } from "@/lib/issues"
@@ -76,7 +78,7 @@ function ViewSwitch({ board, onChange }: { board: boolean; onChange: (board: boo
   )
 }
 
-function FilterBar({ search, open, counts, projects, showStatus }: { search: IssuesSearch; open: Issue[]; counts: Record<string, string>; projects: string[]; showStatus: boolean }) {
+function FilterBar({ search, facets, counts, projects, showStatus }: { search: IssuesSearch; facets?: IssueFacets; counts: Record<string, string>; projects: string[]; showStatus: boolean }) {
   const navigate = useNavigate({ from: "/issues" })
   const set = (patch: Partial<IssuesSearch>) => navigate({ search: (s) => ({ ...s, ...patch }), replace: true })
   const { session } = useSession()
@@ -85,12 +87,16 @@ function FilterBar({ search, open, counts, projects, showStatus }: { search: Iss
   React.useEffect(() => setText(search.q ?? ""), [search.q])
   useHotkeys([{ keys: "/", handler: () => inputRef.current?.focus() }])
 
-  const labels = React.useMemo(() => [...new Set(open.flatMap((i) => i.labels ?? []))].sort((a, b) => a.localeCompare(b)), [open])
-  const assignees = React.useMemo(() => {
-    const m = new Map<string, { value: string; name: string; agent: boolean }>()
-    for (const i of open) if (i.assignee) m.set(assigneeValue(i.assignee), { value: assigneeValue(i.assignee), name: assigneeName(i.assignee), agent: i.assignee.kind === "agent" })
-    return [...m.values()].filter((a) => a.value !== session.user).sort((a, b) => Number(a.agent) - Number(b.agent) || a.name.localeCompare(b.name))
-  }, [open, session.user])
+  // Every open issue's labels and assignees (issues.facets), not only the page read.
+  const labels = React.useMemo(() => (facets?.labels ?? []).map((l) => l.label).sort((a, b) => a.localeCompare(b)), [facets])
+  const assignees = React.useMemo(
+    () =>
+      (facets?.assignees ?? [])
+        .map(({ assignee: a }) => ({ value: assigneeValue(a), name: assigneeName(a), agent: a.kind === "agent" }))
+        .filter((a) => a.value !== session.user)
+        .sort((a, b) => Number(a.agent) - Number(b.agent) || a.name.localeCompare(b.name)),
+    [facets, session.user],
+  )
   const assigneeShown = search.assignee === "me" ? "Me" : search.assignee === "none" ? "No one" : search.assignee?.replace(/^agent:/, "")
   return (
     <div className="flex flex-wrap items-center gap-1.5">
@@ -587,7 +593,7 @@ export function IssuesPage() {
   const open = useIssueList({ ...filter, status: "open" })
   const other = useIssueList({ ...filter, status }, status !== "open")
   const closed = useIssueList({ ...filter, status: "closed" }, board)
-  const all = useIssueList({ project: search.project }) // what the Label and Assignee filters offer
+  const facets = useQuery(q.issueFacets(search.project)) // what the Label and Assignee filters offer
   const list = status === "open" ? open : other
   const counts = React.useMemo(() => statusCounts(open.issues, open.more), [open.issues, open.more])
   // A change made here (a status, say) shows before the lists are read again.
@@ -744,7 +750,7 @@ export function IssuesPage() {
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <ViewSwitch board={board} onChange={setView} />
               <span className="mx-1 hidden h-4 w-px bg-border sm:block" />
-              <FilterBar search={search} open={all.issues} counts={counts} projects={projectNames} showStatus={!board && !phone} />
+              <FilterBar search={search} facets={facets.data} counts={counts} projects={projectNames} showStatus={!board && !phone} />
             </div>
             {keys.length > 0 && (
               <span className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground lg:flex">

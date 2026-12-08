@@ -1,11 +1,11 @@
 import * as React from "react"
 import { Link, useParams } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, PencilIcon, TagIcon, UnlinkIcon, UserIcon } from "lucide-react"
+import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, PencilIcon, TagIcon, TriangleAlertIcon, UnlinkIcon, UserIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { Evidence } from "@/components/attachments"
 import { Avatar, httpUrl, useCopy } from "@/components/bits"
-import { PendingFiles, uploadAll, useFileDrop, usePendingFiles } from "@/components/issue-composer"
+import { failedText, PendingFiles, uploadAll, useFileDrop, usePendingFiles } from "@/components/issue-composer"
 import { AssigneeAvatar, IssueLabel, IssueStatusIcon, PriorityIcon } from "@/components/issue-icons"
 import { IssueLinks, LinkStatesProvider } from "@/components/issue-links"
 import { AssigneePicker, LabelsPicker, PriorityMenu, StatusMenu } from "@/components/issue-pickers"
@@ -25,7 +25,7 @@ import { ApiError, isForbidden } from "@/lib/api/http"
 import { q } from "@/lib/api/queries"
 import type { Assignee, Attachment, Issue, IssueActivity } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
-import { formatAgo, formatDateTime } from "@/lib/format"
+import { formatAgo, formatDateTime, plural } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { assigneeName, canSeeIssues, issueKeyOf, priorityLabel, statusLabel, useIssueProjects, useIssueUpdate } from "@/lib/issues"
 import { useSession } from "@/lib/session"
@@ -44,36 +44,108 @@ function When({ iso, now }: { iso: string; now: number }) {
 
 // ---- title and description ----
 
-function Title({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
+/**
+ * An edit of the title or the description: the draft, and the revision the issue was at when the
+ * edit started, which the save names. A change made meanwhile (elsewhere, or arriving live) makes
+ * the server refuse the save (conflict) instead of overwriting it; the editor then says so and
+ * offers the issue as it is now, or keeping the draft against it.
+ */
+function useFieldEdit(i: Issue, field: "title" | "body") {
   const update = useIssueUpdate()
-  const [draft, setDraft] = React.useState<string | null>(null)
-  const save = () => {
-    const t = draft?.trim()
-    if (!t || t === i.title) return setDraft(null)
-    update.mutate({ issue: i, patch: { title: t, revision: i.revision } }, { onSuccess: () => setDraft(null) })
+  const [draft, setDraft] = React.useState<{ text: string; rev: number } | null>(null)
+  const [conflict, setConflict] = React.useState(false)
+  const current = field === "title" ? i.title : (i.body ?? "")
+  const close = () => {
+    setDraft(null)
+    setConflict(false)
   }
-  if (draft !== null) {
+  const save = () => {
+    if (!draft || update.isPending || conflict) return
+    const text = field === "title" ? draft.text.trim() : draft.text
+    if (field === "title" && !text) return close()
+    if (text === current && draft.rev === i.revision) return close()
+    update.mutate(
+      { issue: i, patch: { [field]: text, revision: draft.rev } },
+      {
+        onSuccess: close,
+        onError: (e) => {
+          if (e instanceof ApiError && e.code === "conflict") setConflict(true)
+        },
+      },
+    )
+  }
+  return {
+    draft,
+    conflict,
+    pending: update.isPending,
+    start: (text = current) => {
+      setDraft({ text, rev: i.revision })
+      setConflict(false)
+    },
+    setText: (text: string) => setDraft((d) => d && { ...d, text }),
+    close,
+    save,
+    /** Drops the draft for the issue as it is now. */
+    reload: () => {
+      setDraft({ text: current, rev: i.revision })
+      setConflict(false)
+    },
+    /** Keeps the draft, to be saved over what changed. */
+    keep: () => {
+      setDraft((d) => d && { ...d, rev: i.revision })
+      setConflict(false)
+    },
+  }
+}
+
+/** Said in an editor whose save the server refused because the issue changed meanwhile. */
+function ConflictNotice({ edit, what }: { edit: ReturnType<typeof useFieldEdit>; what: string }) {
+  if (!edit.conflict) return null
+  // mousedown would blur the field first (which saves the title): keep the focus where it is.
+  const keepFocus = (e: React.MouseEvent) => e.preventDefault()
+  return (
+    <div role="alert" className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-st-lost/35 bg-st-lost/8 px-2.5 py-1.5 text-xs" data-edit-conflict>
+      <TriangleAlertIcon className="size-3.5 shrink-0 text-st-lost" />
+      <span className="text-foreground/90">The issue changed since you started editing its {what}.</span>
+      <span className="ml-auto flex items-center gap-1">
+        <Button variant="ghost" size="xs" onMouseDown={keepFocus} onClick={edit.reload} data-edit-reload>
+          Reload
+        </Button>
+        <Button variant="ghost" size="xs" onMouseDown={keepFocus} onClick={edit.keep} data-edit-keep>
+          Keep my {what}
+        </Button>
+      </span>
+    </div>
+  )
+}
+
+function Title({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
+  const edit = useFieldEdit(i, "title")
+  if (edit.draft) {
     return (
-      <Input
-        value={draft}
-        autoFocus
-        maxLength={200}
-        aria-label="Title"
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={save}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") save()
-          if (e.key === "Escape") setDraft(null)
-        }}
-        className="-mx-2 h-auto px-2 py-1 text-lg font-semibold tracking-[-0.01em] md:text-lg"
-        data-title-input
-      />
+      <div>
+        <Input
+          value={edit.draft.text}
+          autoFocus
+          maxLength={200}
+          aria-label="Title"
+          onChange={(e) => edit.setText(e.target.value)}
+          onBlur={edit.save}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") edit.save()
+            if (e.key === "Escape") edit.close()
+          }}
+          className="-mx-2 h-auto px-2 py-1 text-lg font-semibold tracking-[-0.01em] md:text-lg"
+          data-title-input
+        />
+        <ConflictNotice edit={edit} what="title" />
+      </div>
     )
   }
   return (
     <h1
       className={cn("-mx-2 rounded-md px-2 py-1 text-lg leading-snug font-semibold tracking-[-0.01em] text-pretty", canEdit && "cursor-text hover:bg-hover")}
-      onClick={canEdit ? () => setDraft(i.title) : undefined}
+      onClick={canEdit ? () => edit.start() : undefined}
       title={canEdit ? "Click to edit" : undefined}
       data-issue-title
     >
@@ -83,34 +155,29 @@ function Title({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
 }
 
 function Description({ issue: i, canEdit, attachments }: { issue: Issue; canEdit: boolean; attachments: Attachment[] }) {
-  const update = useIssueUpdate()
-  const [draft, setDraft] = React.useState<string | null>(null)
-  const save = () => {
-    if (draft === null) return
-    if (draft === (i.body ?? "")) return setDraft(null)
-    update.mutate({ issue: i, patch: { body: draft, revision: i.revision } }, { onSuccess: () => setDraft(null) })
-  }
-  if (draft !== null) {
+  const edit = useFieldEdit(i, "body")
+  if (edit.draft) {
     return (
       <div className="space-y-2" data-body-editor>
         <Textarea
-          value={draft}
+          value={edit.draft.text}
           autoFocus
           rows={8}
           aria-label="Description"
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => edit.setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save()
-            if (e.key === "Escape") setDraft(null)
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) edit.save()
+            if (e.key === "Escape") edit.close()
           }}
           className="max-h-[60vh] min-h-40 font-mono text-xs leading-5 md:text-xs"
         />
+        <ConflictNotice edit={edit} what="description" />
         <div className="flex items-center justify-end gap-2">
           <span className="mr-auto text-2xs text-muted-foreground">Markdown</span>
-          <Button variant="ghost" size="sm" onClick={() => setDraft(null)}>
+          <Button variant="ghost" size="sm" onClick={edit.close}>
             Cancel
           </Button>
-          <Button size="sm" onClick={save} disabled={update.isPending} data-save-body>
+          <Button size="sm" onClick={edit.save} disabled={edit.pending || edit.conflict} data-save-body>
             Save
           </Button>
         </div>
@@ -120,9 +187,11 @@ function Description({ issue: i, canEdit, attachments }: { issue: Issue; canEdit
   return (
     <div className="group/body relative">
       {i.body ? (
-        <div data-issue-body><Markdown source={i.body} className="max-w-[76ch]" /></div>
+        <div data-issue-body>
+          <Markdown source={i.body} className="max-w-[76ch]" />
+        </div>
       ) : canEdit ? (
-        <button type="button" onClick={() => setDraft("")} className="text-sm text-muted-foreground hover:text-foreground">
+        <button type="button" onClick={() => edit.start("")} className="text-sm text-muted-foreground hover:text-foreground">
           Add a description…
         </button>
       ) : (
@@ -136,7 +205,7 @@ function Description({ issue: i, canEdit, attachments }: { issue: Issue; canEdit
               <Button
                 variant="ghost"
                 size="icon-xs"
-                onClick={() => setDraft(i.body ?? "")}
+                onClick={() => edit.start()}
                 className="absolute -top-1 right-0 text-muted-foreground opacity-0 group-hover/body:opacity-100 focus-visible:opacity-100 max-md:hidden"
                 aria-label="Edit the description"
                 data-edit-body
@@ -146,7 +215,7 @@ function Description({ issue: i, canEdit, attachments }: { issue: Issue; canEdit
             </TooltipTrigger>
             <TooltipContent>Edit the description</TooltipContent>
           </Tooltip>
-          <Button variant="ghost" size="xs" onClick={() => setDraft(i.body ?? "")} className="mt-1 -ml-2 text-muted-foreground md:hidden">
+          <Button variant="ghost" size="xs" onClick={() => edit.start()} className="mt-1 -ml-2 text-muted-foreground md:hidden">
             <PencilIcon />
             Edit description
           </Button>
@@ -265,26 +334,65 @@ function Comment({ e, now, attachments }: { e: IssueActivity; now: number; attac
   )
 }
 
-/** The issue's activity, oldest first: issues.get sends the latest entries, and "Show earlier
- * activity" reads the ones before them (before=<seq>), a page at a time. */
+/** The first seq missing below the latest of these (sorted) entries' seqs: seqs count from 1
+ * without gaps, so a jump means entries not read yet. */
+function gapBelow(entries: IssueActivity[]): number | undefined {
+  for (let n = entries.length - 1; n > 0; n--) if (entries[n]!.seq - entries[n - 1]!.seq > 1) return entries[n]!.seq
+  return undefined
+}
+
+/**
+ * The issue's activity, oldest first. issues.get sends the latest entries; "Show earlier
+ * activity" reads the ones before the first shown (before=<seq>). From then on every entry read
+ * is kept, merged with each new latest window by seq: when new entries push the window up, the
+ * ones it no longer holds stay, and any entries between are read, so none goes missing.
+ */
 function Activity({ issue: i, now }: { issue: Issue; now: number }) {
-  const [earlier, setEarlier] = React.useState<{ activity: IssueActivity[]; attachments: Attachment[]; more: boolean } | null>(null)
-  React.useEffect(() => setEarlier(null), [i.key])
+  const [kept, setKept] = React.useState<{ entries: Map<number, IssueActivity>; attachments: Map<string, Attachment> } | null>(null)
+  const [reading, setReading] = React.useState(false)
+  const tried = React.useRef<number | null>(null)
+  React.useEffect(() => setKept(null), [i.key])
   const latest = i.activity ?? []
-  const shownFrom = earlier?.activity[0]?.seq ?? latest[0]?.seq
-  const more = earlier ? earlier.more : !!i.earlier_activity
-  const load = useMutation({
-    mutationFn: () => api.issuesGet(i.key, shownFrom),
-    onSuccess: (r) => {
-      const before = (r.activity ?? []).filter((e) => shownFrom === undefined || e.seq < shownFrom)
-      setEarlier((cur) => ({ activity: [...before, ...(cur?.activity ?? [])], attachments: [...(r.attachments ?? []), ...(cur?.attachments ?? [])], more: !!r.earlier_activity && before.length > 0 }))
-    },
-    onError: (e) => toastError(e, "Could not read earlier activity"),
-  })
-  const entries = [...(earlier?.activity ?? []), ...latest.filter((e) => !earlier || e.seq > (earlier.activity[earlier.activity.length - 1]?.seq ?? 0))]
+  const entries = React.useMemo(() => {
+    if (!kept) return latest
+    const all = new Map(kept.entries)
+    for (const e of latest) all.set(e.seq, e)
+    return [...all.values()].sort((a, b) => a.seq - b.seq)
+  }, [kept, latest])
+  const keep = (es: IssueActivity[], as: Attachment[]) =>
+    setKept((cur) => {
+      const next = { entries: new Map(cur?.entries), attachments: new Map(cur?.attachments) }
+      for (const e of es) next.entries.set(e.seq, e)
+      for (const a of as) next.attachments.set(a.id, a)
+      return next
+    })
+  const read = async (before: number) => {
+    setReading(true)
+    try {
+      const r = await api.issuesGet(i.key, { before })
+      keep([...latest, ...(r.activity ?? []).filter((e) => e.seq < before)], [...(i.attachments ?? []), ...(r.attachments ?? [])])
+    } catch (e) {
+      toastError(e, "Could not read earlier activity")
+    } finally {
+      setReading(false)
+    }
+  }
+  // Once earlier entries are kept, each latest window joins them, and a gap is read.
+  React.useEffect(() => {
+    if (!kept) return
+    if (latest.some((e) => !kept.entries.has(e.seq))) keep(latest, i.attachments ?? [])
+    const gap = gapBelow(entries)
+    // A gap read once and still there (the read failed) waits for the next change.
+    if (gap !== undefined && !reading && tried.current !== gap) {
+      tried.current = gap
+      void read(gap)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latest, kept, reading])
+  const more = (entries[0]?.seq ?? 1) > 1
   const byRound = new Map<number, Attachment[]>()
   const seen = new Set<string>()
-  for (const a of [...(i.attachments ?? []), ...(earlier?.attachments ?? [])]) {
+  for (const a of [...(i.attachments ?? []), ...(kept?.attachments.values() ?? [])]) {
     if (seen.has(a.id)) continue
     seen.add(a.id)
     ;(byRound.get(a.round) ?? byRound.set(a.round, []).get(a.round)!).push(a)
@@ -294,13 +402,13 @@ function Activity({ issue: i, now }: { issue: Issue; now: number }) {
       {more && (
         <button
           type="button"
-          onClick={() => load.mutate()}
-          disabled={load.isPending}
+          onClick={() => void read(entries[0]!.seq)}
+          disabled={reading}
           className="mb-1 flex h-7 items-center gap-2 rounded-md px-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
           data-earlier-activity
         >
           <HistoryIcon className="size-3.5" />
-          {load.isPending ? "Reading earlier activity…" : "Show earlier activity"}
+          {reading ? "Reading earlier activity…" : "Show earlier activity"}
         </button>
       )}
       <ol className="space-y-0.5" data-activity-stream>
@@ -310,35 +418,52 @@ function Activity({ issue: i, now }: { issue: Issue; now: number }) {
   )
 }
 
-/** A comment in Markdown; screenshots pasted or dropped in are uploaded to it once it exists. */
+/**
+ * A comment in Markdown; screenshots pasted or dropped in are uploaded to it once it exists. One
+ * that fails stays, marked, to be retried on that comment (or discarded); the others are attached.
+ */
 function Composer({ issue: i }: { issue: Issue }) {
   const qc = useQueryClient()
   const { session } = useSession()
   const [body, setBody] = React.useState("")
+  // The comment whose screenshots failed to upload: Retry sends them to it.
+  const [retryFor, setRetryFor] = React.useState<number | null>(null)
   const pending = usePendingFiles()
-  const drop = useFileDrop(pending.add)
-  const ref = React.useRef<HTMLTextAreaElement>(null)
+  const drop = useFileDrop(pending.add, retryFor === null)
+  const settle = (failed: Awaited<ReturnType<typeof uploadAll>>, seq: number) => {
+    if (failed.length) {
+      pending.keepFailed(failed)
+      setRetryFor(seq)
+      toastError(failed[0]!.error, failedText(failed))
+    } else {
+      pending.clear()
+      setRetryFor(null)
+    }
+  }
   const send = useMutation({
     mutationFn: async () => {
       const c = await api.issuesComment(i.key, body.trim())
-      const failed = await uploadAll(i.key, pending.files, c.seq)
-      return { failed }
+      return { seq: c.seq, failed: await uploadAll(i.key, pending.files, c.seq) }
     },
-    onSuccess: ({ failed }) => {
+    onSuccess: ({ seq, failed }) => {
       setBody("")
-      pending.clear()
-      for (const f of failed) toastError(f.error, `${f.file.file.name} was not attached`)
+      settle(failed, seq)
     },
     onError: (e) => toastError(e, "Could not comment"),
-    onSettled: () => qc.invalidateQueries({ queryKey: ["issues"] }),
+    onSettled: () => qc.invalidateQueries({ queryKey: q.issue(i.key).queryKey }),
   })
-  const ok = body.trim().length > 0 && !send.isPending
+  const retry = useMutation({
+    mutationFn: async (seq: number) => ({ seq, failed: await uploadAll(i.key, pending.files, seq) }),
+    onSuccess: ({ seq, failed }) => settle(failed, seq),
+    onSettled: () => qc.invalidateQueries({ queryKey: q.issue(i.key).queryKey }),
+  })
+  const busy = send.isPending || retry.isPending
+  const ok = body.trim().length > 0 && !busy && retryFor === null
   return (
     <div className="mt-3 flex gap-2.5" data-composer>
       <Avatar name={session.user} className="mt-2 hidden sm:inline-flex" />
       <div className={cn("min-w-0 flex-1 rounded-lg border bg-card transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50", drop.dragging && "border-ring ring-3 ring-ring/50")} {...drop.frame}>
         <Textarea
-          ref={ref}
           value={body}
           onChange={(e) => setBody(e.target.value)}
           onPaste={drop.onPaste}
@@ -353,15 +478,37 @@ function Composer({ issue: i }: { issue: Issue }) {
           data-comment-input
         />
         <PendingFiles files={pending.files} onRemove={pending.remove} className="px-2.5 pb-2" />
-        <div className="flex items-center gap-2 border-t px-2.5 py-1.5">
-          <span className="hidden items-center gap-1 text-2xs text-muted-foreground sm:flex">
-            <Kbd>⌘</Kbd>
-            <Kbd>↵</Kbd> to send
-          </span>
-          <Button size="sm" className="ml-auto h-7" disabled={!ok} onClick={() => send.mutate()} data-send-comment>
-            {send.isPending ? "Sending…" : "Comment"}
-          </Button>
-        </div>
+        {retryFor !== null ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 border-t px-2.5 py-1.5 text-xs" data-upload-failed>
+            <TriangleAlertIcon className="size-3.5 shrink-0 text-st-failed" />
+            <span className="min-w-0 flex-1 text-foreground/90">Your comment is posted; {plural(pending.files.length, "file")} could not be attached to it.</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7"
+              disabled={busy}
+              onClick={() => {
+                pending.clear()
+                setRetryFor(null)
+              }}
+            >
+              Discard
+            </Button>
+            <Button size="sm" className="h-7" disabled={busy || pending.files.length === 0} onClick={() => retry.mutate(retryFor)} data-retry-upload>
+              {retry.isPending ? "Attaching…" : "Retry"}
+            </Button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 border-t px-2.5 py-1.5">
+            <span className="hidden items-center gap-1 text-2xs text-muted-foreground sm:flex">
+              <Kbd>⌘</Kbd>
+              <Kbd>↵</Kbd> to send
+            </span>
+            <Button size="sm" className="ml-auto h-7" disabled={!ok} onClick={() => send.mutate()} data-send-comment>
+              {send.isPending ? "Sending…" : "Comment"}
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   )

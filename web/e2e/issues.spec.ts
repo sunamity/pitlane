@@ -117,6 +117,10 @@ test("issues: list and filters, board, issue page, new issue, read login, phone"
     const flaky = await importIssue("T-110", { title: "Flaky e2e: the budget dialog test times out", status: "done", priority: "high", labels: ["ci"], created_at: ago(90), updated_at: ago(40), closed_at: ago(40) })
     await importIssue("T-111", { title: "Drop the legacy CSV importer", status: "cancelled", priority: "none", created_at: ago(300), updated_at: ago(100), closed_at: ago(100) })
     pl(["issue", "link", flaky.key, "--pr", "58"])
+    // A re-import keeps what changed here since, so a retry puts back what this test changes.
+    pl(["issue", "update", sync.key, "--title", "Log stream stops after the session token is refreshed", "--status", "in_progress", "--priority", "urgent", "--label", "bug,logs"])
+    pl(["issue", "update", webhooks.key, "--status", "todo"])
+    pl(["issue", "update", cheat.key, "--status", "backlog"])
 
     // The agent's session on the log stream issue: moves it to review, links its pull request,
     // runs a job for it, and comments with screenshots of the fix.
@@ -268,6 +272,20 @@ test("issues: list and filters, board, issue page, new issue, read login, phone"
     await expect(page.locator('[data-link="pr:pr:61"]')).toContainText("keep the log cursor")
     await expect(page.locator("[data-issue-links]")).toContainText("unit")
 
+    // A copy that carries text as well as a picture of it (a spreadsheet's cells, a passage from a
+    // page) pastes as text: nothing is attached, and the paste is left to the field.
+    const textPasteHandled = await page.locator("[data-comment-input]").evaluate(async (el) => {
+      const c = document.createElement("canvas")
+      c.width = c.height = 16
+      const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), "image/png"))
+      const dt = new DataTransfer()
+      dt.setData("text/plain", "region\tchunks\nmbp-alice\t12")
+      dt.items.add(new File([blob], "cells.png", { type: "image/png" }))
+      return el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }))
+    })
+    expect(textPasteHandled, "the paste is not taken over").toBe(true)
+    await expect(page.locator("[data-pending-files]")).toHaveCount(0)
+
     // A comment with a pasted screenshot: it is uploaded to the new comment.
     await page.locator("[data-comment-input]").fill("Checked on **build-box**: the log keeps streaming after three refreshes.")
     await page.locator("[data-comment-input]").evaluate(async (el) => {
@@ -292,11 +310,36 @@ test("issues: list and filters, board, issue page, new issue, read login, phone"
       await settled(page)
       await page.screenshot({ path: `${shots}/issue-comment-pending-1280.png` })
     }
+    // Its first upload fails: the comment is posted, the screenshot stays, marked, and Retry
+    // attaches it to that comment.
+    let refused = 0
+    await page.route(`**/v1/issues/${sync.key}/attachments*`, (r) =>
+      refused++ === 0 ? r.fulfill({ status: 413, contentType: "application/json", body: JSON.stringify({ code: "too_large", message: "the attachment is larger than attachment_max" }) }) : r.continue(),
+    )
     await page.locator("[data-send-comment]").click()
     const mine = page.locator('[data-activity="comment"]').last()
     await expect(mine.locator("[data-comment-body]")).toContainText("keeps streaming after three refreshes")
+    await expect(page.locator("[data-upload-failed]")).toBeVisible()
+    await expect(page.locator("[data-pending-failed]")).toHaveCount(1)
+    await page.locator("[data-retry-upload]").click()
     await expect(mine.locator("[data-gallery] [data-attachment]")).toHaveCount(1)
     await expect(page.locator("[data-pending-files]")).toHaveCount(0)
+    await expect(page.locator("[data-upload-failed]")).toHaveCount(0)
+    await page.unroute(`**/v1/issues/${sync.key}/attachments*`)
+
+    // An edit names the revision it started from: a change made meanwhile (here by the CLI, which
+    // arrives live) refuses the save instead of being overwritten, and Reload shows the issue as
+    // it is now.
+    await page.locator("[data-issue-title]").click()
+    await page.locator("[data-title-input]").fill("Log stream stops after a refresh")
+    pl(["issue", "update", sync.key, "--title", "Log stream stops after the session token is refreshed (seen twice)"])
+    await expect.poll(async () => (await getIssue(sync.key)).title).toContain("seen twice")
+    await page.keyboard.press("Enter")
+    await expect(page.locator("[data-edit-conflict]")).toBeVisible()
+    expect((await getIssue(sync.key)).title).toContain("seen twice")
+    await page.locator("[data-edit-reload]").click()
+    await expect(page.locator("[data-title-input]")).toHaveValue("Log stream stops after the session token is refreshed (seen twice)")
+    await page.keyboard.press("Escape")
 
     // Inline edits: the title, the priority, a label.
     await page.locator("[data-issue-title]").click()
@@ -361,6 +404,16 @@ test("issues: list and filters, board, issue page, new issue, read login, phone"
     await page.goto(`/issues/${sync.key}`)
     const entries = page.locator("[data-activity-stream] > li")
     await expect(entries).toHaveCount(2)
+    await page.locator("[data-earlier-activity]").click()
+    await expect(entries).toHaveCount(4)
+    // Three new entries push the latest window (two) past everything shown: the ones it drops
+    // stay, the one between is read, and the stream has no gap.
+    const seqs = () => entries.evaluateAll((ls) => ls.map((l) => Number(l.getAttribute("data-seq"))))
+    const before = await seqs()
+    for (const n of [1, 2, 3]) pl(["issue", "comment", sync.key, "--body", `Live note ${n}`])
+    const latestSeq = Math.max(...((await getIssue(sync.key)).activity ?? []).map((e) => e.seq))
+    await expect.poll(seqs).toEqual(Array.from({ length: latestSeq - before[0]! + 1 }, (_, n) => before[0]! + n))
+    await expect(entries.last()).toContainText("Live note 3")
     const total = (await getIssue(sync.key)).activity?.length ?? 0
     while (await page.locator("[data-earlier-activity]").isVisible()) {
       const n = await entries.count()

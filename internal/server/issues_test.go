@@ -260,6 +260,53 @@ func TestIssueJobLink(t *testing.T) {
 	}
 }
 
+// TestIssueFacets: the labels and assignees of the issues the caller may read, counted once per
+// issue whatever the label's case, an agent's sessions as the agent, open issues unless the
+// status says otherwise; a project the caller may not read is left out, or refused by name.
+func TestIssueFacets(t *testing.T) {
+	h := newHarness(t)
+	h.applyIssues("")
+	spec := api.ProjectSpec{Image: "registry.example.com/demo:1", Issues: &api.IssuesSpec{Key: "OPS", Expose: api.ScopeOperate},
+		Scopes: map[string]api.ScopeSpec{"unit": {Command: "make unit", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}}}}
+	h.call("POST", "/v1/projects/ops/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
+	dev := h.token("dev-a", "submit")
+	agent := func(session string) map[string]string { return map[string]string{"agent": "coder", "session": session} }
+	for _, c := range []api.IssueCreate{
+		{Title: "one", Labels: []string{"ui", "bug"}, Assignee: "me", AgentLabels: agent("s1")},
+		{Title: "two", Labels: []string{"UI"}, Assignee: "me", AgentLabels: agent("s2")},
+		{Title: "three", Labels: []string{"api"}, Assignee: "me"},
+		{Title: "closed", Labels: []string{"old"}, Status: api.IssueDone, Assignee: "dev-b"},
+	} {
+		h.call("POST", "/v1/projects/demo/issues", dev, c, &api.Issue{})
+	}
+	h.call("POST", "/v1/projects/ops/issues", h.admin, api.IssueCreate{Title: "hidden", Labels: []string{"secret"}, Assignee: "ops-person"}, &api.Issue{})
+
+	var f api.IssueFacets
+	h.call("GET", "/v1/issues/facets", dev, nil, &f)
+	labels := map[string]int{}
+	for _, l := range f.Labels {
+		labels[strings.ToLower(l.Label)] = l.Count
+	}
+	if len(f.Labels) != 3 || labels["ui"] != 2 || labels["bug"] != 1 || labels["api"] != 1 || f.Labels[0].Count != 2 {
+		t.Fatalf("labels: %+v", f.Labels)
+	}
+	if len(f.Assignees) != 2 || f.Assignees[0].Count != 2 || f.Assignees[0].Assignee != (api.Assignee{Kind: api.AssignAgent, Agent: "coder"}) ||
+		f.Assignees[1].Assignee != (api.Assignee{Kind: api.AssignPerson, Name: "dev-a"}) {
+		t.Fatalf("assignees: %+v", f.Assignees)
+	}
+	h.call("GET", "/v1/issues/facets?status=closed", dev, nil, &f)
+	if len(f.Labels) != 1 || f.Labels[0] != (api.LabelCount{Label: "old", Count: 1}) || len(f.Assignees) != 1 || f.Assignees[0].Assignee.Name != "dev-b" {
+		t.Fatalf("closed: %+v", f)
+	}
+	// The admin reads both projects; one names its project.
+	h.call("GET", "/v1/issues/facets?project=ops", h.admin, nil, &f)
+	if len(f.Labels) != 1 || f.Labels[0].Label != "secret" || len(f.Assignees) != 1 {
+		t.Fatalf("ops: %+v", f)
+	}
+	h.fail("GET", "/v1/issues/facets?project=ops", dev, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/issues/facets?status=bogus", dev, nil, api.CodeBadRequest)
+}
+
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 func ptrTo[T any](v T) *T { return &v }
