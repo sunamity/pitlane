@@ -23,8 +23,9 @@ var closingWords = map[string]bool{
 	"resolve": true, "resolves": true, "resolved": true,
 }
 
-// negations, earlier in a closing word's clause, make it no closing: "doesn't fix WEB-12",
-// "won't fix", "does not close", "I don't think this fixes". Any word ending in "n't" is one too.
+// negations, as whole words earlier in a closing word's clause, make it no closing: "doesn't
+// fix WEB-12", "won't fix", "does not close", "I don't think this fixes". Any word ending in
+// "n't" is one too; a hyphenated compound ("no-op") is none.
 var negations = map[string]bool{
 	"not": true, "no": true, "never": true, "cannot": true,
 	"don't": true, "doesn't": true, "didn't": true, "won't": true, "wouldn't": true, "can't": true, "couldn't": true,
@@ -142,21 +143,6 @@ func maskMarkdown(s string) string {
 	if fence != "" {
 		hide(fenceFrom, len(b))
 	}
-	// HTML comments, also over several lines; one left open runs to the end (a pull request
-	// template's "<!-- Closes WEB-123 -->" is no closing).
-	for i := 0; i < len(b); {
-		k := strings.Index(string(b[i:]), "<!--")
-		if k < 0 {
-			break
-		}
-		k += i
-		end := len(b)
-		if e := strings.Index(string(b[k+4:]), "-->"); e >= 0 {
-			end = k + 4 + e + 3
-		}
-		hide(k, end)
-		i = end
-	}
 	maskIndentedCode(b, hide)
 	// Inline code: a run of backticks to the next run of as many.
 	for i := 0; i < len(b); {
@@ -191,6 +177,22 @@ func maskMarkdown(s string) string {
 		}
 		hide(i, closeAt)
 		i = closeAt
+	}
+	// HTML comments closed by "-->", also over several lines, outside code (a pull request
+	// template's "<!-- Closes WEB-123 -->" is no closing). An unclosed "<!--" hides nothing.
+	for i := 0; i < len(b); {
+		k := strings.Index(string(b[i:]), "<!--")
+		if k < 0 {
+			break
+		}
+		k += i
+		e := strings.Index(string(b[k+4:]), "-->")
+		if e < 0 {
+			break
+		}
+		end := k + 4 + e + 3
+		hide(k, end)
+		i = end
 	}
 	// URLs: http:// or https:// to the next space.
 	lower := strings.ToLower(string(b))
@@ -237,8 +239,8 @@ func lastWord(text string) (rest, word string) {
 
 // closingBefore reports whether text (what comes before an id) ends, on the id's line, with a
 // closing word, then an optional colon, then spaces: "Fixes ", "closes: ", "Resolved:"; not when
-// a negation comes earlier in the word's clause (bounded by . ! ? ; or a line break): "doesn't
-// fix ", "I don't think this fixes ".
+// a negation comes earlier in the word's clause (bounded by . ! ? ; , or a line break): "doesn't
+// fix ", "I don't think this fixes "; not "Can't reproduce, but fixes ".
 func closingBefore(text string) bool {
 	t := trimBlank(text)
 	spaced := len(t) < len(text)
@@ -255,14 +257,14 @@ func closingBefore(text string) bool {
 	return !negated(rest)
 }
 
-// negated reports whether the clause text ends in (since the last . ! ? ; or line break) has a
-// negation.
+// negated reports whether the clause text ends in (since the last . ! ? ; , or line break) has a
+// negation, as a whole word: a hyphenated compound ("no-op", "not-yet-merged") is none.
 func negated(text string) bool {
-	clause := text[strings.LastIndexAny(text, ".!?;\n")+1:]
+	clause := text[strings.LastIndexAny(text, ".!?;,\n")+1:]
 	clause = strings.ToLower(strings.ReplaceAll(clause, "\u2019", "'"))
-	words := strings.FieldsFunc(clause, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r == '\'') })
+	words := strings.FieldsFunc(clause, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r == '\'' || r == '-') })
 	for _, w := range words {
-		if w = strings.Trim(w, "'"); negations[w] || strings.HasSuffix(w, "n't") {
+		if w = strings.Trim(w, "'-"); negations[w] || strings.HasSuffix(w, "n't") && !strings.Contains(w, "-") {
 			return true
 		}
 	}
