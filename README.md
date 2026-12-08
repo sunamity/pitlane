@@ -29,7 +29,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Work view:** pull requests by stage, from building to released, with checks, reviews, the latest job per scope and the next release.
 - **Approvals:** agents attach screenshots, videos and preview links. A person approves in the web UI, and the agent waits for the decision.
 - **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service.
-- **Private:** one server in your tailnet, with scoped tokens or Cloudflare Access. Machines need no git or registry access. Releases are signed.
+- **Private over Tailscale:** the server listens only on your tailnet, never on a public interface. Scoped tokens, or Cloudflare Access for the web UI. Machines need no git or registry access. Releases are signed.
 
 <table>
   <tr>
@@ -45,6 +45,8 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 </table>
 
 ## Quickstart
+
+Pitlane runs over [Tailscale](https://tailscale.com): the server and every machine join one tailnet, or the server is shared into each person's own. The machine installer sets Tailscale up. See [Network](docs/operations.md#4-network-one-tailnet-or-a-shared-node).
 
 ```sh
 # 1. Server (Linux, in your tailnet); writes /var/lib/pitlane/admin.token on first start
