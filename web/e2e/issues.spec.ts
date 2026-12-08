@@ -327,6 +327,26 @@ test("issues: list and filters, board, issue page, new issue, read login, phone"
     await expect(page.locator("[data-upload-failed]")).toHaveCount(0)
     await page.unroute(`**/v1/issues/${sync.key}/attachments*`)
 
+    // An editor opened and left untouched sends nothing, even when a change arrived meanwhile:
+    // it closes and shows the issue as it now is.
+    let saves = 0
+    const countSaves = (r: import("@playwright/test").Request) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === `/v1/issues/${sync.key}`) saves++
+    }
+    page.on("request", countSaves)
+    await page.locator("[data-issue-title]").click()
+    await expect(page.locator("[data-title-input]")).toBeFocused()
+    // The change arrives live (the page reads the issue again) before the editor is left.
+    const arrived = page.waitForResponse((r) => r.request().method() === "GET" && new URL(r.url()).pathname === `/v1/issues/${sync.key}`)
+    pl(["issue", "update", sync.key, "--title", "Log stream stops after the session token is refreshed (seen once)"])
+    await arrived
+    await page.locator("[data-title-input]").blur()
+    await expect(page.locator("[data-title-input]")).toHaveCount(0)
+    await expect(page.locator("[data-edit-conflict]")).toHaveCount(0)
+    await expect(page.locator("[data-issue-title]")).toHaveText("Log stream stops after the session token is refreshed (seen once)")
+    page.off("request", countSaves)
+    expect(saves).toBe(0)
+
     // An edit names the revision it started from: a change made meanwhile (here by the CLI, which
     // arrives live) refuses the save instead of being overwritten, and Reload shows the issue as
     // it is now.

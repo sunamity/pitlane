@@ -179,55 +179,59 @@ function filterOf(key: QueryKey): IssueFilter {
   return { project: v("project"), status: v("status"), priority: v("priority"), label: v("label"), assignee: v("assignee"), q: v("q") }
 }
 
-const STATUS_SETS: Record<string, string[]> = { open: ["backlog", "todo", "in_progress", "in_review"], closed: ["done", "cancelled"] }
-const inStatus = (status: string | undefined, s: string) => !status || status === "all" || (STATUS_SETS[status] ?? status.split(",")).includes(s)
+// The latest refresh started per list (by query hash): an older one that finishes later is dropped.
+const refreshing = new Map<string, number>()
 
 /**
- * After issues changed (an event, or a change made here): each issue read once, its page in the
- * issue view refreshed, and each list read again from its first page only, not every page it
- * has loaded. A list with more pages keeps them, with the changed issues patched in place;
- * issues the new first page no longer holds (pushed down by one that now comes first) move to
- * the start of the second page instead of going missing. Inactive lists are only marked stale.
+ * After issues changed (an event, or a change made here): each changed issue's page in the
+ * issue view refreshed, and each list on screen read again whole: every page it had loaded, in
+ * one go, following the cursors, then put in place at once. A list on no screen is only marked
+ * stale. Correct over cheap: a change can move an issue between pages or out of a filter.
  */
 export async function refreshIssues(qc: QueryClient, keys: string[]) {
-  const wanted = [...new Set(keys.map((k) => k.toUpperCase()))]
-  for (const k of wanted) void qc.invalidateQueries({ queryKey: q.issue(k).queryKey })
+  for (const k of new Set(keys.map((k) => k.toUpperCase()))) void qc.invalidateQueries({ queryKey: q.issue(k).queryKey })
   void qc.invalidateQueries({ queryKey: ["issues", "facets"] })
-  let fresh: Map<string, Issue> | undefined
-  const changedIssues = async () => {
-    if (!fresh) {
-      const read = await Promise.all(wanted.map((k) => api.issuesGet(k, { activityLimit: 1 }).catch(() => undefined)))
-      fresh = new Map(read.filter((i): i is Issue => !!i).map((i) => [i.key, i]))
-    }
-    return fresh
-  }
-  for (const query of qc.getQueryCache().findAll({ queryKey: ["issues", "list"] })) {
-    const data = query.state.data as InfiniteData<IssuePage, string> | undefined
-    if (!data) continue
-    if (!query.isActive()) {
-      void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" })
-      continue
-    }
-    const f = filterOf(query.queryKey)
-    let first: IssuePage
+  await Promise.all(
+    qc
+      .getQueryCache()
+      .findAll({ queryKey: ["issues", "list"] })
+      .filter((query) => query.state.data !== undefined)
+      .map((query) => {
+        if (query.isActive()) return refreshList(qc, query.queryKey, query.queryHash)
+        return qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" })
+      }),
+  )
+}
+
+/** Reads a list's loaded pages again and replaces them, unless something newer got there first:
+ * a later refresh drops this one, and a change to the list meanwhile (a Load more) is read again. */
+async function refreshList(qc: QueryClient, key: QueryKey, hash: string) {
+  const mine = (refreshing.get(hash) ?? 0) + 1
+  refreshing.set(hash, mine)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const start = qc.getQueryData<InfiniteData<IssuePage, string>>(key)
+    if (!start) return
+    const pages: IssuePage[] = []
+    const pageParams: string[] = []
+    let cursor = ""
     try {
-      first = await api.issuesList(f, { limit: ISSUE_PAGE })
+      for (let n = 0; n < start.pages.length; n++) {
+        const page = await api.issuesList(filterOf(key), { cursor: cursor || undefined, limit: ISSUE_PAGE })
+        pages.push(page)
+        pageParams.push(cursor)
+        if (!page.next) break
+        cursor = page.next
+      }
     } catch {
-      continue // the next change or a reload reads it again
+      return // the next change or a reload reads it again
     }
-    if (data.pages.length <= 1) {
-      qc.setQueryData<InfiniteData<IssuePage, string>>(query.queryKey, { pages: [first], pageParams: [""] })
-      continue
-    }
-    const changed = await changedIssues()
-    const onFirst = new Set(first.issues.map((i) => i.key))
-    const patch = (i: Issue) => {
-      const c = changed.get(i.key)
-      return c ? withFields(i, c) : i
-    }
-    // Pushed off the first page: the unchanged ones, and changed ones still in the list's statuses.
-    const pushed = data.pages[0]!.issues.filter((i) => !onFirst.has(i.key)).map(patch).filter((i) => !changed.has(i.key) || inStatus(f.status, i.status))
-    const rest = data.pages.slice(1).map((p, n) => ({ ...p, issues: [...(n === 0 ? pushed : []), ...p.issues.filter((i) => !onFirst.has(i.key)).map(patch)] }))
-    qc.setQueryData<InfiniteData<IssuePage, string>>(query.queryKey, { pages: [first, ...rest], pageParams: data.pageParams })
+    if (refreshing.get(hash) !== mine) return
+    let applied = false
+    qc.setQueryData<InfiniteData<IssuePage, string>>(key, (now) => {
+      if (now !== start) return now // changed while this read: read again
+      applied = true
+      return { pages, pageParams }
+    })
+    if (applied) return
   }
 }

@@ -52,7 +52,7 @@ function When({ iso, now }: { iso: string; now: number }) {
  */
 function useFieldEdit(i: Issue, field: "title" | "body") {
   const update = useIssueUpdate()
-  const [draft, setDraft] = React.useState<{ text: string; rev: number } | null>(null)
+  const [draft, setDraft] = React.useState<{ text: string; rev: number; from: string } | null>(null)
   const [conflict, setConflict] = React.useState(false)
   const current = field === "title" ? i.title : (i.body ?? "")
   const close = () => {
@@ -63,7 +63,10 @@ function useFieldEdit(i: Issue, field: "title" | "body") {
     if (!draft || update.isPending || conflict) return
     const text = field === "title" ? draft.text.trim() : draft.text
     if (field === "title" && !text) return close()
-    if (text === current && draft.rev === i.revision) return close()
+    // Nothing typed (the text it started from), or the text it already has: nothing to send. A
+    // change that arrived meanwhile shows once the editor closes.
+    const same = (a: string, b: string) => (field === "title" ? a.trim() === b.trim() : a === b)
+    if (same(text, draft.from) || same(text, current)) return close()
     update.mutate(
       { issue: i, patch: { [field]: text, revision: draft.rev } },
       {
@@ -79,7 +82,7 @@ function useFieldEdit(i: Issue, field: "title" | "body") {
     conflict,
     pending: update.isPending,
     start: (text = current) => {
-      setDraft({ text, rev: i.revision })
+      setDraft({ text, rev: i.revision, from: text })
       setConflict(false)
     },
     setText: (text: string) => setDraft((d) => d && { ...d, text }),
@@ -87,7 +90,7 @@ function useFieldEdit(i: Issue, field: "title" | "body") {
     save,
     /** Drops the draft for the issue as it is now. */
     reload: () => {
-      setDraft({ text: current, rev: i.revision })
+      setDraft({ text: current, rev: i.revision, from: current })
       setConflict(false)
     },
     /** Keeps the draft, to be saved over what changed. */
