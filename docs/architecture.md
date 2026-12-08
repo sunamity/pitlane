@@ -1,7 +1,5 @@
 # Pitlane architecture
 
-Status: **proposal, for approval**. Nothing here is built yet; the code on `feat/mvp` is a draft that will be reworked to match.
-
 Pitlane is a self-hosted control plane for test runs. It knows **jobs** (a commit, a command, a cost), **machines** (capacity, labels) and **results** (log, exit code, returned files). It knows no languages or frameworks: each project brings its own container image. It is **MCP/CLI first**: every operation, setup included, can be done by an agent through MCP tools or the JSON CLI. Integrations with other tools are **adapters** that users (or their agents) write against the published contract; they never live in this repository.
 
 ## 1. Components
