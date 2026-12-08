@@ -632,6 +632,7 @@ func testIssueMentions(t *testing.T, e *env) {
 	if prs, _ := e.s.PullRequests(e.ctx, org, "demo", workRepo); len(prs) != 1 || prs[0].Body != "" {
 		t.Fatalf("the body was stored: %+v", prs)
 	}
+	e.clock.Advance(time.Minute)
 	merged := e.clock.Now()
 	pr.State, pr.MergedAt, pr.ClosedAt, pr.MergeSHA = api.PRMerged, &merged, &merged, e.commit()
 	e.putPRs("", pr)
@@ -666,5 +667,22 @@ func testIssueMentions(t *testing.T, e *env) {
 	}
 	if b, _ := json.Marshal(e.events()); strings.Contains(string(b), "secret") || strings.Contains(string(b), "Fixes") {
 		t.Fatalf("events carry text: %s", b)
+	}
+
+	// A pull request the store has unchanged is not read again: an issue filed after it last
+	// changed is linked at its next change (updated_at moves with every edit).
+	other := api.PullRequest{Number: 8, Title: "feat: b", Body: "Part of DEMO-3", HeadRef: "feat/b", HeadSHA: e.commit(), BaseRef: "main",
+		State: api.PROpen, UpdatedAt: e.clock.Now()}
+	e.putPRs("", other)
+	e.issue(store.IssueInput{Title: "t3"})
+	e.putPRs("", other)
+	if is3 := get(3); len(is3.Links) != 0 {
+		t.Fatalf("an unchanged pull request was read again: %+v", is3.Links)
+	}
+	e.clock.Advance(time.Minute)
+	other.UpdatedAt = e.clock.Now()
+	e.putPRs("", other)
+	if is3 := get(3); len(is3.Links) != 1 || is3.Links[0].Ref != "pr:8" {
+		t.Fatalf("a changed pull request was not read: %+v", is3.Links)
 	}
 }

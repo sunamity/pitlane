@@ -210,7 +210,7 @@ func (t *txn) claimIssueKey(ctx context.Context, org, project string) (string, e
 		}
 		return "", err
 	}
-	_, err = t.ExecContext(ctx, `INSERT INTO issue_projects (org, project, key, next_number) VALUES (?, ?, ?, 1)`, org, project, key)
+	_, err = t.ExecContext(ctx, `INSERT INTO issue_projects (org, project, key, next_number, claimed_at) VALUES (?, ?, ?, 1, ?)`, org, project, key, ms(t.now))
 	return key, err
 }
 
@@ -963,26 +963,41 @@ func withApprovals(ctx context.Context, q querier, org, project string, links []
 	return links, rows.Err()
 }
 
-// issueKey is the key a project's issues have ("" while it has none).
-func (t *txn) issueKey(ctx context.Context, org, project string) (string, error) {
+// issueKey is the key a project's issues have ("" while it has none) and when it claimed it.
+func (t *txn) issueKey(ctx context.Context, org, project string) (string, time.Time, error) {
 	var key string
-	err := t.QueryRowContext(ctx, `SELECT key FROM issue_projects WHERE org = ? AND project = ?`, org, project).Scan(&key)
+	var claimed int64
+	err := t.QueryRowContext(ctx, `SELECT key, claimed_at FROM issue_projects WHERE org = ? AND project = ?`, org, project).Scan(&key, &claimed)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", time.Time{}, nil
 	}
-	return key, err
+	return key, fromMs(claimed), err
 }
 
-// syncIssues links a project's issues (key) to the pull requests of a VCS sync that mention
-// them (store.IssueMentions), and closes those a pull request merged since the last sync
-// (before: the stored states) says it closes. A link is added once: the sync never links an
-// issue again to a pull request it was linked to before, so issues.unlink holds. An issue that is
-// already closed stays as it is, and one that was closed by a pull request is never closed by
-// it again (reopened, it stays open).
-func (t *txn) syncIssues(ctx context.Context, org, project, key string, prs []api.PullRequest, before map[int]string) error {
-	for _, pr := range prs {
+// syncIssues links a project's issues (key, claimed at claimed) to the pull requests of a VCS
+// sync that mention them (store.IssueMentions), and closes those that a pull request merged
+// since the last sync (before: what the store had) into the default branch says it closes.
+//
+//   - Only pull requests new to the store, or whose state, title, head branch or updated_at
+//     (which every edit of the description moves) changed, are read: an unchanged one costs
+//     nothing. So a mention of an issue filed after the pull request last changed links it only
+//     at the pull request's next change.
+//   - A link is added once: the sync never links an issue again to a pull request it was linked
+//     to before, so issues.unlink holds.
+//   - A pull request closes only issues filed before it merged, and only when it merged after
+//     the project's first issue: an older merge (the first sync of a repository, an import that
+//     keeps numbers) only links.
+//   - An issue that is already closed stays as it is, and one that was closed by a pull request
+//     is never closed by it again (reopened, it stays open).
+func (t *txn) syncIssues(ctx context.Context, org, project, key string, claimed time.Time, u store.WorkUpdate, before map[int]storedPR) error {
+	base := cmp.Or(u.DefaultBranch, "main")
+	for _, pr := range u.PRs {
+		old, seen := before[pr.Number]
+		if seen && old.state == pr.State && old.title == pr.Title && old.headRef == pr.HeadRef && old.updatedAt.Equal(pr.UpdatedAt) {
+			continue
+		}
 		mentions := store.IssueMentions(key, pr.Title, pr.Body, pr.HeadRef)
-		merged := pr.State == api.PRMerged && before[pr.Number] != api.PRMerged
+		merged := pr.State == api.PRMerged && old.state != api.PRMerged && pr.MergedAt != nil && pr.BaseRef == base && pr.MergedAt.After(claimed)
 		for _, m := range mentions {
 			r, err := getIssue(ctx, t, org, project, m.Number)
 			if api.IsCode(err, api.CodeNotFound) {
@@ -1001,7 +1016,7 @@ func (t *txn) syncIssues(ctx context.Context, org, project, key string, prs []ap
 					return err
 				}
 			}
-			if merged && m.Closes {
+			if merged && m.Closes && pr.MergedAt.After(r.CreatedAt) {
 				if err := t.closeByPR(ctx, org, &r, pr); err != nil {
 					return err
 				}

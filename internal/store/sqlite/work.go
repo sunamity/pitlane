@@ -19,11 +19,11 @@ func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.
 		now := ms(t.now)
 		// A project with issues links them to the pull requests that mention them, and closes
 		// them on a merge: from the stored state, this sync is the one that saw it merge.
-		key, err := t.issueKey(ctx, org, project)
+		key, claimed, err := t.issueKey(ctx, org, project)
 		if err != nil {
 			return err
 		}
-		var before map[int]string
+		var before map[int]storedPR
 		if key != "" && len(u.PRs) > 0 {
 			if before, err = prStates(ctx, t, org, project, repo); err != nil {
 				return err
@@ -78,7 +78,7 @@ func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.
 			return err
 		}
 		if key != "" {
-			if err := t.syncIssues(ctx, org, project, key, u.PRs, before); err != nil {
+			if err := t.syncIssues(ctx, org, project, key, claimed, u, before); err != nil {
 				return err
 			}
 		}
@@ -90,21 +90,28 @@ func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.
 	})
 }
 
-// prStates is the stored state of each of a project's pull requests in repo.
-func prStates(ctx context.Context, q querier, org, project, repo string) (map[int]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT number, state FROM vcs_prs WHERE org = ? AND project = ? AND repo = ?`, org, project, repo)
+// storedPR is what the store has of a pull request, for syncIssues.
+type storedPR struct {
+	state, title, headRef string
+	updatedAt             time.Time
+}
+
+// prStates reads what the store has of each of a project's pull requests in repo.
+func prStates(ctx context.Context, q querier, org, project, repo string) (map[int]storedPR, error) {
+	rows, err := q.QueryContext(ctx, `SELECT number, state, body FROM vcs_prs WHERE org = ? AND project = ? AND repo = ?`, org, project, repo)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[int]string{}
+	out := map[int]storedPR{}
 	for rows.Next() {
 		var n int
-		var state string
-		if err := rows.Scan(&n, &state); err != nil {
+		var state, body string
+		if err := rows.Scan(&n, &state, &body); err != nil {
 			return nil, err
 		}
-		out[n] = state
+		pr := fromJSON[api.PullRequest](body)
+		out[n] = storedPR{state: state, title: pr.Title, headRef: pr.HeadRef, updatedAt: pr.UpdatedAt}
 	}
 	return out, rows.Err()
 }

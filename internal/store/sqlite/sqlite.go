@@ -247,6 +247,11 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"issues", "assignee_kind", "TEXT NOT NULL DEFAULT ''", ""},
 	{"issues", "assignee_fold", "TEXT NOT NULL DEFAULT ''", ""},
 	{"issues", "search", "TEXT NOT NULL DEFAULT ''", ""},
+	// When the project's first issue claimed its key: the VCS sync closes issues only by pull
+	// requests merged after it. A key claimed before (v0.6.0) counts from the upgrade, so no
+	// older merge closes anything.
+	{"issue_projects", "claimed_at", "INTEGER NOT NULL DEFAULT 0",
+		"UPDATE issue_projects SET claimed_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

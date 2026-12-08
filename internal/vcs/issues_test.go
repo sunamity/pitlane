@@ -214,6 +214,68 @@ func TestSyncIssues(t *testing.T) {
 	}
 }
 
+// The first sync of a repository sees pull requests merged long ago: they link the issues they
+// name but close none filed after they merged, nor any before the project had issues (an import
+// that keeps numbers, say).
+func TestSyncIssuesNoRetroactiveClose(t *testing.T) {
+	e := newEnv(t, api.ReleaseTags)
+	e.withIssues(0)
+	for n, created := range map[int]time.Time{1: now0, 2: now0.Add(-48 * time.Hour)} {
+		in := api.IssueImport{Number: n, Title: "imported", CreatedBy: "dev-a", CreatedAt: created,
+			External: api.IssueExternal{System: "tracker", ID: string(rune('a' + n))}}
+		if _, err := e.st.ImportIssue(e.ctx, api.DefaultOrg, "app", in, "admin"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// WEB-3 is filed an hour after the project's first issue; pull request 22 merged before it.
+	e.clock.add(time.Hour)
+	if _, err := e.st.CreateIssue(e.ctx, api.DefaultOrg, store.IssueInput{Project: "app", Title: "later", Actor: "dev-a"}); err != nil {
+		t.Fatal(err)
+	}
+	e.gh.Do(func(f *vcstest.Fake) {
+		f.PRs = []vcstest.PR{
+			{Number: 20, Title: "Fixes WEB-1", HeadRef: "feat/a", HeadSHA: sha(20), BaseRef: "main", State: "open", Updated: now0.Add(-26 * time.Hour)},
+			{Number: 21, Title: "login", HeadRef: "feat/web-2-login", HeadSHA: sha(21), BaseRef: "main", State: "open", Updated: now0.Add(-26 * time.Hour)},
+			{Number: 22, Title: "Fixes WEB-3", HeadRef: "feat/c", HeadSHA: sha(22), BaseRef: "main", State: "open", Updated: now0},
+		}
+		merge(f, now0.Add(-24*time.Hour), 20, 21)
+		merge(f, now0.Add(30*time.Minute), 22)
+	})
+	e.mustSync()
+	for n, pr := range map[int]string{1: "pr:20", 2: "pr:21", 3: "pr:22"} {
+		is := e.issue(n)
+		if is.Status != api.IssueTodo || len(closedBy(is)) != 0 || !slices.Equal(linkRefs(is), []string{"pr " + pr + " auto vcs"}) {
+			t.Errorf("WEB-%d: %s %v %+v", n, is.Status, linkRefs(is), is.Activity)
+		}
+	}
+}
+
+// Only a merge into the default branch closes issues, by a closing word or by the branch; a
+// merge into another base only links.
+func TestSyncIssuesOtherBase(t *testing.T) {
+	e := newEnv(t, api.ReleaseTags)
+	v := *e.p.Spec.VCS
+	v.DefaultBranch = "develop"
+	e.p.Spec.VCS = &v
+	e.withIssues(3)
+	e.gh.Do(func(f *vcstest.Fake) {
+		f.PRs = []vcstest.PR{
+			{Number: 30, Title: "fix: a", Body: "Fixes WEB-1", HeadRef: "fix/a", HeadSHA: sha(30), BaseRef: "main", State: "open", Updated: now0},
+			{Number: 31, Title: "fix: b", HeadRef: "fix/web-2", HeadSHA: sha(31), BaseRef: "main", State: "open", Updated: now0},
+			{Number: 32, Title: "fix: c", Body: "Closes WEB-3", HeadRef: "fix/c", HeadSHA: sha(32), BaseRef: "develop", State: "open", Updated: now0},
+		}
+	})
+	e.mustSync()
+	e.clock.add(time.Minute)
+	e.gh.Do(func(f *vcstest.Fake) { merge(f, e.clock.now(), 30, 31, 32) })
+	e.mustSync()
+	for n, want := range map[int]string{1: api.IssueTodo, 2: api.IssueTodo, 3: api.IssueDone} {
+		if is := e.issue(n); is.Status != want || len(is.Links) != 1 {
+			t.Errorf("WEB-%d: %s, want %s; links %v", n, is.Status, want, linkRefs(is))
+		}
+	}
+}
+
 // A project without issues is synced as before: nothing is linked or recorded.
 func TestSyncWithoutIssues(t *testing.T) {
 	e := newEnv(t, api.ReleaseTags)

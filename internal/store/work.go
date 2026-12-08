@@ -22,6 +22,9 @@ type WorkUpdate struct {
 	// ApprovalLabel is the project's vcs.approval_label: an open pull request that newly carries
 	// it gets an approval request (unless one is pending).
 	ApprovalLabel string
+	// DefaultBranch is the project's vcs default branch (default main): only a pull request
+	// merged into it closes the issues it names.
+	DefaultBranch string
 }
 
 // RepoMatches reports whether a job's repo (host/owner/name from its checkout's origin, or "")
