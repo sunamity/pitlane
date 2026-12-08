@@ -17,6 +17,18 @@ import (
 func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.WorkUpdate) error {
 	return s.tx(ctx, func(t *txn) error {
 		now := ms(t.now)
+		// A project with issues links them to the pull requests that mention them, and closes
+		// them on a merge: from the stored state, this sync is the one that saw it merge.
+		key, claimed, err := t.issueKey(ctx, org, project)
+		if err != nil {
+			return err
+		}
+		var before map[int]storedPR
+		if key != "" && len(u.PRs) > 0 {
+			if before, err = prStates(ctx, t, org, project, repo); err != nil {
+				return err
+			}
+		}
 		changed := 0
 		numbers := make([]any, 0, len(u.PRs))
 		for _, pr := range u.PRs {
@@ -65,12 +77,43 @@ func (s *Store) PutWork(ctx context.Context, org, project, repo string, u store.
 		if err := t.syncApprovals(ctx, org, project, u); err != nil {
 			return err
 		}
+		if key != "" {
+			if err := t.syncIssues(ctx, org, project, key, claimed, u, before); err != nil {
+				return err
+			}
+		}
 		if changed == 0 && !release {
 			return nil
 		}
 		return t.record(ctx, api.Event{Org: org, Type: api.EvWorkUpdated, Project: project,
 			Data: map[string]any{"repo": repo, "prs": changed, "release": release}})
 	})
+}
+
+// storedPR is what the store has of a pull request, for syncIssues.
+type storedPR struct {
+	state, title, headRef string
+	updatedAt             time.Time
+}
+
+// prStates reads what the store has of each of a project's pull requests in repo.
+func prStates(ctx context.Context, q querier, org, project, repo string) (map[int]storedPR, error) {
+	rows, err := q.QueryContext(ctx, `SELECT number, state, body FROM vcs_prs WHERE org = ? AND project = ? AND repo = ?`, org, project, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int]storedPR{}
+	for rows.Next() {
+		var n int
+		var state, body string
+		if err := rows.Scan(&n, &state, &body); err != nil {
+			return nil, err
+		}
+		pr := fromJSON[api.PullRequest](body)
+		out[n] = storedPR{state: state, title: pr.Title, headRef: pr.HeadRef, updatedAt: pr.UpdatedAt}
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) PullRequests(ctx context.Context, org, project, repo string) ([]api.PullRequest, error) {

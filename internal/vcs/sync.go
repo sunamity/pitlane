@@ -359,7 +359,7 @@ func (s *Syncer) syncOnce(ctx context.Context, p api.Project, st *project, full 
 	if err != nil && !errors.As(err, &rl) {
 		return err
 	}
-	if perr := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release, ApprovalLabel: spec.ApprovalLabel}); perr != nil {
+	if perr := s.st.PutWork(ctx, api.DefaultOrg, p.Name, spec.Repo, store.WorkUpdate{PRs: update, Release: release, ApprovalLabel: spec.ApprovalLabel, DefaultBranch: spec.Branch()}); perr != nil {
 		return perr
 	}
 	return err

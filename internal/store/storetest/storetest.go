@@ -101,6 +101,8 @@ func Run(t *testing.T, open Factory) {
 		{"IssueAttachments", testIssueAttachments},
 		{"IssueImport", testIssueImport},
 		{"IssuePaging", testIssuePaging},
+		{"IssueApprovals", testIssueApprovals},
+		{"IssueMentions", testIssueMentions},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

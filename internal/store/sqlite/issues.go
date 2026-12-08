@@ -210,7 +210,7 @@ func (t *txn) claimIssueKey(ctx context.Context, org, project string) (string, e
 		}
 		return "", err
 	}
-	_, err = t.ExecContext(ctx, `INSERT INTO issue_projects (org, project, key, next_number) VALUES (?, ?, ?, 1)`, org, project, key)
+	_, err = t.ExecContext(ctx, `INSERT INTO issue_projects (org, project, key, next_number, claimed_at) VALUES (?, ?, ?, 1, ?)`, org, project, key, ms(t.now))
 	return key, err
 }
 
@@ -505,21 +505,27 @@ func (s *Store) LinkIssue(ctx context.Context, org, project string, number int, 
 			return err
 		}
 		l.CreatedAt = fromMs(ms(t.now))
-		if _, err := t.ExecContext(ctx, `INSERT INTO issue_links (org, project, number, kind, ref, source, by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			org, project, number, l.Kind, l.Ref, l.Source, l.By, ms(t.now)); err != nil {
-			return err
-		}
-		if _, err := t.addActivity(ctx, org, &r, api.IssueActivity{Kind: api.ActLinked, By: l.By,
-			Data: map[string]any{"kind": l.Kind, "ref": l.Ref, "source": l.Source}}); err != nil {
-			return err
-		}
-		r.UpdatedAt = t.now
-		if err := t.saveIssue(ctx, org, r); err != nil {
-			return err
-		}
-		return t.issueEvent(ctx, org, api.EvIssueLinked, l.By, r, map[string]any{"kind": l.Kind})
+		return t.addLink(ctx, org, &r, l)
 	})
 	return l, err
+}
+
+// addLink stores a new link of r (its ref normalized), with its activity entry and event, and
+// saves r.
+func (t *txn) addLink(ctx context.Context, org string, r *issueRow, l api.IssueLink) error {
+	if _, err := t.ExecContext(ctx, `INSERT INTO issue_links (org, project, number, kind, ref, source, by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		org, r.Project, r.Number, l.Kind, l.Ref, l.Source, l.By, ms(t.now)); err != nil {
+		return err
+	}
+	if _, err := t.addActivity(ctx, org, r, api.IssueActivity{Kind: api.ActLinked, By: l.By,
+		Data: map[string]any{"kind": l.Kind, "ref": l.Ref, "source": l.Source}}); err != nil {
+		return err
+	}
+	r.UpdatedAt = t.now
+	if err := t.saveIssue(ctx, org, *r); err != nil {
+		return err
+	}
+	return t.issueEvent(ctx, org, api.EvIssueLinked, l.By, *r, map[string]any{"kind": l.Kind})
 }
 
 func (s *Store) UnlinkIssue(ctx context.Context, org, project string, number int, kind, ref, actor string) error {
@@ -784,6 +790,9 @@ func issueView(ctx context.Context, q querier, org string, r issueRow, page stor
 	for _, l := range links {
 		is.Links = append(is.Links, l.IssueLink)
 	}
+	if is.Links, err = withApprovals(ctx, q, org, r.Project, is.Links); err != nil {
+		return is, err
+	}
 	limit := page.Limit
 	if limit <= 0 {
 		limit = api.ActivityPageDefault
@@ -915,4 +924,158 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 		}
 	}
 	return out, nil
+}
+
+// withApprovals adds to an issue's links the approvals of its linked pull requests and branches
+// (their subjects), resolved now rather than stored: an approval requested before or after the
+// link shows, and one that retention deleted goes. Only that the approval exists shows, not its
+// state: approvals follow vcs.expose, issues issues.expose. A stored approval link stays as it is.
+func withApprovals(ctx context.Context, q querier, org, project string, links []api.IssueLink) ([]api.IssueLink, error) {
+	var subjects []string
+	has := map[string]bool{}
+	for _, l := range links {
+		switch l.Kind {
+		case api.LinkPR, api.LinkBranch:
+			subjects = append(subjects, l.Ref)
+		case api.LinkApproval:
+			has[l.Ref] = true
+		}
+	}
+	if len(subjects) == 0 {
+		return links, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT subject, created_at FROM approvals WHERE org = ? AND project = ? AND state != ?
+		AND subject IN (SELECT value FROM json_each(?)) ORDER BY created_at, subject`, org, project, api.ApprovalDraft, toJSON(subjects))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var subject string
+		var at int64
+		if err := rows.Scan(&subject, &at); err != nil {
+			return nil, err
+		}
+		if !has[subject] {
+			links = append(links, api.IssueLink{Kind: api.LinkApproval, Ref: subject, Source: api.LinkAuto, CreatedAt: fromMs(at), Derived: true})
+		}
+	}
+	return links, rows.Err()
+}
+
+// issueKey is the key a project's issues have ("" while it has none) and when it claimed it.
+func (t *txn) issueKey(ctx context.Context, org, project string) (string, time.Time, error) {
+	var key string
+	var claimed int64
+	err := t.QueryRowContext(ctx, `SELECT key, claimed_at FROM issue_projects WHERE org = ? AND project = ?`, org, project).Scan(&key, &claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, nil
+	}
+	return key, fromMs(claimed), err
+}
+
+// syncIssues links a project's issues (key, claimed at claimed) to the pull requests of a VCS
+// sync that mention them (store.IssueMentions), and closes those that a pull request merged
+// since the last sync (before: what the store had) into the default branch says it closes.
+//
+//   - Only pull requests new to the store, or whose state, title, head branch or updated_at
+//     (which every edit of the description moves) changed, are read: an unchanged one costs
+//     nothing. So a mention of an issue filed after the pull request last changed links it only
+//     at the pull request's next change.
+//   - A link is added once: the sync never links an issue again to a pull request it was linked
+//     to before, so issues.unlink holds.
+//   - A pull request closes only issues filed before it merged, and only when it merged after
+//     the project's first issue: an older merge (the first sync of a repository, an import that
+//     keeps numbers) only links.
+//   - An issue that is already closed stays as it is, and one that was closed by a pull request
+//     is never closed by it again (reopened, it stays open).
+func (t *txn) syncIssues(ctx context.Context, org, project, key string, claimed time.Time, u store.WorkUpdate, before map[int]storedPR) error {
+	base := cmp.Or(u.DefaultBranch, "main")
+	for _, pr := range u.PRs {
+		old, seen := before[pr.Number]
+		if seen && old.state == pr.State && old.title == pr.Title && old.headRef == pr.HeadRef && old.updatedAt.Equal(pr.UpdatedAt) {
+			continue
+		}
+		mentions := store.IssueMentions(key, pr.Title, pr.Body, pr.HeadRef)
+		merged := pr.State == api.PRMerged && old.state != api.PRMerged && pr.MergedAt != nil && pr.BaseRef == base && pr.MergedAt.After(claimed)
+		for _, m := range mentions {
+			r, err := getIssue(ctx, t, org, project, m.Number)
+			if api.IsCode(err, api.CodeNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			ref := api.PRSubject(pr.Number)
+			linked, err := t.linkedBefore(ctx, org, r, ref)
+			if err != nil {
+				return err
+			}
+			if !linked {
+				if err := t.addLink(ctx, org, &r, api.IssueLink{Kind: api.LinkPR, Ref: ref, Source: api.LinkAuto, By: api.VCSActor}); err != nil {
+					return err
+				}
+			}
+			if merged && m.Closes && pr.MergedAt.After(r.CreatedAt) {
+				if err := t.closeByPR(ctx, org, &r, pr); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// activityData is the data of r's activity entries of a kind, oldest first.
+func activityData(ctx context.Context, q querier, org string, r issueRow, kind string) ([]map[string]any, error) {
+	rows, err := q.QueryContext(ctx, `SELECT data FROM issue_activity WHERE org = ? AND project = ? AND number = ? AND kind = ? ORDER BY seq`,
+		org, r.Project, r.Number, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		out = append(out, fromJSON[map[string]any](data))
+	}
+	return out, rows.Err()
+}
+
+// linkedBefore reports whether r was ever linked to the pull request ref (by anyone: a link a
+// person removed stays removed).
+func (t *txn) linkedBefore(ctx context.Context, org string, r issueRow, ref string) (bool, error) {
+	entries, err := activityData(ctx, t, org, r, api.ActLinked)
+	return slices.ContainsFunc(entries, func(d map[string]any) bool { return d["kind"] == api.LinkPR && d["ref"] == ref }), err
+}
+
+// closeByPR sets an open issue done because the merged pull request pr closes it: a status entry
+// and a closed_by entry (ref, pr, merge_sha), by the sync. It leaves a closed issue, and one this
+// pull request closed before, as they are.
+func (t *txn) closeByPR(ctx context.Context, org string, r *issueRow, pr api.PullRequest) error {
+	if !api.IssueOpen(r.Status) {
+		return nil
+	}
+	ref := api.PRSubject(pr.Number)
+	closings, err := activityData(ctx, t, org, *r, api.ActClosedBy)
+	if err != nil || slices.ContainsFunc(closings, func(d map[string]any) bool { return d["ref"] == ref }) {
+		return err
+	}
+	done := api.IssueDone
+	if _, err := t.change(ctx, org, r, store.IssueChange{Status: &done}, api.VCSActor); err != nil {
+		return err
+	}
+	if _, err := t.addActivity(ctx, org, r, api.IssueActivity{Kind: api.ActClosedBy, By: api.VCSActor,
+		Data: map[string]any{"ref": ref, "pr": pr.Number, "merge_sha": pr.MergeSHA}}); err != nil {
+		return err
+	}
+	r.Revision++
+	r.UpdatedAt = t.now
+	if err := t.saveIssue(ctx, org, *r); err != nil {
+		return err
+	}
+	return t.issueEvent(ctx, org, api.EvIssueUpdated, api.VCSActor, *r, map[string]any{"fields": []string{api.ActStatus, api.ActClosedBy}, "pr": pr.Number})
 }

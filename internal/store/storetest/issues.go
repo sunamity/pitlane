@@ -575,3 +575,114 @@ func testIssueImport(t *testing.T, e *env) {
 		}
 	}
 }
+
+// testIssueApprovals: the approval of a linked pull request or branch shows as a derived link when
+// the issue is read, never stored (no activity, not in lists); a draft does not; a stored
+// approval link is not repeated.
+func testIssueApprovals(t *testing.T, e *env) {
+	e.vcsProject("")
+	e.issue(store.IssueInput{Title: "t"})
+	e.putPRs("", api.PullRequest{Number: 7, Title: "feat: a", HeadRef: "feat/a", HeadSHA: e.commit(), BaseRef: "main", State: api.PROpen})
+	_, err := e.s.LinkIssue(e.ctx, org, "demo", 1, api.IssueLink{Kind: api.LinkPR, Ref: "7", By: "agent-tok"})
+	e.must(err)
+	e.attach("pr:7", api.AttachImage, api.VariantLight, "agent-tok", 100)
+	if is, _ := e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{}); len(is.Links) != 1 {
+		t.Fatalf("a draft approval shows: %+v", is.Links)
+	}
+	_, err = e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:7", Summary: "look", Actor: "agent-tok"})
+	e.must(err)
+	is, err := e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{})
+	e.must(err)
+	if len(is.Links) != 2 || is.Links[1].Kind != api.LinkApproval || is.Links[1].Ref != "pr:7" || !is.Links[1].Derived ||
+		is.Links[1].Source != api.LinkAuto || is.Links[0].Derived || len(is.Activity) != 2 {
+		t.Fatalf("derived approval link: %+v %v", is.Links, kinds(is))
+	}
+	if ls, _ := e.s.Issues(e.ctx, org, store.IssueFilter{}); len(ls.Issues) != 1 || len(ls.Issues[0].Links) != 1 {
+		t.Fatalf("a list shows derived links: %+v", ls)
+	}
+	if err := e.s.UnlinkIssue(e.ctx, org, "demo", 1, api.LinkApproval, "pr:7", "owner"); !api.IsCode(err, api.CodeNotFound) {
+		t.Fatalf("unlinking a derived link: %v", err)
+	}
+	_, err = e.s.LinkIssue(e.ctx, org, "demo", 1, api.IssueLink{Kind: api.LinkApproval, Ref: "pr:7", By: "agent-tok"})
+	e.must(err)
+	if is, _ = e.s.Issue(e.ctx, org, "demo", 1, store.ActivityPage{}); len(is.Links) != 2 || is.Links[1].Derived {
+		t.Fatalf("a stored approval link repeated: %+v", is.Links)
+	}
+}
+
+// testIssueMentions: a sync's pull requests link the issues they mention, once, and close those
+// they close when the sync sees them merge; the events name the issue and the pull request, never
+// text.
+func testIssueMentions(t *testing.T, e *env) {
+	e.vcsProject("")
+	e.issue(store.IssueInput{Title: "secret title"})
+	e.issue(store.IssueInput{Title: "t2"})
+	pr := api.PullRequest{Number: 7, Title: "feat: a", Body: "Fixes DEMO-1, see DEMO-2 and DEMO-3", HeadRef: "feat/a", HeadSHA: e.commit(), BaseRef: "main", State: api.PROpen}
+	e.putPRs("", pr)
+	e.putPRs("", pr)
+	get := func(n int) api.Issue {
+		is, err := e.s.Issue(e.ctx, org, "demo", n, store.ActivityPage{})
+		e.must(err)
+		return is
+	}
+	if is1, is2 := get(1), get(2); len(is1.Links) != 1 || is1.Links[0].By != api.VCSActor || is1.Links[0].Source != api.LinkAuto ||
+		len(is2.Links) != 1 || is1.Status != api.IssueTodo || len(is1.Activity) != 2 {
+		t.Fatalf("links: %+v %+v", is1, is2)
+	}
+	if prs, _ := e.s.PullRequests(e.ctx, org, "demo", workRepo); len(prs) != 1 || prs[0].Body != "" {
+		t.Fatalf("the body was stored: %+v", prs)
+	}
+	e.clock.Advance(time.Minute)
+	merged := e.clock.Now()
+	pr.State, pr.MergedAt, pr.ClosedAt, pr.MergeSHA = api.PRMerged, &merged, &merged, e.commit()
+	e.putPRs("", pr)
+	e.putPRs("", pr)
+	is1 := get(1)
+	if is1.Status != api.IssueDone || is1.ClosedAt == nil || is1.Revision != 2 ||
+		!slices.Equal(kinds(is1), []string{api.ActCreated, api.ActLinked, api.ActStatus, api.ActClosedBy}) {
+		t.Fatalf("closed: %+v %v", is1, kinds(is1))
+	}
+	if is2 := get(2); is2.Status != api.IssueTodo || len(is2.Activity) != 2 {
+		t.Fatalf("a plain mention closed: %+v", is2)
+	}
+	// Lists filter and sort it by its new status (the store's index of it is kept up to date).
+	list := func(status string) []string {
+		statuses, err := store.IssueStatuses(status)
+		e.must(err)
+		l, err := e.s.Issues(e.ctx, org, store.IssueFilter{Statuses: statuses})
+		e.must(err)
+		var keys []string
+		for _, is := range l.Issues {
+			keys = append(keys, is.Key)
+		}
+		return keys
+	}
+	if open, closed, done, all := list("open"), list("closed"), list(api.IssueDone), list("all"); !slices.Equal(open, []string{"DEMO-2"}) ||
+		!slices.Equal(closed, []string{"DEMO-1"}) || !slices.Equal(done, []string{"DEMO-1"}) || !slices.Equal(all, []string{"DEMO-2", "DEMO-1"}) {
+		t.Fatalf("lists after the close: open %v, closed %v, done %v, all %v", open, closed, done, all)
+	}
+	evs := e.events(api.EvIssueUpdated)
+	if len(evs) != 1 || evs[0].Actor != api.VCSActor || evs[0].Data["pr"] != float64(7) || evs[0].Data["key"] != "DEMO-1" {
+		t.Fatalf("events: %+v", evs)
+	}
+	if b, _ := json.Marshal(e.events()); strings.Contains(string(b), "secret") || strings.Contains(string(b), "Fixes") {
+		t.Fatalf("events carry text: %s", b)
+	}
+
+	// A pull request the store has unchanged is not read again: an issue filed after it last
+	// changed is linked at its next change (updated_at moves with every edit).
+	other := api.PullRequest{Number: 8, Title: "feat: b", Body: "Part of DEMO-3", HeadRef: "feat/b", HeadSHA: e.commit(), BaseRef: "main",
+		State: api.PROpen, UpdatedAt: e.clock.Now()}
+	e.putPRs("", other)
+	e.issue(store.IssueInput{Title: "t3"})
+	e.putPRs("", other)
+	if is3 := get(3); len(is3.Links) != 0 {
+		t.Fatalf("an unchanged pull request was read again: %+v", is3.Links)
+	}
+	e.clock.Advance(time.Minute)
+	other.UpdatedAt = e.clock.Now()
+	e.putPRs("", other)
+	if is3 := get(3); len(is3.Links) != 1 || is3.Links[0].Ref != "pr:8" {
+		t.Fatalf("a changed pull request was not read: %+v", is3.Links)
+	}
+}

@@ -22,6 +22,7 @@ import (
 type PR struct {
 	Number    int
 	Title     string
+	Body      string
 	Author    string
 	HeadRef   string
 	HeadSHA   string
@@ -296,12 +297,20 @@ func (f *Fake) pr(p PR) map[string]any {
 		created = p.Updated
 	}
 	return map[string]any{
-		"number": p.Number, "title": p.Title, "html_url": fmt.Sprintf("https://github.com/%s/pull/%d", f.Repo, p.Number),
+		"number": p.Number, "title": p.Title, "body": prBody(p.Body), "html_url": fmt.Sprintf("https://github.com/%s/pull/%d", f.Repo, p.Number),
 		"state": p.State, "draft": p.Draft, "user": map[string]string{"login": p.Author},
 		"head": map[string]string{"ref": p.HeadRef, "sha": p.HeadSHA}, "base": map[string]string{"ref": p.BaseRef},
 		"labels": labels, "requested_reviewers": reviewers, "requested_teams": []any{},
 		"created_at": created, "updated_at": p.Updated, "closed_at": p.Closed, "merged_at": p.Merged, "merge_commit_sha": p.MergeSHA,
 	}
+}
+
+// prBody is a pull request's body as GitHub sends it: null when empty.
+func prBody(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func (f *Fake) commits(cs []Commit) []map[string]any {

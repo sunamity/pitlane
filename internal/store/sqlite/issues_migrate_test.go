@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/store"
@@ -144,6 +145,39 @@ func TestOpenMigratesIssues(t *testing.T) {
 	}
 	if a, b := schema(s), schema(fresh); !slices.Equal(a, b) {
 		t.Fatalf("migrated schema %v\nnew schema %v", a, b)
+	}
+}
+
+// A key v0.6.0 claimed counts as claimed at the upgrade: no pull request merged before it closes
+// issues. A key claimed later records its time.
+func TestOpenMigratesIssueClaims(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`DROP TABLE issue_projects`,
+		`CREATE TABLE issue_projects (org TEXT NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, next_number INTEGER NOT NULL,
+			PRIMARY KEY (org, project), UNIQUE (org, key))`,
+		`INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 4)`} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	s.Close()
+	before := time.Now().Add(-time.Second)
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var claimed int64
+	if err := s.db.QueryRowContext(ctx, `SELECT claimed_at FROM issue_projects WHERE project = 'web-app'`).Scan(&claimed); err != nil {
+		t.Fatal(err)
+	}
+	if at := fromMs(claimed); at.Before(before) || at.After(time.Now().Add(time.Second)) {
+		t.Fatalf("claimed_at after the upgrade: %v", at)
 	}
 }
 
