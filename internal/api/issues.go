@@ -218,7 +218,7 @@ const (
 	ActBodyEdited = "body_edited" // the body changed (no text in data)
 	ActLinked     = "linked"      // data: kind, ref, source
 	ActUnlinked   = "unlinked"    // data: kind, ref
-	ActClosedBy   = "closed_by"   // data: ref (the pull request that closed it)
+	ActClosedBy   = "closed_by"   // data: ref (pr:<number>), pr, merge_sha: the merged pull request that closed it
 )
 
 // IssueActivity is one entry of an issue's activity, never changed.
@@ -241,8 +241,11 @@ const (
 	LinkApproval = "approval" // ref: an approval subject, pr:<number> or branch:<name>
 
 	LinkManual = "manual" // issues.link
-	LinkAuto   = "auto"   // Pitlane linked it (a job submitted with the label issue)
+	LinkAuto   = "auto"   // Pitlane linked it: a job submitted with the label issue, a pull request mentioning the issue
 )
+
+// VCSActor is who the VCS sync's links and closings of issues are by.
+const VCSActor = "vcs"
 
 // LabelIssue is the job label that links a job to an issue when it is submitted.
 const LabelIssue = "issue"
@@ -254,6 +257,10 @@ type IssueLink struct {
 	Source    string    `json:"source"` // manual | auto
 	By        string    `json:"by"`
 	CreatedAt time.Time `json:"created_at"`
+	// Derived marks a link resolved when the issue is read, not stored: the approval of a linked
+	// pull request or branch (its subject). It has no activity entry; issues.unlink does not
+	// apply to it (unlink the pull request or branch).
+	Derived bool `json:"derived,omitempty"`
 }
 
 // NormalizeLink checks a link's kind and ref and returns the ref in its stored form: a pull

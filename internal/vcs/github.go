@@ -309,6 +309,7 @@ type ghUser struct {
 type ghPR struct {
 	Number             int        `json:"number"`
 	Title              string     `json:"title"`
+	Body               string     `json:"body"`
 	HTMLURL            string     `json:"html_url"`
 	State              string     `json:"state"`
 	Draft              bool       `json:"draft"`
@@ -339,7 +340,7 @@ type ghTeam struct {
 }
 
 func (p ghPR) pullRequest() api.PullRequest {
-	out := api.PullRequest{Number: p.Number, Title: p.Title, Author: p.User.Login, URL: p.HTMLURL, HeadRef: p.Head.Ref,
+	out := api.PullRequest{Number: p.Number, Title: p.Title, Body: api.CutUTF8(p.Body, api.PRBodyMax), Author: p.User.Login, URL: p.HTMLURL, HeadRef: p.Head.Ref,
 		HeadSHA: p.Head.SHA, BaseRef: p.Base.Ref, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt, ClosedAt: p.ClosedAt, Checks: api.Checks{State: api.ChecksNone}}
 	switch {
 	case p.MergedAt != nil:

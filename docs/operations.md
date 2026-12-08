@@ -310,6 +310,8 @@ The server polls; it takes no webhooks, so it needs only outbound HTTPS to `api.
 
 **Approvals from a label, and decisions on the pull request.** `approval_label: needs-owner-ui` in the project's `vcs` asks for an approval of each pull request that gets that label (its title is the summary), so a person can ask too, not only agents. To post each decision as a comment on its pull request, give the server a **second** fine-grained token with **Pull requests: Read and write** (or Issues: write) for those repositories, in its own file (mode 0600, the server's user, as above) named by `github_write_token_file` in serve.yaml. It is used for that comment only; without it the server never writes to GitHub.
 
+**Issues from pull requests.** For a project with issues, the sync links each issue a pull request mentions (`WEB-12` in its title, description or head branch) and, when the pull request merges, sets `done` the issues it closes: "Fixes WEB-12", "Closes: WEB-12", "Resolves WEB-12" (also fix/fixed, close/closed, resolve/resolved) or the id in the head branch (`feat/WEB-12-login`). A plain mention only links. Both are by `vcs` in the issue's activity; nothing is written to GitHub. Details: architecture, "Issues".
+
 A repository with more than 1000 open (or recently closed) pull requests is read in part, most recently updated first: the page and `doctor` say "more pull requests than the sync reads".
 
 ### The UI through a tunnel, behind Cloudflare Access

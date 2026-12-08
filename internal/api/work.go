@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"time"
+	"unicode/utf8"
+)
 
 // Work: branches and pull requests by stage, joined with Pitlane's own jobs, and the next
 // release (architecture, "Work and VCS"). The server keeps a copy of each project's pull requests, checks,
@@ -174,6 +177,23 @@ type PullRequest struct {
 	MergeSHA  string     `json:"merge_sha,omitempty"`
 	// ReleasedIn is the release tag that contains the merge commit, once one does.
 	ReleasedIn string `json:"released_in,omitempty"`
+	// Body is the description's markdown as the sync read it, at most PRBodyMax bytes: the sync
+	// looks in it for issue ids (architecture, "Issues"). It is never stored nor shown.
+	Body string `json:"-"`
+}
+
+// PRBodyMax bounds the bytes of a pull request's description the sync keeps (PullRequest.Body).
+const PRBodyMax = 64 << 10
+
+// CutUTF8 returns s cut to at most max bytes, on a character boundary.
+func CutUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max]
 }
 
 // WorkJob is a Pitlane job on a work item's head commit: the latest of each scope.
