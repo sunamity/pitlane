@@ -257,6 +257,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// pull requests merged after. Issues imported before (v0.6.1) count from the upgrade.
 	{"issues", "imported_at", "INTEGER NOT NULL DEFAULT 0",
 		"UPDATE issues SET imported_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) WHERE ext_id != ''"},
+	// An imported issue's fields as the source had them at its last import (JSON; '' for none):
+	// a re-import overwrites only what the source changed since (ImportIssue).
+	{"issues", "imported_values", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

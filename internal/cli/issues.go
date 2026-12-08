@@ -24,7 +24,8 @@ const issueUsage = `Usage: pitlane issue <command> [flags]   (pitlane issue <com
   comment  comment on an issue
   attach   attach screenshots, videos or preview links to an issue or a comment
   link     link an issue to a pull request, branch, job or approval
-  unlink   remove such a link`
+  unlink   remove such a link
+  import   import issues from Linear: pitlane issue import linear --team KEY`
 
 func (a *App) cmdIssue(ctx context.Context, args []string) int {
 	if len(args) == 0 {
@@ -34,6 +35,7 @@ func (a *App) cmdIssue(ctx context.Context, args []string) int {
 	sub := map[string]func(context.Context, []string) int{
 		"create": a.issueCreate, "list": a.issueList, "view": a.issueView, "update": a.issueUpdate,
 		"comment": a.issueComment, "attach": a.issueAttach, "link": a.issueLink(false), "unlink": a.issueLink(true),
+		"import": a.issueImport,
 	}
 	if run, ok := sub[args[0]]; ok {
 		return run(ctx, args[1:])

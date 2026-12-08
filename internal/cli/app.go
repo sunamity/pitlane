@@ -85,6 +85,8 @@ type App struct {
 	RunningPoll  time.Duration // log long-poll while running (30s)
 	RetryDelay   time.Duration // after a transient server error (1s)
 	RetryMax     int           // consecutive transient errors before giving up
+	// Sleep waits out a rate limit (issue import linear); nil: a real wait.
+	Sleep func(ctx context.Context, d time.Duration) error
 
 	ServerMain, AgentMain, HelperMain func(ctx context.Context, args []string) error
 }
@@ -151,7 +153,7 @@ func commands() []command {
 		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
 		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
 		{"attachment", "delete ID: remove an attachment from an approval or an issue", (*App).cmdAttachment},
-		{"issue", "create | list | view | update | comment | attach | link | unlink: the projects' issues", (*App).cmdIssue},
+		{"issue", "create | list | view | update | comment | attach | link | unlink | import: the projects' issues", (*App).cmdIssue},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},

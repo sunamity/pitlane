@@ -193,6 +193,18 @@ func TestOpenMigratesIssueClaims(t *testing.T) {
 	if at := fromMs(imported); native != 0 || at.Before(before) || at.After(time.Now().Add(time.Second)) {
 		t.Fatalf("imported_at after the upgrade: native %d, imported %v", native, at)
 	}
+	// It has no record of what the source had: a re-import keeps Pitlane's values and records the
+	// source's; a later change at the source comes through.
+	in := api.IssueImport{Number: 2, Title: "renamed at the source", Status: api.IssueDone, CreatedBy: "dev-a", CreatedAt: fromMs(1000),
+		External: api.IssueExternal{System: "tracker", ID: "x2"}}
+	res, err := s.ImportIssue(ctx, "default", "web-app", in, "importer")
+	if err != nil || len(res.Fields) != 0 || res.Issue.Title != "imported" || res.Issue.Status != api.IssueTodo {
+		t.Fatalf("a re-import without a record: %+v %v", res, err)
+	}
+	in.Title = "renamed again"
+	if res, err = s.ImportIssue(ctx, "default", "web-app", in, "importer"); err != nil || res.Issue.Title != "renamed again" || res.Issue.Status != api.IssueTodo {
+		t.Fatalf("a source change after the record: %+v %v", res, err)
+	}
 }
 
 func ptrTo[T any](v T) *T { return &v }

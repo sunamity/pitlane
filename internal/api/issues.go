@@ -358,7 +358,9 @@ type IssueLinkRequest struct {
 
 // IssueImport is what issues.import takes: one issue from another tracker, upserted by its
 // external id. It keeps the given number (refused when another issue has it), authors and
-// dates; comments already imported (by external id) are skipped.
+// dates; comments already imported (by external id) are skipped. A re-import overwrites only
+// the fields whose value at the source changed since the last import, so changes made in
+// Pitlane since (a merge closed it, someone reprioritized it) stay.
 type IssueImport struct {
 	Number    int             `json:"number,omitempty"` // at most IssueNumberMax; default: the next free one
 	Title     string          `json:"title"`
@@ -388,6 +390,9 @@ type IssueImportResult struct {
 	Issue    Issue `json:"issue"`
 	Created  bool  `json:"created"`  // a new issue, not an update of an earlier import
 	Comments int   `json:"comments"` // comments added now
+	// Fields are the fields an update of an earlier import changed (title, body_edited, status,
+	// priority, labels, assignee, closed_at, external); none when nothing changed.
+	Fields []string `json:"fields,omitempty"`
 }
 
 // Event types of issues. Their data carries the issue's key and number and which fields changed,
