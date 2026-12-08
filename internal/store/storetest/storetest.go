@@ -100,6 +100,7 @@ func Run(t *testing.T, open Factory) {
 		{"IssueLinks", testIssueLinks},
 		{"IssueAttachments", testIssueAttachments},
 		{"IssueImport", testIssueImport},
+		{"IssueReimport", testIssueReimport},
 		{"IssuePaging", testIssuePaging},
 		{"IssueApprovals", testIssueApprovals},
 		{"IssueMentions", testIssueMentions},

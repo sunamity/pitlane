@@ -65,6 +65,15 @@ type fakeLinear struct {
 	requests int
 	auth     []string // Authorization of every request that carried one
 	uploads  []string // paths fetched from the upload host
+	// limited answers the next requests of its kind (api or upload) with a rate limit, in order.
+	limited []fakeLimit
+}
+
+type fakeLimit struct {
+	kind   string
+	status int
+	header map[string]string
+	body   string
 }
 
 func (fl *fakeLinear) uploadsURL() string { return fl.srv.URL + "/uploads/" }
@@ -80,7 +89,21 @@ func (fl *fakeLinear) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"errors":[{"message":"authentication required"}]}`, http.StatusUnauthorized)
 		return
 	}
+	kind := "api"
 	if strings.HasPrefix(r.URL.Path, "/uploads/") {
+		kind = "upload"
+	}
+	if len(fl.limited) > 0 && fl.limited[0].kind == kind {
+		l := fl.limited[0]
+		fl.limited = fl.limited[1:]
+		for k, v := range l.header {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(l.status)
+		w.Write([]byte(l.body))
+		return
+	}
+	if kind == "upload" {
 		fl.uploads = append(fl.uploads, r.URL.Path)
 		switch {
 		case strings.HasSuffix(r.URL.Path, ".png"):
@@ -407,6 +430,19 @@ func TestIssueImportLinear(t *testing.T) {
 	if got := get("WEB-2"); got.Status != api.IssueInProgress || got.Comments != 1 || len(got.Attachments) != 1 || got.Attachments[0].Round != got.Activity[len(got.Activity)-1].Seq {
 		t.Fatalf("WEB-2 after: %+v", got)
 	}
+
+	// Closed in Pitlane (say, by a merged pull request): a re-run leaves it closed while Linear
+	// keeps its state.
+	closeIt := api.IssueDone
+	if err := c.Do(ctx, "issues.update", issuePath("WEB-5"), nil, api.IssueUpdate{Status: &closeIt}, &api.Issue{}); err != nil {
+		t.Fatal(err)
+	}
+	if ta, code = run(); code != 0 || !strings.Contains(ta.out.String(), "WEB-5 unchanged") {
+		t.Fatalf("re-run after a close in Pitlane: %d %s", code, ta.out.String())
+	}
+	if got := get("WEB-5"); got.Status != api.IssueDone || got.ClosedAt == nil {
+		t.Fatalf("WEB-5 reopened: %+v", got)
+	}
 }
 
 // An unknown team names the ones the key sees; a refused key says how to make one.
@@ -428,6 +464,18 @@ func TestIssueImportLinearErrors(t *testing.T) {
 		if code := ta.run("issue", "import", "linear", "--team", "APP", "--project", "web-app"); code != ExitUsage || !strings.Contains(ta.errb.String(), want) ||
 			strings.Contains(ta.errb.String(), key) {
 			t.Errorf("%s: %d %s", want, code, ta.errb.String())
+		}
+	}
+	// The key never goes over plain http to anything but a loopback host.
+	for name, v := range map[string]string{"PITLANE_LINEAR_URL": "http://linear.example.com/graphql", "PITLANE_LINEAR_UPLOADS_URL": "http://uploads.example.com/"} {
+		ta := newTestApp(t, nil)
+		ta.env["PITLANE_SERVER"], ta.env["PITLANE_TOKEN"], ta.env["LINEAR_API_KEY"] = url, admin, linearTestKey
+		ta.env["PITLANE_LINEAR_URL"], ta.env["PITLANE_LINEAR_UPLOADS_URL"] = fl.srv.URL+"/graphql", fl.uploadsURL()
+		ta.env[name] = v
+		before := fl.requests
+		if code := ta.run("issue", "import", "linear", "--team", "APP", "--project", "web-app"); code != ExitUsage ||
+			!strings.Contains(ta.errb.String(), name+" must be https") || fl.requests != before {
+			t.Errorf("%s=%s: %d %s", name, v, code, ta.errb.String())
 		}
 	}
 	for _, args := range [][]string{{"issue", "import"}, {"issue", "import", "jira"}, {"issue", "import", "linear"}, {"issue", "import", "linear", "--team", "WEB", "--state", "closed"}} {
@@ -453,5 +501,71 @@ func TestLinearMapping(t *testing.T) {
 	}
 	if got := oneLineCut("a\tb\nc "+strings.Repeat("é", 200), 20); len(got) > 20 || !strings.HasPrefix(got, "a b c é") || !strings.HasSuffix(got, "…") {
 		t.Errorf("oneLineCut: %q (%d bytes)", got, len(got))
+	}
+}
+
+// Linear's rate limit is waited out: Retry-After, the reset of an exhausted budget (a GraphQL
+// RATELIMITED error with HTTP 400), else a backoff, each announced; a limit that outlasts the
+// attempts, or resets too late, stops the run.
+func TestIssueImportLinearRateLimit(t *testing.T) {
+	url, admin := realServer(t)
+	fl := &fakeLinear{t: t}
+	fl.srv = httptest.NewServer(http.HandlerFunc(fl.serve))
+	defer fl.srv.Close()
+	c := client.New(client.Config{Server: url, Token: admin})
+	spec := api.ProjectSpec{Image: "registry.example.com/web:1", Issues: &api.IssuesSpec{Key: "WEB"},
+		Scopes: map[string]api.ScopeSpec{"unit": {Command: "make unit", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}}}}
+	if err := c.Do(context.Background(), "projects.apply", map[string]string{"project": "web-app"}, nil, api.ApplyRequest{Spec: spec}, &api.ApplyResult{}); err != nil {
+		t.Fatal(err)
+	}
+	one := linIssue(1, "Dark mode toggle", "unstarted", "Todo", 0, time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC))
+	one["description"] = "![shot](" + fl.uploadsURL() + "org/a/shot.png)"
+	fl.issues = []map[string]any{one}
+	ratelimited := `{"errors":[{"message":"Rate limit exceeded","extensions":{"code":"RATELIMITED"}}]}`
+
+	run := func(limits ...fakeLimit) (*testApp, int, []time.Duration) {
+		fl.mu.Lock()
+		fl.limited = limits
+		fl.mu.Unlock()
+		ta := newTestApp(t, nil)
+		ta.env["PITLANE_SERVER"], ta.env["PITLANE_TOKEN"], ta.env["LINEAR_API_KEY"] = url, admin, linearTestKey
+		ta.env["PITLANE_LINEAR_URL"], ta.env["PITLANE_LINEAR_UPLOADS_URL"] = fl.srv.URL+"/graphql", fl.uploadsURL()
+		var waits []time.Duration
+		ta.Sleep = func(ctx context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			return nil
+		}
+		code := ta.run("issue", "import", "linear", "--team", "WEB", "--project", "web-app")
+		return ta, code, waits
+	}
+
+	reset := strconv.FormatInt(time.Now().Add(30*time.Second).UnixMilli(), 10)
+	ta, code, waits := run(fakeLimit{kind: "api", status: http.StatusTooManyRequests, header: map[string]string{"Retry-After": "7"}},
+		fakeLimit{kind: "api", status: http.StatusBadRequest, body: ratelimited,
+			header: map[string]string{"X-RateLimit-Requests-Remaining": "0", "X-RateLimit-Requests-Reset": reset, "X-RateLimit-Complexity-Remaining": "900"}},
+		fakeLimit{kind: "upload", status: http.StatusTooManyRequests})
+	if code != 0 || len(waits) != 3 || waits[0] != 7*time.Second || waits[1] < 25*time.Second || waits[1] > 31*time.Second ||
+		waits[2] < linearBackoff || waits[2] >= linearBackoff*3/2 {
+		t.Fatalf("waits: %d %v %s %s", code, waits, ta.out.String(), ta.errb.String())
+	}
+	if !strings.Contains(ta.errb.String(), "Linear's rate limit (API): waiting 7s, then attempt 2 of 5") ||
+		!strings.Contains(ta.errb.String(), "Linear's rate limit (image): waiting") {
+		t.Errorf("progress: %s", ta.errb.String())
+	}
+	var is api.Issue
+	if err := c.Do(context.Background(), "issues.get", issuePath("WEB-1"), nil, nil, &is); err != nil || len(is.Attachments) != 1 {
+		t.Fatalf("imported after the waits: %+v %v", is, err)
+	}
+
+	var always []fakeLimit
+	for range linearAttempts {
+		always = append(always, fakeLimit{kind: "api", status: http.StatusTooManyRequests})
+	}
+	if ta, code, waits := run(always...); code != ExitUsage || len(waits) != linearAttempts-1 || !strings.Contains(ta.errb.String(), "still limited after 5 attempts") {
+		t.Fatalf("a lasting limit: %d %v %s", code, waits, ta.errb.String())
+	}
+	if ta, code, waits := run(fakeLimit{kind: "api", status: http.StatusTooManyRequests, header: map[string]string{"Retry-After": "3600"}}); code != ExitUsage ||
+		len(waits) != 0 || !strings.Contains(ta.errb.String(), "it resets at") {
+		t.Fatalf("a late reset: %d %v %s", code, waits, ta.errb.String())
 	}
 }

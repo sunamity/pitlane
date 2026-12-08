@@ -578,6 +578,52 @@ func testIssueImport(t *testing.T, e *env) {
 	}
 }
 
+// testIssueReimport: a re-import overwrites only the fields the source changed since the last
+// import; what was changed in Pitlane since stays, and an issue Pitlane closed stays closed
+// unless the source changes its state.
+func testIssueReimport(t *testing.T, e *env) {
+	e.project()
+	created := e.clock.Now().Add(-48 * time.Hour)
+	in := api.IssueImport{Number: 7, Title: "Imported", Body: "body", Status: api.IssueTodo, Priority: api.PriorityLow, Labels: []string{"bug"},
+		Assignee: &api.Assignee{Kind: api.AssignPerson, Name: "dev-a@example.com"}, CreatedBy: "dev-a@example.com", CreatedAt: created,
+		External: api.IssueExternal{System: "tracker", ID: "x7"}}
+	_, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	e.must(err)
+	title, done, high := "Renamed in Pitlane", api.IssueDone, api.PriorityHigh
+	changed, err := e.update(7, store.IssueChange{Title: &title, Status: &done, Priority: &high, Labels: &[]string{"bug", "ui"}, SetAssignee: true}, "dev-b")
+	e.must(err)
+
+	// The source as it was: nothing changes.
+	again, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	is := again.Issue
+	if err != nil || len(again.Fields) != 0 || is.Revision != changed.Revision || is.Title != title || is.Status != api.IssueDone || is.ClosedAt == nil ||
+		is.Priority != api.PriorityHigh || strings.Join(is.Labels, ",") != "bug,ui" || is.Assignee != nil {
+		t.Fatalf("a re-import of an unchanged source: %+v %v", again, err)
+	}
+	// The source changes its priority and the order of its labels: only the priority follows.
+	in.Priority, in.Labels = api.PriorityUrgent, []string{"BUG"}
+	again, err = e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	is = again.Issue
+	if err != nil || !slices.Equal(again.Fields, []string{api.ActPriority}) || is.Priority != api.PriorityUrgent || is.Title != title ||
+		is.Status != api.IssueDone || strings.Join(is.Labels, ",") != "bug,ui" {
+		t.Fatalf("a source priority change: %+v %v", again, err)
+	}
+	// The source moves on (in progress): that reopens the issue Pitlane closed.
+	in.Status = api.IssueInProgress
+	again, err = e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	if is = again.Issue; err != nil || !slices.Equal(again.Fields, []string{api.ActStatus}) || is.Status != api.IssueInProgress || is.ClosedAt != nil {
+		t.Fatalf("a source status change: %+v %v", again, err)
+	}
+	// The source closes it with its own time; title, labels and assignee change at the source.
+	closed := created.Add(time.Hour)
+	in.Status, in.ClosedAt, in.Title, in.Labels, in.Assignee = api.IssueCancelled, &closed, "Renamed at the source", []string{"ops"}, nil
+	again, err = e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
+	if is = again.Issue; err != nil || is.Status != api.IssueCancelled || is.ClosedAt == nil || !is.ClosedAt.Equal(closed) ||
+		is.Title != "Renamed at the source" || strings.Join(is.Labels, ",") != "ops" || is.Assignee != nil {
+		t.Fatalf("source changes: %+v %v", again, err)
+	}
+}
+
 // testIssueApprovals: the approval of a linked pull request or branch shows as a derived link when
 // the issue is read, never stored (no activity, not in lists); a draft does not; a stored
 // approval link is not repeated.

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -42,6 +44,12 @@ const (
 	linearCommentChunk = 100
 	linearIssuesPage   = 25  // issues per page: comments and labels inside multiply the query's complexity
 	linearCommentsPage = 100 // comments per page when an issue has more than the issues page carries
+	// Linear's rate limit: at most linearAttempts tries of a request, waiting what Linear says
+	// (Retry-After, else the reset of an exhausted X-RateLimit-* budget), else backing off from
+	// linearBackoff with jitter; a wait over linearMaxWait stops instead.
+	linearAttempts = 5
+	linearBackoff  = 2 * time.Second
+	linearMaxWait  = 5 * time.Minute
 	// codeLinear is the error code of a failure on Linear's side (the CLI's own, never the server's).
 	codeLinear = "linear"
 )
@@ -109,6 +117,12 @@ func (a *App) issueImport(ctx context.Context, args []string) int {
 			"project %s's issue key is %s, the Linear team's is %s: imported issues keep their numbers, so the keys must be the same", p.Name, dash(have), key))
 	}
 	lin, err := newLinearClient(a.Env.Getenv, apiKey)
+	if lin != nil {
+		lin.progress = a.Stderr
+		if a.Sleep != nil {
+			lin.sleep = a.Sleep
+		}
+	}
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -668,21 +682,53 @@ const linearTeamsQuery = `query PitlaneTeams { teams(first: 250) { nodes { id ke
 // linearClient talks to Linear's GraphQL API and its upload host with a personal API key, which
 // it never prints and never sends anywhere else.
 type linearClient struct {
-	http    *http.Client
-	api     string
-	key     string
-	uploads *url.URL
+	http     *http.Client
+	api      string
+	key      string
+	uploads  *url.URL
+	progress io.Writer                                  // where waits for the rate limit are announced
+	sleep    func(context.Context, time.Duration) error // waits them out
+}
+
+// sleepCtx waits d, or until ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// linearEndpoint reads an endpoint override: https, or http on a loopback host (tests), so the
+// key never crosses a network in the clear.
+func linearEndpoint(name, raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return nil, api.E(api.CodeBadRequest, "", "%s is not a URL", name)
+	}
+	h := u.Hostname()
+	ip := net.ParseIP(h)
+	if u.Scheme != "https" && !(u.Scheme == "http" && (h == "localhost" || ip != nil && ip.IsLoopback())) {
+		return nil, api.E(api.CodeBadRequest, "unset "+name+", or give an https URL", "%s must be https (plain http only to a loopback host): it carries the API key", name)
+	}
+	return u, nil
 }
 
 // newLinearClient reads the endpoints (PITLANE_LINEAR_URL and PITLANE_LINEAR_UPLOADS_URL override
 // them, for tests) and keeps the key.
 func newLinearClient(getenv func(string) string, key string) (*linearClient, error) {
-	l := &linearClient{api: cmp.Or(getenv("PITLANE_LINEAR_URL"), linearAPIURL), key: key}
-	up, err := url.Parse(cmp.Or(getenv("PITLANE_LINEAR_UPLOADS_URL"), linearUploadsURL))
-	if err != nil || up.Host == "" {
-		return nil, api.E(api.CodeBadRequest, "", "PITLANE_LINEAR_UPLOADS_URL is not a URL")
+	apiURL, err := linearEndpoint("PITLANE_LINEAR_URL", cmp.Or(getenv("PITLANE_LINEAR_URL"), linearAPIURL))
+	if err != nil {
+		return nil, err
 	}
-	l.uploads = up
+	up, err := linearEndpoint("PITLANE_LINEAR_UPLOADS_URL", cmp.Or(getenv("PITLANE_LINEAR_UPLOADS_URL"), linearUploadsURL))
+	if err != nil {
+		return nil, err
+	}
+	l := &linearClient{api: apiURL.String(), key: key, uploads: up, progress: io.Discard, sleep: sleepCtx}
 	l.http = &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
@@ -702,19 +748,19 @@ func (l *linearClient) query(ctx context.Context, q string, vars map[string]any,
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", l.api, bytes.NewReader(body))
+	resp, raw, err := l.send(ctx, "API", 64<<20, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "POST", l.api, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", l.key) // a personal API key goes bare, without Bearer
+		return req, nil
+	})
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", l.key) // a personal API key goes bare, without Bearer
-	resp, err := l.http.Do(req)
-	if err != nil {
-		return api.E(codeLinear, "", "Linear: %v", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
+		if api.IsCode(err, codeLinear) || errors.Is(err, context.Canceled) {
+			return err
+		}
 		return api.E(codeLinear, "", "Linear: %v", err)
 	}
 	var r struct {
@@ -823,27 +869,27 @@ func (l *linearClient) download(ctx context.Context, raw string) ([]byte, error)
 	if err != nil || !isUpload(u, l.uploads) {
 		return nil, errors.New("not on Linear's upload host")
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", l.key)
-	resp, err := l.http.Do(req)
+	resp, data, err := l.send(ctx, "image", linearImageMax+1, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", l.key)
+		return req, nil
+	})
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
+		if api.IsCode(err, codeLinear) {
+			return nil, errors.New(api.AsError(err).Message)
+		}
 		return nil, fmt.Errorf("download: %v", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download: HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, linearImageMax+1))
 	switch {
-	case err != nil:
-		return nil, fmt.Errorf("download: %v", err)
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("download: HTTP %d", resp.StatusCode)
 	case len(data) > linearImageMax:
 		return nil, fmt.Errorf("larger than %s", api.FormatSize(linearImageMax))
 	}
@@ -853,4 +899,94 @@ func (l *linearClient) download(ctx context.Context, raw string) ([]byte, error)
 	default:
 		return nil, fmt.Errorf("not a PNG, JPEG, GIF or WebP image (%s)", typ)
 	}
+}
+
+// send sends the request mk makes and reads at most limit bytes of the answer, waiting out
+// Linear's rate limit (HTTP 429, or a GraphQL error RATELIMITED): at most linearAttempts tries,
+// announced on progress.
+func (l *linearClient) send(ctx context.Context, what string, limit int64, mk func() (*http.Request, error)) (*http.Response, []byte, error) {
+	for attempt := 1; ; attempt++ {
+		req, err := mk()
+		if err != nil {
+			return nil, nil, err
+		}
+		resp, err := l.http.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		resp.Body.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		if !linearRateLimited(resp, raw) {
+			return resp, raw, nil
+		}
+		next := "run the import again later: it picks up where it stopped"
+		if attempt == linearAttempts {
+			return nil, nil, api.E(codeLinear, next, "Linear's rate limit: still limited after %d attempts", attempt)
+		}
+		wait := linearWait(resp.Header, attempt, time.Now())
+		if wait > linearMaxWait {
+			return nil, nil, api.E(codeLinear, next, "Linear's rate limit: it resets at %s, in %s", time.Now().Add(wait).Format(time.RFC3339), wait.Round(time.Second))
+		}
+		fmt.Fprintf(l.progress, "Linear's rate limit (%s): waiting %s, then attempt %d of %d\n", what, wait.Round(time.Second), attempt+1, linearAttempts)
+		if err := l.sleep(ctx, wait); err != nil {
+			return nil, nil, err
+		}
+	}
+}
+
+// linearRateLimited reports whether an answer is Linear's rate limit: HTTP 429, or a GraphQL
+// error with extensions.code RATELIMITED (Linear answers those with 400).
+func linearRateLimited(resp *http.Response, raw []byte) bool {
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if !bytes.Contains(raw, []byte("RATELIMITED")) {
+		return false
+	}
+	var r struct {
+		Errors []struct {
+			Extensions struct {
+				Code string `json:"code"`
+			} `json:"extensions"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(raw, &r) != nil {
+		return false
+	}
+	for _, e := range r.Errors {
+		if e.Extensions.Code == "RATELIMITED" {
+			return true
+		}
+	}
+	return false
+}
+
+// linearWait is how long to wait before attempt+1: Retry-After (seconds or a date), else until
+// the latest reset (epoch milliseconds) of an exhausted X-RateLimit-* budget, else
+// linearBackoff doubled per attempt plus up to half again of jitter. At least a second.
+func linearWait(h http.Header, attempt int, now time.Time) time.Duration {
+	var wait time.Duration
+	if ra := strings.TrimSpace(h.Get("Retry-After")); ra != "" {
+		if n, err := strconv.Atoi(ra); err == nil {
+			wait = time.Duration(n) * time.Second
+		} else if t, err := http.ParseTime(ra); err == nil {
+			wait = t.Sub(now)
+		}
+	}
+	if wait <= 0 {
+		for _, b := range []string{"Requests", "Complexity", "Endpoint-Requests"} {
+			reset, err := strconv.ParseInt(h.Get("X-RateLimit-"+b+"-Reset"), 10, 64)
+			if err == nil && strings.TrimSpace(h.Get("X-RateLimit-"+b+"-Remaining")) == "0" {
+				wait = max(wait, time.UnixMilli(reset).Sub(now))
+			}
+		}
+	}
+	if wait <= 0 {
+		d := linearBackoff << (attempt - 1)
+		wait = d + rand.N(d/2)
+	}
+	return max(wait, time.Second)
 }

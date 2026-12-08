@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -632,6 +633,8 @@ func (s *Store) ImportIssue(ctx context.Context, org, project string, in api.Iss
 			return err
 		}
 		var number int
+		var lastRaw string
+		src := importedOf(in)
 		err = t.QueryRowContext(ctx, `SELECT number FROM issues WHERE org = ? AND project = ? AND ext_system = ? AND ext_id = ?`,
 			org, project, in.External.System, in.External.ID).Scan(&number)
 		var r issueRow
@@ -644,11 +647,25 @@ func (s *Store) ImportIssue(ctx context.Context, org, project string, in api.Iss
 			if r, err = getIssue(ctx, t, org, project, number); err != nil {
 				return err
 			}
-			if fields, err = t.change(ctx, org, &r, store.IssueChange{Title: &in.Title, Body: &in.Body, Status: &in.Status, Priority: &in.Priority,
-				Labels: &in.Labels, SetAssignee: true, Assignee: in.Assignee}, actor); err != nil {
+			if err := t.QueryRowContext(ctx, `SELECT imported_values FROM issues WHERE org = ? AND project = ? AND number = ?`,
+				org, project, number).Scan(&lastRaw); err != nil {
 				return err
 			}
-			if closed := importClosedAt(in, r.Status); closed != nil && (r.ClosedAt == nil || !closed.Equal(*r.ClosedAt)) {
+			// Only what the source changed since the last import overwrites the issue: a change
+			// made in Pitlane since (closed by a merge, reprioritized) stays until the source
+			// changes that field too. Without a last import on record (imported by v0.6.2 or
+			// earlier), Pitlane's values stay and the source's become the record.
+			var last importedValues
+			var ch store.IssueChange
+			sourceClosed := false
+			if lastRaw != "" && json.Unmarshal([]byte(lastRaw), &last) == nil {
+				ch = importChange(in, src, last)
+				sourceClosed = src.Status != last.Status || src.ClosedAt != last.ClosedAt
+			}
+			if fields, err = t.change(ctx, org, &r, ch, actor); err != nil {
+				return err
+			}
+			if closed := importClosedAt(in, r.Status); sourceClosed && closed != nil && (r.ClosedAt == nil || !closed.Equal(*r.ClosedAt)) {
 				r.ClosedAt, fields = closed, append(fields, "closed_at")
 			}
 			if r.External.URL != in.External.URL {
@@ -725,10 +742,65 @@ func (s *Store) ImportIssue(ctx context.Context, org, project string, in api.Iss
 				return err
 			}
 		}
+		if next := toJSON(src); next != lastRaw {
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET imported_values = ? WHERE org = ? AND project = ? AND number = ?`,
+				next, org, project, number); err != nil {
+				return err
+			}
+		}
 		res.Issue, err = t.fullIssue(ctx, org, project, number)
 		return err
 	})
 	return res, err
+}
+
+// importedValues are an imported issue's fields as its source had them at the last import
+// (issues.imported_values): a re-import overwrites only the fields whose source value changed.
+type importedValues struct {
+	Title    string        `json:"title"`
+	Body     string        `json:"body"`
+	Status   string        `json:"status"`
+	Priority string        `json:"priority"`
+	Labels   []string      `json:"labels"`
+	Assignee *api.Assignee `json:"assignee,omitempty"`
+	ClosedAt int64         `json:"closed_at,omitempty"` // ms
+}
+
+// importedOf are the values of a checked import.
+func importedOf(in api.IssueImport) importedValues {
+	v := importedValues{Title: in.Title, Body: in.Body, Status: in.Status, Priority: in.Priority, Labels: emptyIfNil(in.Labels), Assignee: in.Assignee}
+	if c := importClosedAt(in, in.Status); c != nil {
+		v.ClosedAt = ms(*c)
+	}
+	return v
+}
+
+// importChange is the change a re-import makes: the fields whose source value differs from last.
+func importChange(in api.IssueImport, src, last importedValues) store.IssueChange {
+	var ch store.IssueChange
+	if src.Title != last.Title {
+		ch.Title = &in.Title
+	}
+	if src.Body != last.Body {
+		ch.Body = &in.Body
+	}
+	if src.Status != last.Status {
+		ch.Status = &in.Status
+	}
+	if src.Priority != last.Priority {
+		ch.Priority = &in.Priority
+	}
+	same := len(src.Labels) == len(last.Labels)
+	for _, l := range src.Labels {
+		same = same && store.HasLabel(last.Labels, l)
+	}
+	if !same {
+		ch.Labels = &in.Labels
+	}
+	if assigneeJSON(src.Assignee) != assigneeJSON(last.Assignee) {
+		ch.SetAssignee, ch.Assignee = true, in.Assignee
+	}
+	return ch
 }
 
 // importClosedAt is when an imported issue closed: its closed_at, for a closed status only.

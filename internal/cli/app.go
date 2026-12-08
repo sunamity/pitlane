@@ -85,6 +85,8 @@ type App struct {
 	RunningPoll  time.Duration // log long-poll while running (30s)
 	RetryDelay   time.Duration // after a transient server error (1s)
 	RetryMax     int           // consecutive transient errors before giving up
+	// Sleep waits out a rate limit (issue import linear); nil: a real wait.
+	Sleep func(ctx context.Context, d time.Duration) error
 
 	ServerMain, AgentMain, HelperMain func(ctx context.Context, args []string) error
 }
