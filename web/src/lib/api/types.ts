@@ -100,6 +100,14 @@ export interface ProjectSpec {
   outputs_max?: string
   scopes: Record<string, ScopeSpec> | null
   vcs?: VCSSpec | null
+  issues?: IssuesSpec | null
+}
+
+/** ProjectSpec.issues: the key of its issue ids and who may read them. */
+export interface IssuesSpec {
+  key?: string
+  /** The lowest scope that may read (and, from submit up, write) its issues: read, submit (default) or operate. */
+  expose?: "read" | "submit" | "operate" | (string & {})
 }
 
 /** ProjectSpec.vcs: the project's repository host, for the Work view. */
@@ -469,6 +477,10 @@ export const EVENT_TYPES = [
   "approval.decided",
   "attachment.added",
   "attachment.deleted",
+  "issue.created",
+  "issue.updated",
+  "issue.commented",
+  "issue.linked",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
 
@@ -775,4 +787,113 @@ export interface Approval {
   earlier?: Attachment[] | null
   updated_at: string
   notice?: string
+}
+
+// ---- issues (internal/api/issues.go) ----
+
+export type IssueStatus = "backlog" | "todo" | "in_progress" | "in_review" | "done" | "cancelled"
+export type IssuePriority = "urgent" | "high" | "medium" | "low" | "none"
+
+/** In the order lists group them: furthest along first, closed last. */
+export const ISSUE_STATUSES: IssueStatus[] = ["in_review", "in_progress", "todo", "backlog", "done", "cancelled"]
+export const OPEN_STATUSES: IssueStatus[] = ["in_review", "in_progress", "todo", "backlog"]
+export const ISSUE_PRIORITIES: IssuePriority[] = ["urgent", "high", "medium", "low", "none"]
+export const isOpenStatus = (s: string) => s !== "done" && s !== "cancelled"
+
+/** Who works on an issue: a person (email or token name), or an agent session. */
+export interface Assignee {
+  kind: "person" | "agent"
+  name?: string
+  agent?: string
+  session?: string
+  session_title?: string
+  link?: string
+}
+
+export interface IssueLink {
+  kind: "pr" | "branch" | "job" | "approval" | (string & {})
+  /** pr:<number>, branch:<name>, a job id, an approval subject */
+  ref: string
+  source: "manual" | "auto"
+  by: string
+  created_at: string
+}
+
+export interface IssueActivity {
+  seq: number
+  kind: "created" | "comment" | "status" | "priority" | "assignee" | "labels" | "title" | "body_edited" | "linked" | "unlinked" | "closed_by" | (string & {})
+  by: string
+  at: string
+  body?: string
+  data?: Record<string, unknown> | null
+  external_id?: string
+}
+
+export interface Issue {
+  project: string
+  number: number
+  /** "WEB-12" */
+  key: string
+  title: string
+  body?: string
+  status: IssueStatus
+  priority: IssuePriority
+  labels: string[] | null
+  assignee?: Assignee | null
+  created_by: string
+  created_at: string
+  updated_at: string
+  closed_at?: string | null
+  external?: { system: string; id: string; url?: string } | null
+  revision: number
+  comments: number
+  links: IssueLink[] | null
+  /** issues.get only: the latest changes and comments, oldest first. */
+  activity?: IssueActivity[] | null
+  /** issues.get: there are entries before the first one in activity (read them with before). */
+  earlier_activity?: boolean
+  /** issues.get only: round 0 is the body, a comment's seq one of its comments. */
+  attachments?: Attachment[] | null
+  notice?: string
+}
+
+/** issues.list's filters; all of them apply on the server. */
+export interface IssueFilter {
+  project?: string
+  /** open (default), closed, all, or comma-separated statuses */
+  status?: string
+  priority?: string
+  label?: string
+  /** me, none, a person's name, or agent:<agent> */
+  assignee?: string
+  /** words that must all appear in the title, key or labels */
+  q?: string
+}
+
+/** A page of issues.list: next is the cursor of the page after it, when there is one. */
+export interface IssuePage {
+  issues: Issue[]
+  next?: string
+}
+
+export interface IssueCreate {
+  title: string
+  body?: string
+  status?: string
+  priority?: string
+  labels?: string[]
+  /** me, a person's name, or none */
+  assignee?: string
+}
+
+export interface IssueUpdate {
+  title?: string
+  body?: string
+  status?: string
+  priority?: string
+  add_labels?: string[]
+  remove_labels?: string[]
+  assignee?: string
+  /** The revision the change was made against: refused (conflict) when the issue changed since. */
+  revision?: number
 }

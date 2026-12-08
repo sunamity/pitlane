@@ -6,6 +6,7 @@ import {
   BotIcon,
   CheckIcon,
   CircleCheckBigIcon,
+  CircleDotIcon,
   ChevronsUpDownIcon,
   CopyIcon,
   BoxIcon,
@@ -46,6 +47,7 @@ import { PERSON_SCOPES } from "@/lib/api/types"
 import type { LiveState } from "@/lib/live"
 import { useSession } from "@/lib/session"
 import { useWorkVisible } from "@/lib/work"
+import { countText, useIssueList, useIssueProjects } from "@/lib/issues"
 import { cn } from "@/lib/utils"
 
 export function Logo({ className }: { className?: string }) {
@@ -134,6 +136,8 @@ export function AppSidebar({ live }: { live: LiveState }) {
   const machines = useQuery(q.machines())
   const agents = useQuery(q.agents())
   const approvals = useQuery(q.approvals())
+  const issuesVisible = (useIssueProjects()?.length ?? 0) > 0
+  const openIssues = useIssueList({}, issuesVisible)
   const agentsActive = agents.data?.filter((a) => a.running + a.queued > 0).length
   const counts = stats.data?.counts ?? {}
   const active = (counts.queued ?? 0) + (counts.running ?? 0)
@@ -155,6 +159,7 @@ export function AppSidebar({ live }: { live: LiveState }) {
               <NavItem to="/" icon={ListIcon} label="Queue" hint="G Q" badge={active || undefined} />
               <NavItem to="/approvals" icon={CircleCheckBigIcon} label="Approvals" hint="G O" badge={approvals.data?.length ? <PendingBadge n={approvals.data.length} /> : undefined} />
               {workVisible && <NavItem to="/work" icon={GitPullRequestIcon} label="Work" hint="G W" />}
+              {issuesVisible && <NavItem to="/issues" icon={CircleDotIcon} label="Issues" hint="G I" badge={openIssues.issues.length ? countText(openIssues.issues.length, openIssues.more) : undefined} />}
               <NavItem to="/agents" icon={BotIcon} label="Agents" hint="G A" badge={agentsActive || undefined} />
               <NavItem to="/machines" icon={ServerIcon} label="Machines" hint="G M" badge={machines.data ? `${online}/${machines.data.length}` : undefined} />
               <NavItem to="/projects" icon={FolderGit2Icon} label="Projects" hint="G P" />

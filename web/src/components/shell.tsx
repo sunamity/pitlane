@@ -7,6 +7,7 @@ import { ActionsCtx, type AppActions, useAppActions } from "@/components/app-act
 import { AppSidebar } from "@/components/app-sidebar"
 import { CommandPalette } from "@/components/command-palette"
 import { JobName, jobLabel } from "@/components/job-name"
+import { NewIssueDialog, type NewIssueDefaults } from "@/components/new-issue-dialog"
 import { StatusIcon } from "@/components/status-icon"
 import { ThemeToggle } from "@/components/theme-toggle"
 import {
@@ -26,6 +27,7 @@ import * as api from "@/lib/api/client"
 import type { Job } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { useHotkeys } from "@/lib/hotkeys"
+import { useIssueProjects } from "@/lib/issues"
 import { type LiveState, useLiveEvents } from "@/lib/live"
 import { SessionGate, useSession } from "@/lib/session"
 import { useWorkVisible } from "@/lib/work"
@@ -143,14 +145,18 @@ export function Page({ crumbs, actions, children, className }: { crumbs: Crumb[]
 function AppFrame() {
   const [paletteOpen, setPaletteOpen] = React.useState(false)
   const [cancelJob, setCancelJob] = React.useState<Job | null>(null)
+  const [newIssue, setNewIssue] = React.useState<NewIssueDefaults | null>(null)
   const navigate = useNavigate()
   const qc = useQueryClient()
   const live = useLiveEvents()
   const { can } = useSession()
   const workVisible = useWorkVisible()
+  const issuesVisible = (useIssueProjects()?.length ?? 0) > 0
+  const canFile = issuesVisible && can("submit")
 
   const actions = React.useMemo<AppActions>(
     () => ({
+      newIssue: canFile ? (d) => setNewIssue({ ...d }) : undefined,
       openPalette: () => setPaletteOpen(true),
       requestCancel: (j) => setCancelJob(j),
       prioritize: (j) => {
@@ -163,7 +169,7 @@ function AppFrame() {
           .catch((e) => toastError(e, "Prioritize failed"))
       },
     }),
-    [qc],
+    [qc, canFile],
   )
 
   useHotkeys([
@@ -171,13 +177,14 @@ function AppFrame() {
     { keys: "g q", handler: () => navigate({ to: "/" }) },
     { keys: "g o", handler: () => navigate({ to: "/approvals" }) },
     ...(workVisible ? [{ keys: "g w", handler: () => navigate({ to: "/work" }) }] : []),
+    ...(issuesVisible ? [{ keys: "g i", handler: () => navigate({ to: "/issues" }) }] : []),
     { keys: "g a", handler: () => navigate({ to: "/agents" }) },
     { keys: "g m", handler: () => navigate({ to: "/machines" }) },
     { keys: "g p", handler: () => navigate({ to: "/projects" }) },
     { keys: "g e", handler: () => navigate({ to: "/events" }) },
     { keys: "g s", handler: () => navigate({ to: "/settings" }) },
     ...(can("admin") ? [{ keys: "g u", handler: () => navigate({ to: "/usage" }) }, { keys: "g t", handler: () => navigate({ to: "/tokens" }) }] : []),
-  ], [can, workVisible])
+  ], [can, workVisible, issuesVisible])
 
   return (
     <LiveCtx.Provider value={live}>
@@ -190,6 +197,7 @@ function AppFrame() {
         </SidebarProvider>
         <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
         <CancelDialog job={cancelJob} onClose={() => setCancelJob(null)} />
+        {canFile && <NewIssueDialog defaults={newIssue} onClose={() => setNewIssue(null)} />}
       </ActionsCtx.Provider>
     </LiveCtx.Provider>
   )

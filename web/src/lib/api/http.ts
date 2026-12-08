@@ -79,6 +79,25 @@ export async function raw(method: string, path: string, o: RequestOptions = {}):
   return res
 }
 
+/** POSTs a file as the raw body (issues.attach), its metadata in the query. */
+export async function upload<T>(path: string, file: Blob, query?: Query): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json", "Content-Type": file.type || "application/octet-stream" }
+  if (csrf) headers["X-Pitlane-CSRF"] = csrf
+  const res = await fetch(url(path, query), { method: "POST", headers, body: file, credentials: "same-origin" })
+  if (!res.ok) {
+    let body: ApiErrorBody = { code: "error", message: `POST ${path}: ${res.status} ${res.statusText}` }
+    try {
+      const j = (await res.json()) as Partial<ApiErrorBody>
+      if (j && typeof j.message === "string") body = { code: j.code ?? "error", message: j.message, next: j.next }
+    } catch {
+      /* not JSON */
+    }
+    if (res.status === 401) unauthorized.forEach((fn) => fn())
+    throw new ApiError(res.status, body)
+  }
+  return (await res.json()) as T
+}
+
 export async function json<T>(method: string, path: string, o: RequestOptions = {}): Promise<T> {
   const res = await raw(method, path, o)
   if (res.status === 204) return undefined as T

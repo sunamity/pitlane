@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import {
   CircleCheckBigIcon,
+  CircleDotIcon,
   ActivityIcon,
   ArrowRightIcon,
   BanIcon,
@@ -32,6 +33,8 @@ import { q } from "@/lib/api/queries"
 import { isActive, type Job } from "@/lib/api/types"
 import { useSession } from "@/lib/session"
 import { useWorkVisible } from "@/lib/work"
+import { IssueStatusIcon } from "@/components/issue-icons"
+import { textMatch, useIssueList, useIssueProjects } from "@/lib/issues"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
@@ -72,13 +75,16 @@ function jobValue(j: Job) {
 
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const navigate = useNavigate()
-  const { requestCancel } = useAppActions()
+  const { requestCancel, newIssue } = useAppActions()
   const { setTheme } = useTheme()
   const { copy } = useCopy()
   const jobs = useQuery({ ...q.jobs({ limit: 200 }), enabled: open })
   const { canCancel, can } = useSession()
   const workVisible = useWorkVisible()
   const [search, setSearch] = React.useState("")
+  const issuesVisible = (useIssueProjects()?.length ?? 0) > 0
+  const issues = useIssueList({}, open && issuesVisible)
+  const issueHits = search.trim() ? issues.issues.filter((i) => textMatch(i, search.trim())).slice(0, 8) : []
 
   React.useEffect(() => {
     if (!open) setSearch("")
@@ -133,6 +139,17 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                 ))}
               </Group>
             )}
+            {issueHits.length > 0 && (
+              <Group heading="Issues">
+                {issueHits.map((i) => (
+                  <Item key={i.key} value={`issue ${i.key} ${i.title} ${(i.labels ?? []).join(" ")}`} onSelect={() => run(() => navigate({ to: "/issues/$key", params: { key: i.key } }))}>
+                    <IssueStatusIcon status={i.status} />
+                    <span className="min-w-0 truncate font-medium">{i.title}</span>
+                    <span className="ml-auto shrink-0 font-mono text-2xs text-muted-foreground">{i.key}</span>
+                  </Item>
+                ))}
+              </Group>
+            )}
             {recent.length > 0 && (
               <Group heading="Recent jobs">
                 {recent.map((j) => (
@@ -150,6 +167,11 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               {workVisible && (
                 <Item onSelect={() => go("/work")} value="Go to work pull requests branches release">
                   <GitPullRequestIcon /> Go to Work <Keys keys={["G", "W"]} />
+                </Item>
+              )}
+              {issuesVisible && (
+                <Item onSelect={() => go("/issues")} value="Go to issues tracker bugs board">
+                  <CircleDotIcon /> Go to Issues <Keys keys={["G", "I"]} />
                 </Item>
               )}
               <Item onSelect={() => go("/agents")} value="Go to agents sessions">
@@ -180,6 +202,11 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               )}
             </Group>
             <Group heading="Actions">
+              {newIssue && (
+                <Item onSelect={() => run(() => newIssue())} value="New issue create file bug report" data-palette-new-issue>
+                  <PlusIcon /> New issue…
+                </Item>
+              )}
               {can("admin") && (
                 <Item onSelect={() => run(() => navigate({ to: "/machines", search: { add: true } }))} value="Add machine invite join">
                   <PlusIcon /> Add a machine…

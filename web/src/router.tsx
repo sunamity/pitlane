@@ -3,6 +3,8 @@ import { Shell } from "@/components/shell"
 import { AgentsPage } from "@/routes/agents"
 import { ApprovalsPage, type ApprovalsSearch } from "@/routes/approvals"
 import { EventsPage } from "@/routes/events"
+import { IssuePage } from "@/routes/issue"
+import { IssuesPage, type IssuesSearch } from "@/routes/issues"
 import { JobPage } from "@/routes/job"
 import { LoginPage } from "@/routes/login"
 import { MachinesPage } from "@/routes/machines"
@@ -49,6 +51,21 @@ const approvals = createRoute({
   component: ApprovalsPage,
   validateSearch: (s: Record<string, unknown>): ApprovalsSearch => ({ tab: s.tab === "decided" ? "decided" : undefined, project: str(s.project) }),
 })
+const issues = createRoute({
+  getParentRoute: () => app,
+  path: "/issues",
+  component: IssuesPage,
+  validateSearch: (s: Record<string, unknown>): IssuesSearch => ({
+    view: s.view === "board" ? "board" : undefined,
+    project: str(s.project),
+    status: str(s.status),
+    priority: str(s.priority),
+    label: str(s.label),
+    assignee: str(s.assignee),
+    q: str(s.q),
+  }),
+})
+const issue = createRoute({ getParentRoute: () => app, path: "/issues/$key", component: IssuePage })
 const job = createRoute({ getParentRoute: () => app, path: "/jobs/$id", component: JobPage })
 const machines = createRoute({
   getParentRoute: () => app,
@@ -91,7 +108,7 @@ const settings = createRoute({ getParentRoute: () => app, path: "/settings", com
 const tokens = createRoute({ getParentRoute: () => app, path: "/tokens", component: TokensPage })
 const usage = createRoute({ getParentRoute: () => app, path: "/usage", component: UsagePage })
 
-const routeTree = root.addChildren([login, app.addChildren([queue, approvals, work, job, agents, machines, projects, project, images, profiles, events, settings, tokens, usage])])
+const routeTree = root.addChildren([login, app.addChildren([queue, approvals, work, issues, issue, job, agents, machines, projects, project, images, profiles, events, settings, tokens, usage])])
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true })
 
