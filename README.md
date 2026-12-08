@@ -11,12 +11,38 @@
 
 Pitlane pools your laptops, workstations and build boxes. A run from any checkout, uncommitted changes included, goes to a machine with free capacity and runs in a fresh container from your project's image. The log streams back, and the command exits with your tests' exit code.
 
-- **Any stack:** a project is an image plus the commands you already run, with services like Postgres alongside.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/queue-dark.webp">
+  <img src="docs/assets/screenshots/queue-light.webp" alt="The queue: running jobs on two machines, a queued job with its predicted start, and recent results">
+</picture>
+
+## Features
+
+- **Any stack:** a project is an image, or a Dockerfile in your repository, plus the commands you already run.
+- **Your working tree:** runs the checkout as it is, uncommitted changes included. No push, no CI round trip.
+- **Services and caches:** Postgres or any container beside the job, with readiness checks, and cache volumes per project.
 - **No registry:** machines build the image from your repository and share it through the server.
-- **Smart scheduling:** uses learned costs, packing, fair share, preemption and each host's free memory.
-- **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint.
-- **Approvals:** agents attach screenshots, and a person approves in the web UI.
-- **Private:** one server in your tailnet. Machines need no git or registry access. Releases are signed.
+- **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, class limits and each host's free memory.
+- **Predictable queue:** every queued job says why it waits and when and where it should start.
+- **Live:** logs stream to the CLI and the web UI. Exit codes and output files come back.
+- **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint. Jobs show which agent session asked for them.
+- **Work view:** pull requests by stage, from building to released, with checks, reviews, the latest job per scope and the next release.
+- **Approvals:** agents attach screenshots, videos and preview links. A person approves in the web UI, and the agent waits for the decision.
+- **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service.
+- **Private:** one server in your tailnet, with scoped tokens or Cloudflare Access. Machines need no git or registry access. Releases are signed.
+
+<table>
+  <tr>
+    <td width="50%"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/work-dark.webp">
+  <img src="docs/assets/screenshots/work-light.webp" alt="The Work view: pull requests by stage with checks, reviews and jobs">
+</picture></td>
+    <td width="50%"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/approvals-dark.webp">
+  <img src="docs/assets/screenshots/approvals-light.webp" alt="An approval: the agent's summary, screenshots in light and dark, and a preview link">
+</picture></td>
+  </tr>
+</table>
 
 ## Quickstart
 
