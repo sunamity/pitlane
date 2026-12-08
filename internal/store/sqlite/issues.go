@@ -114,36 +114,40 @@ func (t *txn) indexIssue(ctx context.Context, org string, r issueRow) error {
 }
 
 // backfillIssues indexes the issues written before lists were filtered in the store (v0.6.0):
-// those whose search text is still empty. It runs at every open and finds none once done.
+// those whose search text is still empty. It runs at every open and finds none once done. It
+// reads the rows themselves, so an issue whose project's key row is missing is indexed too
+// (without its id in the search text) rather than failing the open.
 func (s *Store) backfillIssues(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT org, project, number FROM issues WHERE search = ''`)
+	rows, err := s.db.QueryContext(ctx, `SELECT i.org, i.project, i.number, COALESCE(k.key, ''), i.title, i.status, i.priority, i.labels, i.assignee
+		FROM issues i LEFT JOIN issue_projects k ON k.org = i.org AND k.project = i.project WHERE i.search = ''`)
 	if err != nil {
 		return err
 	}
-	type ref struct {
-		org, project string
-		number       int
+	type todo struct {
+		org string
+		r   issueRow
 	}
-	var todo []ref
+	var all []todo
 	for rows.Next() {
-		var r ref
-		if err := rows.Scan(&r.org, &r.project, &r.number); err != nil {
+		var d todo
+		var key, labels, assignee string
+		if err := rows.Scan(&d.org, &d.r.Project, &d.r.Number, &key, &d.r.Title, &d.r.Status, &d.r.Priority, &labels, &assignee); err != nil {
 			rows.Close()
 			return err
 		}
-		todo = append(todo, r)
+		if key != "" {
+			d.r.Key = api.IssueID(key, d.r.Number)
+		}
+		d.r.Labels, d.r.Assignee = emptyIfNil(fromJSON[[]string](labels)), fromJSON[*api.Assignee](assignee)
+		all = append(all, d)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(todo) == 0 {
+	if err := rows.Err(); err != nil || len(all) == 0 {
 		return err
 	}
 	return s.tx(ctx, func(t *txn) error {
-		for _, ref := range todo {
-			r, err := getIssue(ctx, t, ref.org, ref.project, ref.number)
-			if err != nil {
-				return err
-			}
-			if err := t.indexIssue(ctx, ref.org, r); err != nil {
+		for _, d := range all {
+			if err := t.indexIssue(ctx, d.org, d.r); err != nil {
 				return err
 			}
 		}

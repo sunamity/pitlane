@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"image/color"
 	"net/http"
@@ -173,7 +174,11 @@ func TestIssues(t *testing.T) {
 	if len(second.Issues) != 1 || second.Issues[0].Key == first.Issues[0].Key || second.Next != "" {
 		t.Fatalf("second page: %+v", second)
 	}
-	h.fail("GET", "/v1/issues?cursor=nope", agent, nil, api.CodeBadRequest)
+	for _, bad := range []string{"nope", base64.RawURLEncoding.EncodeToString([]byte("[1]"))} { // a short one is no start of the list
+		if e, _ := h.fail("GET", "/v1/issues?cursor="+bad, agent, nil, api.CodeBadRequest); e.Next == "" {
+			t.Errorf("cursor %q: no next step: %+v", bad, e)
+		}
+	}
 	var latest api.Issue
 	h.call("GET", "/v1/issues/DEMO-1?activity_limit=2", agent, nil, &latest)
 	if len(latest.Activity) != 2 || !latest.EarlierActivity {

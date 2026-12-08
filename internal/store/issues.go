@@ -318,14 +318,24 @@ func (c IssueCursor) String() string {
 }
 
 // ParseIssueCursor reads a cursor issues.list handed out.
+// A cursor is all of its five fields, each of its type and in range: a short or malformed one
+// is refused, never read as the start of the list.
 func ParseIssueCursor(s string) (IssueCursor, error) {
 	var c IssueCursor
+	bad := api.E(api.CodeBadRequest, "issues.list without cursor, then pass each page's next as it is", "cursor %q is not one issues.list handed out", s)
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	if err == nil {
-		err = json.Unmarshal(b, &[]any{&c.Status, &c.Priority, &c.Updated, &c.Project, &c.Number})
+	var fields []json.RawMessage
+	if err != nil || json.Unmarshal(b, &fields) != nil || len(fields) != 5 {
+		return c, bad
 	}
-	if err != nil {
-		return c, badIssue("cursor %q: pass next from the previous page as it is", s)
+	for i, dst := range []any{&c.Status, &c.Priority, &c.Updated, &c.Project, &c.Number} {
+		if string(fields[i]) == "null" || json.Unmarshal(fields[i], dst) != nil {
+			return c, bad
+		}
+	}
+	if c.Status < -1 || c.Status >= len(api.IssueStatuses) || c.Priority < -1 || c.Priority >= len(api.IssuePriorities) || c.Updated < 0 ||
+		!ValidName(c.Project) || c.Number <= 0 {
+		return c, bad
 	}
 	return c, nil
 }

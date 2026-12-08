@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -316,7 +317,47 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, repairs+addedIndexes); err != nil {
 		return err
 	}
-	return s.backfillIssues(ctx)
+	if err := s.backfillIssues(ctx); err != nil {
+		return err
+	}
+	return s.rerankIssues(ctx)
+}
+
+// issueRanks names the order issues' stored status and priority ranks follow (meta
+// issue_ranks): when api.IssueStatuses or api.IssuePriorities change, the next open recomputes
+// every issue's ranks.
+func issueRanks() string {
+	return strings.Join(api.IssueStatuses, ",") + ";" + strings.Join(api.IssuePriorities, ",")
+}
+
+// rerankIssues recomputes issues' status_rank and priority_rank when they were stored in another
+// order than this build's (or by a build that did not record one), in one statement.
+func (s *Store) rerankIssues(ctx context.Context) error {
+	var stored string
+	err := s.db.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'issue_ranks'`).Scan(&stored)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if stored == issueRanks() {
+		return nil
+	}
+	rank := func(column string, order []string, args *[]any) string {
+		q := `CASE ` + column
+		for i, v := range order {
+			q += ` WHEN ? THEN ?`
+			*args = append(*args, v, i)
+		}
+		return q + ` ELSE -1 END` // as store.IssueRank ranks a value it does not know
+	}
+	var args []any
+	q := `UPDATE issues SET status_rank = ` + rank("status", api.IssueStatuses, &args) + `, priority_rank = ` + rank("priority", api.IssuePriorities, &args)
+	return s.tx(ctx, func(t *txn) error {
+		if _, err := t.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+		_, err := t.ExecContext(ctx, `INSERT INTO meta (k, v) VALUES ('issue_ranks', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, issueRanks())
+		return err
+	})
 }
 
 func (s *Store) Close() error                  { return s.db.Close() }
