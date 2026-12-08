@@ -1,0 +1,35 @@
+# The owner approves a pull request by adding the `approved` label: the `owner-approved` check,
+# required on main, passes only then. A new push removes the label, so changed code needs a new
+# approval. Agents push with the owner's token, so GitHub's own reviews cannot tell them apart;
+# they never add this label.
+name: approval
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  owner-approved:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: A new push needs a new approval
+        if: github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'approved')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: gh pr edit "$PR" --repo "$REPO" --remove-label approved
+      - name: Approved by the owner
+        env:
+          APPROVED: ${{ github.event.action != 'synchronize' && contains(github.event.pull_request.labels.*.name, 'approved') }}
+        run: |
+          if [ "$APPROVED" != true ]; then
+            echo "::error::Waiting for the owner's approval: add the 'approved' label to merge."
+            exit 1
+          fi
+          echo "approved"
