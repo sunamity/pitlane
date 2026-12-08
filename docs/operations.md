@@ -138,6 +138,32 @@ With `build`, the machines build the project's image from its own repository and
 
 The image is keyed by the context's content, the Dockerfile, the args and the base image: a commit that leaves `ci/` alone reuses it; an upgraded Pitlane release builds it again on the new base.
 
+### Import from Linear
+
+`pitlane issue import linear` copies a Linear team's issues into a project's issues (architecture §12), keeping their numbers: Linear's `WEB-12` becomes Pitlane's `WEB-12`. So the project's issue key must be the team's key: set `issues: { key: WEB }` in the project spec and apply it before the project has issues (the importer refuses otherwise and says so).
+
+1. In Linear's settings, create a personal API key (the importer only reads with it).
+2. With an admin token (`issues.import` is admin only), dry-run first, then import:
+
+```sh
+export LINEAR_API_KEY=lin_api_...        # read from the environment only, never printed
+pitlane issue import linear --team WEB --project web-app --dry-run
+pitlane issue import linear --team WEB --project web-app                # open issues
+pitlane issue import linear --team WEB --project web-app --state all    # also completed and canceled ones
+```
+
+It prints a line per issue and a summary: created, updated, unchanged, comments and images added, and what it skipped and why (`--json` for the report). Run it again as often as you like until you switch over: an issue imported before is updated in place (only the fields that changed, each recorded in its activity), and only comments and images it lacks are added. Fields changed in Pitlane since are overwritten with Linear's. Without `--state all`, a re-run does not see issues closed in Linear since the last one.
+
+What is mapped:
+
+- id `WEB-12` → number 12; title (one line, at most 200 bytes); description → body; Linear's issue id and URL → `external`.
+- State type: triage and backlog → `backlog`, unstarted → `todo`, started → `in_progress` (`in_review` when the state's name contains "review"), completed → `done`, canceled → `cancelled`; `closed_at` from Linear's completion or cancellation time.
+- Priority: urgent, high, medium, low, none. Labels by name (at most 20). Assignee and author by email (else by name), as a person.
+- Comments with their author (a bot's name, else `linear`) and time, oldest first; threads are flattened.
+- Images in descriptions and comments hosted by Linear (`uploads.linear.app`, fetched with the API key): PNG, JPEG, GIF and WebP up to 25 MiB are copied in as attachments of the body or of their comment, captioned `linear: <source URL>`, which is how a re-run knows they are there. The Markdown keeps the original link: rewriting it is not possible for comments (an activity entry never changes), and the web UI shows attachments, not inline images. The API key is sent to Linear's API and upload host only.
+
+Not imported: sub-issue and other relations, cycles, projects and milestones, estimates and due dates, reactions, archived issues, attachments that are not images (files, Linear's link attachments), and images hosted elsewhere (their links stay as they are). A description over 64 KiB skips its issue, and a comment over 16 KiB (or without text) is skipped; both are listed. A comment edited in Linear after it was imported keeps its first text. An imported issue with images shows the import time as its `updated_at`.
+
 ## 4. Network: one tailnet or a shared node
 
 The server listens only on its tailnet address. A machine reaches it in one of two ways:

@@ -522,14 +522,16 @@ func testIssueImport(t *testing.T, e *env) {
 	}
 	before := len(e.events())
 	again, err := e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
-	if err != nil || again.Created || again.Comments != 0 || again.Issue.Revision != is.Revision || len(again.Issue.Activity) != 2 || len(e.events()) != before {
+	if err != nil || again.Created || again.Comments != 0 || len(again.Fields) != 0 || again.Issue.Revision != is.Revision || len(again.Issue.Activity) != 2 ||
+		len(e.events()) != before {
 		t.Fatalf("an identical import: %+v %v", again, err)
 	}
 	// A new comment and a changed status.
 	in.Comments = append(in.Comments, api.ImportComment{ExternalID: "c2", By: "lead@example.com", At: created.Add(2 * time.Minute), Body: "second"})
 	in.Status, in.ClosedAt = api.IssueTodo, nil
 	again, err = e.s.ImportIssue(e.ctx, org, "demo", in, "importer")
-	if err != nil || again.Comments != 1 || again.Issue.Status != api.IssueTodo || again.Issue.ClosedAt != nil || again.Issue.Revision != 2 {
+	if err != nil || again.Comments != 1 || again.Issue.Status != api.IssueTodo || again.Issue.ClosedAt != nil || again.Issue.Revision != 2 ||
+		!slices.Equal(again.Fields, []string{api.ActStatus}) {
 		t.Fatalf("an import with changes: %+v %v", again, err)
 	}
 	if next := e.issue(store.IssueInput{Title: "new"}); next.Key != "DEMO-13" {

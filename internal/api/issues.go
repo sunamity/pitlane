@@ -388,6 +388,9 @@ type IssueImportResult struct {
 	Issue    Issue `json:"issue"`
 	Created  bool  `json:"created"`  // a new issue, not an update of an earlier import
 	Comments int   `json:"comments"` // comments added now
+	// Fields are the fields an update of an earlier import changed (title, body_edited, status,
+	// priority, labels, assignee, closed_at, external); none when nothing changed.
+	Fields []string `json:"fields,omitempty"`
 }
 
 // Event types of issues. Their data carries the issue's key and number and which fields changed,

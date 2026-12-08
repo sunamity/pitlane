@@ -713,6 +713,7 @@ func (s *Store) ImportIssue(ctx context.Context, org, project string, in api.Iss
 				return err
 			}
 		case len(fields) > 0 || res.Comments > 0:
+			res.Fields = fields
 			if len(fields) > 0 {
 				r.Revision++
 			}
