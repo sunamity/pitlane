@@ -1,12 +1,12 @@
 # The macOS menu bar app
 
-Pitlane.app puts your Pitlane server in the macOS menu bar: the approvals waiting for you, the jobs running and just finished, and this Mac's machine, with notifications when something needs you. It talks to the server's API with a token of its own; the web UI stays the place for everything else (rows and notifications open it).
+Pitlane.app puts your Pitlane server in the macOS menu bar: the approvals waiting for you, the jobs running and just finished, and this Mac's machine, with notifications when something needs you. It talks to the server's API with a token of its own; the web UI stays the place for everything else (rows and notifications open it). The app never decides approvals: it opens them in the web UI, where you decide as yourself.
 
 Requirements: macOS 13 (Ventura) or later, Apple silicon or Intel (one universal app), and a network path to the server (the tailnet, as for the CLI).
 
 ## Install
 
-**On a machine** (a Mac that runs jobs): the [machine installer](operations.md#5-add-a-machine) installs the app into `~/Applications/Pitlane.app` and opens it once. It downloads `pitlane-macos-app.zip` from the server and checks it against the release's signed `SHA256SUMS`, exactly like the `pitlane` binary. Re-running the installer replaces the app only when the release has a new one. `--no-app` skips it. The installer runs as you, not root, for the app: it goes into your home folder.
+**On a Mac that is also a machine** (your own Mac that runs jobs): add `--app` to the [machine installer](operations.md#5-add-a-machine)'s command (`… | sh -s -- --server … --app`). It then installs the app into `~/Applications/Pitlane.app` and opens it once. It downloads `pitlane-macos-app.zip` from the server and checks it against the release's signed `SHA256SUMS`, exactly like the `pitlane` binary: a mismatch stops the installer. Any other trouble with the app (no zip on the server, a zip that does not unpack) is a warning, and the machine is set up without it. Re-running the installer with `--app` replaces the app only when the release has a new one. Without `--app` (the default, for build machines) there is no app; `--no-app` is still accepted and changes nothing. The app needs a desktop: when you have no desktop session on the Mac (a build machine reached over SSH with nobody logged in), `--app` is skipped with a warning. The installer runs as you, not root, for the app: it goes into your home folder.
 
 **On any other Mac** (yours, which runs no jobs), take the zip from your server, which serves the release files to anything on the tailnet, and check it against the signed list like the installer does:
 
@@ -42,20 +42,34 @@ Click the icon (a P), then the gear, or Sign in…. The app asks for:
   The secret is shown once; paste it into the app. The app keeps it in the login Keychain (service `dev.pitlane.menubar`), never in a file. **Use the pitlane CLI's login** fills in the CLI's token instead, which works, but a token of its own can be revoked alone (`pitlane token revoke macbook-menubar`) and names the app in the audit trail.
 - **Web UI address** (optional): when people use the web UI through a tunnel ([operations §6](operations.md#the-ui-through-a-tunnel-behind-cloudflare-access)), its https address; rows and notifications open pages there. Empty: the server's own address.
 
+The app sends its token as a bearer token with each request and opens no web session.
+
 What the token's scope allows (Settings lists it, and greys out with the reason what it does not allow):
 
-| scope | the app can |
+| the app | needs |
 |---|---|
-| `read` | show approvals, jobs and machines, and notify |
-| `submit` | also cancel the token's own jobs |
-| `operate` | also approve or request changes, cancel any job, pause and resume this Mac |
+| show jobs and machines, notify about jobs | `read` |
+| show approvals and notify about them | `read`, for projects without `vcs`; for a project with `vcs`, its `vcs.expose` scope (default `operate`) |
+| notify about merged pull requests and releases (the Work view) | the project's `vcs.expose` scope (default `operate`) |
+| cancel any job | `operate` |
+| pause and resume this Mac | `operate` |
 
-**Deciding approvals.** The server never lets a bearer token decide (`approvals.decide` is a people operation). The app does what the web UI's token login does: it opens a web session with its token (`POST /v1/session`), and decides in that session, with its CSRF token. So the decision is recorded as the app's token (`macbook-menubar`). The server refuses that when a proxy login (Cloudflare Access) is configured, since then only a person's proxy identity may decide; the app then shows the buttons greyed out with the server's hint, and you decide in the web UI. As in the web UI, the token that requested or attached to a round cannot decide it, and Request changes needs a comment.
+So `operate` is the scope to give it. `read` is enough to watch jobs and machines, and the approvals of projects that set `vcs.expose: read` or have no `vcs`. `submit` adds nothing: it cancels only the token's own jobs, and the app submits none.
+
+**Approvals open in the browser.** The app never decides an approval. A row's **Review…** button, a click on the row, and an approval notification (clicking it, or its **Open** button) all open that approval in the web UI (`/approvals?project=<project>#approval-<id>`, at the web UI address when you set one). There you decide as yourself, signed in the way the web UI asks: with a person's token, or through the proxy login (Cloudflare Access) when the server has one. It works the same with or without Cloudflare Access, and the decision is recorded under your name, not the app's token.
+
+**Plain http and App Transport Security.** macOS lets apps use plain `http://` only to some hosts. Pitlane.app allows it to `*.ts.net` names (MagicDNS on the tailnet, which WireGuard encrypts), to `localhost`, `.local` names, names without a dot and IP addresses. For any other host, e.g. `http://pitlane.example.com:7420`, macOS blocks the connection: the app says so ("macOS blocks plain http to … (App Transport Security): use https, or the server's *.ts.net name") instead of just showing offline. Use the server's `*.ts.net` address, or https (a tunnel, or `tailscale serve`).
+
+**The Keychain after an update.** The app is signed ad hoc, so each build has a different signature, and macOS may not hand the token saved by an older build to a newer one. The app never waits on a Keychain prompt for it: when it cannot read the token, the menu and Settings say so and ask you to sign in again (paste the token, or make a new one). If saving then fails because the old item is still there, delete it and sign in again:
+
+```sh
+security delete-generic-password -s dev.pitlane.menubar
+```
 
 ## The menu
 
 - **Header**: `Pitlane · <server host>`, online, connecting or offline (with the reason and Retry), and the gear for Settings (⌘,).
-- **Waiting for you**: pending approvals, newest first: the title, who asked (the agent, else the token), the project and the pull request or branch. Approve, or Request changes… with a comment. Clicking a row opens the approvals page.
+- **Waiting for you**: pending approvals, newest first: the title, who asked (the agent, else the token), the project and the pull request or branch. **Review…** (or a click on the row) opens that approval in the web UI, where you decide.
 - **Running**: queued and running jobs (running first, longest-running first): project, scope, branch, how long, and a cancel button. Clicking opens the job's page with its live log.
 - **Recent**: the last five finished jobs, ✓ or ✗, how long ago.
 - **This Mac**: only when this Mac is a machine of that server (`~/.config/pitlane/agent.yaml` names the same server): its state, CPU and memory, Pause (takes no new jobs; running ones finish) and Resume.
@@ -79,14 +93,14 @@ macOS asks once whether Pitlane may notify. Each kind can be turned off in Setti
 
 | notification | default |
 |---|---|
-| an approval waits for you, with Approve and Request changes buttons | on |
+| an approval waits for you, with an Open button | on |
 | your job failed (also lost or error) | on |
 | your job passed | off |
 | a pull request merged | on |
 | a release was published | on |
 | this Mac stopped taking jobs (its agent went offline) | off |
 
-Clicking a notification opens its page in the web UI. An approval's notification goes away when it is decided anywhere. A cancelled job notifies nobody (someone chose it). Events older than ten minutes, e.g. replayed after the Mac slept, update the menu but do not notify. Merges and releases come from each project's Work view (projects with `vcs`), so they need a token that may read it (`vcs.expose`, default `operate`); the app compares it when the server says it changed.
+Clicking a notification opens its page in the web UI; an approval's notification opens that approval, as its Open button does. An approval's notification goes away when it is decided. A cancelled job notifies nobody (someone chose it). Events older than ten minutes, e.g. replayed after the Mac slept, update the menu but do not notify. Merges and releases come from each project's Work view (projects with `vcs`), so they need a token that may read it (`vcs.expose`, default `operate`); the app compares it when the server says it changed.
 
 ## How it stays current
 
@@ -113,8 +127,9 @@ Revoke its token on the server: `pitlane token revoke macbook-menubar`.
 ## Limits
 
 - One server at a time.
-- Not notarized: see Gatekeeper above. No automatic updates: the machine installer updates it on a machine; elsewhere, download the new zip.
-- Approving goes through a web session of the app's token, so the decision is the token's, not a person's identity; on a server with a proxy login the app cannot decide.
+- Not notarized: see Gatekeeper above. No automatic updates: the machine installer with `--app` updates it on a machine; elsewhere, download the new zip. After an update you may have to sign in again (the Keychain, above).
+- It does not decide approvals; it opens them in the web UI.
+- Plain http only to `*.ts.net`, local names and IP addresses (App Transport Security, above).
 - "Your jobs" are by token name (above); a token shared by several people counts for each of them.
 - Merged pull requests and releases are noticed only while the app runs (it compares the Work view before and after).
 - The app shows no logs; the rows open the web UI for them.

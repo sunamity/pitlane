@@ -63,24 +63,9 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(a.agent?.sessionTitle, "Login form")
         XCTAssertEqual(a.request, 1)
         XCTAssertNotNil(a.headSha)
-
-        // What the app sends back: the request, evidence and head it showed.
-        let body = try PitlaneJSON.encoder().encode(DecideRequest(approve: false, comment: "Smaller, please", on: a))
-        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(obj["decision"] as? String, "changes_requested")
-        XCTAssertEqual(obj["comment"] as? String, "Smaller, please")
-        XCTAssertEqual(obj["request"] as? Int, 1)
-        XCTAssertEqual(obj["evidence"] as? Int, 0)
-        XCTAssertEqual(obj["head_sha"] as? String, a.headSha)
     }
 
-    func testSessionMeProjectsWork() throws {
-        let s = try decodeFixture(SessionInfo.self, "session.json")
-        XCTAssertEqual(s.people, true)
-        XCTAssertEqual(s.user, "menubar")
-        XCTAssertFalse(s.csrf.isEmpty)
-        XCTAssertNil(s.decideHint)
-
+    func testMeProjectsWork() throws {
         let me = try decodeFixture(Me.self, "me.json")
         XCTAssertEqual(me.name, "menubar")
         XCTAssertEqual(me.scopes, ["operate"])

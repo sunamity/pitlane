@@ -8,9 +8,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var state = MonitorState()
     @Published private(set) var settings: AppSettings
     @Published private(set) var hasToken = false
+    /// Why the saved token could not be used (the Keychain did not hand it over): sign in again.
+    @Published private(set) var tokenProblem: String?
     /// The last action's error, shown in the menu until the next action.
     @Published var actionError: String?
-    /// Actions under way, by approval or job id: their buttons wait.
+    /// Actions under way, by job id (or "machine"): their buttons wait.
     @Published private(set) var busy = Set<String>()
     @Published private(set) var loginItemEnabled = LoginItem.isEnabled
     @Published private(set) var loginItemNeedsApproval = LoginItem.needsApproval
@@ -30,21 +32,8 @@ final class AppModel: ObservableObject {
         monitor.onNotify = { [weak self] n in self?.notifier.post(n) }
         monitor.onRetract = { [weak self] ids in self?.notifier.retract(ids) }
         notifier.onOpen = { openURL($0) }
-        notifier.onDecide = { [weak self] id, approve, comment in
-            guard let self else { return }
-            Task { @MainActor in
-                do {
-                    try await self.monitor.decide(approvalID: id, approve: approve, comment: comment)
-                } catch {
-                    self.notifier.post(title: "Pitlane could not record the decision", body: PitlaneMonitor.describe(error))
-                }
-            }
-        }
         notifier.setUp()
-        if !s.server.isEmpty, let token = Keychain.read() {
-            hasToken = true
-            monitor.start(token: token)
-        }
+        connectWithSavedToken()
     }
 
     var identity: Identity { monitor.identity }
@@ -53,12 +42,33 @@ final class AppModel: ObservableObject {
 
     // ---- sign-in ----
 
+    /// Connects with the token in the Keychain, if it can be read without asking.
+    private func connectWithSavedToken() {
+        guard !settings.server.isEmpty else { return }
+        switch Keychain.read() {
+        case .token(let t):
+            tokenProblem = nil
+            hasToken = true
+            monitor.start(token: t)
+        case .missing:
+            hasToken = false
+        case .unreadable(let why):
+            hasToken = false
+            monitor.stop()
+            tokenProblem = "macOS did not let this version of Pitlane read its saved token (\(why)). "
+                + "That happens after an update, since the app is signed ad hoc. Sign in again with the token."
+        }
+    }
+
     /// Checks the token against the server (session.me), keeps it in the Keychain and connects.
     func signIn(server: String, token: String, webURL: String) async throws -> Me {
         let srv = normalizeServer(server)
         let tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard URL(string: srv)?.host != nil else {
             throw APIError(status: 0, code: "bad_server", message: "Enter the server's address, e.g. http://pitlane.example.ts.net:7420.")
+        }
+        if let why = AppTransport.blockedReason(server: srv) {
+            throw APIError(status: 0, code: "insecure_http", message: why)
         }
         guard !tok.isEmpty else { throw APIError(status: 0, code: "no_token", message: "Paste a token.") }
         let me = try await PitlaneClient(server: srv, token: tok).me()
@@ -70,6 +80,7 @@ final class AppModel: ObservableObject {
         s.server = srv
         s.webURL = normalizeServer(webURL)
         apply(s)
+        tokenProblem = nil
         hasToken = true
         monitor.start(token: tok)
         return me
@@ -79,6 +90,7 @@ final class AppModel: ObservableObject {
         monitor.stop()
         Keychain.delete()
         hasToken = false
+        tokenProblem = nil
     }
 
     /// The pitlane CLI's login on this Mac, to prefill the sign-in.
@@ -93,7 +105,6 @@ final class AppModel: ObservableObject {
         settings = s
         SettingsStore.save(s)
         monitor.update(settings: s)
-        objectWillChange.send()
     }
 
     func update(_ change: (inout AppSettings) -> Void) {
@@ -109,8 +120,7 @@ final class AppModel: ObservableObject {
         } catch {
             actionError = "Launch at login: \(error.localizedDescription)"
         }
-        loginItemEnabled = LoginItem.isEnabled
-        loginItemNeedsApproval = LoginItem.needsApproval
+        refreshLoginItem()
     }
 
     func refreshLoginItem() {
@@ -125,13 +135,12 @@ final class AppModel: ObservableObject {
     }
 
     func retry() {
-        if let token = Keychain.read(), !settings.server.isEmpty {
-            monitor.start(token: token)
-        }
+        connectWithSavedToken()
     }
 
-    func decide(_ a: Approval, approve: Bool, comment: String? = nil) {
-        run(a.id) { try await self.monitor.decide(approvalID: a.id, approve: approve, comment: comment) }
+    /// Opens the approval in the web UI, where a person decides as themselves.
+    func review(_ a: Approval) {
+        openURL(links?.approval(a))
     }
 
     func cancel(_ j: Job) {

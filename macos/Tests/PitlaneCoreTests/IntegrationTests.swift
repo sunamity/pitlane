@@ -24,11 +24,13 @@ final class IntegrationTests: XCTestCase {
         m.start(token: token)
         defer { m.stop() }
 
-        // Signed in, the lists read: the queued job is there, the token may decide.
-        await eventually("live") { m.state.connection == .live }
+        // Signed in, the lists read, the stream open (it answers by the server's first ping at
+        // the latest): the queued job is there.
+        let started = Date()
+        await eventually("live", timeout: 30) { m.state.connection == .live }
+        print("online after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
         XCTAssertEqual(m.state.capabilities?.tokenName, "menubar")
         XCTAssertEqual(m.state.capabilities?.scopes, ["operate"])
-        XCTAssertEqual(m.state.capabilities?.mayDecide, true)
         XCTAssertEqual(m.state.active(.mine, m.identity).map(\.id), [jobID])
         XCTAssertEqual(m.state.jobs[jobID]?.ref, "feature/login")
 
@@ -44,18 +46,12 @@ final class IntegrationTests: XCTestCase {
         await eventually("the approval notified") { notes.contains { $0.kind == .approvalRequested } }
         let note = try XCTUnwrap(notes.first { $0.kind == .approvalRequested })
         XCTAssertEqual(note.title, "coder wants to Login form")
-        XCTAssertEqual(note.url?.absoluteString, server + "/approvals?project=demo")
         XCTAssertEqual(m.state.icon(.mine, m.identity).badge, "1")
-
-        // Approve it from the app (a web session opened with the app's token).
-        let approvalID = try XCTUnwrap(note.approvalID)
-        try await m.decide(approvalID: approvalID, approve: true)
-        XCTAssertTrue(m.state.pendingApprovals.isEmpty)
-        let client = PitlaneClient(server: server, token: token)
-        let decided = try await client.approvals(state: "decided")
-        let d = try XCTUnwrap(decided.first { $0.id == approvalID })
-        XCTAssertEqual(d.state, ApprovalState.approved)
-        XCTAssertEqual(d.decision?.by, "menubar")
+        // It opens the approval in the web UI, where a person decides as themselves.
+        let a = try XCTUnwrap(m.state.pendingApprovals.first)
+        XCTAssertEqual(a.subject, "branch:feature/login")
+        XCTAssertEqual(note.url?.absoluteString, server + "/approvals?project=demo#approval-" + a.id)
+        XCTAssertEqual(m.links?.approval(a), note.url)
 
         // Cancel the queued job: the stream says it finished, cancelled.
         try await m.cancel(jobID: jobID)
@@ -66,6 +62,5 @@ final class IntegrationTests: XCTestCase {
         // A cancellation is someone's choice: no notification.
         XCTAssertFalse(notes.contains { $0.kind == .jobFailed })
         XCTAssertTrue(types.contains(EventType.approvalRequested))
-        XCTAssertTrue(types.contains(EventType.approvalDecided))
     }
 }

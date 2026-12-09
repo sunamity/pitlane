@@ -90,7 +90,9 @@ private struct Content: View {
             if let why = offline(s.connection) {
                 Notice(text: why, button: "Retry") { model.retry() }
             }
-            if !model.hasToken {
+            if let why = model.tokenProblem {
+                Notice(text: why, button: "Sign in again…") { SettingsWindow.show(model) }
+            } else if !model.hasToken {
                 Notice(text: "Sign in with a server address and a token.", button: "Sign in…") { SettingsWindow.show(model) }
             }
             if let err = model.actionError {
@@ -205,66 +207,31 @@ private struct ApprovalRow: View {
     @EnvironmentObject var model: AppModel
     let approval: Approval
     let now: Date
-    @State var asking = false
-    @State var comment = ""
 
     var body: some View {
         let a = approval
-        let caps = model.state.capabilities
-        let blocked = caps?.decideBlocked
-        let busy = model.busy.contains(a.id)
-        VStack(alignment: .leading, spacing: 4) {
-            LinkRow(url: model.links?.approvals(project: a.project)) {
+        // The app never decides: the approval opens in the web UI, where you decide as yourself.
+        HStack(spacing: 0) {
+            LinkRow(url: model.links?.approval(a)) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(a.displayTitle).lineLimit(1)
                     Text(detail(a)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }
-            HStack {
-                Button("Approve") { model.decide(a, approve: true) }
-                    .disabled(blocked != nil || busy)
-                Button(asking ? "Cancel" : "Request changes…") { asking.toggle() }
-                    .disabled(blocked != nil || busy)
-                if busy { ProgressView().controlSize(.small) }
-            }
-            .help(blocked ?? "Decided as \(caps?.tokenName ?? "this token") through a web session of this token")
-            .padding(.horizontal, 12)
-            .padding(.leading, 22)
-            if asking {
-                HStack {
-                    TextField("What should change?", text: $comment)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(send)
-                    Button("Send", action: send)
-                        .disabled(comment.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-                .padding(.horizontal, 12)
-                .padding(.leading, 22)
-            }
-            if let b = blocked {
-                Text(b).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12).padding(.leading, 22)
-            }
+            Button("Review\u{2026}") { model.review(a) }
+                .help("Open this approval in the web UI, where you decide as yourself")
+                .padding(.trailing, 12)
         }
         .padding(.bottom, 4)
-    }
-
-    func send() {
-        let c = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !c.isEmpty else { return }
-        model.decide(approval, approve: false, comment: c)
-        asking = false
-        comment = ""
     }
 
     func detail(_ a: Approval) -> String {
         var parts = [a.requester, a.project]
         if let n = a.pr, n > 0 { parts.append("#\(n)") } else if let b = a.branch, !b.isEmpty { parts.append(b) }
         if let t = a.requestedAt { parts.append(Format.ago(t, now: now)) }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: " \u{00B7} ")
     }
 }
 

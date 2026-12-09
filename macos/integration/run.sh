@@ -3,7 +3,7 @@
 # from this checkout, starts it on loopback with a temporary data directory, creates the app's
 # operate token, an agent's submit token and a queued job, then runs the Swift integration test
 # (macos/Tests/PitlaneCoreTests/IntegrationTests.swift), which lists, follows the event stream,
-# approves a request the agent makes and cancels the job.
+# is notified of the approval an agent requests (with the web UI link it opens) and cancels the job.
 #
 #   macos/integration/run.sh                    # on macOS, with Go and Swift
 #   IT_SKIP_SWIFT=1 macos/integration/run.sh    # anywhere: start and seed the server, check it with curl

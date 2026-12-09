@@ -92,10 +92,10 @@ final class FakeTransport: HTTPTransport, @unchecked Sendable {
 
 func json(_ v: Any) -> Data { try! JSONSerialization.data(withJSONObject: v) }
 
-/// Waits (up to 5 s) until cond holds, checking on the main actor.
+/// Waits (up to `timeout` seconds) until cond holds, checking on the main actor.
 @MainActor
-func eventually(_ what: String, _ cond: () -> Bool) async {
-    for _ in 0..<500 {
+func eventually(_ what: String, timeout: Double = 5, _ cond: () -> Bool) async {
+    for _ in 0..<Int(timeout * 100) {
         if cond() { return }
         try? await Task.sleep(nanoseconds: 10_000_000)
     }

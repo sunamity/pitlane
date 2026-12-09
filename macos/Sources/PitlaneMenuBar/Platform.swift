@@ -4,9 +4,23 @@ import PitlaneCore
 import Security
 import ServiceManagement
 
+/// What reading the token from the Keychain gave.
+enum KeychainRead: Equatable {
+    case token(String)
+    case missing
+    /// There is one, but macOS did not hand it over without asking (or refused): an update
+    /// changes the ad-hoc signature, and the login Keychain then no longer trusts the app.
+    case unreadable(String)
+}
+
 /// The app's token in the login Keychain (a generic password, service dev.pitlane.menubar):
 /// never in the settings file. uninstall.sh deletes it with
 /// `security delete-generic-password -s dev.pitlane.menubar`.
+///
+/// The app is signed ad hoc, so each build is another app to the Keychain, which may ask
+/// whether the new one may read the old item. The app never lets it ask (that would block a
+/// launch at login with nobody at the screen): such an item reads as unreadable, and the menu
+/// says to sign in again, which replaces it.
 enum Keychain {
     static let service = "dev.pitlane.menubar"
     static let account = "token"
@@ -17,14 +31,34 @@ enum Keychain {
          kSecAttrAccount as String: account]
     }
 
-    static func read() -> String? {
+    /// A query that fails instead of showing a dialog.
+    private static var quiet: [String: Any] {
         var q = base
+        q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        return q
+    }
+
+    static func read() -> KeychainRead {
+        var q = quiet
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        let s = String(decoding: data, as: UTF8.self)
-        return s.isEmpty ? nil : s
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        switch status {
+        case errSecSuccess:
+            guard let data = out as? Data, !data.isEmpty else { return .missing }
+            return .token(String(decoding: data, as: UTF8.self))
+        case errSecItemNotFound:
+            return .missing
+        default:
+            return .unreadable(message(status))
+        }
+    }
+
+    /// The token, when it can be read without asking.
+    static var token: String? {
+        if case .token(let t) = read() { return t }
+        return nil
     }
 
     static func save(_ token: String) throws {
@@ -35,13 +69,20 @@ enum Keychain {
         q[kSecAttrLabel as String] = "Pitlane menu bar app token"
         let status = SecItemAdd(q as CFDictionary, nil)
         guard status == errSecSuccess else {
-            let why = SecCopyErrorMessageString(status, nil) as String? ?? "error \(status)"
-            throw APIError(status: 0, code: "keychain", message: "Could not save the token in the Keychain: \(why)")
+            var why = "Could not save the token in the Keychain: \(message(status))."
+            if status == errSecDuplicateItem {
+                why += " An older Pitlane's item is in the way: remove it with `security delete-generic-password -s \(service)` (or in Keychain Access), then sign in again."
+            }
+            throw APIError(status: 0, code: "keychain", message: why)
         }
     }
 
     static func delete() {
-        SecItemDelete(base as CFDictionary)
+        SecItemDelete(quiet as CFDictionary)
+    }
+
+    private static func message(_ status: OSStatus) -> String {
+        SecCopyErrorMessageString(status, nil) as String? ?? "error \(status)"
     }
 }
 

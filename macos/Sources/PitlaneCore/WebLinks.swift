@@ -26,6 +26,12 @@ public struct WebLinks: Equatable, Sendable {
         page("/approvals", query: project.map { ["project": $0] } ?? [:])
     }
 
+    /// One approval: the approvals page of its project, scrolled to its card (the web UI gives
+    /// each card the id approval-<id>). The person decides there, signed in as themselves.
+    public func approval(_ a: Approval) -> URL {
+        page("/approvals", query: ["project": a.project], fragment: "approval-" + a.id)
+    }
+
     public func work(project: String? = nil) -> URL {
         page("/work", query: project.map { ["project": $0] } ?? [:])
     }
@@ -34,13 +40,13 @@ public struct WebLinks: Equatable, Sendable {
         s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? s
     }
 
-    private func page(_ path: String, query: [String: String] = [:]) -> URL {
+    private func page(_ path: String, query: [String: String] = [:], fragment: String? = nil) -> URL {
         var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         var p = c.percentEncodedPath
         while p.hasSuffix("/") { p.removeLast() }
         c.percentEncodedPath = p + path
         c.queryItems = query.isEmpty ? nil : query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-        c.fragment = nil
+        c.fragment = fragment
         return c.url!
     }
 }

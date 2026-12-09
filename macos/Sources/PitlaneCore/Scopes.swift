@@ -19,46 +19,28 @@ public enum Scope: String, CaseIterable, Comparable, Sendable {
     }
 }
 
-/// What the app may do from the menu with its token, and why not.
+/// What the app may do from the menu with its token, and why not. The app never decides
+/// approvals: their rows and notifications open the approval in the web UI, where a person
+/// decides as themselves.
 public struct Capabilities: Equatable, Sendable {
     public var scopes: [String]
     /// The token's name (session.me).
     public var tokenName: String
-    /// Whether a web session opened with this token may decide approvals (session.get people).
-    /// nil: not known yet.
-    public var mayDecide: Bool?
-    /// Where to decide instead, when this login may not (session.get decide_hint).
-    public var decideHint: String?
 
-    public init(scopes: [String], tokenName: String, mayDecide: Bool? = nil, decideHint: String? = nil) {
+    public init(scopes: [String], tokenName: String) {
         self.scopes = scopes
         self.tokenName = tokenName
-        self.mayDecide = mayDecide
-        self.decideHint = decideHint
     }
 
     public var canRead: Bool { Scope.allows(scopes, .read) }
 
-    /// approvals.decide: operate, and a login the server lets decide.
-    public var canDecide: Bool { Scope.allows(scopes, .operate) && mayDecide != false }
-
     /// machines.pause / machines.resume: operate.
     public var canOperateMachines: Bool { Scope.allows(scopes, .operate) }
 
-    /// jobs.cancel: operate for any job; submit for the token's own.
+    /// jobs.cancel: operate for any job; submit for the token's own (the app's token submits
+    /// none, so in practice operate).
     public func canCancel(_ job: Job) -> Bool {
         Scope.allows(scopes, .operate) || Scope.allows(scopes, .submit) && job.submittedBy.caseInsensitiveCompare(tokenName) == .orderedSame
-    }
-
-    /// The reason a decision button is off, in plain words; nil when it is on.
-    public var decideBlocked: String? {
-        if !Scope.allows(scopes, .operate) {
-            return "Approving needs a token with the operate scope; this token has \(Capabilities.describe(scopes))."
-        }
-        if mayDecide == false {
-            return "This server lets only a person signed in to its web UI decide approvals" + (decideHint.map { ": \($0)" } ?? ".")
-        }
-        return nil
     }
 
     public var machinesBlocked: String? {
@@ -66,11 +48,7 @@ public struct Capabilities: Equatable, Sendable {
     }
 
     public func cancelBlocked(_ job: Job) -> String? {
-        if canCancel(job) { return nil }
-        if Scope.allows(scopes, .submit) {
-            return "This token may cancel only its own jobs; cancelling others' needs the operate scope."
-        }
-        return "Cancelling needs the submit scope (own jobs) or operate (any job); this token has \(Capabilities.describe(scopes))."
+        canCancel(job) ? nil : "Cancelling needs the operate scope; this token has \(Capabilities.describe(scopes))."
     }
 
     public static func describe(_ scopes: [String]) -> String {

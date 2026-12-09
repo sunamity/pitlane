@@ -19,29 +19,20 @@ final class ScopesTests: XCTestCase {
 
         let read = Capabilities(scopes: ["read"], tokenName: "menubar")
         XCTAssertTrue(read.canRead)
-        XCTAssertFalse(read.canDecide)
         XCTAssertFalse(read.canOperateMachines)
         XCTAssertFalse(read.canCancel(mine))
-        XCTAssertEqual(read.decideBlocked, "Approving needs a token with the operate scope; this token has read.")
-        XCTAssertNotNil(read.machinesBlocked)
-        XCTAssertTrue(read.cancelBlocked(mine)?.contains("submit scope") == true)
+        XCTAssertEqual(read.machinesBlocked, "Pausing a machine needs the operate scope; this token has read.")
+        XCTAssertEqual(read.cancelBlocked(mine), "Cancelling needs the operate scope; this token has read.")
 
         let submit = Capabilities(scopes: ["submit"], tokenName: "MenuBar")
-        XCTAssertTrue(submit.canCancel(mine)) // names compare without case
+        XCTAssertTrue(submit.canCancel(mine)) // its own: names compare without case
         XCTAssertFalse(submit.canCancel(theirs))
-        XCTAssertEqual(submit.cancelBlocked(theirs), "This token may cancel only its own jobs; cancelling others' needs the operate scope.")
-        XCTAssertNil(submit.cancelBlocked(mine))
+        XCTAssertNotNil(submit.cancelBlocked(theirs))
 
-        var operate = Capabilities(scopes: ["operate"], tokenName: "menubar")
-        XCTAssertTrue(operate.canDecide) // not known yet: allowed, the server decides
+        let operate = Capabilities(scopes: ["operate"], tokenName: "menubar")
         XCTAssertTrue(operate.canCancel(theirs))
         XCTAssertNil(operate.machinesBlocked)
-        XCTAssertNil(operate.decideBlocked)
-        operate.mayDecide = false
-        operate.decideHint = "sign in at https://pitlane.example.ts.net"
-        XCTAssertFalse(operate.canDecide)
-        XCTAssertEqual(operate.decideBlocked,
-                       "This server lets only a person signed in to its web UI decide approvals: sign in at https://pitlane.example.ts.net")
+        XCTAssertNil(operate.cancelBlocked(theirs))
         XCTAssertEqual(Capabilities.describe([]), "no scope")
     }
 }
@@ -147,13 +138,51 @@ final class FormatAndLinksTests: XCTestCase {
         XCTAssertEqual(PitlaneClient.segment("a b%"), "a%20b%25")
     }
 
-    func testSessionCookie() throws {
-        let url = try XCTUnwrap(URL(string: "https://pitlane.example.ts.net/v1/session"))
-        XCTAssertEqual(SessionCookie.from(headers: ["Set-Cookie": "__Host-pitlane_session=abc; Path=/; Secure; HttpOnly; SameSite=Lax"], url: url),
-                       "__Host-pitlane_session=abc")
-        let plain = try XCTUnwrap(URL(string: "http://pitlane.example.ts.net:7420/v1/session"))
-        XCTAssertEqual(SessionCookie.from(headers: ["Set-Cookie": "pitlane_session=xyz; Path=/; HttpOnly"], url: plain), "pitlane_session=xyz")
-        XCTAssertNil(SessionCookie.from(headers: ["Set-Cookie": "other=1; Path=/"], url: plain))
-        XCTAssertNil(SessionCookie.from(headers: [:], url: plain))
+    func testApprovalLink() throws {
+        let a = try XCTUnwrap(try decodeFixture([Approval].self, "approvals.json").first)
+        let plain = try XCTUnwrap(WebLinks(server: "pitlane.example.ts.net:7420"))
+        XCTAssertEqual(plain.approval(a).absoluteString, "http://pitlane.example.ts.net:7420/approvals?project=demo#approval-\(a.id)")
+        // The web UI address of the settings (a tunnel's https address) wins over the server's.
+        let tunnel = try XCTUnwrap(WebLinks(server: "pitlane.example.ts.net:7420", override: "https://pitlane.example.com/ui/"))
+        XCTAssertEqual(tunnel.approval(a).absoluteString, "https://pitlane.example.com/ui/approvals?project=demo#approval-\(a.id)")
+        var odd = a
+        odd.project = "web app"
+        XCTAssertEqual(plain.approval(odd).absoluteString, "http://pitlane.example.ts.net:7420/approvals?project=web%20app#approval-\(a.id)")
+    }
+
+    func testAppTransport() {
+        // Allowed by the app's Info.plist (ts.net exception, NSAllowsLocalNetworking) or https.
+        for ok in ["http://pitlane.example.ts.net:7420", "pitlane.example.ts.net", "http://PITLANE.EXAMPLE.TS.NET.", "https://pitlane.example.com",
+                   "http://127.0.0.1:7420", "http://100.101.102.103:7420", "http://[fd7a:115c:a1e0::1]:7420", "http://localhost:7420",
+                   "http://pitlane:7420", "http://studio.local:7420", ""] {
+            XCTAssertNil(AppTransport.blockedReason(server: ok), ok)
+        }
+        for blocked in ["http://pitlane.example.com:7420", "pitlane.example.com", "http://ts.net.example.com", "http://example-ts.net",
+                        "http://999.1.1.1:7420"] {
+            XCTAssertNotNil(AppTransport.blockedReason(server: blocked), blocked)
+        }
+        XCTAssertEqual(AppTransport.blockedReason(server: "http://pitlane.example.com:7420"),
+                       "macOS blocks plain http to pitlane.example.com (App Transport Security): use https, or the server's *.ts.net name.")
+    }
+
+    /// The bundle's Info.plist (macos/Info.plist, which build-app.sh fills in) lets plain http
+    /// through where AppTransport says it does.
+    func testInfoPlist() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Info.plist")
+        let text = try String(contentsOf: url, encoding: .utf8)
+            .replacingOccurrences(of: "@VERSION@", with: "v1.2.3").replacingOccurrences(of: "@SHORT_VERSION@", with: "1.2.3")
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(text.utf8), format: nil) as? [String: Any])
+        XCTAssertEqual(plist["CFBundleIdentifier"] as? String, "dev.pitlane.menubar")
+        XCTAssertEqual(plist["LSUIElement"] as? Bool, true)
+        XCTAssertEqual(plist["CFBundleShortVersionString"] as? String, "1.2.3")
+        let ats = try XCTUnwrap(plist["NSAppTransportSecurity"] as? [String: Any])
+        XCTAssertEqual(ats["NSAllowsLocalNetworking"] as? Bool, true)
+        XCTAssertNil(ats["NSAllowsArbitraryLoads"])
+        let domains = try XCTUnwrap(ats["NSExceptionDomains"] as? [String: Any])
+        XCTAssertEqual(Array(domains.keys), [AppTransport.insecureDomain])
+        let tsnet = try XCTUnwrap(domains[AppTransport.insecureDomain] as? [String: Any])
+        XCTAssertEqual(tsnet["NSIncludesSubdomains"] as? Bool, true)
+        XCTAssertEqual(tsnet["NSExceptionAllowsInsecureHTTPLoads"] as? Bool, true)
     }
 }

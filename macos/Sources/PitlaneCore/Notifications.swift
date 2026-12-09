@@ -1,7 +1,7 @@
 import Foundation
 
 /// A notification the app should post. The app turns it into a UNNotificationRequest; clicking
-/// it opens `url`; an approval's notification carries Approve and Request changes actions.
+/// it (or an approval's Open action) opens `url` in the web UI.
 public struct PlannedNotification: Equatable, Sendable {
     public enum Kind: String, CaseIterable, Sendable {
         case approvalRequested
@@ -19,16 +19,13 @@ public struct PlannedNotification: Equatable, Sendable {
     public var title: String
     public var body: String
     public var url: URL?
-    /// For approvalRequested: the approval the actions decide.
-    public var approvalID: String?
 
-    public init(id: String, kind: Kind, title: String, body: String, url: URL?, approvalID: String? = nil) {
+    public init(id: String, kind: Kind, title: String, body: String, url: URL?) {
         self.id = id
         self.kind = kind
         self.title = title
         self.body = body
         self.url = url
-        self.approvalID = approvalID
     }
 
     public static func approvalID(for a: Approval) -> String { "approval:" + a.requestKey }
@@ -70,8 +67,8 @@ public enum NotificationRules {
                                    url: links?.job(job.id))
     }
 
-    /// An approval waits for a person: "<agent> wants to <title>", with Approve and Request
-    /// changes.
+    /// An approval waits for a person: "<agent> wants to <title>". It opens the approval in the
+    /// web UI, where the person decides as themselves.
     public static func approvalRequested(_ a: Approval, settings: AppSettings, links: WebLinks?) -> PlannedNotification? {
         guard settings.notifyApprovalRequested, a.isPending else { return nil }
         var body = a.project
@@ -79,7 +76,7 @@ public enum NotificationRules {
         if let s = a.agent?.sessionTitle, !s.isEmpty { body += " · " + s }
         return PlannedNotification(id: PlannedNotification.approvalID(for: a), kind: .approvalRequested,
                                    title: "\(a.requester) wants to \(a.displayTitle)", body: body,
-                                   url: links?.approvals(project: a.project), approvalID: a.id)
+                                   url: links?.approval(a))
     }
 
     /// This Mac's agent stopped: it was online and is not any more.

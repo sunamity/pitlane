@@ -2,8 +2,9 @@ import AppKit
 import PitlaneCore
 import SwiftUI
 
-/// The command that makes the app's token: operate lets it approve, cancel any job and pause
-/// this Mac; submit only cancels its own jobs; read only watches.
+/// The command that makes the app's token. operate lets it cancel any job, pause this Mac and see
+/// the approvals and pull requests of projects with version control; read only watches the rest.
+/// The app never decides approvals: they open in the web UI.
 let tokenCommand = "pitlane token create macbook-menubar --scope operate"
 
 @MainActor
@@ -35,6 +36,9 @@ private struct SignInSection: View {
     var body: some View {
         Section {
             TextField("Server", text: $server, prompt: Text("http://pitlane.example.ts.net:7420"))
+            if let why = AppTransport.blockedReason(server: server) {
+                Text(why).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             SecureField("Token", text: $token, prompt: Text(model.hasToken ? "saved in the Keychain" : "pl_…"))
             TextField("Web UI address", text: $webURL, prompt: Text("optional: the tunnel's https address"))
             HStack {
@@ -59,6 +63,8 @@ private struct SignInSection: View {
             }
             if let e = error {
                 Text(e).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            } else if let why = model.tokenProblem {
+                Text(why).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             Scopes()
             VStack(alignment: .leading, spacing: 4) {
@@ -76,7 +82,8 @@ private struct SignInSection: View {
                     .buttonStyle(.borderless)
                     .help("Copy")
                 }
-                Text("operate lets the app approve, cancel any job and pause this Mac; submit only cancels the token's own jobs; read only watches.")
+                Text("operate lets the app cancel any job, pause this Mac and see the approvals and pull requests of projects with version control. "
+                    + "read is enough to watch jobs and machines. The app never decides approvals: Review opens them in the web UI, where you decide as yourself.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } header: {
@@ -93,7 +100,7 @@ private struct SignInSection: View {
     func signIn() {
         working = true
         error = nil
-        let tok = token.isEmpty ? (Keychain.read() ?? "") : token
+        let tok = token.isEmpty ? (Keychain.token ?? "") : token
         Task { @MainActor in
             defer { working = false }
             do {
@@ -117,11 +124,14 @@ private struct Scopes: View {
         if let caps = model.state.capabilities {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Signed in as \(caps.tokenName) · scope \(Capabilities.describe(caps.scopes))")
-                Can(ok: caps.canRead, text: "See jobs, approvals and machines", why: nil)
-                Can(ok: caps.canDecide, text: "Approve or request changes", why: caps.decideBlocked)
+                Can(ok: caps.canRead, text: "See jobs, machines and approvals", why: nil)
+                Can(ok: Scope.allows(caps.scopes, .operate), text: "See approvals and pull requests of projects with version control",
+                    why: "These need the project's vcs.expose scope, operate unless the project sets it lower.")
                 Can(ok: Scope.allows(caps.scopes, .operate), text: "Cancel any job",
-                    why: Scope.allows(caps.scopes, .submit) ? "Only the token's own jobs: cancelling others' needs operate." : "Needs submit (own jobs) or operate.")
+                    why: "Cancelling needs the operate scope; this token has \(Capabilities.describe(caps.scopes)).")
                 Can(ok: caps.canOperateMachines, text: "Pause and resume this Mac", why: caps.machinesBlocked)
+                Text("Approvals open in the web UI, where you decide as yourself.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         } else if model.hasToken {
             Text(connectionText).foregroundStyle(.secondary)
@@ -201,7 +211,7 @@ private struct NotificationsSection: View {
             toggle("A pull request merged", \.notifyPRMerged)
             toggle("A release was published", \.notifyReleasePublished)
             toggle("This Mac stopped taking jobs (its agent went offline)", \.notifyMachineStopped)
-            Text("Clicking a notification opens its page in the web UI. An approval's notification has Approve and Request changes buttons.")
+            Text("Clicking a notification opens its page in the web UI. An approval's notification opens that approval, where you decide as yourself.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } header: {
             Text("Notifications")

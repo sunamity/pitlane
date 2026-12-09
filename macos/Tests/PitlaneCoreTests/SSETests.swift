@@ -87,6 +87,25 @@ final class SSETests: XCTestCase {
         XCTAssertEqual(p.feed("\ndata: b\n\n"), [SSEMessage(id: "41", data: "b")])
     }
 
+    func testOversizedEvent() {
+        // A line, or the data of one event, over the cap: dropped, and the parser stops (the
+        // monitor reconnects after the last complete event).
+        var p = SSEParser(lastEventID: "4", maxEventBytes: 16)
+        XCTAssertEqual(p.feed("id: 5\ndata: small\n\n"), [SSEMessage(id: "5", data: "small")])
+        XCTAssertEqual(p.feed("data: " + String(repeating: "x", count: 20)), [])
+        XCTAssertTrue(p.overflowed)
+        XCTAssertEqual(p.feed("\n\ndata: after\n\n"), [])
+        XCTAssertEqual(p.lastEventID, "5")
+        p.reset()
+        XCTAssertFalse(p.overflowed)
+        XCTAssertEqual(p.feed("data: after\n\n"), [SSEMessage(id: "5", data: "after")])
+
+        var many = SSEParser(maxEventBytes: 16)
+        XCTAssertEqual(many.feed("data: 0123456\ndata: 0123456\ndata: x\n\n"), [])
+        XCTAssertTrue(many.overflowed)
+        XCTAssertEqual(SSEParser().maxEventBytes, 1 << 20)
+    }
+
     func testUTF8SplitAcrossChunks() {
         let bytes = Array("data: Café ✓\n\n".utf8)
         var p = SSEParser()

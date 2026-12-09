@@ -36,8 +36,7 @@ public protocol HTTPTransport: Sendable {
     func stream(for request: URLRequest) async throws -> (AsyncThrowingStream<[UInt8], Error>, HTTPURLResponse)
 }
 
-/// URLSession without cookie storage or a cache: the client sends its token and, for people
-/// operations, the web session cookie itself.
+/// URLSession without cookie storage or a cache: the client sends its token with each request.
 public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     let session: URLSession
 
@@ -85,30 +84,12 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
-/// The web session cookie of a session.create answer.
-public enum SessionCookie {
-    public static let names = ["__Host-pitlane_session", "pitlane_session"]
-
-    /// "name=value" of the session cookie the headers set, if any.
-    public static func from(headers: [String: String], url: URL) -> String? {
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
-        for n in names {
-            if let c = cookies.first(where: { $0.name == n && !$0.value.isEmpty }) { return "\(c.name)=\(c.value)" }
-        }
-        return nil
-    }
-}
-
-/// The Pitlane API, with a token. People operations (deciding approvals) go through a web
-/// session opened with the same token, as the web UI's login does: the server takes no bearer
-/// token for them.
+/// The Pitlane API, with a bearer token. The app opens no web session and decides no approval:
+/// a person decides in the web UI, as themselves.
 public actor PitlaneClient {
     public let server: String
     let token: String
     let transport: HTTPTransport
-
-    private var cookie: String?
-    private var session: SessionInfo?
 
     /// The agent the app sends; the token, never.
     public static let userAgent = "PitlaneMenuBar"
@@ -162,68 +143,6 @@ public actor PitlaneClient {
 
     public func resume(machine name: String) async throws -> Machine {
         try await send("POST", "/v1/machines/" + PitlaneClient.segment(name) + "/resume", body: Optional<[String: String]>.none)
-    }
-
-    /// Decides an approval on what the person saw (its request, evidence and head), in a web
-    /// session. A session that expired is opened again once.
-    public func decide(_ a: Approval, approve: Bool, comment: String?) async throws -> Approval {
-        let path = "/v1/projects/" + PitlaneClient.segment(a.project) + "/approvals/" + PitlaneClient.segment(a.subject) + "/decide"
-        let body = try PitlaneJSON.encoder().encode(DecideRequest(approve: approve, comment: comment, on: a))
-        for attempt in 0..<2 {
-            _ = try await webSession()
-            var req = try request("POST", path, auth: false)
-            req.httpBody = body
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-            req.setValue(session?.csrf, forHTTPHeaderField: "X-Pitlane-CSRF")
-            let (data, resp) = try await transport.data(for: req)
-            if resp.statusCode == 401 && attempt == 0 {
-                cookie = nil
-                session = nil
-                continue
-            }
-            return try PitlaneClient.decode(data, resp)
-        }
-        throw APIError(status: 401, code: "unauthorized", message: "the web session was refused")
-    }
-
-    // ---- the web session (people operations) ----
-
-    /// This token's web session, opened when first needed: session.create (the token in the
-    /// body, no Authorization header), then session.get, which says whether this login may
-    /// decide approvals (people) and else where to (decide_hint).
-    public func webSession() async throws -> SessionInfo {
-        if let s = session, cookie != nil { return s }
-        var req = try request("POST", "/v1/session", auth: false)
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["token": token])
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await transport.data(for: req)
-        _ = try PitlaneClient.decode(data, resp) as SessionInfo
-        var headers = [String: String]()
-        for (k, v) in resp.allHeaderFields {
-            if let k = k as? String, let v = v as? String { headers[k] = v }
-        }
-        guard let c = SessionCookie.from(headers: headers, url: req.url!) else {
-            throw APIError(status: resp.statusCode, code: "no_session", message: "the server opened no web session")
-        }
-        var get = try request("GET", "/v1/session", auth: false)
-        get.setValue(c, forHTTPHeaderField: "Cookie")
-        let (d2, r2) = try await transport.data(for: get)
-        let info: SessionInfo = try PitlaneClient.decode(d2, r2)
-        cookie = c
-        session = info
-        return info
-    }
-
-    /// Ends the web session, if one is open (when the token changes or the app quits).
-    public func endSession() async {
-        guard let c = cookie, let s = session else { return }
-        cookie = nil
-        session = nil
-        guard var req = try? request("DELETE", "/v1/session", auth: false) else { return }
-        req.setValue(c, forHTTPHeaderField: "Cookie")
-        req.setValue(s.csrf, forHTTPHeaderField: "X-Pitlane-CSRF")
-        _ = try? await transport.data(for: req)
     }
 
     // ---- the event stream ----

@@ -22,10 +22,17 @@ public struct SSEMessage: Equatable, Sendable {
 /// - `id:` sets the last event id, which persists across events (and reconnects): send it back
 ///   as Last-Event-ID.
 /// - An event without data is not dispatched.
+/// - An event (or a line) larger than `maxEventBytes` is dropped and the parser stops:
+///   `overflowed` says so, and the reader reconnects (after the last complete event).
 public struct SSEParser: Sendable {
+    /// The largest event the app takes: the server's events are a few KiB.
+    public static let defaultMaxEventBytes = 1 << 20
+
     public private(set) var lastEventID: String?
     public private(set) var retry: Int?
     public private(set) var comments = 0
+    public private(set) var overflowed = false
+    public let maxEventBytes: Int
 
     private var line = [UInt8]()
     private var afterCR = false
@@ -34,13 +41,15 @@ public struct SSEParser: Sendable {
     private var hasData = false
     private var eventType = ""
 
-    public init(lastEventID: String? = nil) {
+    public init(lastEventID: String? = nil, maxEventBytes: Int = SSEParser.defaultMaxEventBytes) {
         self.lastEventID = lastEventID
+        self.maxEventBytes = maxEventBytes
     }
 
     public mutating func feed<S: Sequence>(_ bytes: S) -> [SSEMessage] where S.Element == UInt8 {
         var out = [SSEMessage]()
         for b in bytes {
+            if overflowed { break }
             if afterCR {
                 afterCR = false
                 if b == 0x0A { continue } // the LF of a CRLF
@@ -53,9 +62,15 @@ public struct SSEParser: Sendable {
                 afterCR = true
             default:
                 line.append(b)
+                if line.count > maxEventBytes { overflow() }
             }
         }
         return out
+    }
+
+    private mutating func overflow() {
+        reset()
+        overflowed = true
     }
 
     public mutating func feed(_ text: String) -> [SSEMessage] { feed(Array(text.utf8)) }
@@ -67,6 +82,7 @@ public struct SSEParser: Sendable {
         data = ""
         hasData = false
         eventType = ""
+        overflowed = false
     }
 
     private mutating func endLine(_ out: inout [SSEMessage]) {
@@ -97,6 +113,7 @@ public struct SSEParser: Sendable {
             if hasData { data += "\n" }
             data += value
             hasData = true
+            if data.utf8.count > maxEventBytes { overflow() }
         case "event":
             eventType = value
         case "id":

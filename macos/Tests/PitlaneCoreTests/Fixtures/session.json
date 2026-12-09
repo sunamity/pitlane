@@ -1,9 +1,0 @@
-{
-  "csrf": "d31e0c0bedd24f93462340462f70282426291115b9dad72e77f57b940bc276e8",
-  "expires_at": "2027-01-08T14:18:32.561Z",
-  "people": true,
-  "scopes": [
-    "operate"
-  ],
-  "user": "menubar"
-}

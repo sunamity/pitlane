@@ -5,9 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -124,9 +122,7 @@ func TestMacOSFixtures(t *testing.T) {
 	files["cancel.json"], _ = json.Marshal(cancel)
 	_, files["error-forbidden.json"] = h.do("POST", "/v1/machines/"+machine+"/pause", reader, nil)
 
-	// The web session the app opens to decide: no Origin, no Sec-Fetch-Site (not a browser).
-	session := appSession(t, h, app)
-	files["session.json"] = session.info
+	checkMacOSScopes(t, h, app, reader, running.ID)
 
 	// The event stream as the app follows it.
 	types := "job.queued,job.started,job.finished,approval.requested,machine.state"
@@ -256,112 +252,32 @@ func readSSE(t *testing.T, h *harness, token, query string, n int) []byte {
 	return out.Bytes()
 }
 
-type appWebSession struct {
-	cookie *http.Cookie
-	csrf   string
-	info   []byte // session.get's answer
-}
-
-// appSession opens a web session the way the menu bar app does: POST /v1/session with the
-// token in the body, no Authorization, no Origin or Sec-Fetch-Site; then GET /v1/session.
-func appSession(t *testing.T, h *harness, token string) appWebSession {
+// checkMacOSScopes checks what docs/macos-app.md says each scope gives the app, on a project with
+// vcs and the default vcs.expose (operate): read sees jobs, machines and the event stream but no
+// approval of the project's pull requests, and may not cancel or pause; operate sees the
+// approvals. The app never decides: approvals open in the web UI.
+func checkMacOSScopes(t *testing.T, h *harness, operate, read, jobID string) {
 	t.Helper()
-	body, _ := json.Marshal(api.LoginRequest{Token: token})
-	resp, err := http.Post(h.ts.URL+"/v1/session", "application/json", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	var list []api.Approval
+	h.call("GET", "/v1/approvals", operate, nil, &list)
+	if len(list) != 1 {
+		t.Fatalf("approvals with operate: %d, want 1", len(list))
 	}
-	data, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("session.create: %d %s", resp.StatusCode, data)
+	h.call("GET", "/v1/approvals", read, nil, &list)
+	if len(list) != 0 {
+		t.Fatalf("approvals with read below vcs.expose: %+v, want none", list)
 	}
-	var s appWebSession
-	for _, c := range resp.Cookies() {
-		if c.Name == api.SessionCookie || c.Name == api.SecureSessionCookie {
-			s.cookie = c
-		}
+	var jobs []api.Job
+	h.call("GET", "/v1/jobs?limit=50", read, nil, &jobs)
+	var machines []api.Machine
+	h.call("GET", "/v1/machines", read, nil, &machines)
+	if len(jobs) == 0 || len(machines) != 1 {
+		t.Fatalf("read: %d jobs, %d machines", len(jobs), len(machines))
 	}
-	if s.cookie == nil {
-		t.Fatalf("no session cookie: %v", resp.Header)
+	if sse := readSSE(t, h, read, "?since=0&types=job.queued", 1); !slices.Contains(sseTypes(sse), "job.queued") {
+		t.Fatalf("read: no event stream: %q", sse)
 	}
-	req, _ := http.NewRequest("GET", h.ts.URL+"/v1/session", nil)
-	req.AddCookie(s.cookie)
-	resp, s.info = h.send(req)
-	var info api.SessionInfo
-	if resp.StatusCode != 200 || json.Unmarshal(s.info, &info) != nil || info.CSRF == "" {
-		t.Fatalf("session.get: %d %s", resp.StatusCode, s.info)
-	}
-	s.csrf = info.CSRF
-	return s
-}
-
-func (s appWebSession) post(t *testing.T, h *harness, path string, body any) (*http.Response, []byte) {
-	t.Helper()
-	data, _ := json.Marshal(body)
-	req, _ := http.NewRequest("POST", h.ts.URL+path, bytes.NewReader(data))
-	req.AddCookie(s.cookie)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(api.HeaderCSRF, s.csrf)
-	return h.send(req)
-}
-
-// The menu bar app decides approvals in a web session opened with its token, which the server
-// allows where no proxy login (Cloudflare Access) is configured: session.get says so (people),
-// and the decision is recorded under the token's name. The token as a bearer may not decide.
-func TestMacOSAppDecides(t *testing.T) {
-	h := newHarness(t)
-	h.applyDemo()
-	agent := h.token("agent", "submit")
-	app := h.token("menubar", "operate")
-	reader := h.token("viewer", "read")
-	sha := strings.Repeat("c", 40)
-	subject := "branch:feature/login"
-	var a api.Approval
-	h.call("POST", approvalPath(subject, "/request"), agent, api.ApprovalRequest{Summary: "s", Title: "Login form", HeadSHA: sha,
-		Labels: map[string]string{"agent": "coder"}}, &a)
-	if a.State != api.ApprovalPending || a.Agent == nil || a.Agent.Agent != "coder" {
-		t.Fatalf("request: %+v", a)
-	}
-	decide := api.DecideRequest{Decision: api.ApprovalApproved, Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}
-
-	// Not with the token as a bearer.
-	e, _ := h.fail("POST", approvalPath(subject, "/decide"), app, decide, api.CodePersonRequired)
-	if e.Next == "" {
-		t.Fatalf("person_required without a next step: %+v", e)
-	}
-	s := appSession(t, h, app)
-	var info api.SessionInfo
-	json.Unmarshal(s.info, &info)
-	if !info.People || info.User != "menubar" || !slices.Contains(info.Scopes, "operate") {
-		t.Fatalf("session.get: %s", s.info)
-	}
-	// Without the CSRF token: refused.
-	noCSRF := s
-	noCSRF.csrf = ""
-	if resp, data := noCSRF.post(t, h, approvalPath(subject, "/decide"), decide); resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("decide without CSRF: %d %s", resp.StatusCode, data)
-	}
-	resp, data := s.post(t, h, approvalPath(subject, "/decide"), decide)
-	if resp.StatusCode != 200 {
-		t.Fatalf("decide: %d %s", resp.StatusCode, data)
-	}
-	json.Unmarshal(data, &a)
-	if a.State != api.ApprovalApproved || a.Decision == nil || a.Decision.By != "menubar" {
-		t.Fatalf("decided: %+v", a)
-	}
-	// A read token's session is no person with operate: forbidden.
-	rs := appSession(t, h, reader)
-	h.call("POST", approvalPath(subject, "/request"), agent, api.ApprovalRequest{Summary: "again", HeadSHA: sha}, &a)
-	decide = api.DecideRequest{Decision: api.ApprovalChangesRequested, Comment: "Make it darker.", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}
-	if resp, data := rs.post(t, h, approvalPath(subject, "/decide"), decide); resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("decide with a read session: %d %s", resp.StatusCode, data)
-	}
-	if resp, data := s.post(t, h, "/v1/projects/demo/approvals/"+url.PathEscape(subject)+"/decide", decide); resp.StatusCode != 200 {
-		t.Fatalf("changes requested: %d %s", resp.StatusCode, data)
-	}
-	h.call("GET", approvalPath(subject, ""), app, nil, &a)
-	if a.State != api.ApprovalChangesRequested || a.Decision.Comment != "Make it darker." {
-		t.Fatalf("decision: %+v", a)
-	}
+	h.fail("POST", "/v1/jobs/"+jobID+"/cancel", read, api.CancelRequest{}, api.CodeForbidden)
+	h.fail("POST", "/v1/machines/"+machines[0].Name+"/pause", read, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/work?project=demo", read, nil, api.CodeForbidden)
 }

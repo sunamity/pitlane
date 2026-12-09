@@ -16,6 +16,12 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 cd "$HERE"
 VERSION=${PITLANE_VERSION:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}
+case $VERSION in
+*[!A-Za-z0-9._+-]* | '')
+  echo "bad version: $VERSION" >&2
+  exit 1
+  ;;
+esac
 APP=$OUT/Pitlane.app
 ZIP=$OUT/pitlane-macos-app.zip
 
@@ -37,29 +43,13 @@ echo "==> assemble $APP"
 rm -rf "$APP" "$ZIP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Pitlane"
-cat >"$APP/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleIdentifier</key><string>dev.pitlane.menubar</string>
-  <key>CFBundleName</key><string>Pitlane</string>
-  <key>CFBundleDisplayName</key><string>Pitlane</string>
-  <key>CFBundleExecutable</key><string>Pitlane</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>$SHORT</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSUIElement</key><true/>
-  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Pitlane $VERSION</string>
-</dict>
-</plist>
-PLIST
+# Info.plist (with App Transport Security's exception for *.ts.net) from the template.
+sed -e "s/@SHORT_VERSION@/$SHORT/g" -e "s/@VERSION@/$VERSION/g" "$HERE/Info.plist" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
+if grep -q '@[A-Z_]*@' "$APP/Contents/Info.plist"; then
+  echo "Info.plist: a placeholder was left unfilled" >&2
+  exit 1
+fi
 
 # The icon, if it can be drawn here (best effort: the app works without one).
 ICONSET=$(mktemp -d)/AppIcon.iconset

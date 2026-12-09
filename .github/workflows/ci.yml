@@ -153,6 +153,11 @@ jobs:
           # The bundle starts: the flag uninstall.sh uses runs and exits.
           dist/Pitlane.app/Contents/MacOS/Pitlane --unregister-login-item
           plutil -p dist/Pitlane.app/Contents/Info.plist
+          # Plain http to *.ts.net (the usual server address) must get through App Transport Security.
+          pb() { /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:$1" dist/Pitlane.app/Contents/Info.plist; }
+          test "$(pb NSExceptionDomains:ts.net:NSExceptionAllowsInsecureHTTPLoads)" = true
+          test "$(pb NSExceptionDomains:ts.net:NSIncludesSubdomains)" = true
+          test "$(pb NSAllowsLocalNetworking)" = true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pitlane-macos-app

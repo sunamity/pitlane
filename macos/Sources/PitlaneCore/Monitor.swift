@@ -26,14 +26,20 @@ public final class PitlaneMonitor {
     /// and everything else.
     public var machinePoll: TimeInterval = 30
     public var fullPoll: TimeInterval = 300
+    /// Back after an outage, the lists are read again only when the last full read is older
+    /// than this: the stream replays what happened meanwhile (Last-Event-ID) in any case.
+    public var reloadAfter: TimeInterval = 60
 
     private let transport: HTTPTransport
+    private let decoder = PitlaneJSON.decoder()
     private var client: PitlaneClient?
     private var token = ""
     private var loginName: String?
     private var runTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var lastSeq: Int64?
+    private var lastReload: Date?
+    private var parser = SSEParser()
     private var backoff = Backoff()
     private var notified = Set<String>()
     private var work = [String: Work]()
@@ -56,9 +62,35 @@ public final class PitlaneMonitor {
         var s = MonitorState()
         s.server = normalizeServer(settings.server)
         s.connection = .connecting
+        // Failures from before the app started are old news: no red mark for them.
+        s.failuresSeenUntil = now()
         state = s
         links = WebLinks(server: settings.server, override: settings.webURL)
-        runTask = Task { [weak self] in await self?.run(c) }
+        // The task holds the monitor weakly, and strongly only while it handles a step, so a
+        // monitor nobody holds goes away (and stop() cancels the task).
+        runTask = Task { [weak self] in
+            while true {
+                guard let opened = await self?.connect(c) else { return }
+                switch opened {
+                case .stop:
+                    return
+                case .retry:
+                    break
+                case .stream(let chunks):
+                    do {
+                        for try await chunk in chunks {
+                            guard let me = self, me.live(c) else { return }
+                            try await me.consume(chunk, c)
+                        }
+                        self?.dropped(c, APIError(status: 0, code: "stream_ended", message: "The event stream ended; reconnecting."))
+                    } catch {
+                        self?.dropped(c, error)
+                    }
+                }
+                guard let delay = self?.retryDelay(c) else { return }
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
     }
 
     /// Disconnects and forgets the state.
@@ -67,9 +99,9 @@ public final class PitlaneMonitor {
         pollTask?.cancel()
         runTask = nil
         pollTask = nil
-        if let c = client { Task { await c.endSession() } }
         client = nil
         lastSeq = nil
+        lastReload = nil
         loginName = nil
         backoff.reset()
         notified = []
@@ -99,26 +131,7 @@ public final class PitlaneMonitor {
         Task { [weak self] in try? await self?.reloadAll(c, notify: true) }
     }
 
-    // ---- actions ----
-
-    /// Approves (or requests changes to) a pending approval, as the person saw it.
-    public func decide(approvalID: String, approve: Bool, comment: String? = nil) async throws {
-        let c = try current()
-        if let blocked = state.capabilities?.decideBlocked { throw APIError(status: 403, code: "forbidden", message: blocked) }
-        if !approve, (comment ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw APIError(status: 400, code: "bad_request", message: "Say what should change: requesting changes needs a comment.")
-        }
-        var a = state.approvals[approvalID]
-        if a == nil {
-            applyApprovals(try await c.approvals(), notify: false)
-            a = state.approvals[approvalID]
-        }
-        guard let approval = a else {
-            throw APIError(status: 409, code: "conflict", message: "This approval is no longer waiting: it was decided, or a new request replaced it.")
-        }
-        _ = try await c.decide(approval, approve: approve, comment: comment)
-        if live(c) { applyApprovals(try await c.approvals(), notify: false) }
-    }
+    // ---- actions (approvals are decided in the web UI, never here) ----
 
     public func cancel(jobID: String) async throws {
         let c = try current()
@@ -148,6 +161,12 @@ public final class PitlaneMonitor {
 
     // ---- the loop ----
 
+    private enum Opened {
+        case stream(AsyncThrowingStream<[UInt8], Error>)
+        case retry
+        case stop
+    }
+
     private func current() throws -> PitlaneClient {
         guard let c = client else { throw APIError(status: 0, code: "signed_out", message: "Sign in first (Settings).") }
         return c
@@ -156,30 +175,71 @@ public final class PitlaneMonitor {
     /// Whether c is still the connection (stop() or start() did not replace it).
     private func live(_ c: PitlaneClient) -> Bool { client === c && !Task.isCancelled }
 
-    private func run(_ c: PitlaneClient) async {
-        while live(c) {
-            do {
-                if lastSeq == nil { try await bootstrap(c) }
-                try await follow(c)
-            } catch {
-                if !live(c) { return }
-                state.connection = .offline(PitlaneMonitor.describe(error))
+    /// Bootstraps when needed and opens the event stream. Online only once the stream answered:
+    /// its 200, which URLSession hands out with the first bytes (the server flushes its headers
+    /// at once, and pings every 15 s).
+    private func connect(_ c: PitlaneClient) async -> Opened {
+        guard live(c) else { return .stop }
+        do {
+            if let why = AppTransport.blockedReason(server: settings.server) {
+                throw APIError(status: 0, code: "insecure_http", message: why)
             }
-            let delay = backoff.next()
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            if lastSeq == nil { try await bootstrap(c) }
+            guard live(c) else { return .stop }
+            let (chunks, resp) = try await transport.stream(for: try c.eventsRequest(since: lastSeq ?? 0))
+            guard live(c) else { return .stop }
+            guard resp.statusCode == 200 else {
+                var body = [UInt8]()
+                for try await chunk in chunks {
+                    body += chunk
+                    if body.count > 8192 { break }
+                }
+                throw APIError.from(status: resp.statusCode, body: Data(body))
+            }
+            backoff.reset()
+            let wasOffline: Bool
+            if case .offline = state.connection { wasOffline = true } else { wasOffline = false }
+            state.connection = .live
+            parser = SSEParser(lastEventID: lastSeq.map { String($0) })
+            startPolling(c)
+            // A short outage needs no full read: the stream replays it.
+            if wasOffline, now().timeIntervalSince(lastReload ?? .distantPast) > reloadAfter {
+                try? await reloadAll(c, notify: true)
+            }
+            return .stream(chunks)
+        } catch {
+            guard live(c) else { return .stop }
+            state.connection = .offline(PitlaneMonitor.describe(error))
+            return .retry
         }
     }
 
-    /// Who the token is, what it may do, and everything to show; the stream starts after the
-    /// newest event, read first so nothing between the lists and the stream is missed.
+    /// Takes a chunk of the stream: its complete events are handled in order.
+    private func consume(_ chunk: [UInt8], _ c: PitlaneClient) async throws {
+        for msg in parser.feed(chunk) {
+            guard live(c) else { return }
+            if let ev = try? decoder.decode(Event.self, from: Data(msg.data.utf8)) { await handle(ev, c) }
+            if let id = msg.id.flatMap({ Int64($0) }) { lastSeq = id }
+        }
+        if parser.overflowed {
+            throw APIError(status: 0, code: "event_too_large", message: "The server sent an event larger than \(parser.maxEventBytes / 1024) KiB; reconnecting.")
+        }
+    }
+
+    private func dropped(_ c: PitlaneClient, _ error: Error) {
+        guard live(c) else { return }
+        state.connection = .offline(PitlaneMonitor.describe(error))
+    }
+
+    private func retryDelay(_ c: PitlaneClient) -> TimeInterval? {
+        live(c) ? backoff.next() : nil
+    }
+
+    /// Who the token is and everything to show; the stream starts after the newest event, read
+    /// first so nothing between the lists and the stream is missed.
     private func bootstrap(_ c: PitlaneClient) async throws {
         let me = try await c.me()
         let seq = try await c.newestEventSeq()
-        var caps = Capabilities(scopes: me.scopes, tokenName: me.name)
-        if Scope.allows(me.scopes, .operate), let s = try? await c.webSession() {
-            caps.mayDecide = s.people == true ? true : (s.decideHint != nil ? false : nil)
-            caps.decideHint = s.decideHint
-        }
         let local = readLocal()
         var login: String?
         if let t = local.loginToken(for: settings.server) {
@@ -191,46 +251,12 @@ public final class PitlaneMonitor {
         }
         guard live(c) else { return }
         loginName = login
-        state.capabilities = caps
+        state.capabilities = Capabilities(scopes: me.scopes, tokenName: me.name)
         state.thisMachineName = local.machineName(on: settings.server)
         updateIdentity()
         try await reloadAll(c, notify: false)
         if settings.watchesWork { await baselineWork(c) }
         lastSeq = seq
-    }
-
-    private func follow(_ c: PitlaneClient) async throws {
-        let req = try c.eventsRequest(since: lastSeq ?? 0)
-        // Back from offline: read everything again first (it fails while the server is still
-        // away); the stream then resumes after the last event seen, so nothing in between is
-        // lost. The server answering is what makes the app online: URLSession hands out a
-        // stream's response only with its first bytes, which may be the server's 15 s ping.
-        if case .offline = state.connection { try await reloadAll(c, notify: true) }
-        guard live(c) else { return }
-        state.connection = .live
-        startPolling(c)
-        let (chunks, resp) = try await transport.stream(for: req)
-        guard resp.statusCode == 200 else {
-            var body = [UInt8]()
-            for try await chunk in chunks {
-                body += chunk
-                if body.count > 8192 { break }
-            }
-            throw APIError.from(status: resp.statusCode, body: Data(body))
-        }
-        guard live(c) else { return }
-        backoff.reset()
-        var parser = SSEParser(lastEventID: lastSeq.map { String($0) })
-        let decoder = PitlaneJSON.decoder()
-        for try await chunk in chunks {
-            for msg in parser.feed(chunk) {
-                guard live(c) else { return }
-                guard let ev = try? decoder.decode(Event.self, from: Data(msg.data.utf8)) else { continue }
-                await handle(ev, c)
-                if let id = msg.id.flatMap({ Int64($0) }) { lastSeq = id }
-            }
-        }
-        throw APIError(status: 0, code: "stream_ended", message: "The event stream ended; reconnecting.")
     }
 
     private func handle(_ ev: Event, _ c: PitlaneClient) async {
@@ -283,6 +309,7 @@ public final class PitlaneMonitor {
         async let machines = c.machines()
         let (a, r, p, m) = try await (active, recent, approvals, machines)
         guard live(c) else { return }
+        lastReload = now()
         state.replaceJobs(a + r)
         applyApprovals(p, notify: notify)
         if state.thisMachineName == nil || !notify {
@@ -304,16 +331,17 @@ public final class PitlaneMonitor {
         pollTask = Task { [weak self] in
             var sinceFull: TimeInterval = 0
             while true {
-                guard let self, self.live(c) else { return }
-                let step = self.machinePoll
+                // No strong reference while it sleeps.
+                guard let step = self?.machinePoll, step > 0 else { return }
                 try? await Task.sleep(nanoseconds: UInt64(step * 1_000_000_000))
-                guard self.live(c), self.state.connection == .live else { continue }
+                guard let me = self, me.live(c) else { return }
+                guard me.state.connection == .live else { continue }
                 sinceFull += step
-                if sinceFull >= self.fullPoll {
+                if sinceFull >= me.fullPoll {
                     sinceFull = 0
-                    try? await self.reloadAll(c, notify: true)
-                } else if self.state.thisMachineName != nil, let list = try? await c.machines(), self.live(c) {
-                    self.applyMachines(list)
+                    try? await me.reloadAll(c, notify: true)
+                } else if me.state.thisMachineName != nil, let list = try? await c.machines(), me.live(c) {
+                    me.applyMachines(list)
                 }
             }
         }
@@ -351,11 +379,12 @@ public final class PitlaneMonitor {
     public static func describe(_ error: Error) -> String {
         if let e = error as? APIError {
             if e.isUnauthorized { return "The server refused the token: it is unknown or was revoked. Change it in Settings." }
-            if e.status == 403 { return e.errorDescription ?? e.message }
             return e.errorDescription ?? e.message
         }
         if let u = error as? URLError {
             switch u.code {
+            case .appTransportSecurityRequiresSecureConnection:
+                return AppTransport.message(host: u.failingURL?.host)
             case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
                 return "The server does not answer. Is this Mac on its tailnet?"
             case .notConnectedToInternet, .networkConnectionLost:

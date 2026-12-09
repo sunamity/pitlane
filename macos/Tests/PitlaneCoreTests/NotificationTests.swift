@@ -55,9 +55,8 @@ final class NotificationTests: XCTestCase {
         XCTAssertEqual(n.kind, .approvalRequested)
         XCTAssertEqual(n.title, "coder wants to feat: login form")
         XCTAssertEqual(n.body, "demo #7 · Login form")
-        XCTAssertEqual(n.approvalID, a.id)
         XCTAssertEqual(n.id, "approval:\(a.id)/1/1")
-        XCTAssertEqual(n.url?.absoluteString, "http://pitlane.example.ts.net:7420/approvals?project=demo")
+        XCTAssertEqual(n.url?.absoluteString, "http://pitlane.example.ts.net:7420/approvals?project=demo#approval-\(a.id)")
         s.notifyApprovalRequested = false
         XCTAssertNil(NotificationRules.approvalRequested(a, settings: s, links: links))
     }

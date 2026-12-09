@@ -269,29 +269,6 @@ public struct Approval: Codable, Equatable, Identifiable, Sendable {
     public var requestKey: String { "\(id)/\(round)/\(request ?? 0)" }
 }
 
-/// What approvals.decide takes.
-public struct DecideRequest: Codable, Equatable, Sendable {
-    public var decision: String
-    public var comment: String?
-    public var request: Int
-    public var evidence: Int
-    public var headSha: String?
-
-    enum CodingKeys: String, CodingKey {
-        case decision, comment, request, evidence
-        case headSha = "head_sha"
-    }
-
-    /// The decision on what the person saw: the approval's request, evidence and head.
-    public init(approve: Bool, comment: String?, on a: Approval) {
-        decision = approve ? ApprovalState.approved : ApprovalState.changesRequested
-        self.comment = comment
-        request = a.request ?? 0
-        evidence = a.evidence
-        headSha = a.headSha
-    }
-}
-
 public struct Event: Codable, Equatable, Sendable {
     public var seq: Int64
     public var type: String
@@ -361,23 +338,6 @@ public struct Me: Codable, Equatable, Sendable {
         self.name = name
         self.scopes = scopes
         self.kind = kind
-    }
-}
-
-/// session.get / session.create: a web session.
-public struct SessionInfo: Codable, Equatable, Sendable {
-    public var user: String
-    public var scopes: [String]
-    public var csrf: String
-    public var via: String?
-    /// This login may decide approvals (a people operation).
-    public var people: Bool?
-    /// Where to decide instead, when it may not.
-    public var decideHint: String?
-
-    enum CodingKeys: String, CodingKey {
-        case user, scopes, csrf, via, people
-        case decideHint = "decide_hint"
     }
 }
 
