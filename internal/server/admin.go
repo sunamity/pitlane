@@ -81,6 +81,7 @@ func (s *Server) handlers() map[string]handler {
 		"approvals.decide":        s.approvalsDecide,
 		"approvals.attach":        s.approvalsAttach,
 		"attachments.get":         s.attachmentsGet,
+		"attachments.marked":      s.attachmentsMarked,
 		"attachments.delete":      s.attachmentsDelete,
 		"issues.list":             s.issuesList,
 		"issues.get":              s.issuesGet,

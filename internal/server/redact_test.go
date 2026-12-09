@@ -53,7 +53,7 @@ func TestReadScopeRedactsEnv(t *testing.T) {
 		if op.Body == "sse" {
 			continue // events.watch streams the events events.list returns, checked below
 		}
-		if op.Name == "attachments.get" {
+		if op.Name == "attachments.get" || op.Name == "attachments.marked" {
 			continue // a file, by an attachment id: TestApprovals
 		}
 		p := path.Replace(op.Path)
