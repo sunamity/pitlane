@@ -1,0 +1,8 @@
+{
+  "auth": "bearer",
+  "kind": "token",
+  "name": "menubar",
+  "scopes": [
+    "operate"
+  ]
+}

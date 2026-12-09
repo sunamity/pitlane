@@ -1,0 +1,5 @@
+{
+  "code": "forbidden",
+  "message": "machines.pause needs scope operate; token viewer has read",
+  "next": "use a token with operate scope (tokens.create)"
+}

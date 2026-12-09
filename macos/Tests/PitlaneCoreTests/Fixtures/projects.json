@@ -1,0 +1,29 @@
+[
+  {
+    "applied_at": "2026-12-09T14:18:27.527Z",
+    "applied_by": "admin",
+    "name": "demo",
+    "org": "default",
+    "spec": {
+      "image": "registry.example.com/demo:1",
+      "project": "demo",
+      "scopes": {
+        "unit": {
+          "command": "make unit",
+          "cost": {
+            "cpus": 1,
+            "memory": "1GiB"
+          }
+        }
+      },
+      "vcs": {
+        "provider": "github",
+        "release": {
+          "convention": "conventional-commits"
+        },
+        "repo": "example-org/app"
+      }
+    },
+    "version": 1
+  }
+]

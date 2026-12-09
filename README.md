@@ -29,6 +29,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Work view:** pull requests by stage, from building to released, with checks, reviews, the latest job per scope and the next release.
 - **Approvals:** agents attach screenshots, videos and preview links. A person approves in the web UI, and the agent waits for the decision.
 - **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service.
+- **macOS menu bar app:** approvals waiting for you (each opens in the web UI, where you decide as yourself), your running and recent jobs, and this Mac's machine. On your own Mac that also runs jobs, the machine installer adds it with `--app`. See [the menu bar app](docs/macos-app.md).
 - **Private over Tailscale:** the server listens only on your tailnet, never on a public interface. Scoped tokens, or Cloudflare Access for the web UI. Machines need no git or registry access. Releases are signed.
 
 <table>
@@ -94,7 +95,7 @@ Start with the `jobs_run` tool, and read [llms.txt](llms.txt).
 
 ## Docs
 
-[Architecture](docs/architecture.md) · [Operations](docs/operations.md) · [Adapters](docs/adapters.md) · [MCP](docs/mcp.md) · `pitlane help`
+[Architecture](docs/architecture.md) · [Operations](docs/operations.md) · [Adapters](docs/adapters.md) · [MCP](docs/mcp.md) · [macOS menu bar app](docs/macos-app.md) · `pitlane help`
 
 ## Development
 

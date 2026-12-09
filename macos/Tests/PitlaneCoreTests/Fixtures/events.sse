@@ -1,0 +1,56 @@
+id: 10
+event: job.queued
+data: {"seq":10,"org":"default","type":"job.queued","at":"2026-12-09T14:18:27.63Z","actor":"dev-laptop","job_id":"j0rhqm8fvtgmlv0v7","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"commit":"4fd61557f24378ed1ee6eb044d029f3629d6e55f","scope":"unit","state":"queued","title":"Unit tests for the login form"}}
+
+id: 11
+event: job.started
+data: {"seq":11,"org":"default","type":"job.started","at":"2026-12-09T14:18:27.633Z","job_id":"j0rhqm8fvtgmlv0v7","machine":"studio-mac","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"attempt":1,"state":"running","title":"Unit tests for the login form"}}
+
+id: 12
+event: job.finished
+data: {"seq":12,"org":"default","type":"job.finished","at":"2026-12-09T14:18:27.634Z","actor":"machine:studio-mac","job_id":"j0rhqm8fvtgmlv0v7","machine":"studio-mac","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"attempt":1,"exit_code":1,"reason":"","state":"failed","title":"Unit tests for the login form"}}
+
+id: 13
+event: job.queued
+data: {"seq":13,"org":"default","type":"job.queued","at":"2026-12-09T14:18:27.644Z","actor":"dev-laptop","job_id":"j948acr5ni5rp5f70","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"commit":"4fd61557f24378ed1ee6eb044d029f3629d6e55f","scope":"unit","state":"queued","title":"Unit tests, again"}}
+
+id: 14
+event: job.started
+data: {"seq":14,"org":"default","type":"job.started","at":"2026-12-09T14:18:27.646Z","job_id":"j948acr5ni5rp5f70","machine":"studio-mac","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"attempt":1,"state":"running","title":"Unit tests, again"}}
+
+id: 15
+event: job.finished
+data: {"seq":15,"org":"default","type":"job.finished","at":"2026-12-09T14:18:27.647Z","actor":"machine:studio-mac","job_id":"j948acr5ni5rp5f70","machine":"studio-mac","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"attempt":1,"exit_code":0,"reason":"","state":"passed","title":"Unit tests, again"}}
+
+id: 16
+event: job.queued
+data: {"seq":16,"org":"default","type":"job.queued","at":"2026-12-09T14:18:27.657Z","actor":"dev-laptop","job_id":"j7r7ahe4aagqpivha","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"commit":"4fd61557f24378ed1ee6eb044d029f3629d6e55f","scope":"unit","state":"queued","title":"Unit tests, the third time"}}
+
+id: 17
+event: job.started
+data: {"seq":17,"org":"default","type":"job.started","at":"2026-12-09T14:18:27.659Z","job_id":"j7r7ahe4aagqpivha","machine":"studio-mac","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"attempt":1,"state":"running","title":"Unit tests, the third time"}}
+
+id: 18
+event: job.queued
+data: {"seq":18,"org":"default","type":"job.queued","at":"2026-12-09T14:18:27.67Z","actor":"dev-laptop","job_id":"juootk9ed2mq55qje","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"commit":"4fd61557f24378ed1ee6eb044d029f3629d6e55f","scope":"unit","state":"queued","title":"Waiting its turn"}}
+
+id: 20
+event: approval.requested
+data: {"seq":20,"org":"default","type":"approval.requested","at":"2026-12-09T14:18:32.532Z","actor":"coder-agent","project":"demo","data":{"approval":"ap2isqugsmknj0i9hb","request":1,"round":1}}
+
+id: 21
+event: machine.state
+data: {"seq":21,"org":"default","type":"machine.state","at":"2026-12-09T14:18:32.534Z","actor":"menubar","machine":"studio-mac","data":{"state":"paused"}}
+
+id: 22
+event: machine.state
+data: {"seq":22,"org":"default","type":"machine.state","at":"2026-12-09T14:18:32.534Z","actor":"menubar","machine":"studio-mac","data":{"state":"active"}}
+
+id: 23
+event: job.finished
+data: {"seq":23,"org":"default","type":"job.finished","at":"2026-12-09T14:18:32.535Z","actor":"menubar","job_id":"juootk9ed2mq55qje","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"attempt":0,"reason":"cancelled from the Pitlane menu bar app","state":"cancelled","title":"Waiting its turn"}}
+
+id: 24
+event: job.queued
+data: {"seq":24,"org":"default","type":"job.queued","at":"2026-12-09T14:18:32.545Z","actor":"dev-laptop","job_id":"j75lsgomo80pmro74","project":"demo","labels":{"agent":"coder","model":"a-model","session":"s-1","session_title":"Login form"},"data":{"commit":"4fd61557f24378ed1ee6eb044d029f3629d6e55f","scope":"unit","state":"queued","title":"Queued behind the others"}}
+

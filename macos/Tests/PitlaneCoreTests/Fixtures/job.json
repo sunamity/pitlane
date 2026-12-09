@@ -1,0 +1,41 @@
+{
+  "attempt": 1,
+  "branch": "feature/login",
+  "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+  "created_at": "2026-12-09T14:18:27.63Z",
+  "exit_code": 1,
+  "finished_at": "2026-12-09T14:18:27.634Z",
+  "id": "j0rhqm8fvtgmlv0v7",
+  "labels": {
+    "agent": "coder",
+    "model": "a-model",
+    "session": "s-1",
+    "session_title": "Login form"
+  },
+  "machine": "studio-mac",
+  "org": "default",
+  "priority": 0,
+  "project": "demo",
+  "project_version": 1,
+  "repo": "github.com/example-org/app",
+  "sched_cost": {
+    "cpus": 1,
+    "memory": 1073741824
+  },
+  "scope": "unit",
+  "seq": 1,
+  "spec": {
+    "command": "make unit",
+    "cost": {
+      "cpus": 1,
+      "memory": "1GiB"
+    },
+    "image": "registry.example.com/demo:1",
+    "outputs_max": 1048576,
+    "timeout_s": 3600
+  },
+  "started_at": "2026-12-09T14:18:27.633Z",
+  "state": "failed",
+  "submitted_by": "dev-laptop",
+  "title": "Unit tests for the login form"
+}

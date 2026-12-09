@@ -76,6 +76,8 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 		ctype = "text/plain; charset=utf-8"
 	case strings.HasSuffix(name, ".tar"):
 		ctype = "application/x-tar" // a base image (docker save) machines load
+	case strings.HasSuffix(name, ".zip"):
+		ctype = "application/zip" // the macOS app
 	}
 	c.w.Header().Set("Content-Type", ctype)
 	c.w.Header().Set("Cache-Control", "no-cache")
@@ -83,9 +85,13 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 	return written, nil
 }
 
-// downloadsState reports which download files are missing from the downloads dir.
+// downloadsState reports which download files are missing from the downloads dir. An optional
+// file (api.OptionalDownload: older releases have none) is not counted.
 func (s *Server) downloadsState() (missing []string) {
 	for _, name := range api.DownloadFiles {
+		if api.OptionalDownload(name) {
+			continue
+		}
 		if st, err := os.Stat(filepath.Join(s.opts.DownloadsDir, name)); err != nil || !st.Mode().IsRegular() {
 			missing = append(missing, name)
 		}

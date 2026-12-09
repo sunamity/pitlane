@@ -1,0 +1,148 @@
+# The macOS menu bar app
+
+Pitlane.app puts your Pitlane server in the macOS menu bar: the approvals waiting for you, the jobs running and just finished, and this Mac's machine, with notifications when something needs you. It talks to the server's API with a token of its own; the web UI stays the place for everything else (rows and notifications open it). The app never decides approvals: it opens them in the web UI, where you decide as yourself.
+
+Requirements: macOS 13 (Ventura) or later, Apple silicon or Intel (one universal app), and a network path to the server (the tailnet, as for the CLI).
+
+## Install
+
+**On a Mac that is also a machine** (your own Mac that runs jobs): add `--app` to the [machine installer](operations.md#5-add-a-machine)'s command (`… | sh -s -- --server … --app`). It then installs the app into `~/Applications/Pitlane.app` and opens it once. It downloads `pitlane-macos-app.zip` from the server and checks it against the release's signed `SHA256SUMS`, exactly like the `pitlane` binary: a mismatch stops the installer. Any other trouble with the app (no zip on the server, a zip that does not unpack) is a warning, and the machine is set up without it. Re-running the installer with `--app` replaces the app only when the release has a new one. Without `--app` (the default, for build machines) there is no app; `--no-app` is still accepted and changes nothing. The app needs a desktop: when you have no desktop session on the Mac (a build machine reached over SSH with nobody logged in), `--app` is skipped with a warning. The installer runs as you, not root, for the app: it goes into your home folder.
+
+**On any other Mac** (yours, which runs no jobs), take the zip from your server, which serves the release files to anything on the tailnet, and check it against the signed list like the installer does:
+
+```sh
+server=http://pitlane.example.ts.net:7420
+cd "$(mktemp -d)"
+curl -fsSLO "$server/dl/pitlane-macos-app.zip" -O "$server/dl/SHA256SUMS" -O "$server/dl/SHA256SUMS.sig"
+# the release key, as scripts/install.sh carries it (RELEASE_KEY line)
+printf 'pitlane-release %s\n' "$(curl -fsSL "$server/install.sh" | sed -n "s/^RELEASE_KEY='\(.*\)'\$/\1/p")" > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I pitlane-release -n pitlane-release -s SHA256SUMS.sig < SHA256SUMS
+grep ' pitlane-macos-app.zip$' SHA256SUMS | shasum -a 256 -c
+ditto -x -k pitlane-macos-app.zip ~/Applications/
+open ~/Applications/Pitlane.app
+```
+
+The key fetched from the server proves only that the files match what the server holds; for a check against the key itself, compare it with `RELEASE_KEY` in `scripts/install.sh` of the repository. The zip is also on each GitHub release.
+
+**Gatekeeper.** The app is signed ad hoc, not with an Apple Developer ID, and not notarized. A file that `curl` downloads carries no quarantine attribute, so the app opens without a prompt, as above and through the installer. A zip downloaded with a browser (the GitHub release page) is quarantined, and macOS refuses to open the app ("cannot be opened because the developer cannot be verified" or "is damaged"). Verify the zip as above, then either right-click the app, Open, and confirm, or remove the attribute: `xattr -dr com.apple.quarantine ~/Applications/Pitlane.app`.
+
+A server whose release predates the app has no `pitlane-macos-app.zip`: run `pitlane release fetch` on the server for a newer release (it is optional there, and `pitlane doctor` does not ask for it).
+
+## Sign in
+
+Click the icon (a P), then the gear, or Sign in…. The app asks for:
+
+- **Server**: the address the CLI uses, e.g. `http://pitlane.example.ts.net:7420`. When `pitlane login` or `pitlane machine join` ran on this Mac, the app fills it in from `~/.config/pitlane`.
+- **Token**: a token of its own (the Settings window shows this command, with a copy button). On a computer with an admin token:
+
+  ```sh
+  pitlane token create macbook-menubar --scope operate
+  ```
+
+  The secret is shown once; paste it into the app. The app keeps it in the login Keychain (service `dev.pitlane.menubar`), never in a file. **Use the pitlane CLI's login** fills in the CLI's token instead, which works, but a token of its own can be revoked alone (`pitlane token revoke macbook-menubar`) and names the app in the audit trail.
+- **Web UI address** (optional): when people use the web UI through a tunnel ([operations §6](operations.md#the-ui-through-a-tunnel-behind-cloudflare-access)), its https address; rows and notifications open pages there. Empty: the server's own address.
+
+The app sends its token as a bearer token with each request and opens no web session.
+
+What the token's scope allows (Settings lists it, and greys out with the reason what it does not allow):
+
+| the app | needs |
+|---|---|
+| show jobs and machines, notify about jobs | `read` |
+| show approvals and notify about them | `read`, for projects without `vcs`; for a project with `vcs`, its `vcs.expose` scope (default `operate`) |
+| notify about merged pull requests and releases (the Work view) | the project's `vcs.expose` scope (default `operate`) |
+| cancel any job | `operate` |
+| pause and resume this Mac | `operate` |
+
+So `operate` is the scope to give it. `read` is enough to watch jobs and machines, and the approvals of projects that set `vcs.expose: read` or have no `vcs`. `submit` adds nothing: it cancels only the token's own jobs, and the app submits none.
+
+**Approvals open in the browser.** The app never decides an approval. A row's **Review…** button, a click on the row, and an approval notification (clicking it, or its **Open** button) all open that approval in the web UI (`/approvals?project=<project>#approval-<id>`, at the web UI address when you set one). There you decide as yourself, signed in the way the web UI asks: with a person's token, or through the proxy login (Cloudflare Access) when the server has one. It works the same with or without Cloudflare Access, and the decision is recorded under your name, not the app's token.
+
+**Plain http and App Transport Security.** macOS lets apps use plain `http://` only to some hosts. Pitlane.app allows it to `*.ts.net` names (MagicDNS on the tailnet, which WireGuard encrypts), to `localhost`, `.local` names, names without a dot and IP addresses. For any other host, e.g. `http://pitlane.example.com:7420`, macOS blocks the connection: the app says so ("macOS blocks plain http to … (App Transport Security): use https, or the server's *.ts.net name") instead of just showing offline. Use the server's `*.ts.net` address, or https (a tunnel, or `tailscale serve`).
+
+**The Keychain after an update.** The app is signed ad hoc, so each build has a different signature, and macOS may not hand the token saved by an older build to a newer one. The app never waits on a Keychain prompt for it: when it cannot read the token, the menu and Settings say so and ask you to sign in again (paste the token, or make a new one). If saving then fails because the old item is still there, delete it and sign in again:
+
+```sh
+security delete-generic-password -s dev.pitlane.menubar
+```
+
+## The menu
+
+- **Header**: `Pitlane · <server host>`, online, connecting or offline (with the reason and Retry), and the gear for Settings (⌘,).
+- **Waiting for you**: pending approvals, newest first: the title, who asked (the agent, else the token), the project and the pull request or branch. **Review…** (or a click on the row) opens that approval in the web UI, where you decide.
+- **Running**: queued and running jobs (running first, longest-running first): project, scope, branch, how long, and a cancel button. Clicking opens the job's page with its live log.
+- **Recent**: the last five finished jobs, ✓ or ✗, how long ago.
+- **This Mac**: only when this Mac is a machine of that server (`~/.config/pitlane/agent.yaml` names the same server): its state, CPU and memory, Pause (takes no new jobs; running ones finish) and Resume.
+- **Open Pitlane** (⌘O) opens the web UI; **Quit** (⌘Q).
+
+The icon is the P alone when nothing runs, with a dot while your jobs run, with a red dot when your last finished job failed (until you open the menu), dimmed when offline, and the number of approvals waiting next to it.
+
+## Your jobs
+
+Pitlane records which token submitted a job (`submitted_by`), not which person. So "your jobs" are the jobs submitted by:
+
+- the app's own token,
+- the pitlane CLI's login on this Mac (`~/.config/pitlane/config.yaml`), which is what your shell, and the coding agents you start from it, submit with,
+- and any other token names you add in Settings (Also mine), e.g. the token of an agent that runs elsewhere for you.
+
+Names compare without case. **Only my jobs** (the default) shows and notifies about those; **All jobs** about everyone's (a job of another token shows its name).
+
+## Notifications
+
+macOS asks once whether Pitlane may notify. Each kind can be turned off in Settings:
+
+| notification | default |
+|---|---|
+| an approval waits for you, with an Open button | on |
+| your job failed (also lost or error) | on |
+| your job passed | off |
+| a pull request merged | on |
+| a release was published | on |
+| this Mac stopped taking jobs (its agent went offline) | off |
+
+Clicking a notification opens its page in the web UI; an approval's notification opens that approval, as its Open button does. An approval's notification goes away when it is decided. A cancelled job notifies nobody (someone chose it). Events older than ten minutes, e.g. replayed after the Mac slept, update the menu but do not notify. Merges and releases come from each project's Work view (projects with `vcs`), so they need a token that may read it (`vcs.expose`, default `operate`); the app compares it when the server says it changed.
+
+## How it stays current
+
+The app reads the lists once (`jobs.list`, `approvals.list`, `machines.list`), then follows the server's event stream (`GET /v1/events`, server-sent events) and reads again what an event changed. It starts the stream after the newest event, and when the connection drops it reconnects with backoff (1 s doubling to a minute) and `Last-Event-ID`, so it misses nothing in between. The server pings every 15 seconds; a stream silent for 45 seconds counts as dead. It also reads this Mac's machine every 30 seconds (going offline has no event) and everything every 5 minutes.
+
+## Launch at login
+
+Settings, General, **Launch at login** registers the app as a login item (System Settings, General, Login Items). When macOS asks for your approval, Settings says so and opens that page.
+
+## Uninstall
+
+`uninstall.sh` from the release (the same one that removes a machine) removes the app on macOS: it quits it, removes its login item, deletes `~/Applications/Pitlane.app` (and `/Applications/Pitlane.app`), its token in the Keychain and its settings. By hand:
+
+```sh
+~/Applications/Pitlane.app/Contents/MacOS/Pitlane --unregister-login-item
+pkill -x Pitlane
+rm -rf ~/Applications/Pitlane.app
+security delete-generic-password -s dev.pitlane.menubar
+defaults delete dev.pitlane.menubar
+```
+
+Revoke its token on the server: `pitlane token revoke macbook-menubar`.
+
+## Limits
+
+- One server at a time.
+- Not notarized: see Gatekeeper above. No automatic updates: the machine installer with `--app` updates it on a machine; elsewhere, download the new zip. After an update you may have to sign in again (the Keychain, above).
+- It does not decide approvals; it opens them in the web UI.
+- Plain http only to `*.ts.net`, local names and IP addresses (App Transport Security, above).
+- "Your jobs" are by token name (above); a token shared by several people counts for each of them.
+- Merged pull requests and releases are noticed only while the app runs (it compares the Work view before and after).
+- The app shows no logs; the rows open the web UI for them.
+
+## Building it
+
+The app is a Swift package in [`macos/`](../macos): `PitlaneCore` (Foundation only, the API client, the event stream, state and notification rules, tested with XCTest) and `PitlaneMenuBar` (the SwiftUI app). With Xcode on macOS 13+:
+
+```sh
+cd macos
+swift test                          # the core's tests
+integration/run.sh                  # against a real pitlane serve (needs Go)
+./build-app.sh                      # dist/Pitlane.app and dist/pitlane-macos-app.zip
+```
+
+The core's tests decode the server's recorded answers (`macos/Tests/PitlaneCoreTests/Fixtures`); `go test ./internal/server -run TestMacOS` checks that they still match the server, and `PITLANE_UPDATE_MACOS_FIXTURES=1` rewrites them.

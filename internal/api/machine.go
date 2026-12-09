@@ -44,11 +44,19 @@ type InviteResult struct {
 
 // DownloadFiles are the only names downloads.get serves (GET /dl/{file}): the release binaries,
 // the base image per platform (a docker-save tar machines load, so no registry is needed), the
-// release's installer, the signature of their checksums and the checksums (last). `pitlane
-// release fetch` puts them into the server's downloads_dir; GET /install.sh prefers that
-// installer over the embedded one.
+// macOS menu bar app (MacAppFile), the release's installer, the signature of their checksums and
+// the checksums (last). `pitlane release fetch` puts them into the server's downloads_dir; GET
+// /install.sh prefers that installer over the embedded one.
 var DownloadFiles = []string{"pitlane-darwin-arm64", "pitlane-darwin-amd64", "pitlane-linux-arm64", "pitlane-linux-amd64",
-	BaseImageFile(ImagePlatforms[0]), BaseImageFile(ImagePlatforms[1]), "install.sh", "SHA256SUMS.sig", "SHA256SUMS"}
+	BaseImageFile(ImagePlatforms[0]), BaseImageFile(ImagePlatforms[1]), MacAppFile, "install.sh", "SHA256SUMS.sig", "SHA256SUMS"}
+
+// MacAppFile is the macOS menu bar app (Pitlane.app, zipped). Releases before it have none, so
+// it is an OptionalDownload: `pitlane release fetch` takes a release without it, and the
+// installer skips the app when SHA256SUMS has no line for it.
+const MacAppFile = "pitlane-macos-app.zip"
+
+// OptionalDownload reports whether a download file may be missing from a release.
+func OptionalDownload(name string) bool { return name == MacAppFile }
 
 var releaseVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
 

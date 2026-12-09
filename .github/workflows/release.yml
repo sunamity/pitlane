@@ -1,6 +1,7 @@
 name: release
 
-# On a v* tag: the four pitlane binaries, the base image as a docker-save tar per platform
+# On a v* tag: the four pitlane binaries, the macOS menu bar app (pitlane-macos-app.zip, built on
+# a macOS runner by macos/build-app.sh), the base image as a docker-save tar per platform
 # (pitlane-base-linux-{amd64,arm64}.tar, tagged pitlane-base:<version>; machines load it from
 # their server, no registry involved), the machine installer and uninstaller, SHA256SUMS and its
 # signature SHA256SUMS.sig on the GitHub release; and, for whoever wants it, the multi-arch base
@@ -34,8 +35,33 @@ jobs:
       - name: shellcheck the installer
         run: for s in sh bash dash; do shellcheck -s "$s" scripts/install.sh scripts/uninstall.sh; done
 
-  binaries:
+  macos-app:
     needs: test
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: swift test
+        working-directory: macos
+        run: swift test
+      - name: build Pitlane.app
+        env:
+          PITLANE_VERSION: ${{ github.ref_name }}
+          OUT_DIR: dist
+        run: macos/build-app.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pitlane-macos-app
+          path: dist/pitlane-macos-app.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  binaries:
+    needs: [test, macos-app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -47,6 +73,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pitlane-macos-app
+          path: dist
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: base image tars
@@ -79,7 +109,8 @@ jobs:
           done
           ./dist/pitlane-linux-amd64 version | grep -qF "pitlane $VERSION "
           cp scripts/install.sh scripts/uninstall.sh dist/
-          # pitlane-* includes the base image tars.
+          # pitlane-* includes the base image tars and the menu bar app's zip.
+          test -s dist/pitlane-macos-app.zip
           (cd dist && sha256sum pitlane-* install.sh uninstall.sh > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: sign SHA256SUMS

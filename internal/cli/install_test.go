@@ -581,12 +581,12 @@ func (k releaseKey) sign(content string) string {
 }
 
 // releaseFiles are the files of a release signed with k; corrupt names a file that is changed
-// after signing.
-func releaseFiles(k releaseKey, corrupt string) map[string]string {
+// after signing, and without names files the release does not have (no line in SHA256SUMS).
+func releaseFiles(k releaseKey, corrupt string, without ...string) map[string]string {
 	files := map[string]string{}
 	var sums strings.Builder
 	for _, n := range api.DownloadFiles {
-		if n == "SHA256SUMS" || n == "SHA256SUMS.sig" {
+		if n == "SHA256SUMS" || n == "SHA256SUMS.sig" || slices.Contains(without, n) {
 			continue
 		}
 		files[n] = "binary " + n
@@ -636,6 +636,31 @@ func TestReleaseFetch(t *testing.T) {
 		}
 	}
 
+	// A release without the macOS app (before it existed) is fetched all the same; the app of
+	// the earlier fetch goes, since the new SHA256SUMS does not vouch for it.
+	old := newTestApp(t, nil)
+	old.ReleaseKey = k.pub
+	fakeRelease(t, old, releaseFiles(k, "", api.MacAppFile))
+	if code := old.run("release", "fetch", "--config", cfgPath, "--version", "v1.0.0"); code != 0 {
+		t.Fatalf("fetch of a release without the app: %s", old.errb.String())
+	}
+	if !strings.Contains(old.out.String(), "Not in this release (optional): "+api.MacAppFile) {
+		t.Fatalf("output: %s", old.out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dl, api.MacAppFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a stale %s stayed: %v", api.MacAppFile, err)
+	}
+	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles)-1 {
+		t.Fatalf("downloads dir: %v", ents)
+	}
+	// Not optional: a release without a binary is refused.
+	noBin := newTestApp(t, nil)
+	noBin.ReleaseKey = k.pub
+	fakeRelease(t, noBin, releaseFiles(k, "", "pitlane-linux-amd64"))
+	if code := noBin.run("release", "fetch", "--config", cfgPath, "--dir", t.TempDir()); code != ExitUsage || !strings.Contains(noBin.errb.String(), "pitlane-linux-amd64") {
+		t.Fatalf("a release without a binary: %d %s", code, noBin.errb.String())
+	}
+
 	// A tampered file, a tampered or unsigned SHA256SUMS, or a signature by another key is
 	// refused, and nothing is moved.
 	other := t.TempDir()
@@ -651,6 +676,7 @@ func TestReleaseFetch(t *testing.T) {
 	}{
 		"binary":          {releaseFiles(k, "pitlane-darwin-arm64"), k.pub, "checksum mismatch for pitlane-darwin-arm64"},
 		"installer":       {releaseFiles(k, "install.sh"), k.pub, "checksum mismatch for install.sh"},
+		"mac app":         {releaseFiles(k, api.MacAppFile), k.pub, "checksum mismatch for " + api.MacAppFile},
 		"sums":            {releaseFiles(k, "SHA256SUMS"), k.pub, "does not match the signed file"},
 		"unsigned":        {unsigned, k.pub, "no SHA256SUMS.sig"},
 		"other key":       {releaseFiles(newReleaseKey(t), ""), k.pub, "made with another key"},

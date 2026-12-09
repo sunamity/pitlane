@@ -1,0 +1,100 @@
+{
+  "project": "demo",
+  "stages": [
+    {
+      "items": [],
+      "stage": "building"
+    },
+    {
+      "items": [
+        {
+          "agent": {
+            "agent": "coder",
+            "model": "a-model",
+            "session": "s-1",
+            "session_title": "Login form"
+          },
+          "author": "dev-a",
+          "base": "main",
+          "branch": "feature/login",
+          "checks": {
+            "failing": 0,
+            "passing": 0,
+            "pending": 0,
+            "state": "none"
+          },
+          "head_sha": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+          "jobs": [
+            {
+              "created_at": "2026-12-09T14:18:32.545Z",
+              "estimated_machine": "studio-mac",
+              "estimated_start": "2026-12-09T14:18:32.558386216Z",
+              "id": "j75lsgomo80pmro74",
+              "scope": "unit",
+              "seq": 5,
+              "state": "queued",
+              "title": "Queued behind the others",
+              "wait_reason": "starting"
+            }
+          ],
+          "key": "pr:7",
+          "lead": "j75lsgomo80pmro74",
+          "number": 7,
+          "reason": "unit queued: starting",
+          "stage": "testing",
+          "state": "open",
+          "title": "feat: login form",
+          "updated_at": "2026-12-09T14:18:32.545Z",
+          "url": "https://github.com/example-org/app/pull/7"
+        }
+      ],
+      "stage": "testing"
+    },
+    {
+      "items": [],
+      "stage": "failed"
+    },
+    {
+      "items": [],
+      "stage": "ready"
+    },
+    {
+      "items": [
+        {
+          "author": "dev-b",
+          "base": "main",
+          "branch": "fix/empty",
+          "checks": {
+            "failing": 0,
+            "passing": 0,
+            "pending": 0,
+            "state": "none"
+          },
+          "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "jobs": [],
+          "key": "pr:6",
+          "merged_at": "2026-12-09T13:18:27.671927405Z",
+          "number": 6,
+          "reason": "awaiting release",
+          "stage": "merged",
+          "state": "merged",
+          "title": "fix: empty list",
+          "updated_at": "2026-12-09T13:18:27.671927405Z",
+          "url": "https://github.com/example-org/app/pull/6"
+        }
+      ],
+      "stage": "merged"
+    },
+    {
+      "items": [],
+      "stage": "released"
+    }
+  ],
+  "status": {
+    "configured": true,
+    "connected": true,
+    "provider": "github",
+    "repo": "example-org/app",
+    "synced_at": "2026-12-09T14:18:32.530709652Z"
+  }
+}

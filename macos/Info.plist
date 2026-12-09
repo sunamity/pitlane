@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Pitlane.app's Info.plist. build-app.sh fills in @VERSION@ and @SHORT_VERSION@;
+     PitlaneCoreTests (testInfoPlist) reads this file.
+     App Transport Security: a Pitlane server is usually plain http on the tailnet. macOS lets
+     plain http through to *.ts.net (Tailscale MagicDNS names: the exception below), and to
+     IP addresses, unqualified names and .local (NSAllowsLocalNetworking); any other http host is
+     blocked, and the app says so (PitlaneCore AppTransport). -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.pitlane.menubar</string>
+  <key>CFBundleName</key><string>Pitlane</string>
+  <key>CFBundleDisplayName</key><string>Pitlane</string>
+  <key>CFBundleExecutable</key><string>Pitlane</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>@SHORT_VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Pitlane @VERSION@</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+    <key>NSExceptionDomains</key>
+    <dict>
+      <key>ts.net</key>
+      <dict>
+        <key>NSIncludesSubdomains</key><true/>
+        <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+      </dict>
+    </dict>
+  </dict>
+</dict>
+</plist>

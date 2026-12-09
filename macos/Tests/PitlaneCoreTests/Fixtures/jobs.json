@@ -1,0 +1,198 @@
+[
+  {
+    "attempt": 0,
+    "branch": "feature/login",
+    "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+    "created_at": "2026-12-09T14:18:32.545Z",
+    "estimated_machine": "studio-mac",
+    "estimated_start": "2026-12-09T14:18:32.548759551Z",
+    "id": "j75lsgomo80pmro74",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "priority": 0,
+    "project": "demo",
+    "project_version": 1,
+    "repo": "github.com/example-org/app",
+    "sched_cost": {
+      "cpus": 1,
+      "memory": 1073741824
+    },
+    "scope": "unit",
+    "seq": 5,
+    "spec": {
+      "command": "make unit",
+      "cost": {
+        "cpus": 1,
+        "memory": "1GiB"
+      },
+      "image": "registry.example.com/demo:1",
+      "outputs_max": 1048576,
+      "timeout_s": 3600
+    },
+    "state": "queued",
+    "submitted_by": "dev-laptop",
+    "title": "Queued behind the others",
+    "wait_reason": "starting"
+  },
+  {
+    "attempt": 0,
+    "branch": "feature/login",
+    "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+    "created_at": "2026-12-09T14:18:27.67Z",
+    "finished_at": "2026-12-09T14:18:32.535Z",
+    "id": "juootk9ed2mq55qje",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "priority": 0,
+    "project": "demo",
+    "project_version": 1,
+    "reason": "cancelled from the Pitlane menu bar app",
+    "repo": "github.com/example-org/app",
+    "scope": "unit",
+    "seq": 4,
+    "spec": {
+      "command": "make unit",
+      "cost": {
+        "cpus": 1,
+        "memory": "1GiB"
+      },
+      "image": "registry.example.com/demo:1",
+      "outputs_max": 1048576,
+      "timeout_s": 3600
+    },
+    "state": "cancelled",
+    "submitted_by": "dev-laptop",
+    "title": "Waiting its turn"
+  },
+  {
+    "attempt": 1,
+    "branch": "feature/login",
+    "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+    "created_at": "2026-12-09T14:18:27.657Z",
+    "id": "j7r7ahe4aagqpivha",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "priority": 0,
+    "project": "demo",
+    "project_version": 1,
+    "repo": "github.com/example-org/app",
+    "sched_cost": {
+      "cpus": 1,
+      "memory": 1073741824
+    },
+    "scope": "unit",
+    "seq": 3,
+    "spec": {
+      "command": "make unit",
+      "cost": {
+        "cpus": 1,
+        "memory": "1GiB"
+      },
+      "image": "registry.example.com/demo:1",
+      "outputs_max": 1048576,
+      "timeout_s": 3600
+    },
+    "started_at": "2026-12-09T14:18:27.659Z",
+    "state": "running",
+    "submitted_by": "dev-laptop",
+    "title": "Unit tests, the third time"
+  },
+  {
+    "attempt": 1,
+    "branch": "feature/login",
+    "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+    "created_at": "2026-12-09T14:18:27.644Z",
+    "exit_code": 0,
+    "finished_at": "2026-12-09T14:18:27.647Z",
+    "id": "j948acr5ni5rp5f70",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "priority": 0,
+    "project": "demo",
+    "project_version": 1,
+    "repo": "github.com/example-org/app",
+    "sched_cost": {
+      "cpus": 1,
+      "memory": 1073741824
+    },
+    "scope": "unit",
+    "seq": 2,
+    "spec": {
+      "command": "make unit",
+      "cost": {
+        "cpus": 1,
+        "memory": "1GiB"
+      },
+      "image": "registry.example.com/demo:1",
+      "outputs_max": 1048576,
+      "timeout_s": 3600
+    },
+    "started_at": "2026-12-09T14:18:27.646Z",
+    "state": "passed",
+    "submitted_by": "dev-laptop",
+    "title": "Unit tests, again"
+  },
+  {
+    "attempt": 1,
+    "branch": "feature/login",
+    "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+    "created_at": "2026-12-09T14:18:27.63Z",
+    "exit_code": 1,
+    "finished_at": "2026-12-09T14:18:27.634Z",
+    "id": "j0rhqm8fvtgmlv0v7",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "priority": 0,
+    "project": "demo",
+    "project_version": 1,
+    "repo": "github.com/example-org/app",
+    "sched_cost": {
+      "cpus": 1,
+      "memory": 1073741824
+    },
+    "scope": "unit",
+    "seq": 1,
+    "spec": {
+      "command": "make unit",
+      "cost": {
+        "cpus": 1,
+        "memory": "1GiB"
+      },
+      "image": "registry.example.com/demo:1",
+      "outputs_max": 1048576,
+      "timeout_s": 3600
+    },
+    "started_at": "2026-12-09T14:18:27.633Z",
+    "state": "failed",
+    "submitted_by": "dev-laptop",
+    "title": "Unit tests for the login form"
+  }
+]

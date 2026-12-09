@@ -40,7 +40,9 @@ func (a *App) cmdRelease(ctx context.Context, args []string) int {
 // the gh CLI (its existing login reaches a private repository), verifies the signature of
 // SHA256SUMS with the release key built into this binary and each file against SHA256SUMS, and
 // only then moves them into the server's downloads_dir, where GET /dl/{file} serves them and GET
-// /install.sh serves the release's installer.
+// /install.sh serves the release's installer. An optional file (the macOS app) that the release
+// lacks is skipped, and an older copy of it in downloads_dir is removed, so the directory never
+// holds a file the new SHA256SUMS does not vouch for.
 func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	cf := a.newFlags("release fetch", "[--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]")
 	version := cf.String("version", "", "release tag (default: this binary's version, or the latest release for a development build)")
@@ -108,24 +110,44 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	}
 	// The signature and SHA256SUMS go last: a reader that sees the new checksums also finds the
 	// new files.
+	files := []string{}
+	var skipped []string
 	for _, name := range api.DownloadFiles {
-		if err := os.Chmod(filepath.Join(tmp, name), 0o644); err != nil {
+		src := filepath.Join(tmp, name)
+		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) && api.OptionalDownload(name) {
+			skipped = append(skipped, name)
+			if err := os.Remove(filepath.Join(*dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return a.fail(cf.c, err)
+			}
+			continue
+		}
+		if err := os.Chmod(src, 0o644); err != nil {
 			return a.fail(cf.c, err)
 		}
-		if err := os.Rename(filepath.Join(tmp, name), filepath.Join(*dir, name)); err != nil {
+		if err := os.Rename(src, filepath.Join(*dir, name)); err != nil {
 			return a.fail(cf.c, err)
 		}
+		files = append(files, name)
 	}
 	if cf.c.json {
-		a.printJSON(map[string]any{"dir": *dir, "repo": *repo, "version": *version, "files": api.DownloadFiles})
+		out := map[string]any{"dir": *dir, "repo": *repo, "version": *version, "files": files}
+		if len(skipped) > 0 {
+			out["skipped"] = skipped
+		}
+		a.printJSON(out)
 		return 0
 	}
-	fmt.Fprintf(a.Stdout, "Verified and installed %s into %s.\nMachines can now run the installer: pitlane machine invite\n", strings.Join(api.DownloadFiles, ", "), *dir)
+	fmt.Fprintf(a.Stdout, "Verified and installed %s into %s.\n", strings.Join(files, ", "), *dir)
+	if len(skipped) > 0 {
+		fmt.Fprintf(a.Stdout, "Not in this release (optional): %s.\n", strings.Join(skipped, ", "))
+	}
+	fmt.Fprintln(a.Stdout, "Machines can now run the installer: pitlane machine invite")
 	return 0
 }
 
 // verifyRelease checks that SHA256SUMS in dir is signed by key (SHA256SUMS.sig), and that dir
-// holds every download file, each matching its line in SHA256SUMS.
+// holds every download file, each matching its line in SHA256SUMS. An optional file
+// (api.OptionalDownload) may be missing; when present it must match like the others.
 func verifyRelease(dir, key string) error {
 	sumsPath := filepath.Join(dir, "SHA256SUMS")
 	msg, err := os.ReadFile(sumsPath)
@@ -150,6 +172,9 @@ func verifyRelease(dir, key string) error {
 	}
 	for _, name := range api.DownloadFiles {
 		if name == "SHA256SUMS" || name == "SHA256SUMS.sig" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) && api.OptionalDownload(name) {
 			continue
 		}
 		want, ok := sums[name]
