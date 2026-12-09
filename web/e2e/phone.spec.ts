@@ -126,13 +126,40 @@ async function importIssue(id: string, i: Record<string, unknown>): Promise<{ ke
   return ((await res.json()) as { issue: { key: string } }).issue
 }
 
-async function decideInSession(page: Page, subject: string, decision: "approved" | "changes_requested", comment?: string) {
+/** Decides subject's pending approval through the page's session; with marks, a long one (a box)
+ * and an arrow on each of its screenshots. */
+async function decideInSession(page: Page, subject: string, decision: "approved" | "changes_requested", comment?: string, withMarks = false) {
   const path = `/v1/projects/${project()}/approvals/${encodeURIComponent(subject)}`
   const a = await page.request.get(path)
   if (!a.ok()) return undefined
-  const ap = (await a.json()) as { state: string; request: number; evidence: number; head_sha?: string }
+  const ap = (await a.json()) as { state: string; request: number; evidence: number; head_sha?: string; attachments: { id: string; kind: string; url?: string }[] }
   if (ap.state !== "pending") return undefined
-  return sessionPost(page, `${path}/decide`, { decision, comment, request: ap.request, evidence: ap.evidence, head_sha: ap.head_sha })
+  const marks = withMarks
+    ? ap.attachments
+        .filter((x) => x.kind === "image" && !x.url)
+        .flatMap((x) => [
+          { attachment: x.id, x: 0.02, y: 0.01, w: 0.6, h: 0.2, text: `${WORD}: ${URL_LONG}` },
+          { attachment: x.id, shape: "arrow", points: [[0.9, 0.9], [0.7, 0.6]], text: TITLE },
+        ])
+    : undefined
+  return sessionPost(page, `${path}/decide`, { decision, comment, request: ap.request, evidence: ap.evidence, head_sha: ap.head_sha, marks })
+}
+
+/** Opens the first screenshot of subject's card for marking and draws a box on it with the mouse,
+ * with a long comment. */
+async function drawMark(p: Page, subject: string) {
+  const card = p.locator(`[data-approval="${subject}"]`)
+  await card.locator("[data-mark-open]").first().click()
+  const surface = card.locator("[data-marker] [data-mark-surface]")
+  await expect(surface).toBeVisible()
+  const b = (await surface.boundingBox())!
+  await p.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.2)
+  await p.mouse.down()
+  await p.mouse.move(b.x + b.width * 0.7, b.y + b.height * 0.5, { steps: 4 })
+  await p.mouse.up()
+  await card.locator("[data-mark-editor] textarea").fill(`${WORD} ${URL_LONG}`)
+  await card.locator("[data-mark-save]").click()
+  await expect(card.locator('[data-marker] [data-mark="1"] [data-mark-text]')).toContainText(WORD)
 }
 
 interface Stop {
@@ -247,7 +274,7 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
     ownerCtx = await browser.newContext({ baseURL: env("PITLANE_E2E_UI_URL"), viewport: { width: 390, height: 844 }, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("operator@example.com") } })
     owner = hardened(await ownerCtx.newPage())
     await owner.goto("/approvals")
-    const decided = await decideInSession(owner, subjects[1]!, "changes_requested", `Cap the interval: \`${CODE_LONG}\`. ${URL_LONG}`)
+    const decided = await decideInSession(owner, subjects[1]!, "changes_requested", `Cap the interval: \`${CODE_LONG}\`. ${URL_LONG}`, true)
     expect(decided?.ok(), "decided").toBe(true)
     await expect.poll(async () => JSON.stringify(await (await fetch(`${env("PITLANE_E2E_URL")}/v1/work?project=${project()}`, { headers: admin() })).json()).includes('"number":71'), { timeout: 90_000, intervals: [2_000, 5_000] }).toBe(true)
 
@@ -277,7 +304,15 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
           await expect(p.locator("[data-lightbox-count]")).toBeVisible()
         },
       },
-      { name: "approvals-decided", path: "/approvals?tab=decided", ready: (p) => p.locator(`[data-approval="${subjects[1]}"] [data-decision]`), owner: true, tall: true },
+      {
+        name: "approvals-marking",
+        path: "/approvals",
+        ready: (p) => p.locator(`[data-approval="${subjects[0]}"] [data-gallery] img`).first(),
+        owner: true,
+        tall: true,
+        open: (p) => drawMark(p, subjects[0]!),
+      },
+      { name: "approvals-decided", path: "/approvals?tab=decided", ready: (p) => p.locator(`[data-approval="${subjects[1]}"] [data-marks-view] img`).first(), owner: true, tall: true },
       { name: "work", path: `/work?project=${project()}`, ready: (p) => p.getByText(WORD, { exact: false }).first() },
       { name: "queue", path: "/", ready: (p) => p.locator(`[data-job-id="${done}"]`) },
       { name: "job", path: `/jobs/${done}`, ready: (p) => p.getByLabel("Job log"), desktop: true },
