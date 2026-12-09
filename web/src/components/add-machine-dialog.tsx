@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useMutation } from "@tanstack/react-query"
-import { CheckIcon, CopyIcon, TerminalIcon } from "lucide-react"
+import { BotIcon, CheckIcon, CopyIcon, TerminalIcon } from "lucide-react"
 import { CopyButton, useCopy } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -23,8 +23,8 @@ export function Field({ label, hint, children, className }: { label: string; hin
 
 export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [labels, setLabels] = React.useState("")
-  const [ttl, setTtl] = React.useState("24h")
-  const { copied, copy } = useCopy()
+  // Short by default: the code also goes into a coding agent's chat with the prompt.
+  const [ttl, setTtl] = React.useState("1h")
   const invite = useMutation({
     // A refusal (e.g. no public_url behind the tunnel) shows in the dialog, next to the button.
     mutationFn: () => api.machinesInvite({ labels: labelList(labels), ttl }),
@@ -37,7 +37,8 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
 
   const inv = invite.data
   // The join code stays in the environment (PITLANE_JOIN_CODE), never on a command line.
-  const command = inv?.install_command ?? ""
+  const command = inv?.install_command ?? inv?.join_command ?? ""
+  const prompt = inv?.agent_prompt ?? ""
   const gh = inv?.gh_install_command ?? ""
   const join = inv?.join_command ?? ""
 
@@ -46,93 +47,88 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
       <DialogContent className="max-h-[calc(100svh-2rem)] grid-cols-[minmax(0,1fr)] gap-0 overflow-y-auto p-0 sm:max-w-[560px]">
         <DialogHeader className="gap-1 border-b px-5 pt-4 pb-3.5">
           <DialogTitle className="text-base">Add a machine</DialogTitle>
-          <DialogDescription className="text-sm">
-            Create a one-time join code, then run the command on the machine. It runs jobs on all its CPUs and half its memory; add <code className="font-mono text-2xs">--cpus</code> or <code className="font-mono text-2xs">--memory</code> to the command, or change it on this page later.
-            <span data-invite-no-code className="mt-1 block text-xs">
-              No code? Or run the installer with only <code className="font-mono text-2xs">--server</code> and approve it here, under Pending, with the verification code it shows (its digits appear only on the machine).
-            </span>
+          <DialogDescription className="text-sm text-pretty">
+            {inv
+              ? "Give the prompt to a coding agent on the machine, or run the command there yourself. The machine appears in this list once it has joined."
+              : "Create a one-time join code. You get a prompt for a coding agent on the machine, and the install command."}
           </DialogDescription>
         </DialogHeader>
         <div className="flex min-w-0 flex-col gap-4 px-5 py-4">
-          <Field label="Labels" hint="Jobs can require these">
-            <Input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="mac, arm64" className="h-8 text-sm" disabled={!!inv} />
-          </Field>
-          <div className="flex items-end gap-3">
-            <Field label="Code expires after" className="w-40">
-              <Select value={ttl} onValueChange={setTtl} disabled={!!inv}>
-                <SelectTrigger className="w-full text-sm">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="1h">1 hour</SelectItem>
-                  <SelectItem value="24h">24 hours</SelectItem>
-                  <SelectItem value="168h">7 days</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-            {!inv && (
-              <Button size="sm" onClick={() => invite.mutate()} disabled={invite.isPending} className="ml-auto">
-                Create join code
-              </Button>
-            )}
-          </div>
+          {!inv && (
+            <>
+              <Field label="Labels" hint="Jobs can require these">
+                <Input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="mac, arm64" className="h-8 text-sm" />
+              </Field>
+              <div className="flex items-end gap-3">
+                <Field label="Code expires after" className="w-40">
+                  <Select value={ttl} onValueChange={setTtl}>
+                    <SelectTrigger className="w-full text-sm">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="1h">1 hour</SelectItem>
+                      <SelectItem value="24h">24 hours</SelectItem>
+                      <SelectItem value="168h">7 days</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Button size="sm" onClick={() => invite.mutate()} disabled={invite.isPending} className="ml-auto">
+                  Create join code
+                </Button>
+              </div>
+              <p data-invite-no-code className="text-2xs text-pretty text-muted-foreground">
+                Without a code: run the installer with only <code className="font-mono">--server</code>, then approve the machine here under Pending with the verification code it shows.
+              </p>
+            </>
+          )}
           {invite.error && (
             <p role="alert" data-invite-error className="rounded-md border border-st-failed/30 bg-st-failed/8 px-2.5 py-1.5 text-xs text-pretty text-foreground/90">
               {invite.error instanceof ApiError ? invite.error.message : String(invite.error)}
             </p>
           )}
           {inv && (
-            <div className="flex min-w-0 flex-col gap-2">
-              <div className="flex items-start justify-between gap-3">
-                <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium whitespace-nowrap text-foreground/90">
-                  <TerminalIcon className="size-3.5 text-muted-foreground" />
-                  Install and join
-
-                </span>
-                <span className="text-right text-2xs text-muted-foreground">Works once · expires {formatDateTime(inv.expires_at)}</span>
-              </div>
-              <div className="group relative rounded-md border bg-subtle">
-                <pre tabIndex={0} role="region" aria-label="Join command" className={cn("overflow-x-auto rounded-md px-3 py-2.5 pr-20 font-mono text-xs leading-5", scrollBox)}>
+            <>
+              {inv.warning && <p className="rounded-md border border-st-lost/30 bg-st-lost/8 px-2.5 py-1.5 text-xs text-foreground/90">{inv.warning}</p>}
+              {prompt && (
+                <Block icon={<BotIcon />} title="Prompt for a coding agent" text={prompt} what="Agent prompt" primary>
+                  <pre tabIndex={0} role="region" aria-label="Agent prompt" className={cn("max-h-56 overflow-y-auto px-3 py-2.5 font-sans text-xs leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]", scrollBox)}>
+                    {prompt}
+                  </pre>
+                </Block>
+              )}
+              <Block icon={<TerminalIcon />} title={prompt ? "Or run it yourself" : "Install and join"} text={command} what="Install command">
+                <pre tabIndex={0} role="region" aria-label="Install command" className={cn("overflow-x-auto px-3 py-2.5 font-mono text-xs leading-5", scrollBox)}>
                   <span className="text-faint select-none">$ </span>
                   {breakCommand(command)}
                 </pre>
-                <Button size="xs" variant="outline" className="absolute top-2 right-2 bg-background shadow-none" onClick={() => copy(command, "Join command copied")}>
-                  {copied ? <CheckIcon /> : <CopyIcon />}
-                  {copied ? "Copied" : "Copy"}
-                </Button>
-              </div>
-              {inv.warning && <p className="rounded-md border border-st-lost/30 bg-st-lost/8 px-2.5 py-1.5 text-xs text-foreground/90">{inv.warning}</p>}
-              {(inv.steps ?? []).length > 0 && (
-                <div className="grid gap-1">
-                  <span className="text-2xs font-medium text-foreground/80">The machine must reach the server first:</span>
-                  <ul data-invite-steps className="space-y-1 text-2xs text-muted-foreground">
-                    {(inv.steps ?? []).map((s, i) => (
-                      <li key={i} className="text-pretty break-words">
-                        {s}
-                      </li>
+              </Block>
+              <details data-invite-other className="group rounded-md border px-3 py-2 text-2xs text-muted-foreground">
+                <summary className="cursor-pointer text-xs font-medium text-foreground/90 select-none">Other ways to join</summary>
+                <div className="mt-2 grid min-w-0 gap-2.5">
+                  {[
+                    { label: "Not on the server's tailnet yet, with gh signed in (it sets up Tailscale first):", cmd: gh, what: "gh install command" },
+                    { label: "Pitlane already installed on the machine:", cmd: join, what: "join command" },
+                  ]
+                    .filter((c) => c.cmd && c.cmd !== command)
+                    .map((c) => (
+                      <div key={c.what} className="grid min-w-0 gap-1">
+                        <span className="text-pretty">{c.label}</span>
+                        <div className="flex min-w-0 items-start gap-2 rounded-md border bg-subtle px-3 py-2">
+                          <code className="min-w-0 flex-1 font-mono text-xs break-all text-foreground">{c.cmd}</code>
+                          <CopyButton text={c.cmd} label={`Copy ${c.what}`} message="Command copied" />
+                        </div>
+                      </div>
                     ))}
-                  </ul>
+                  <p className="text-pretty">
+                    Own Tailscale account: ask the server's admin to share the server machine with you, accept the share link, then run the install command. For a CPU or memory budget, or a share link inside the gh command, create the invite with{" "}
+                    <code className="font-mono break-words">pitlane machine invite --cpus N --memory 8GiB --share-link URL</code>.
+                  </p>
                 </div>
-              )}
-              {[
-                { label: "Not on the tailnet yet, with gh signed in:", cmd: gh, what: "gh install command" },
-                { label: "Pitlane already installed there:", cmd: join, what: "join command" },
-              ]
-                .filter((c) => c.cmd)
-                .map((c) => (
-                  <div key={c.what} className="grid gap-1">
-                    <span className="text-2xs text-muted-foreground">{c.label}</span>
-                    <div className="flex items-start gap-2 rounded-md border bg-subtle px-3 py-2">
-                      <code className="min-w-0 flex-1 font-mono text-xs break-all">{c.cmd}</code>
-                      <CopyButton text={c.cmd} label={`Copy ${c.what}`} message="Command copied" />
-                    </div>
-                  </div>
-                ))}
-              <p className="text-2xs text-muted-foreground">
-                Needs OrbStack, Docker Desktop or Docker Engine on the machine. The machine appears in
-                this list once it has joined.
+              </details>
+              <p data-invite-meta className="text-2xs text-pretty text-muted-foreground">
+                Works once · expires {formatDateTime(inv.expires_at)}. The command needs the server's tailnet; the prompt also covers a machine that is not on it yet. Jobs get all CPUs and half the memory; change that on this page later.
               </p>
-            </div>
+            </>
           )}
         </div>
         <DialogFooter className="mx-0 mb-0 rounded-b-xl border-t bg-subtle px-5 py-3">
@@ -142,6 +138,26 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+/** A titled box of text to copy: the agent prompt or the install command. */
+function Block({ icon, title, text, what, primary, children }: { icon: React.ReactNode; title: string; text: string; what: string; primary?: boolean; children: React.ReactNode }) {
+  const { copied, copy } = useCopy()
+  return (
+    <div className="grid min-w-0 gap-1.5">
+      <div className="flex items-center justify-between gap-3">
+        <span className="flex items-center gap-1.5 text-xs font-medium text-foreground/90 [&_svg]:size-3.5 [&_svg]:text-muted-foreground">
+          {icon}
+          {title}
+        </span>
+        <Button size="xs" variant={primary ? "default" : "outline"} className={primary ? undefined : "bg-background shadow-none"} onClick={() => copy(text, `${what} copied`)} aria-label={primary || copied ? undefined : `Copy ${what.toLowerCase()}`}>
+          {copied ? <CheckIcon /> : <CopyIcon />}
+          {copied ? "Copied" : primary ? "Copy prompt" : "Copy"}
+        </Button>
+      </div>
+      <div className="min-w-0 rounded-md border bg-subtle">{children}</div>
+    </div>
   )
 }
 

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
@@ -45,8 +46,10 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 		}
 		ttl = d
 	}
+	// The share link goes into commands and into the agent prompt's prose: one line, no spaces.
+	req.ShareLink = strings.TrimSpace(req.ShareLink)
 	if req.ShareLink != "" {
-		if u, err := url.Parse(req.ShareLink); err != nil || u.Scheme != "https" || u.Host == "" {
+		if u, err := url.Parse(req.ShareLink); err != nil || u.Scheme != "https" || u.Host == "" || !oneToken(req.ShareLink) {
 			return nil, api.E(api.CodeBadRequest, "", "share_link %q must be an https URL (a Tailscale share link)", req.ShareLink)
 		}
 	}
@@ -77,7 +80,17 @@ func (s *Server) inviteServer(r *http.Request) (string, error) {
 		return "", api.E(api.CodeBadRequest, "set public_url in serve.yaml so machines know the server's tailnet address",
 			"this page came through the tunnel (ui_listen), whose address machines cannot join through; set public_url in serve.yaml so machines know the server's tailnet address")
 	}
-	return s.publicURL(r), nil
+	server := s.publicURL(r)
+	if !oneToken(server) {
+		return "", api.E(api.CodeBadRequest, "", "the server URL %q has spaces or control characters; fix public_url in serve.yaml", server)
+	}
+	return server, nil
+}
+
+// oneToken reports whether s is non-empty and has no whitespace or control characters, so it can
+// stand on one line of a command or a prompt.
+func oneToken(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 }
 
 // inviteResult adds the install commands and the ways onto the server's network to an invite.
@@ -127,10 +140,40 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		}
 	}
 	res.Steps = append(res.Steps, c)
+	res.AgentPrompt = agentPrompt(res, shareLink)
 	if loopbackURL(server) {
 		res.Warning = "the server URL " + server + " is a loopback address that other machines cannot reach: set public_url in serve.yaml to the server's tailnet URL"
 	}
 	return res
+}
+
+// agentPrompt is the invite as instructions for a coding agent on the new machine: the agent
+// finds out what the machine lacks and runs the one command that fits, where a person would
+// have to choose between the commands. The installer asks before it installs anything, and an
+// agent has no terminal to answer on, so the agent asks the person and re-runs with --yes.
+func agentPrompt(res api.InviteResult, shareLink string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Add this machine to Pitlane, the test runner server at %s. Run its installer:\n\n    %s\n\n", res.Server, res.InstallCommand)
+	b.WriteString("- The installer checks Docker, Tailscale and the server, and installs what is missing only with consent. " +
+		"It either stops and says what it would install, or asks [y/N]. Never answer its questions yourself: tell me what it wants to install, " +
+		"and only after I agree, re-run it with --yes after `sh -s --`.\n")
+	b.WriteString("- If it needs a sudo password or a sign-in in the browser, ask me to do that. It waits up to 5 minutes for a Tailscale sign-in, so give it that long.\n")
+	b.WriteString("- If the server does not answer, this machine is not on the server's tailnet yet.")
+	if res.GHInstallCommand != "" {
+		fmt.Fprintf(&b, " If `gh auth status` succeeds, run this instead: it downloads the same installer from GitHub, which sets up Tailscale first:\n\n    %s\n\n  Otherwise", res.GHInstallCommand)
+	} else {
+		b.WriteString(" Then")
+	}
+	b.WriteString(" ask me to install Tailscale and sign in to the server's tailnet. If I use my own Tailscale account, tell me to ")
+	if shareLink != "" {
+		fmt.Fprintf(&b, "accept this share link of the server machine first: %s\n", shareLink)
+	} else {
+		b.WriteString("ask the server's admin to share the server machine with me first.\n")
+	}
+	b.WriteString("- Don't add --cpus or --memory unless I ask: jobs may use all CPUs and half the memory.\n")
+	fmt.Fprintf(&b, "- The join code works once and expires %s. Keep it out of files and commits.\n\n", res.ExpiresAt.UTC().Format("2 Jan 15:04 MST"))
+	b.WriteString("When it is done, tell me the machine's name and whether it joined.")
+	return b.String()
 }
 
 func loopbackURL(server string) bool {
