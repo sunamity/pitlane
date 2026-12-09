@@ -152,7 +152,7 @@ func commands() []command {
 		{"approvals", "Approvals waiting for a person, or one with --pr/--branch (--wait for the decision)", (*App).cmdApprovals},
 		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
 		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
-		{"attachment", "delete ID: remove an attachment from an approval or an issue", (*App).cmdAttachment},
+		{"attachment", "get ID [--decision SEQ] -o FILE: save an attachment, or a screenshot marked by a decision; delete ID: remove one", (*App).cmdAttachment},
 		{"issue", "create | list | view | update | comment | attach | link | unlink | import: the projects' issues", (*App).cmdIssue},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},

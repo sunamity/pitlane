@@ -420,6 +420,10 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if v, ok := f.Canned[op.Name]; ok {
+			if b, raw := v.([]byte); raw && op.Body == "raw" {
+				w.Write(b) // a raw response's bytes as they are
+				return
+			}
 			writeJSON(w, 200, v)
 			return
 		}

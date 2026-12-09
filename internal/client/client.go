@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -552,3 +553,50 @@ func (c *Client) AttachFile(ctx context.Context, project, subject string, meta u
 	defer f.Close()
 	return c.Attach(ctx, project, subject, meta, f)
 }
+
+// Marked downloads a screenshot with decision seq's marks drawn on it (attachments.marked) into w.
+func (c *Client) Marked(ctx context.Context, attachment string, seq int, w io.Writer) error {
+	return c.Do(ctx, "attachments.marked", map[string]string{"id": attachment, "decision": strconv.Itoa(seq)}, nil, nil, w)
+}
+
+// MarkedFile is a marked screenshot saved to a local file.
+type MarkedFile struct {
+	Path       string `json:"path"`       // the local PNG
+	Attachment string `json:"attachment"` // the screenshot marked
+	Screenshot string `json:"screenshot"`
+	Marks      []int  `json:"marks"` // the numbers drawn on it
+}
+
+// SaveMarked downloads the marked screenshots of decision d into dir (created when missing), as
+// <project>-<subject>-r<round>-<attachment>-marked.png.
+func (c *Client) SaveMarked(ctx context.Context, a api.Approval, d *api.ApprovalEntry, dir string) ([]MarkedFile, error) {
+	if d == nil || len(d.Marked) == 0 {
+		return nil, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	safe := strings.NewReplacer("/", "-", ":", "-", "\\", "-", " ", "-").Replace
+	var out []MarkedFile
+	for _, m := range d.Marked {
+		path := filepath.Join(dir, safe(fmt.Sprintf("%s-%s-r%d-%s-marked.png", a.Project, a.Subject, d.Round, m.Attachment)))
+		f, err := os.Create(path)
+		if err != nil {
+			return out, err
+		}
+		err = c.Marked(ctx, m.Attachment, d.Seq, f)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(path)
+			return out, err
+		}
+		out = append(out, MarkedFile{Path: path, Attachment: m.Attachment, Screenshot: m.Screenshot, Marks: m.Marks})
+	}
+	return out, nil
+}
+
+// MarkedDir is where an agent's tools save the marked screenshots of a decision: a directory of
+// the system's temporary one.
+func MarkedDir() string { return filepath.Join(os.TempDir(), "pitlane-marked") }
