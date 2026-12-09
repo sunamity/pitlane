@@ -1,0 +1,163 @@
+import AppKit
+import Foundation
+import PitlaneCore
+
+/// The app's state for the views: the monitor's state, the settings, and the sign-in.
+@MainActor
+final class AppModel: ObservableObject {
+    @Published private(set) var state = MonitorState()
+    @Published private(set) var settings: AppSettings
+    @Published private(set) var hasToken = false
+    /// The last action's error, shown in the menu until the next action.
+    @Published var actionError: String?
+    /// Actions under way, by approval or job id: their buttons wait.
+    @Published private(set) var busy = Set<String>()
+    @Published private(set) var loginItemEnabled = LoginItem.isEnabled
+    @Published private(set) var loginItemNeedsApproval = LoginItem.needsApproval
+
+    let monitor: PitlaneMonitor
+    let notifier = Notifier()
+    let local = LocalPitlane.read()
+
+    init() {
+        var s = SettingsStore.load() ?? AppSettings()
+        if s.server.isEmpty, let server = local.loginServer ?? local.agentServer {
+            s.server = server // prefilled from the pitlane CLI on this Mac
+        }
+        settings = s
+        monitor = PitlaneMonitor(settings: s)
+        monitor.onChange = { [weak self] st in self?.state = st }
+        monitor.onNotify = { [weak self] n in self?.notifier.post(n) }
+        monitor.onRetract = { [weak self] ids in self?.notifier.retract(ids) }
+        notifier.onOpen = { openURL($0) }
+        notifier.onDecide = { [weak self] id, approve, comment in
+            guard let self else { return }
+            Task { @MainActor in
+                do {
+                    try await self.monitor.decide(approvalID: id, approve: approve, comment: comment)
+                } catch {
+                    self.notifier.post(title: "Pitlane could not record the decision", body: PitlaneMonitor.describe(error))
+                }
+            }
+        }
+        notifier.setUp()
+        if !s.server.isEmpty, let token = Keychain.read() {
+            hasToken = true
+            monitor.start(token: token)
+        }
+    }
+
+    var identity: Identity { monitor.identity }
+    var links: WebLinks? { monitor.links }
+    var icon: IconState { state.icon(settings.jobScope, identity) }
+
+    // ---- sign-in ----
+
+    /// Checks the token against the server (session.me), keeps it in the Keychain and connects.
+    func signIn(server: String, token: String, webURL: String) async throws -> Me {
+        let srv = normalizeServer(server)
+        let tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard URL(string: srv)?.host != nil else {
+            throw APIError(status: 0, code: "bad_server", message: "Enter the server's address, e.g. http://pitlane.example.ts.net:7420.")
+        }
+        guard !tok.isEmpty else { throw APIError(status: 0, code: "no_token", message: "Paste a token.") }
+        let me = try await PitlaneClient(server: srv, token: tok).me()
+        guard Scope.allows(me.scopes, .read) else {
+            throw APIError(status: 403, code: "forbidden", message: "This is not a person's token (it has \(Capabilities.describe(me.scopes))): create one with pitlane token create.")
+        }
+        try Keychain.save(tok)
+        var s = settings
+        s.server = srv
+        s.webURL = normalizeServer(webURL)
+        apply(s)
+        hasToken = true
+        monitor.start(token: tok)
+        return me
+    }
+
+    func signOut() {
+        monitor.stop()
+        Keychain.delete()
+        hasToken = false
+    }
+
+    /// The pitlane CLI's login on this Mac, to prefill the sign-in.
+    var cliLogin: (server: String, token: String)? {
+        guard let s = local.loginServer, let t = local.loginToken, !t.isEmpty else { return nil }
+        return (s, t)
+    }
+
+    // ---- settings ----
+
+    func apply(_ s: AppSettings) {
+        settings = s
+        SettingsStore.save(s)
+        monitor.update(settings: s)
+        objectWillChange.send()
+    }
+
+    func update(_ change: (inout AppSettings) -> Void) {
+        var s = settings
+        change(&s)
+        apply(s)
+    }
+
+    func setLoginItem(_ on: Bool) {
+        do {
+            try LoginItem.set(on)
+            actionError = nil
+        } catch {
+            actionError = "Launch at login: \(error.localizedDescription)"
+        }
+        loginItemEnabled = LoginItem.isEnabled
+        loginItemNeedsApproval = LoginItem.needsApproval
+    }
+
+    func refreshLoginItem() {
+        loginItemEnabled = LoginItem.isEnabled
+        loginItemNeedsApproval = LoginItem.needsApproval
+    }
+
+    // ---- actions ----
+
+    func menuOpened() {
+        monitor.markFailuresSeen()
+    }
+
+    func retry() {
+        if let token = Keychain.read(), !settings.server.isEmpty {
+            monitor.start(token: token)
+        }
+    }
+
+    func decide(_ a: Approval, approve: Bool, comment: String? = nil) {
+        run(a.id) { try await self.monitor.decide(approvalID: a.id, approve: approve, comment: comment) }
+    }
+
+    func cancel(_ j: Job) {
+        run(j.id) { try await self.monitor.cancel(jobID: j.id) }
+    }
+
+    func setThisMachinePaused(_ paused: Bool) {
+        run("machine") { try await self.monitor.setThisMachinePaused(paused) }
+    }
+
+    private func run(_ key: String, _ action: @escaping () async throws -> Void) {
+        busy.insert(key)
+        actionError = nil
+        Task { @MainActor in
+            defer { busy.remove(key) }
+            do {
+                try await action()
+            } catch {
+                actionError = PitlaneMonitor.describe(error)
+            }
+        }
+    }
+
+    // ---- links ----
+
+    func open(_ url: URL?) {
+        openURL(url ?? links?.home)
+    }
+}

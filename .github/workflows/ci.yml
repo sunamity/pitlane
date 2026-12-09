@@ -125,6 +125,37 @@ jobs:
           E2E_ALLOW_DEFAULT_DOCKER: "1" # a throwaway runner
         run: test/e2e/e2e.sh
 
+  macos-app:
+    # The menu bar app (macos/): its core's tests, an integration test against a real
+    # `pitlane serve`, and the universal Pitlane.app zip the release ships.
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: swift test
+        working-directory: macos
+        run: swift --version && swift test
+      - name: integration (pitlane serve + the app's core)
+        run: macos/integration/run.sh
+      - name: build Pitlane.app
+        env:
+          OUT_DIR: dist
+        run: macos/build-app.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pitlane-macos-app
+          path: dist/pitlane-macos-app.zip
+          if-no-files-found: error
+          retention-days: 14
+
   image:
     needs: [test, e2e, web, web-e2e]
     # main only: tags are built and pushed (with `latest`) by release.yml
