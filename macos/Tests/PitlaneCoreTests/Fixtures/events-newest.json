@@ -1,0 +1,23 @@
+[
+  {
+    "actor": "dev-laptop",
+    "at": "2026-12-09T14:18:32.545Z",
+    "data": {
+      "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+      "scope": "unit",
+      "state": "queued",
+      "title": "Queued behind the others"
+    },
+    "job_id": "j75lsgomo80pmro74",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 24,
+    "type": "job.queued"
+  }
+]

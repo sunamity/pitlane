@@ -1,0 +1,28 @@
+[
+  {
+    "budget": {
+      "cpus": 4,
+      "memory": "8GiB"
+    },
+    "free_cpus": 3,
+    "free_memory": 7516192768,
+    "jobs": [
+      "j7r7ahe4aagqpivha"
+    ],
+    "labels": [
+      "linux"
+    ],
+    "last_seen": "2026-12-09T14:18:27.661Z",
+    "machine_budget": {
+      "cpus": 4,
+      "memory": "8GiB"
+    },
+    "name": "studio-mac",
+    "online": true,
+    "org": "default",
+    "platform": "linux/amd64",
+    "state": "active",
+    "version": "test",
+    "waiting": false
+  }
+]

@@ -1,0 +1,402 @@
+[
+  {
+    "at": "2026-12-09T14:18:27.523Z",
+    "data": {
+      "name": "admin",
+      "scopes": [
+        "admin"
+      ]
+    },
+    "org": "default",
+    "seq": 1,
+    "type": "token.created"
+  },
+  {
+    "actor": "admin",
+    "at": "2026-12-09T14:18:27.527Z",
+    "data": {
+      "version": 1
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 2,
+    "type": "project.applied"
+  },
+  {
+    "actor": "admin",
+    "at": "2026-12-09T14:18:27.528Z",
+    "data": {
+      "name": "dev-laptop",
+      "scopes": [
+        "submit"
+      ]
+    },
+    "org": "default",
+    "seq": 3,
+    "type": "token.created"
+  },
+  {
+    "actor": "admin",
+    "at": "2026-12-09T14:18:27.529Z",
+    "data": {
+      "name": "menubar",
+      "scopes": [
+        "operate"
+      ]
+    },
+    "org": "default",
+    "seq": 4,
+    "type": "token.created"
+  },
+  {
+    "actor": "admin",
+    "at": "2026-12-09T14:18:27.53Z",
+    "data": {
+      "name": "viewer",
+      "scopes": [
+        "read"
+      ]
+    },
+    "org": "default",
+    "seq": 5,
+    "type": "token.created"
+  },
+  {
+    "actor": "admin",
+    "at": "2026-12-09T14:18:27.531Z",
+    "data": {
+      "name": "coder-agent",
+      "scopes": [
+        "operate"
+      ]
+    },
+    "org": "default",
+    "seq": 6,
+    "type": "token.created"
+  },
+  {
+    "actor": "admin",
+    "at": "2026-12-09T14:18:27.532Z",
+    "data": {
+      "expires_at": "2026-12-10T14:18:27Z",
+      "labels": [
+        "linux"
+      ]
+    },
+    "org": "default",
+    "seq": 7,
+    "type": "machine.invited"
+  },
+  {
+    "actor": "machine:studio-mac",
+    "at": "2026-12-09T14:18:27.533Z",
+    "data": {
+      "name": "machine:studio-mac",
+      "scopes": [
+        "machine"
+      ]
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "seq": 8,
+    "type": "token.created"
+  },
+  {
+    "actor": "machine:studio-mac",
+    "at": "2026-12-09T14:18:27.533Z",
+    "data": {
+      "budget": {
+        "cpus": 4,
+        "memory": "8GiB"
+      },
+      "labels": [
+        "linux"
+      ],
+      "platform": "linux/amd64",
+      "version": "test"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "seq": 9,
+    "type": "machine.joined"
+  },
+  {
+    "actor": "dev-laptop",
+    "at": "2026-12-09T14:18:27.63Z",
+    "data": {
+      "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+      "scope": "unit",
+      "state": "queued",
+      "title": "Unit tests for the login form"
+    },
+    "job_id": "j0rhqm8fvtgmlv0v7",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 10,
+    "type": "job.queued"
+  },
+  {
+    "at": "2026-12-09T14:18:27.633Z",
+    "data": {
+      "attempt": 1,
+      "state": "running",
+      "title": "Unit tests for the login form"
+    },
+    "job_id": "j0rhqm8fvtgmlv0v7",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "project": "demo",
+    "seq": 11,
+    "type": "job.started"
+  },
+  {
+    "actor": "machine:studio-mac",
+    "at": "2026-12-09T14:18:27.634Z",
+    "data": {
+      "attempt": 1,
+      "exit_code": 1,
+      "reason": "",
+      "state": "failed",
+      "title": "Unit tests for the login form"
+    },
+    "job_id": "j0rhqm8fvtgmlv0v7",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "project": "demo",
+    "seq": 12,
+    "type": "job.finished"
+  },
+  {
+    "actor": "dev-laptop",
+    "at": "2026-12-09T14:18:27.644Z",
+    "data": {
+      "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+      "scope": "unit",
+      "state": "queued",
+      "title": "Unit tests, again"
+    },
+    "job_id": "j948acr5ni5rp5f70",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 13,
+    "type": "job.queued"
+  },
+  {
+    "at": "2026-12-09T14:18:27.646Z",
+    "data": {
+      "attempt": 1,
+      "state": "running",
+      "title": "Unit tests, again"
+    },
+    "job_id": "j948acr5ni5rp5f70",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "project": "demo",
+    "seq": 14,
+    "type": "job.started"
+  },
+  {
+    "actor": "machine:studio-mac",
+    "at": "2026-12-09T14:18:27.647Z",
+    "data": {
+      "attempt": 1,
+      "exit_code": 0,
+      "reason": "",
+      "state": "passed",
+      "title": "Unit tests, again"
+    },
+    "job_id": "j948acr5ni5rp5f70",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "project": "demo",
+    "seq": 15,
+    "type": "job.finished"
+  },
+  {
+    "actor": "dev-laptop",
+    "at": "2026-12-09T14:18:27.657Z",
+    "data": {
+      "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+      "scope": "unit",
+      "state": "queued",
+      "title": "Unit tests, the third time"
+    },
+    "job_id": "j7r7ahe4aagqpivha",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 16,
+    "type": "job.queued"
+  },
+  {
+    "at": "2026-12-09T14:18:27.659Z",
+    "data": {
+      "attempt": 1,
+      "state": "running",
+      "title": "Unit tests, the third time"
+    },
+    "job_id": "j7r7ahe4aagqpivha",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "project": "demo",
+    "seq": 17,
+    "type": "job.started"
+  },
+  {
+    "actor": "dev-laptop",
+    "at": "2026-12-09T14:18:27.67Z",
+    "data": {
+      "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+      "scope": "unit",
+      "state": "queued",
+      "title": "Waiting its turn"
+    },
+    "job_id": "juootk9ed2mq55qje",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 18,
+    "type": "job.queued"
+  },
+  {
+    "at": "2026-12-09T14:18:32.53Z",
+    "data": {
+      "prs": 2,
+      "release": true,
+      "repo": "example-org/app"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 19,
+    "type": "work.updated"
+  },
+  {
+    "actor": "coder-agent",
+    "at": "2026-12-09T14:18:32.532Z",
+    "data": {
+      "approval": "ap2isqugsmknj0i9hb",
+      "request": 1,
+      "round": 1
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 20,
+    "type": "approval.requested"
+  },
+  {
+    "actor": "menubar",
+    "at": "2026-12-09T14:18:32.534Z",
+    "data": {
+      "state": "paused"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "seq": 21,
+    "type": "machine.state"
+  },
+  {
+    "actor": "menubar",
+    "at": "2026-12-09T14:18:32.534Z",
+    "data": {
+      "state": "active"
+    },
+    "machine": "studio-mac",
+    "org": "default",
+    "seq": 22,
+    "type": "machine.state"
+  },
+  {
+    "actor": "menubar",
+    "at": "2026-12-09T14:18:32.535Z",
+    "data": {
+      "attempt": 0,
+      "reason": "cancelled from the Pitlane menu bar app",
+      "state": "cancelled",
+      "title": "Waiting its turn"
+    },
+    "job_id": "juootk9ed2mq55qje",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 23,
+    "type": "job.finished"
+  },
+  {
+    "actor": "dev-laptop",
+    "at": "2026-12-09T14:18:32.545Z",
+    "data": {
+      "commit": "4fd61557f24378ed1ee6eb044d029f3629d6e55f",
+      "scope": "unit",
+      "state": "queued",
+      "title": "Queued behind the others"
+    },
+    "job_id": "j75lsgomo80pmro74",
+    "labels": {
+      "agent": "coder",
+      "model": "a-model",
+      "session": "s-1",
+      "session_title": "Login form"
+    },
+    "org": "default",
+    "project": "demo",
+    "seq": 24,
+    "type": "job.queued"
+  }
+]
