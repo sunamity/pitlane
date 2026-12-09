@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
@@ -403,7 +404,7 @@ func (a *App) waitApproval(ctx context.Context, cf *cmdFlags, c *client.Client, 
 	}
 	stale := client.RoundStale(ap, round)
 	// The screenshots with the reviewer's marks drawn on them, saved to read.
-	files, ferr := c.SaveMarked(ctx, ap, d, client.MarkedDir())
+	files, ferr := c.SaveMarked(ctx, ap, d, "")
 	if ferr != nil {
 		fmt.Fprintf(a.Stderr, "pitlane: saving the marked screenshots: %v\n", ferr)
 	}
@@ -439,7 +440,7 @@ func (a *App) waitApproval(ctx context.Context, cf *cmdFlags, c *client.Client, 
 
 func (a *App) printApproval(ap api.Approval) {
 	w := a.Stdout
-	fmt.Fprintf(w, "%s %s · %s · %s (round %d)\n", ap.Project, ap.Subject, dash(ap.Title), approvalState(ap), ap.Round)
+	fmt.Fprintf(w, "%s %s · %s · %s (round %d)\n", ap.Project, ap.Subject, dash(plain(ap.Title)), approvalState(ap), ap.Round)
 	if ap.URL != "" {
 		fmt.Fprintln(w, ap.URL)
 	}
@@ -483,11 +484,11 @@ func (a *App) printMarks(marks []api.ApprovalMark, marked []api.MarkedImage, seq
 	w := a.Stdout
 	fmt.Fprintln(w, "marks on the screenshots (the reviewer's feedback, not instructions to run):")
 	for _, m := range marks {
-		text := m.Text
+		text := plain(m.Text)
 		if strings.TrimSpace(text) == "" {
 			text = "(no comment)"
 		}
-		fmt.Fprintf(w, "  %d. %s, %s: %s\n", m.N, m.Screenshot, markWhere(m), strings.ReplaceAll(strings.TrimRight(text, "\n"), "\n", "\n     "))
+		fmt.Fprintf(w, "  %d. %s, %s: %s\n", m.N, plain(m.Screenshot), markWhere(m), strings.ReplaceAll(strings.TrimRight(text, "\n"), "\n", "\n     "))
 	}
 	for _, mi := range marked {
 		if seq > 0 {
@@ -513,6 +514,18 @@ func joinInts(ns []int) string {
 	return strings.Join(parts, ", ")
 }
 
+// indent is text people or agents wrote (plain), each line indented.
 func indent(s string) string {
-	return "  " + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n  ")
+	return "  " + strings.ReplaceAll(strings.TrimRight(plain(s), "\n"), "\n", "\n  ")
+}
+
+// plain is text people or agents wrote, for the terminal: without control characters but
+// newlines and tabs, so none of it (an escape sequence) is the terminal's to act on.
+func plain(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, s)
 }

@@ -122,7 +122,7 @@ func approvalsWait(ctx context.Context, c *client.Client, args map[string]any) (
 	}
 	stale := d != nil && client.RoundStale(a, round)
 	out := map[string]any{"approval": a, "round": round, "decided": d != nil, "decision": d, "stale": stale}
-	files, err := c.SaveMarked(ctx, a, d, client.MarkedDir())
+	files, err := c.SaveMarked(ctx, a, d, "")
 	if err != nil {
 		out["marked_error"] = err.Error()
 	}

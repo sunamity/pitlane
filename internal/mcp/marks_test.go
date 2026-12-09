@@ -14,7 +14,13 @@ import (
 // the agent reads, naming them in marked_files.
 func TestApprovalsWaitMarks(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markedDir := filepath.Join(cache, "pitlane", "marked")
 	f := clienttest.New()
 	defer f.Close()
 	s := start(t, fakeClient(f))
@@ -39,7 +45,7 @@ func TestApprovalsWaitMarks(t *testing.T) {
 	files := v["marked_files"].([]any)
 	file := files[0].(map[string]any)
 	path := file["path"].(string)
-	if len(files) != 1 || filepath.Dir(path) != filepath.Join(tmp, "pitlane-marked") {
+	if len(files) != 1 || filepath.Dir(path) != markedDir {
 		t.Fatalf("marked files: %v", files)
 	}
 	if b, err := os.ReadFile(path); err != nil || !strings.HasSuffix(string(b), "marked") {

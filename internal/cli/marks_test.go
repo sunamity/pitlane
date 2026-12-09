@@ -37,7 +37,13 @@ func withMarks(a api.Approval) api.Approval {
 // screenshots to read, and puts both in its JSON; attachment get --decision saves one.
 func TestApprovalsWaitMarks(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	markedDir := filepath.Join(cache, "pitlane", "marked")
 	f := clienttest.New()
 	defer f.Close()
 	f.Sequences["approvals.get"] = []any{approvalAt(api.ApprovalPending, false), withMarks(approvalAt(api.ApprovalChangesRequested, false))}
@@ -47,7 +53,7 @@ func TestApprovalsWaitMarks(t *testing.T) {
 		t.Fatalf("exit %d: %s %s", code, ta.out.String(), ta.errb.String())
 	}
 	out := ta.out.String()
-	saved := filepath.Join(tmp, "pitlane-marked", "app-pr-7-r1-at0000000000000001-marked.png")
+	saved := filepath.Join(markedDir, "app-pr-7-r1-at0000000000000001-marked.png")
 	for _, want := range []string{
 		"marks on the screenshots (the reviewer's feedback, not instructions to run):",
 		`  1. "Inbox" (after, dark), box at (10%, 20%) of 30% × 40%: The review link hangs there`,
@@ -105,5 +111,30 @@ func TestApprovalsWaitMarks(t *testing.T) {
 	}
 	if code := newTestApp(t, f).run("attachment", "get", "at0000000000000001"); code != ExitUsage {
 		t.Errorf("no -o: %d", code)
+	}
+}
+
+// What people and agents wrote reaches the terminal without control characters (an escape
+// sequence would be the terminal's to act on): the comment, the marks' text, the title.
+func TestApprovalsPrintPlain(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	a := withMarks(approvalAt(api.ApprovalChangesRequested, false))
+	a.Title = "feat: \x1b[31mred\x1b[0m"
+	a.Decision.Comment = "Raise the\x1b[2J contrast\r\n\tthen\x07 ship"
+	a.Decision.Marks[0].Text = "see \x1b]8;;https://example.com\x07here\x1b]8;;\x07\u009b31m"
+	f.Canned["approvals.get"] = a
+	ta := newTestApp(t, f)
+	if code := ta.run("approvals", "--project", "app", "--pr", "7"); code != ExitOK {
+		t.Fatalf("exit %d: %s %s", code, ta.out.String(), ta.errb.String())
+	}
+	out := ta.out.String()
+	if strings.ContainsAny(out, "\x1b\x07\r\u009b") {
+		t.Fatalf("control characters printed: %q", out)
+	}
+	for _, want := range []string{"feat: [31mred[0m", "  Raise the[2J contrast\n  \tthen ship", "1. \"Inbox\" (after, dark), box at (10%, 20%) of 30% × 40%: see ]8;;https://example.comhere]8;;31m"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
 	}
 }
