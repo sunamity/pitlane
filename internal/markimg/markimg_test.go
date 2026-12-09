@@ -2,11 +2,16 @@ package markimg
 
 import (
 	"bytes"
+	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"os"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -134,5 +139,111 @@ func TestRenderEdge(t *testing.T) {
 	}
 	if !near(img.At(297, 100), Core) && !near(img.At(296, 100), Core) {
 		t.Errorf("right edge = %v %v", img.At(297, 100), img.At(296, 100))
+	}
+}
+
+// largeScreenshot is a w×h 16-bit PNG (the costliest to decode), light above, dark below.
+func largeScreenshot(tb testing.TB, w, h int) []byte {
+	tb.Helper()
+	img := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	light := color.NRGBA64{R: 0xf4f4, G: 0xf4f4, B: 0xf5f5, A: 0xffff}
+	dark := color.NRGBA64{R: 0x1818, G: 0x1818, B: 0x1b1b, A: 0xffff}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := light
+			if y >= h/2 {
+				c = dark
+			}
+			img.SetNRGBA64(x, y, c)
+		}
+	}
+	var b bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&b, img); err != nil {
+		tb.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// diagonals are n arrows across the whole image, the longest strokes there are.
+func diagonals(n int) []api.ApprovalMark {
+	var ms []api.ApprovalMark
+	for i := range n {
+		t := float64(i) / float64(n)
+		p := [][2]float64{{0, t}, {1, 1 - t}}
+		if i%2 == 1 {
+			p = [][2]float64{{t, 0}, {1 - t, 1}}
+		}
+		ms = append(ms, api.ApprovalMark{N: i + 1, Shape: api.MarkArrow, Points: p})
+	}
+	return ms
+}
+
+// The largest screenshot drawn on, 16-bit, with the most marks, all long diagonal arrows: the
+// render stays within a memory and a time budget. The race detector makes it many times slower:
+// under it, a sixteenth of the size (8 + 4 MiB decoded and copied), within 24 MiB.
+func TestRenderLarge(t *testing.T) {
+	if testing.Short() {
+		t.Skip("a large image")
+	}
+	side, budget := 4096, uint64(240<<20) // MaxPixels exactly; the decoded screenshot (16-bit: 128 MiB) and its 8-bit copy (64 MiB)
+	if race {
+		side, budget = 1024, 24<<20
+	}
+	src := largeScreenshot(t, side, side)
+	marks := diagonals(api.MaxMarks)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	var out bytes.Buffer
+	if err := Render(&out, bytes.NewReader(src), marks); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("drew %d arrows on %d×%d (16-bit) in %v, %d MiB allocated", len(marks), side, side, took, allocated>>20)
+	if allocated > budget {
+		t.Errorf("allocated %d MiB, want at most %d", allocated>>20, budget>>20)
+	}
+	if took > 30*time.Second {
+		t.Errorf("took %v, want under 30s", took)
+	}
+	img, err := png.Decode(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !near(img.At(side/2, side/2), Core) {
+		t.Errorf("where the arrows cross = %v, want the core color", img.At(side/2, side/2))
+	}
+}
+
+// A screenshot over MaxPixels is refused from its header, before anything is decoded.
+func TestRenderTooLarge(t *testing.T) {
+	// The header of a PNG of 6400×6550 pixels, the rest missing.
+	ihdr := []byte("IHDR\x00\x00\x19\x00\x00\x00\x19\x96\x10\x06\x00\x00\x00")
+	var b bytes.Buffer
+	b.WriteString("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d")
+	b.Write(ihdr)
+	crc := crc32.ChecksumIEEE(ihdr)
+	b.Write([]byte{byte(crc >> 24), byte(crc >> 16), byte(crc >> 8), byte(crc)})
+	allocs := testing.AllocsPerRun(5, func() {
+		if err := Render(io.Discard, bytes.NewReader(b.Bytes()), diagonals(api.MaxMarks)); !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("err %v, want ErrTooLarge", err)
+		}
+	})
+	if allocs > 100 {
+		t.Errorf("%v allocations refusing it", allocs)
+	}
+}
+
+func BenchmarkRenderLarge(b *testing.B) {
+	src := largeScreenshot(b, 4096, 4096)
+	marks := diagonals(api.MaxMarks)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := Render(io.Discard, bytes.NewReader(src), marks); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

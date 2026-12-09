@@ -93,9 +93,8 @@ func (t *txn) insertAttachment(ctx context.Context, org string, a *api.Attachmen
 		return api.E(api.CodeTooLarge, next, "%s already has %d attachments %s", a.Subject, inRound, where)
 	}
 	if a.Stored() {
-		var project, total int64
-		if err := t.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN project = ? THEN size END), 0), COALESCE(SUM(size), 0) FROM attachments WHERE org = ?`,
-			a.Project, org).Scan(&project, &total); err != nil {
+		project, total, err := attachmentUsage(ctx, t, org, a.Project)
+		if err != nil {
 			return err
 		}
 		if lim.Project > 0 && project+a.Size > lim.Project {
@@ -112,6 +111,36 @@ func (t *txn) insertAttachment(ctx context.Context, org string, a *api.Attachmen
 		uploaded_by, uploaded_by_fold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, org, a.Project, a.Subject, a.Round, a.Kind,
 		a.Variant, a.Role, a.Caption, a.ContentType, a.Size, a.URL, a.File, a.UploadedBy, api.FoldName(a.UploadedBy), ms(t.now))
 	return err
+}
+
+// attachmentUsage is the bytes org's stored attachment files take, and those of project: the
+// uploads and the marked screenshots drawn from them.
+func attachmentUsage(ctx context.Context, q querier, org, project string) (inProject, total int64, err error) {
+	err = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN project = ? THEN size END), 0), COALESCE(SUM(size), 0)
+		FROM (SELECT project, size FROM attachments WHERE org = ? UNION ALL SELECT project, size FROM approval_marked WHERE org = ?)`,
+		project, org, org).Scan(&inProject, &total)
+	return inProject, total, err
+}
+
+// withinLimits are the marked screenshots of marked that fit under the project's and the
+// server's caps (lim) with what is stored, in order; the others get no row.
+func withinLimits(ctx context.Context, q querier, org, project string, marked []api.MarkedImage, lim store.AttachLimits) ([]api.MarkedImage, error) {
+	if len(marked) == 0 || (lim.Project <= 0 && lim.Total <= 0) {
+		return marked, nil
+	}
+	inProject, total, err := attachmentUsage(ctx, q, org, project)
+	if err != nil {
+		return nil, err
+	}
+	var out []api.MarkedImage
+	for _, m := range marked {
+		if (lim.Project > 0 && inProject+m.Size > lim.Project) || (lim.Total > 0 && total+m.Size > lim.Total) {
+			continue
+		}
+		inProject, total = inProject+m.Size, total+m.Size
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 // evidenceChanged records a change to the current round's attachments: a decision on what was
@@ -247,45 +276,16 @@ func nextEntry(ctx context.Context, q querier, org, project, subject string) (in
 	return seq, err
 }
 
-func (s *Store) DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) (api.Approval, error) {
+func (s *Store) DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, lim store.AttachLimits, actor string) (api.Approval, error) {
 	d, err := store.CheckDecision(d)
 	if err != nil {
 		return api.Approval{}, err
 	}
 	var out api.Approval
 	err = s.tx(ctx, func(t *txn) error {
-		r, ok, err := getApproval(ctx, t, org, project, subject)
-		switch {
-		case err != nil:
-			return err
-		case !ok:
-			return notFound("approval", project+" "+subject, "approvals.list")
-		case r.state != api.ApprovalPending:
-			what := "no request was made in its current round"
-			if api.Decided(r.state) {
-				what = "it was decided already"
-			}
-			return api.E(api.CodeConflict, "approvals.get", "%s %s is not pending: %s", project, subject, what)
-		case d.Request != r.request:
-			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: request %d was replaced by request %d", project, subject, d.Request, r.request)
-		case d.Evidence != r.evidence:
-			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: its attachments changed since", project, subject)
-		}
-		h := newHeads(t, org)
-		_, now, err := h.of(ctx, r)
+		r, h, err := t.decidable(ctx, org, project, subject, d, actor)
 		if err != nil {
 			return err
-		}
-		if d.HeadSHA != now {
-			return api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: the head moved to %s since %s", project, subject, cmp.Or(short(now), "none"), cmp.Or(short(d.HeadSHA), "none"))
-		}
-		// Nobody approves what they asked for or showed.
-		names, err := participants(ctx, t, org, project, subject, r.round)
-		if err != nil {
-			return err
-		}
-		if slices.ContainsFunc(names, func(n string) bool { return api.SameSubmitter(n, actor) }) {
-			return api.E(api.CodeForbidden, "ask another person to decide", "%s requested or attached to this round of %s %s: it may not decide it", actor, project, subject)
 		}
 		// The decision is about the evidence: at the request's commit.
 		var head string
@@ -299,6 +299,9 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 		}
 		marks, marked, err := t.checkMarks(ctx, org, r, d, seq)
 		if err != nil {
+			return err
+		}
+		if marked, err = withinLimits(ctx, t, org, project, marked, lim); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source, marks)
@@ -325,6 +328,62 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 		return err
 	})
 	return out, err
+}
+
+// decidable checks that actor may decide the approval now with d: it is pending, at d's request,
+// evidence and head, and actor took no part in its round. It returns the approval's row and the
+// heads it was checked against.
+func (t *txn) decidable(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) (approvalRow, *heads, error) {
+	r, ok, err := getApproval(ctx, t, org, project, subject)
+	switch {
+	case err != nil:
+		return r, nil, err
+	case !ok:
+		return r, nil, notFound("approval", project+" "+subject, "approvals.list")
+	case r.state != api.ApprovalPending:
+		what := "no request was made in its current round"
+		if api.Decided(r.state) {
+			what = "it was decided already"
+		}
+		return r, nil, api.E(api.CodeConflict, "approvals.get", "%s %s is not pending: %s", project, subject, what)
+	case d.Request != r.request:
+		return r, nil, api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: request %d was replaced by request %d", project, subject, d.Request, r.request)
+	case d.Evidence != r.evidence:
+		return r, nil, api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: its attachments changed since", project, subject)
+	}
+	h := newHeads(t, org)
+	_, now, err := h.of(ctx, r)
+	if err != nil {
+		return r, nil, err
+	}
+	if d.HeadSHA != now {
+		return r, nil, api.E(api.CodeConflict, "approvals.get, then decide again", "%s %s: the head moved to %s since %s", project, subject, cmp.Or(short(now), "none"), cmp.Or(short(d.HeadSHA), "none"))
+	}
+	// Nobody approves what they asked for or showed.
+	names, err := participants(ctx, t, org, project, subject, r.round)
+	if err != nil {
+		return r, nil, err
+	}
+	if slices.ContainsFunc(names, func(n string) bool { return api.SameSubmitter(n, actor) }) {
+		return r, nil, api.E(api.CodeForbidden, "ask another person to decide", "%s requested or attached to this round of %s %s: it may not decide it", actor, project, subject)
+	}
+	return r, h, nil
+}
+
+// CheckDecide runs DecideApproval's checks, marks' screenshots included, and records nothing.
+func (s *Store) CheckDecide(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) error {
+	d, err := store.CheckDecision(d)
+	if err != nil {
+		return err
+	}
+	return s.tx(ctx, func(t *txn) error {
+		r, _, err := t.decidable(ctx, org, project, subject, d, actor)
+		if err != nil {
+			return err
+		}
+		_, _, err = t.checkMarks(ctx, org, r, d, 0)
+		return err
+	})
 }
 
 // checkMarks checks that a decision's marks (store.CheckMarks) name image files of r's round,

@@ -34,9 +34,6 @@ func TestOpenMigratesApprovalMarks(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	exec(`DROP TABLE approval_marked`)
-	exec(`DROP TABLE approval_entries`)
-	exec(approvalEntriesV07)
 	if _, err := s.ApplyProject(ctx, "default", api.ProjectSpec{Project: "web-app", Image: "registry.example.com/web:1", Scopes: map[string]api.ScopeSpec{"test": {Command: "make test", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}}}}, false, "admin"); err != nil {
 		t.Fatal(err)
 	}
@@ -59,14 +56,18 @@ func TestOpenMigratesApprovalMarks(t *testing.T) {
 			t.Fatal(err)
 		}
 		a, err = s.DecideApproval(ctx, "default", "web-app", "branch:agent/inbox", api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request,
-			Evidence: a.Evidence, HeadSHA: a.HeadSHA, Marks: marks}, "owner")
+			Evidence: a.Evidence, HeadSHA: a.HeadSHA, Marks: marks}, store.AttachLimits{}, "owner")
 		if err != nil {
 			t.Fatal(err)
 		}
 		return a
 	}
-	// Written by the old schema's columns only (as the release before would).
+	// A screenshot (its table is as it was), then the tables as they were, and its history written
+	// by the old schema's columns only (as the release before would).
 	attach()
+	exec(`DROP TABLE approval_marked`)
+	exec(`DROP TABLE approval_entries`)
+	exec(approvalEntriesV07)
 	exec(`INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source)
 		VALUES ('default', 'web-app', 'branch:agent/inbox', 1, 'requested', 1, 1000, 'agent-tok', 'agent-tok', '', 's', '', '', ''),
 		('default', 'web-app', 'branch:agent/inbox', 2, 'decided', 1, 2000, 'owner', 'owner', '', '', 'changes_requested', 'Tidy the inbox', '')`)

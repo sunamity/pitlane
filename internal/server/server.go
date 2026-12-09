@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -83,6 +84,10 @@ type Server struct {
 
 	// attachBuckets rate-limits attachment uploads per token.
 	attachBuckets *buckets
+	// renderSlots bounds the marked screenshots drawn at once, server-wide (renderConcurrency).
+	renderSlots chan struct{}
+	// renders counts the marked screenshots drawn, for tests.
+	renders atomic.Int64
 	// httpClient posts decisions to the repository host; bg tracks those posts.
 	httpClient *http.Client
 	bg         sync.WaitGroup
@@ -141,7 +146,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, gitSlots: make(chan struct{}, gitConcurrency),
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls),
-		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), httpClient: &http.Client{}}
+		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{}}
 	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
 	if err != nil {
 		return nil, fmt.Errorf("the CSRF key: %w", err)

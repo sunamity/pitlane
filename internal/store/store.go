@@ -200,8 +200,13 @@ type Store interface {
 	// d.Request, d.Evidence or d.HeadSHA name another request, evidence or head than now; forbidden when actor
 	// requested or attached to the round. The decision records the request's commit. Its marks
 	// (store.CheckMarks) must name image files of the round (bad_request otherwise); d.Marked are
-	// the screenshots the caller drew them on, whose files the decision then names.
-	DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) (api.Approval, error)
+	// the screenshots the caller drew them on, whose files the decision then names: those that
+	// fit under the caps (lim) with the stored attachments, the others not (the caller removes
+	// the files the decision does not name).
+	DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, lim AttachLimits, actor string) (api.Approval, error)
+	// CheckDecide runs DecideApproval's checks and records nothing: callers check a decision
+	// before drawing its marks.
+	CheckDecide(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) error
 	// Approval is one subject's approval with its history and earlier rounds' attachments
 	// (not_found when there is none).
 	Approval(ctx context.Context, org, project, subject string) (api.Approval, error)

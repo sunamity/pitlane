@@ -96,6 +96,7 @@ func Run(t *testing.T, open Factory) {
 		{"ApprovalLimits", testApprovalLimits},
 		{"ApprovalRetention", testApprovalRetention},
 		{"ApprovalMarks", testApprovalMarks},
+		{"ApprovalMarkedLimits", testApprovalMarkedLimits},
 		{"Issues", testIssues},
 		{"IssueKeys", testIssueKeys},
 		{"IssueLinks", testIssueLinks},

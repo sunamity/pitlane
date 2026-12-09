@@ -25,8 +25,9 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 )
 
-// MaxPixels bounds the screenshots drawn on (width × height): larger ones are not decoded.
-const MaxPixels = 40 << 20
+// MaxPixels bounds the screenshots drawn on (width × height): larger ones are not decoded. A
+// screenshot this large takes up to 8 bytes a pixel decoded (16-bit color), 128 MiB.
+const MaxPixels = 16 << 20
 
 // Colors of a mark: Core is the stroke and the label's fill, between a white and a black edge.
 var (
@@ -59,12 +60,22 @@ func Render(w io.Writer, src io.ReadSeeker, marks []api.ApprovalMark) error {
 	return (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(w, out)
 }
 
-// Draw returns a copy of img with marks drawn on it.
-func Draw(img image.Image, marks []api.ApprovalMark) *image.RGBA {
-	b := img.Bounds()
-	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(out, out.Bounds(), img, b.Min, draw.Src)
-	c := canvas{img: out, w: b.Dx(), h: b.Dy()}
+// Draw draws marks on img and returns the result: img itself when it is 8-bit RGBA or NRGBA,
+// else a copy of it in RGBA (paletted, gray and YCbCr images cannot take the marks' colors, and
+// 16-bit ones would only make the PNG larger and slower to write).
+func Draw(img image.Image, marks []api.ApprovalMark) draw.Image {
+	var out draw.Image
+	switch i := img.(type) {
+	case *image.RGBA, *image.NRGBA:
+		out = i.(draw.Image)
+	default:
+		b := img.Bounds()
+		rgba := image.NewRGBA(b)
+		draw.Draw(rgba, b, img, b.Min, draw.Src)
+		out = rgba
+	}
+	b := out.Bounds()
+	c := canvas{img: out, min: b.Min, w: b.Dx(), h: b.Dy()}
 	short := min(c.w, c.h)
 	c.core = max(3, int(math.Round(float64(short)/240))) // the stroke's bright core, in pixels
 	c.scale = max(2, int(math.Round(float64(short)/360)))
@@ -81,7 +92,8 @@ func Draw(img image.Image, marks []api.ApprovalMark) *image.RGBA {
 }
 
 type canvas struct {
-	img   *image.RGBA
+	img   draw.Image
+	min   image.Point // the image's top left: its bounds need not start at 0,0
 	w, h  int
 	core  int // stroke width
 	scale int // label text scale
@@ -102,8 +114,9 @@ func (c *canvas) px(x, y float64) (int, int) {
 	return int(math.Round(x * float64(c.w))), int(math.Round(y * float64(c.h)))
 }
 
+// fill paints r, in coordinates from the image's top left.
 func (c *canvas) fill(r image.Rectangle, col color.RGBA) {
-	draw.Draw(c.img, r.Intersect(c.img.Bounds()), &image.Uniform{C: col}, image.Point{}, draw.Src)
+	draw.Draw(c.img, r.Add(c.min).Intersect(c.img.Bounds()), &image.Uniform{C: col}, image.Point{}, draw.Src)
 }
 
 // shape draws pass of a mark's box or arrow: the edge passes widen the core by 1 or 2 pixels
@@ -147,32 +160,58 @@ func (c *canvas) ring(r image.Rectangle, n int, col color.RGBA) {
 	c.fill(image.Rect(r.Max.X-n, r.Min.Y, r.Max.X, r.Max.Y), col)
 }
 
-// line draws a segment of radius r (a disk stamped along it).
+// line draws a segment of radius r with round ends: the rectangle along it and a disk at each
+// end, filled row by row, so the work is the pixels covered.
 func (c *canvas) line(x0, y0, x1, y1 int, r float64, col color.RGBA) {
-	steps := max(abs(x1-x0), abs(y1-y0), 1)
-	for i := 0; i <= steps; i++ {
-		t := float64(i) / float64(steps)
-		c.disk(float64(x0)+t*float64(x1-x0), float64(y0)+t*float64(y1-y0), r, col)
+	ax, ay, bx, by := float64(x0)+0.5, float64(y0)+0.5, float64(x1)+0.5, float64(y1)+0.5
+	if l := math.Hypot(bx-ax, by-ay); l > 0 {
+		nx, ny := -(by-ay)/l*r, (bx-ax)/l*r // the normal, r long
+		c.convex([][2]float64{{ax + nx, ay + ny}, {bx + nx, by + ny}, {bx - nx, by - ny}, {ax - nx, ay - ny}}, col)
 	}
+	c.disk(ax, ay, r, col)
+	c.disk(bx, by, r, col)
 }
 
-func (c *canvas) disk(cx, cy, r float64, col color.RGBA) {
-	bounds := c.img.Bounds()
-	for y := int(math.Floor(cy - r)); y <= int(math.Ceil(cy+r)); y++ {
-		for x := int(math.Floor(cx - r)); x <= int(math.Ceil(cx+r)); x++ {
-			dx, dy := float64(x)-cx, float64(y)-cy
-			if dx*dx+dy*dy <= r*r && (image.Point{X: x, Y: y}).In(bounds) {
-				c.img.SetRGBA(x, y, col)
+// convex fills a convex polygon: the pixels whose centers are inside it.
+func (c *canvas) convex(pts [][2]float64, col color.RGBA) {
+	top, bottom := math.Inf(1), math.Inf(-1)
+	for _, p := range pts {
+		top, bottom = min(top, p[1]), max(bottom, p[1])
+	}
+	for y := max(0, int(math.Floor(top))); y <= min(c.h-1, int(math.Ceil(bottom))); y++ {
+		cy := float64(y) + 0.5
+		lo, hi := math.Inf(1), math.Inf(-1)
+		for i, p := range pts {
+			q := pts[(i+1)%len(pts)]
+			if (p[1] <= cy) == (q[1] <= cy) {
+				continue // the edge does not cross this row
 			}
+			x := p[0] + (cy-p[1])*(q[0]-p[0])/(q[1]-p[1])
+			lo, hi = min(lo, x), max(hi, x)
 		}
+		c.span(y, lo, hi, col)
 	}
 }
 
-func abs(v int) int {
-	if v < 0 {
-		return -v
+// disk fills the pixels whose centers are within r of (cx, cy).
+func (c *canvas) disk(cx, cy, r float64, col color.RGBA) {
+	for y := max(0, int(math.Floor(cy-r))); y <= min(c.h-1, int(math.Ceil(cy+r))); y++ {
+		dy := float64(y) + 0.5 - cy
+		if dy*dy > r*r {
+			continue
+		}
+		dx := math.Sqrt(r*r - dy*dy)
+		c.span(y, cx-dx, cx+dx, col)
 	}
-	return v
+}
+
+// span fills row y's pixels whose centers lie in [lo, hi].
+func (c *canvas) span(y int, lo, hi float64, col color.RGBA) {
+	x0, x1 := int(math.Ceil(lo-0.5)), int(math.Floor(hi-0.5))
+	if x0 > x1 {
+		return
+	}
+	c.fill(image.Rect(x0, y, x1+1, y+1), col)
 }
 
 // LabelBox is where a mark's number label goes in an image of w×h pixels: above the box's top

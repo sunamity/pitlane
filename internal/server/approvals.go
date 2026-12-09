@@ -266,39 +266,64 @@ func (s *Server) approvalsDecide(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The marked screenshots, drawn before the decision is recorded: it names their files (a
-	// decision refused leaves files no row names, removed here).
-	req.Marked = s.renderMarks(c, p, subject, req.Marks)
-	a, err := s.store.DecideApproval(c.r.Context(), c.org(), p.Name, subject, req, c.p.Name)
+	ctx, org := c.r.Context(), c.org()
+	var lim store.AttachLimits
+	if len(req.Marks) > 0 {
+		// Drawing the marks is the costly part: only for a decision that would be recorded now
+		// (DecideApproval checks again, atomically, when it records it).
+		if err := s.store.CheckDecide(ctx, org, p.Name, subject, req, c.p.Name); err != nil {
+			return nil, err
+		}
+		st, err := s.store.Settings(ctx, org)
+		if err != nil {
+			return nil, err
+		}
+		_, lim.Project, lim.Total = store.AttachmentLimits(st)
+		// The marked screenshots, drawn before the decision is recorded: it names their files.
+		if req.Marked, err = s.renderMarks(c, p, subject, req.Marks); err != nil {
+			return nil, err
+		}
+	}
+	a, err := s.store.DecideApproval(ctx, org, p.Name, subject, req, lim, c.p.Name)
+	// The files no decision names: all of them when it was refused, those over the caps when not.
+	var named []api.MarkedImage
+	if err == nil && a.Decision != nil {
+		named = a.Decision.Marked
+	}
+	s.removeAttachmentFiles(org, unnamedFiles(p.Name, req.Marked, named))
 	if err != nil {
-		s.removeAttachmentFiles(c.org(), markedFiles(p.Name, req.Marked))
 		return nil, err
 	}
 	s.commentDecision(p, a)
 	return s.shownApproval(c, p, a), nil
 }
 
-// markedFiles are marked screenshots' files as attachments of project, for removeAttachmentFiles.
-func markedFiles(project string, ms []api.MarkedImage) []api.Attachment {
+// unnamedFiles are the files of the marked screenshots drawn that the decision does not name, as
+// attachments of project, for removeAttachmentFiles.
+func unnamedFiles(project string, drawn, named []api.MarkedImage) []api.Attachment {
 	var out []api.Attachment
-	for _, m := range ms {
-		out = append(out, api.Attachment{Project: project, File: m.File})
+	for _, m := range drawn {
+		if !slices.ContainsFunc(named, func(n api.MarkedImage) bool { return n.Attachment == m.Attachment }) {
+			out = append(out, api.Attachment{Project: project, File: m.File})
+		}
 	}
 	return out
 }
 
+// renderConcurrency is how many marked screenshots the server draws at once: each takes up to
+// a few hundred MiB while it does (markimg.MaxPixels).
+const renderConcurrency = 2
+
 // renderMarks draws marks on the screenshots of the subject's current round they name, each
-// into a PNG of its own in the project's attachment directory. A screenshot that cannot be drawn
-// on (gone from disk, not decodable, too large) gets no marked copy: its marks still go with the
-// decision. Marks naming other attachments are the store's to refuse.
-func (s *Server) renderMarks(c *call, p api.Project, subject string, marks []api.ApprovalMark) []api.MarkedImage {
-	if len(marks) == 0 {
-		return nil
-	}
+// into a PNG of its own in the project's attachment directory, at most renderConcurrency at once
+// server-wide. A screenshot that cannot be drawn on (gone from disk, not decodable, too large)
+// gets no marked copy: its marks still go with the decision. Marks naming other attachments are
+// the store's to refuse. It fails only when the request ends while it waits.
+func (s *Server) renderMarks(c *call, p api.Project, subject string, marks []api.ApprovalMark) ([]api.MarkedImage, error) {
 	ctx, org := c.r.Context(), c.org()
 	ap, err := s.store.Approval(ctx, org, p.Name, subject)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var out []api.MarkedImage
 	for _, at := range ap.Attachments {
@@ -311,14 +336,22 @@ func (s *Server) renderMarks(c *call, p api.Project, subject string, marks []api
 		if len(on) == 0 || at.Kind != api.AttachImage || !at.Stored() {
 			continue
 		}
+		select {
+		case s.renderSlots <- struct{}{}:
+		case <-ctx.Done():
+			s.removeAttachmentFiles(org, unnamedFiles(p.Name, out, nil))
+			return nil, ctx.Err()
+		}
+		s.renders.Add(1)
 		m, err := s.renderMarked(org, at, on)
+		<-s.renderSlots
 		if err != nil {
 			s.log.Warn("approvals: drawing marks on a screenshot", "project", p.Name, "attachment", at.ID, "err", err)
 			continue
 		}
 		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
 // renderMarked draws marks on attachment at into a new file next to it.
@@ -377,8 +410,17 @@ func (s *Server) commentDecision(p api.Project, a api.Approval) {
 	}()
 }
 
-// decisionComment is the pull request comment of a decision: what, who, at which commit, and
-// the decider's comment quoted.
+// Bounds of a decision's pull request comment, in bytes (at least its characters): GitHub refuses
+// a body over 65,536 characters. The decider's comment takes at most commentQuoteMax of it, then
+// marks are listed while they fit.
+const (
+	commentBodyMax  = 60_000
+	commentQuoteMax = 40_000
+)
+
+// decisionComment is the pull request comment of a decision: what, who, at which commit, the
+// decider's comment quoted, and the marks listed by number, each with its screenshot's name.
+// Nothing in it mentions anybody, and the marks' text links nothing (no URL, #123 or commit).
 func decisionComment(a api.Approval) string {
 	d := a.Decision
 	what := "Approved"
@@ -392,27 +434,64 @@ func decisionComment(a api.Approval) string {
 		fmt.Fprintf(&b, " at %s", d.HeadSHA[:min(12, len(d.HeadSHA))])
 	}
 	b.WriteString(".")
-	// Quoted, with @ escaped so nothing written mentions anybody.
-	quiet := func(s string) string { return strings.ReplaceAll(s, "@", "&#64;") }
+	// Quoted markdown, with @ escaped so nothing written mentions anybody.
 	if c := strings.TrimSpace(d.Comment); c != "" {
-		b.WriteString("\n\n> " + strings.ReplaceAll(quiet(c), "\n", "\n> "))
+		b.WriteString("\n\n> ")
+		quoted := 0
+		for _, r := range c {
+			part := string(r)
+			switch r {
+			case '@':
+				part = "&#64;"
+			case '\n':
+				part = "\n> "
+			}
+			if quoted+len(part) > commentQuoteMax {
+				b.WriteString("…")
+				break
+			}
+			quoted += len(part)
+			b.WriteString(part)
+		}
 	}
 	if len(d.Marks) > 0 {
 		b.WriteString("\n\nOn the screenshots:\n")
-		for _, m := range d.Marks {
+		for i, m := range d.Marks {
 			text := strings.Join(strings.Fields(m.Text), " ") // one line: the list stays a list
+			line := fmt.Sprintf("\n%d. %s: %s", m.N, codeSpan(m.Screenshot), codeSpan(text))
 			if text == "" {
-				text = "(no comment)"
+				line = fmt.Sprintf("\n%d. %s: (no comment)", m.N, codeSpan(m.Screenshot))
 			}
-			// The screenshot's name is the agent's caption: no markdown of it renders.
-			fmt.Fprintf(&b, "\n%d. %s: %s", m.N, quiet(markdownEscaper.Replace(m.Screenshot)), quiet(text))
+			more := fmt.Sprintf("\n\n…and %d more marks, see the approval in Pitlane.", len(d.Marks)-i)
+			if b.Len()+len(line)+len(more) > commentBodyMax {
+				b.WriteString(more)
+				break
+			}
+			b.WriteString(line)
 		}
 	}
 	return b.String()
 }
 
-// markdownEscaper makes text render as itself in GitHub markdown.
-var markdownEscaper = strings.NewReplacer(`\`, `\\`, "`", "\\`", "*", `\*`, "_", `\_`, "[", `\[`, "]", `\]`, "<", `\<`, ">", `\>`, "!", `\!`, "#", `\#`, "|", `\|`)
+// codeSpan is s as a markdown code span: shown as written, the agent's caption or the
+// reviewer's text, with no markdown, link, mention or reference made of it (GitHub makes none
+// inside code).
+func codeSpan(s string) string {
+	longest, run := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", longest+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") || (strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ")) {
+		s = " " + s + " " // one space each side is taken off again
+	}
+	return fence + s + fence
+}
 
 // sniffAttachment names the type of a file by its first bytes: png, jpeg, webp, gif, mp4 or
 // webm, else "" (SVG, HTML and everything else are refused).
@@ -734,7 +813,7 @@ func (s *Server) attachmentsDelete(c *call) (any, error) {
 	if a, err = s.store.DeleteAttachment(c.r.Context(), c.org(), a.ID, c.p.Name, !operate); err != nil {
 		return nil, err
 	}
-	s.removeAttachmentFiles(c.org(), append([]api.Attachment{a}, markedFiles(a.Project, marked)...))
+	s.removeAttachmentFiles(c.org(), append([]api.Attachment{a}, unnamedFiles(a.Project, marked, nil)...))
 	return a, nil
 }
 

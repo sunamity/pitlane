@@ -37,7 +37,7 @@ func (e *env) approval(subject string) api.Approval {
 func (e *env) decide(subject, decision, comment, actor string) (api.Approval, error) {
 	e.t.Helper()
 	a := e.approval(subject)
-	return e.s.DecideApproval(e.ctx, org, "demo", subject, api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}, actor)
+	return e.s.DecideApproval(e.ctx, org, "demo", subject, api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA}, store.AttachLimits{}, actor)
 }
 
 func (e *env) putPRs(label string, prs ...api.PullRequest) {
@@ -110,22 +110,22 @@ func testApprovals(t *testing.T, e *env) {
 	}
 
 	// Decisions: of the request seen, with a comment when changes are requested.
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first, Evidence: a.Evidence, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: first, Evidence: a.Evidence, HeadSHA: head1}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("a replaced request: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "  "}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "changes_requested", Comment: "  "}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("changes without a comment: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "maybe"}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "maybe"}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("bad decision: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve"}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve"}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeBadRequest) {
 		t.Fatalf("no request named: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head2}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head2}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("another head than the decider saw: %v", err)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "AGENT-tok"); !api.IsCode(err, api.CodeForbidden) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, store.AttachLimits{}, "AGENT-tok"); !api.IsCode(err, api.CodeForbidden) {
 		t.Fatalf("the requester approves its own request: %v", err)
 	}
 	// Evidence that changes while the request is pending (here one more) counts: a decision on
@@ -135,16 +135,16 @@ func testApprovals(t *testing.T, e *env) {
 	if a = e.approval("pr:7"); a.Evidence != seen+1 || a.State != api.ApprovalPending || len(a.History) != 2 || a.RequestedBy != "agent-tok" {
 		t.Fatalf("evidence changed: %+v", a)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: seen, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: seen, HeadSHA: head1}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("a decision on changed evidence: %v", err)
 	}
-	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "owner")
+	a, err = e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Comment: "Looks right", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, store.AttachLimits{}, "owner")
 	e.must(err)
 	if a.State != api.ApprovalApproved || a.Decision == nil || a.Decision.By != "owner" || a.Decision.HeadSHA != head1 || a.Decision.Comment != "Looks right" ||
 		len(a.History) != 3 || a.History[2].Kind != api.EntryDecided || a.Stale {
 		t.Fatalf("approved: %+v", a)
 	}
-	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, "owner"); !api.IsCode(err, api.CodeConflict) {
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:7", api.DecideRequest{Decision: "approve", Request: a.Request, Evidence: a.Evidence, HeadSHA: head1}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeConflict) {
 		t.Fatalf("decided twice: %v", err)
 	}
 	evs := e.events(api.EvApprovalRequested, api.EvApprovalDecided, api.EvAttachmentAdded)
@@ -417,7 +417,7 @@ func testApprovalMarks(t *testing.T, e *env) {
 	a := e.approval("pr:9")
 	decide := func(decision, comment string, marks []api.ApprovalMark, marked []api.MarkedImage) (api.Approval, error) {
 		return e.s.DecideApproval(e.ctx, org, "demo", "pr:9", api.DecideRequest{Decision: decision, Comment: comment, Request: a.Request, Evidence: a.Evidence,
-			HeadSHA: a.HeadSHA, Marks: marks, Marked: marked}, "owner")
+			HeadSHA: a.HeadSHA, Marks: marks, Marked: marked}, store.AttachLimits{}, "owner")
 	}
 	box := func(att string, text string) api.ApprovalMark {
 		return api.ApprovalMark{Attachment: att, X: 0.1, Y: 0.2, W: 0.3, H: 0.4, Text: text}
@@ -537,5 +537,71 @@ func testApprovalMarks(t *testing.T, e *env) {
 	e.must(err)
 	if !slices.ContainsFunc(purged, func(x api.Attachment) bool { return x.File == "m-4.png" && x.Project == "demo" }) {
 		t.Fatalf("purged files: %+v", purged)
+	}
+}
+
+// testApprovalMarkedLimits: marked screenshots count against the attachment caps like uploads.
+// A decision keeps the marked screenshots that fit (in order) and names no file of the others; its
+// marks go with it all the same. CheckDecide refuses what DecideApproval would, recording nothing.
+func testApprovalMarkedLimits(t *testing.T, e *env) {
+	e.vcsProject("")
+	head := e.commit()
+	e.putPRs("", api.PullRequest{Number: 9, Title: "feat: inbox", HeadRef: "feat/inbox", HeadSHA: head, BaseRef: "main", State: api.PROpen})
+	one := e.attach("pr:9", api.AttachImage, "light", "agent-tok", 400)
+	two := e.attach("pr:9", api.AttachImage, "dark", "agent-tok", 400)
+	_, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:9", Summary: "s", HeadSHA: head, Actor: "agent-tok"})
+	e.must(err)
+	a := e.approval("pr:9")
+	d := api.DecideRequest{Decision: "changes_requested", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA,
+		Marks: []api.ApprovalMark{
+			{Attachment: one.ID, X: 0.1, Y: 0.1, W: 0.2, H: 0.2, Text: "here"},
+			{Attachment: two.ID, X: 0.1, Y: 0.1, W: 0.2, H: 0.2, Text: "and here"},
+		},
+		Marked: []api.MarkedImage{{Attachment: one.ID, File: "m-one.png", Size: 150}, {Attachment: two.ID, File: "m-two.png", Size: 150}},
+	}
+
+	// Checked, nothing recorded: as the decision would be; refused as it would be.
+	e.must(e.s.CheckDecide(e.ctx, org, "demo", "pr:9", d, "owner"))
+	if e.approval("pr:9").State != api.ApprovalPending {
+		t.Fatal("CheckDecide decided")
+	}
+	stale := d
+	stale.HeadSHA = e.commit()
+	if err := e.s.CheckDecide(e.ctx, org, "demo", "pr:9", stale, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("an old head: %v", err)
+	}
+	stale = d
+	stale.Evidence++
+	if err := e.s.CheckDecide(e.ctx, org, "demo", "pr:9", stale, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("other evidence: %v", err)
+	}
+	if err := e.s.CheckDecide(e.ctx, org, "demo", "pr:9", d, "agent-tok"); !api.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("its requester: %v", err)
+	}
+	wrong := d
+	wrong.Marks = []api.ApprovalMark{{Attachment: "at0000000000000000", X: 0.1, Y: 0.1, W: 0.2, H: 0.2}}
+	if err := e.s.CheckDecide(e.ctx, org, "demo", "pr:9", wrong, "owner"); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("a mark on no screenshot: %v", err)
+	}
+
+	// 800 stored: the first marked screenshot fits under 1000, the second does not.
+	decided, err := e.s.DecideApproval(e.ctx, org, "demo", "pr:9", d, store.AttachLimits{Project: 1000, Total: 5000}, "owner")
+	e.must(err)
+	if ms := decided.Decision.Marked; len(ms) != 1 || ms[0].Attachment != one.ID || len(decided.Decision.Marks) != 2 {
+		t.Fatalf("marked within the caps: %+v", decided.Decision)
+	}
+	files, err := e.s.AttachmentFiles(e.ctx, org)
+	e.must(err)
+	if files["demo"]["m-two.png"] || !files["demo"]["m-one.png"] {
+		t.Fatalf("files: %+v", files)
+	}
+	// The marked screenshot kept counts: 950 stored, so 100 more do not fit; 50 do.
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:9", Kind: api.AttachImage, Size: 100, File: "f-more"},
+		store.AttachLimits{Project: 1000}, ""); !api.IsCode(err, api.CodeTooLarge) {
+		t.Fatalf("over the cap with the marked screenshot: %v", err)
+	}
+	if _, err := e.s.Attach(e.ctx, org, api.Attachment{Project: "demo", Subject: "pr:9", Kind: api.AttachImage, Size: 50, File: "f-less"},
+		store.AttachLimits{Project: 1000}, ""); err != nil {
+		t.Fatal(err)
 	}
 }

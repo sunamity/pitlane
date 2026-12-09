@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/markimg"
@@ -173,13 +175,13 @@ func TestApprovalMarks(t *testing.T) {
 	})
 	gh.Do(func(f *vcstest.Fake) {
 		c := f.Comments[0].Body
-		for _, want := range []string{"**Changes requested**", "On the screenshots:", "1. \"Inbox &#64;dev-a\" (after, dark): The review link is weirdly hanging there",
-			"2. \"Inbox &#64;dev-a\" (after, dark): this box is a mess, see &#64;dev-a"} {
+		for _, want := range []string{"**Changes requested**", "On the screenshots:", "1. `\"Inbox @dev-a\" (after, dark)`: `The review link is weirdly hanging there`",
+			"2. `\"Inbox @dev-a\" (after, dark)`: `this box is a mess, see @dev-a`"} {
 			if !strings.Contains(c, want) {
 				t.Errorf("no %q in the comment:\n%s", want, c)
 			}
 		}
-		if strings.Contains(c, "@") || strings.Contains(c, "![") {
+		if out := outsideCode(c); strings.Contains(out, "@") || strings.Contains(out, "![") {
 			t.Errorf("the comment mentions or embeds: %s", c)
 		}
 	})
@@ -221,5 +223,117 @@ func TestApprovalMarks(t *testing.T) {
 	after, _ := filepath.Glob(filepath.Join(h.srv.attachmentsDir(), api.DefaultOrg, "demo", "*"))
 	if len(after) != len(files) {
 		t.Fatalf("the sweep removed files rows name: %v -> %v (%s)", files, after, marked)
+	}
+}
+
+// outsideCode is markdown without its code spans (fenced by single backticks), where GitHub
+// makes mentions and links.
+func outsideCode(md string) string {
+	var b strings.Builder
+	for i, part := range strings.Split(md, "`") {
+		if i%2 == 0 {
+			b.WriteString(part)
+		}
+	}
+	return b.String()
+}
+
+// The pull request comment stays under GitHub's 65,536 characters with the most and the longest
+// marks and comment there may be, @ escaped five times over: the marks that do not fit are
+// counted. Marks' text and screenshot names are code: no link, mention or reference.
+func TestDecisionCommentBounded(t *testing.T) {
+	long := strings.Repeat("@x\n", api.ApprovalCommentMax/3)
+	d := &api.ApprovalDecision{Decision: api.ApprovalChangesRequested, Comment: long, HeadSHA: "0123456789abcdef"}
+	for i := range api.MaxMarks {
+		d.Marks = append(d.Marks, api.ApprovalMark{N: i + 1, Screenshot: `"Inbox" (after, dark)`, Text: strings.Repeat("@", api.MarkTextMax)})
+	}
+	c := decisionComment(api.Approval{Decision: d})
+	if len(c) > commentBodyMax || utf8.RuneCountInString(c) > 65536 {
+		t.Fatalf("comment of %d bytes", len(c))
+	}
+	if !strings.Contains(c, "\n1. `\"Inbox\" (after, dark)`: `@@@") || !regexp.MustCompile(`…and \d+ more marks, see the approval in Pitlane\.$`).MatchString(c) {
+		t.Fatalf("comment: %s…%s", c[:200], c[len(c)-200:])
+	}
+	if strings.Contains(outsideCode(c), "@") {
+		t.Fatal("a mention outside code")
+	}
+
+	// A few marks with links, references and backticks in them: all in code, and all listed.
+	d = &api.ApprovalDecision{Decision: api.ApprovalApproved, Marks: []api.ApprovalMark{
+		{N: 1, Screenshot: `"Docs https://example.com" (after, light)`, Text: "see https://example.com/a #123, commit abc1234def and owner/repo#4"},
+		{N: 2, Screenshot: "`x`", Text: "a `tick` and `` two"},
+		{N: 3, Screenshot: "y"},
+	}}
+	c = decisionComment(api.Approval{Decision: d})
+	for _, want := range []string{
+		"\n1. `\"Docs https://example.com\" (after, light)`: `see https://example.com/a #123, commit abc1234def and owner/repo#4`",
+		"\n2. `` `x` ``: ```a `tick` and `` two```",
+		"\n3. `y`: (no comment)",
+	} {
+		if !strings.Contains(c, want) {
+			t.Errorf("no %q in:\n%s", want, c)
+		}
+	}
+	if strings.Contains(c, "more marks") {
+		t.Errorf("marks counted as left out:\n%s", c)
+	}
+}
+
+// A decision with marks that would be refused (stale, by its requester, on a screenshot of
+// another round) is refused before any screenshot is drawn; one that is recorded draws each
+// marked screenshot once.
+func TestApprovalMarksDrawnForADecisionOnly(t *testing.T) {
+	h, gh := newApprovalHarness(t, nil)
+	agent := h.token("agent", "operate")
+	ops := h.token("owner", "operate")
+	sha := strings.Repeat("a", 40)
+	gh.Do(func(f *vcstest.Fake) {
+		f.PRs = []vcstest.PR{{Number: 7, Title: "feat: inbox", Author: "dev-a", HeadRef: "feat/inbox", HeadSHA: sha, BaseRef: "main", State: "open", Updated: time.Now()}}
+	})
+	p, err := h.srv.store.Project(context.Background(), api.DefaultOrg, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.vcs.SyncNow(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	_, raw := pageShot()
+	shot := h.attach(agent, "pr:7", url.Values{"caption": {"Inbox"}}, raw)
+	elsewhere := h.attach(agent, "pr:8", url.Values{"caption": {"Another"}}, raw)
+	var a api.Approval
+	h.call("POST", approvalPath("pr:7", "/request"), agent, api.ApprovalRequest{Summary: "Inbox"}, &a)
+	ok := api.DecideRequest{Decision: "changes_requested", Request: a.Request, Evidence: a.Evidence, HeadSHA: a.HeadSHA,
+		Marks: []api.ApprovalMark{{Attachment: shot.ID, X: 0.1, Y: 0.1, W: 0.5, H: 0.5, Text: "here"}}}
+	owner := h.login(ops)
+	refused := []struct {
+		name string
+		by   *browser
+		d    api.DecideRequest
+		code string
+	}{
+		{"another request", owner, func() api.DecideRequest { d := ok; d.Request++; return d }(), api.CodeConflict},
+		{"other evidence", owner, func() api.DecideRequest { d := ok; d.Evidence++; return d }(), api.CodeConflict},
+		{"an old head", owner, func() api.DecideRequest { d := ok; d.HeadSHA = strings.Repeat("b", 40); return d }(), api.CodeConflict},
+		{"another round's screenshot", owner, func() api.DecideRequest {
+			d := ok
+			d.Marks = append([]api.ApprovalMark{{Attachment: elsewhere.ID, X: 0.1, Y: 0.1, W: 0.1, H: 0.1}}, ok.Marks...)
+			return d
+		}(), api.CodeBadRequest},
+		{"its requester", h.login(agent), ok, api.CodeForbidden},
+	}
+	for _, r := range refused {
+		resp, data := r.by.decide("pr:7", r.d)
+		h.wantError(r.name, resp, data, r.code)
+	}
+	if n := h.srv.renders.Load(); n != 0 {
+		t.Fatalf("%d screenshots drawn for refused decisions", n)
+	}
+	resp, data := owner.decide("pr:7", ok)
+	var decided api.Approval
+	if json.Unmarshal(data, &decided); resp.StatusCode != 200 || len(decided.Decision.Marked) != 1 {
+		t.Fatalf("decided: %d %s", resp.StatusCode, data)
+	}
+	if n := h.srv.renders.Load(); n != 1 {
+		t.Fatalf("%d screenshots drawn, want 1", n)
 	}
 }
