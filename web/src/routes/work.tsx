@@ -528,7 +528,7 @@ const code = "rounded-[4px] bg-muted px-1 font-mono text-[0.92em]"
 
 function VCSSetup({ project }: { project: string }) {
   return (
-    <div className="mx-auto max-w-lg space-y-2 text-left text-sm text-muted-foreground">
+    <div className="mx-auto w-full max-w-lg space-y-2 text-left text-sm text-muted-foreground">
       <p>
         Add <code className={code}>vcs</code> to the project to see its pull requests by stage, with their checks, reviews and the next release:
       </p>
@@ -721,7 +721,7 @@ export function WorkPage() {
         </div>
 
         {work.data && (
-          <div role="tablist" aria-label="Stages" className="flex items-center gap-1 overflow-x-auto border-b px-3 py-1.5 md:px-4">
+          <div role="tablist" aria-label="Stages" className="flex items-center gap-1 overflow-x-auto border-b px-3 py-1.5 md:px-4" data-scroll-x>
             <button type="button" role="tab" aria-selected={!search.stage} onClick={() => set({ stage: undefined })} className={cn("flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs", !search.stage ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-hover")}>
               All <span className="tabular text-muted-foreground">{total}</span>
             </button>

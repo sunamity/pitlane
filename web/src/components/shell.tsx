@@ -101,7 +101,7 @@ function TopBar({ crumbs, children }: { crumbs: Crumb[]; children?: React.ReactN
           <React.Fragment key={i}>
             {i > 0 && <ChevronRightIcon className="size-3.5 shrink-0 text-faint" />}
             {c.to ? (
-              <Link to={c.to} className="truncate rounded px-1 text-muted-foreground hover:text-foreground">
+              <Link to={c.to} className={cn("truncate rounded px-1 text-muted-foreground hover:text-foreground", i === 0 && "shrink-0")}>
                 {c.label}
               </Link>
             ) : (
@@ -132,12 +132,16 @@ function TopBar({ crumbs, children }: { crumbs: Crumb[]; children?: React.ReactN
   )
 }
 
-/** A page: the top bar with breadcrumbs, then a scrolling body. */
+/** A page: the top bar with breadcrumbs, then a scrolling body. The body scrolls down, never
+ * sideways: a word too long for its line breaks rather than widen it (code blocks, tables, the
+ * board and the log scroll sideways inside their own boxes). */
 export function Page({ crumbs, actions, children, className }: { crumbs: Crumb[]; actions?: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
     <>
       <TopBar crumbs={crumbs}>{actions}</TopBar>
-      <div className={cn("min-h-0 flex-1 overflow-y-auto", className)}>{children}</div>
+      <div className={cn("min-h-0 flex-1 overflow-y-auto wrap-break-word", className)} data-page-body>
+        {children}
+      </div>
     </>
   )
 }

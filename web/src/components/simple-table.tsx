@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils"
 /** The dense list-table used on the admin pages: hairline rows, muted header, no zebra. */
 export function DataTable({ head, children, className }: { head: React.ReactNode[]; children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn("overflow-x-auto rounded-lg border bg-card", className)}>
+    <div className={cn("overflow-x-auto rounded-lg border bg-card", className)} data-scroll-x>
       <table className="w-full text-sm">
         <thead>
           <tr className="border-b">

@@ -80,7 +80,7 @@ export function ProjectEditor({ project, initial, onApplied }: { project?: strin
   })
   const stale = preview && preview.yaml !== yaml
   return (
-    <div className="grid gap-3">
+    <div className="grid grid-cols-1 gap-3">
       <textarea
         value={yaml}
         onChange={(e) => setYaml(e.target.value)}
@@ -106,7 +106,7 @@ export function ProjectEditor({ project, initial, onApplied }: { project?: strin
         </span>
       </div>
       {preview && !stale && (
-        <div className="grid gap-1.5">
+        <div className="grid grid-cols-1 gap-1.5">
           {preview.result.note && <p className="text-xs text-st-lost">{preview.result.note}</p>}
           <DiffBlock diff={preview.result.diff} className="max-h-[360px]" />
         </div>

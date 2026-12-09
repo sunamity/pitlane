@@ -195,9 +195,9 @@ function Lightbox({ images, tags, index, onIndex }: { images: Attachment[]; tags
             )}
           </div>
           <div className="shrink-0 px-4 pt-2 pb-[max(env(safe-area-inset-bottom),12px)]">
-            <p className="min-h-5 text-center text-sm text-white/80">{a?.caption}</p>
+            <p className="min-h-5 text-center text-sm wrap-anywhere text-white/80">{a?.caption}</p>
             {images.length > 1 && (
-              <div className="mx-auto mt-2 flex max-w-full gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] sm:justify-center" data-filmstrip>
+              <div className="mx-auto mt-2 flex max-w-full gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] sm:justify-center" data-filmstrip data-scroll-x>
                 {images.map((x, i) => (
                   <button
                     key={x.id}

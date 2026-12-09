@@ -153,7 +153,7 @@ export function NewIssueDialog({ defaults, onClose }: { defaults: NewIssueDefaul
             }
           }}
         >
-          <div className="grid gap-3 px-5 py-4" {...drop.frame}>
+          <div className="grid grid-cols-1 gap-3 px-5 py-4" {...drop.frame}>
             <Input
               value={title}
               onChange={(e) => setTitle(e.target.value.replace(/\n/g, " "))}

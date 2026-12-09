@@ -249,9 +249,9 @@ export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; 
             <div className="mb-1 flex items-center gap-2">
               <ApprovalStateBadge a={a} />
               <SubjectRef pr={a.pr} icon />
-              <span className="truncate text-2xs text-faint">{a.project}</span>
+              <span className="min-w-0 truncate text-2xs text-faint">{a.project}</span>
             </div>
-            <h2 className="text-[15px] leading-snug font-semibold text-balance text-foreground">
+            <h2 className="text-[15px] leading-snug font-semibold text-balance wrap-anywhere text-foreground">
               {url ? (
                 <a href={url} target="_blank" rel="noopener noreferrer" className="decoration-faint underline-offset-2 hover:underline" data-title>
                   {approvalTitle(a)}

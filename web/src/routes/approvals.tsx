@@ -25,7 +25,7 @@ const code = "rounded-[4px] bg-muted px-1 font-mono text-[0.92em]"
 /** How agents ask, for the empty state. */
 function HowTo() {
   return (
-    <div className="mx-auto max-w-lg space-y-2 text-left text-sm text-muted-foreground">
+    <div className="mx-auto w-full max-w-lg space-y-2 text-left text-sm text-muted-foreground">
       <p>An agent attaches screenshots (light and dark, before and after), a video or a preview link, then asks:</p>
       <pre className="overflow-x-auto rounded-md border bg-subtle px-3 py-2 font-mono text-xs leading-5 text-foreground">{`pitlane attach --pr 42 --image after-light.png --variant light --role after
 pitlane attach --pr 42 --image after-dark.png --variant dark --role after

@@ -127,21 +127,22 @@ export function EventsPage() {
               return (
                 <li key={e.seq} className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-3 border-b border-border/60 px-4 py-2 text-sm last:border-0">
                   <span className="flex justify-center">{st ? <StatusIcon state={st} /> : <span className="size-1.5 rounded-full bg-st-neutral" />}</span>
-                  <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 sm:flex-nowrap">
                     {e.actor?.startsWith("machine:") ? (
                       <>
                         <ServerIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="shrink-0 font-medium">{e.actor.slice("machine:".length)}</span>
+                        <span className="max-w-[calc(100%-1.5rem)] min-w-0 truncate font-medium sm:max-w-[50%] sm:shrink-0">{e.actor.slice("machine:".length)}</span>
                       </>
                     ) : e.actor ? (
                       <>
                         <Avatar name={e.actor} />
-                        <span className="shrink-0 font-medium">{e.actor}</span>
+                        <span className="max-w-[calc(100%-1.5rem)] min-w-0 truncate font-medium sm:max-w-[50%] sm:shrink-0">{e.actor}</span>
                       </>
                     ) : (
                       <span className="shrink-0 text-muted-foreground">system</span>
                     )}
-                    <span className="min-w-0 truncate text-muted-foreground [&_b]:text-foreground">{describe(e)}</span>
+                    {/* On a phone the description takes its own line under who did it. */}
+                    <span className="min-w-0 basis-full truncate text-muted-foreground sm:basis-auto [&_b]:text-foreground">{describe(e)}</span>
                   </span>
                   <span className="text-xs text-muted-foreground tabular" title={formatDateTime(e.at)}>
                     {formatAgo(e.at, now)}

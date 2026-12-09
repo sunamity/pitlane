@@ -85,7 +85,7 @@ function SessionCard({ s, now }: { s: AgentSession; now: number }) {
         <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md border bg-subtle text-muted-foreground">
           {s.agent || s.session ? <BotIcon className="size-4" /> : <Avatar name={s.token} className="size-5" />}
         </span>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-56">
           <div className="flex min-w-0 items-center gap-2">
             {active && <span className="size-1.5 shrink-0 rounded-full bg-st-running" aria-label="active" />}
             <span className="min-w-0 truncate text-sm font-medium" title={name}>
@@ -97,7 +97,7 @@ function SessionCard({ s, now }: { s: AgentSession; now: number }) {
               </a>
             )}
           </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground wrap-anywhere [&>span]:min-w-0">
             {s.agent && <span className="text-foreground/80">{s.agent}</span>}
             {s.model && (
               <>
@@ -115,7 +115,7 @@ function SessionCard({ s, now }: { s: AgentSession; now: number }) {
             )}
           </div>
         </div>
-        <div className="flex shrink-0 flex-col items-end gap-1 text-xs">
+        <div className="ml-auto flex min-w-0 shrink-0 flex-col items-end gap-1 text-xs">
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="text-muted-foreground tabular">{formatAgo(s.last_activity, now)}</span>
@@ -184,7 +184,7 @@ export function AgentsPage() {
             </TabsList>
           </Tabs>
         </PageTitle>
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 gap-3">
           {agents.isError ? (
             <LoadError error={agents.error} what="agents" />
           ) : agents.isPending ? (

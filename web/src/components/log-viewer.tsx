@@ -268,7 +268,7 @@ export function LogViewer({
         </div>
       </div>
       {notice && <div className="border-b bg-subtle px-3 py-1.5 text-2xs text-muted-foreground">{notice}</div>}
-      <div ref={scrollRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-auto font-mono text-xs leading-5 [scrollbar-gutter:stable]" tabIndex={0} aria-label="Job log">
+      <div ref={scrollRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-auto font-mono text-xs leading-5 [scrollbar-gutter:stable]" tabIndex={0} aria-label="Job log" data-scroll-x>
         <div className={cn("relative", !wrap && "w-max min-w-full")} style={{ height: v.getTotalSize() }}>
           {v.getVirtualItems().map((item) => {
             const p = parsed[item.index]!

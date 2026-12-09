@@ -30,20 +30,27 @@ const components: Components = {
     className ? (
       <code className="font-mono text-xs">{children}</code>
     ) : (
-      <code className="rounded-[4px] border border-border/70 bg-muted px-1 py-px font-mono text-[0.92em]">{children}</code>
+      <code className="rounded-[4px] border border-border/70 bg-muted px-1 py-px font-mono text-[0.92em] box-decoration-clone wrap-anywhere">{children}</code>
     ),
-  pre: ({ children }) => <pre className="my-2 overflow-x-auto rounded-md border bg-subtle p-3 text-xs leading-5">{children}</pre>,
+  // A code block keeps its lines and scrolls sideways inside its own box.
+  pre: ({ children }) => <pre className="my-2 max-w-full overflow-x-auto rounded-md border bg-subtle p-3 text-xs leading-5 wrap-normal">{children}</pre>,
   h1: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-foreground first:mt-0">{children}</h3>,
   h2: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-foreground first:mt-0">{children}</h3>,
   h3: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-foreground first:mt-0">{children}</h3>,
   blockquote: ({ children }) => <blockquote className="my-2 border-l-2 pl-3 text-muted-foreground">{children}</blockquote>,
   hr: () => <hr className="my-3 border-border" />,
-  table: ({ children }) => <table className="my-2 text-xs [&_td]:border [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:px-2 [&_th]:py-1 [&_th]:text-left">{children}</table>,
+  // A table wider than the text scrolls sideways inside its own box; its words do not break.
+  table: ({ children }) => (
+    <div className="my-2 max-w-full overflow-x-auto" data-scroll-x>
+      <table className="text-xs wrap-normal [&_td]:border [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:px-2 [&_th]:py-1 [&_th]:text-left">{children}</table>
+    </div>
+  ),
 }
 
 export function Markdown({ source, className }: { source: string; className?: string }) {
   return (
-    <div className={cn("text-sm leading-6 break-words text-foreground/85", className)}>
+    // Long words, URLs and inline code wrap anywhere rather than widen the page.
+    <div className={cn("min-w-0 text-sm leading-6 wrap-anywhere text-foreground/85", className)}>
       <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml urlTransform={urlTransform} disallowedElements={["img"]} unwrapDisallowed components={components}>
         {source}
       </ReactMarkdown>

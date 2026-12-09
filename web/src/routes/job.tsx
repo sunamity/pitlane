@@ -173,7 +173,7 @@ function Header({ job: j, now }: { job: Job; now: number }) {
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex min-w-0 items-start gap-2.5">
             <StatusIcon state={j.state} size={16} className="self-start mt-[5px]" />
-            <h1 className="line-clamp-2 min-w-0 text-lg font-semibold tracking-[-0.01em] text-pretty">
+            <h1 className="line-clamp-2 min-w-0 text-lg font-semibold tracking-[-0.01em] text-pretty wrap-anywhere">
               <JobName job={j} />
             </h1>
             <span className="mt-[3px] shrink-0 rounded-[5px] border px-1.5 py-px text-2xs font-medium text-muted-foreground">{stateLabel(j.state)}</span>
@@ -297,14 +297,14 @@ function AgentProp({ labels }: { labels?: Record<string, string> | null }) {
   const name = l.session_title || l.session || l.agent
   return (
     <Prop k="Agent">
-      <span className="inline-flex min-w-0 items-center gap-1.5">
+      <span className="flex min-w-0 items-center gap-1.5">
         <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <Link to="/agents" className="min-w-0 truncate hover:underline" title={[l.agent, l.session, l.model].filter(Boolean).join(" · ")}>
           {name}
         </Link>
         {l.model && <span className="shrink-0 text-2xs text-muted-foreground">{l.model}</span>}
         {link && (
-          <a href={link} target="_blank" rel="noreferrer noopener" className="text-muted-foreground hover:text-foreground" aria-label="Open the session">
+          <a href={link} target="_blank" rel="noreferrer noopener" className="shrink-0 text-muted-foreground hover:text-foreground" aria-label="Open the session">
             <ExternalLinkIcon className="size-3" />
           </a>
         )}
@@ -357,8 +357,8 @@ function Details({ job: j, now }: { job: Job; now: number }) {
         </Link>
       </Prop>
       <Prop k="Submitted by">
-        <span className="inline-flex items-center gap-1.5">
-          <Avatar name={j.submitted_by} /> {j.submitted_by}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Avatar name={j.submitted_by} /> <span className="truncate">{j.submitted_by}</span>
         </span>
       </Prop>
       <Prop k="Submitted"><Time iso={j.created_at} now={now} /></Prop>

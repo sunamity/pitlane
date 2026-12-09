@@ -74,9 +74,9 @@ function ProjectImages({ project, now, builds }: { project: string; now: number;
   const cur = currentImages(images.data ?? [])
   return (
     <div className="rounded-lg border bg-card" data-testid="project-images">
-      <div className="flex items-center justify-between border-b px-4 py-2">
-        <span className="text-xs font-medium text-muted-foreground">Image · built by the machines, shared through the server</span>
-        <Link to="/images" search={{ project }} className="text-xs text-muted-foreground hover:text-foreground hover:underline">
+      <div className="flex items-center justify-between gap-3 border-b px-4 py-2">
+        <span className="min-w-0 text-xs font-medium text-muted-foreground">Image · built by the machines, shared through the server</span>
+        <Link to="/images" search={{ project }} className="shrink-0 text-xs text-muted-foreground hover:text-foreground hover:underline">
           All images
         </Link>
       </div>
@@ -155,7 +155,7 @@ export function ProjectPage() {
                 <TabsTrigger value="history">History · {hist.data!.length}</TabsTrigger>
                 {can("admin") && <TabsTrigger value="apply">Edit</TabsTrigger>}
               </TabsList>
-              <TabsContent value="config" className="grid gap-4">
+              <TabsContent value="config" className="grid grid-cols-1 gap-4">
                 <ProjectImages project={name} now={now} builds={hasBuild(cur.spec)} />
                 <DataTable head={["Scope", "Command", "Image", "Cost", "Services", "Requires"]}>
                   {Object.entries(cur.spec.scopes ?? {}).map(([sname, s]) => (
