@@ -60,10 +60,10 @@ final class FakeTransport: HTTPTransport, @unchecked Sendable {
     }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        lock.lock()
-        _requests.append(request)
-        let h = _handler
-        lock.unlock()
+        let h = lock.withLock {
+            _requests.append(request)
+            return _handler
+        }
         let (status, body, headers) = h(request)
         return (body, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!)
     }
@@ -71,23 +71,19 @@ final class FakeTransport: HTTPTransport, @unchecked Sendable {
     func stream(for request: URLRequest) async throws -> (AsyncThrowingStream<[UInt8], Error>, HTTPURLResponse) {
         var cont: AsyncThrowingStream<[UInt8], Error>.Continuation!
         let s = AsyncThrowingStream<[UInt8], Error> { cont = $0 }
-        lock.lock()
-        _requests.append(request)
-        streams.append(cont)
-        lock.unlock()
+        lock.withLock {
+            _requests.append(request)
+            streams.append(cont)
+        }
         return (s, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!)
     }
 
     /// Waits (up to 10 s) until the n-th event stream (from 1) is open, and returns it.
     func openStream(_ n: Int) async throws -> AsyncThrowingStream<[UInt8], Error>.Continuation {
         for _ in 0..<1000 {
-            lock.lock()
-            if streams.count >= n {
-                let s = streams[n - 1]
-                lock.unlock()
+            if let s = (lock.withLock { streams.count >= n ? streams[n - 1] : nil }) {
                 return s
             }
-            lock.unlock()
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         throw NSError(domain: "FakeTransport", code: 1, userInfo: [NSLocalizedDescriptionKey: "stream \(n) never opened"])

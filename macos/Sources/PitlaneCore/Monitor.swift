@@ -201,6 +201,14 @@ public final class PitlaneMonitor {
 
     private func follow(_ c: PitlaneClient) async throws {
         let req = try c.eventsRequest(since: lastSeq ?? 0)
+        // Back from offline: read everything again first (it fails while the server is still
+        // away); the stream then resumes after the last event seen, so nothing in between is
+        // lost. The server answering is what makes the app online: URLSession hands out a
+        // stream's response only with its first bytes, which may be the server's 15 s ping.
+        if case .offline = state.connection { try await reloadAll(c, notify: true) }
+        guard live(c) else { return }
+        state.connection = .live
+        startPolling(c)
         let (chunks, resp) = try await transport.stream(for: req)
         guard resp.statusCode == 200 else {
             var body = [UInt8]()
@@ -212,11 +220,6 @@ public final class PitlaneMonitor {
         }
         guard live(c) else { return }
         backoff.reset()
-        let wasOffline: Bool
-        if case .offline = state.connection { wasOffline = true } else { wasOffline = false }
-        state.connection = .live
-        startPolling(c)
-        if wasOffline { try? await reloadAll(c, notify: true) }
         var parser = SSEParser(lastEventID: lastSeq.map { String($0) })
         let decoder = PitlaneJSON.decoder()
         for try await chunk in chunks {
