@@ -152,11 +152,13 @@ async function drawMark(p: Page, subject: string) {
   await card.locator("[data-mark-open]").first().click()
   const surface = card.locator("[data-marker] [data-mark-surface]")
   await expect(surface).toBeVisible()
+  await surface.scrollIntoViewIfNeeded() // the mouse moves in the viewport
   const b = (await surface.boundingBox())!
   await p.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.2)
   await p.mouse.down()
   await p.mouse.move(b.x + b.width * 0.7, b.y + b.height * 0.5, { steps: 4 })
   await p.mouse.up()
+  await expect(card.locator("[data-mark-editor] textarea")).toBeFocused()
   await card.locator("[data-mark-editor] textarea").fill(`${WORD} ${URL_LONG}`)
   await card.locator("[data-mark-save]").click()
   await expect(card.locator('[data-marker] [data-mark="1"] [data-mark-text]')).toContainText(WORD)

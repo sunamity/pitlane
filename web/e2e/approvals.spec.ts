@@ -281,7 +281,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
         await owner.screenshot({ path: `${shots}/approvals-pr-${t}-390.png` })
       }
     }
-    await tiles.nth(0).locator("button").click()
+    await tiles.nth(0).getByRole("button", { name: /^Enlarge/ }).click()
     const box = owner.locator("[data-lightbox]")
     await expect(box.locator("[data-lightbox-count]")).toHaveText("1 / 3")
     await owner.keyboard.press("ArrowRight")
