@@ -40,7 +40,8 @@ public final class PitlaneMonitor {
     private var lastSeq: Int64?
     private var lastReload: Date?
     private var parser = SSEParser()
-    private var backoff = Backoff()
+    /// Reconnect delays; reset once a connection delivered an event or a ping (internal for tests).
+    var backoff = Backoff()
     private var notified = Set<String>()
     private var work = [String: Work]()
 
@@ -196,7 +197,8 @@ public final class PitlaneMonitor {
                 }
                 throw APIError.from(status: resp.statusCode, body: Data(body))
             }
-            backoff.reset()
+            // The backoff resets only once this connection delivers something (consume): a
+            // server that answers 200 and drops at once still backs off.
             let wasOffline: Bool
             if case .offline = state.connection { wasOffline = true } else { wasOffline = false }
             state.connection = .live
@@ -216,13 +218,19 @@ public final class PitlaneMonitor {
 
     /// Takes a chunk of the stream: its complete events are handled in order.
     private func consume(_ chunk: [UInt8], _ c: PitlaneClient) async throws {
-        for msg in parser.feed(chunk) {
+        let msgs = parser.feed(chunk)
+        // An event or a ping: the connection works.
+        if !msgs.isEmpty || parser.comments > 0 { backoff.reset() }
+        for msg in msgs {
             guard live(c) else { return }
             if let ev = try? decoder.decode(Event.self, from: Data(msg.data.utf8)) { await handle(ev, c) }
             if let id = msg.id.flatMap({ Int64($0) }) { lastSeq = id }
         }
         if parser.overflowed {
-            throw APIError(status: 0, code: "event_too_large", message: "The server sent an event larger than \(parser.maxEventBytes / 1024) KiB; reconnecting.")
+            // The server writes id: before data:, so the parser holds the oversized event's id:
+            // the reconnect resumes after it instead of replaying it forever.
+            if let id = parser.lastEventID.flatMap({ Int64($0) }), id > (lastSeq ?? 0) { lastSeq = id }
+            throw APIError(status: 0, code: "event_too_large", message: "The server sent an event larger than \(parser.maxEventBytes / 1024) KiB; skipped it, reconnecting.")
         }
     }
 

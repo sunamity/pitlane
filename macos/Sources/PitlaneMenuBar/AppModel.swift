@@ -31,7 +31,7 @@ final class AppModel: ObservableObject {
         monitor.onChange = { [weak self] st in self?.state = st }
         monitor.onNotify = { [weak self] n in self?.notifier.post(n) }
         monitor.onRetract = { [weak self] ids in self?.notifier.retract(ids) }
-        notifier.onOpen = { openURL($0) }
+        notifier.onOpen = { _ = openURL($0) }
         notifier.setUp()
         connectWithSavedToken()
     }
@@ -71,6 +71,9 @@ final class AppModel: ObservableObject {
             throw APIError(status: 0, code: "insecure_http", message: why)
         }
         guard !tok.isEmpty else { throw APIError(status: 0, code: "no_token", message: "Paste a token.") }
+        if let why = WebLinks.problem(webURL: webURL) {
+            throw APIError(status: 0, code: "bad_web_url", message: why)
+        }
         let me = try await PitlaneClient(server: srv, token: tok).me()
         guard Scope.allows(me.scopes, .read) else {
             throw APIError(status: 403, code: "forbidden", message: "This is not a person's token (it has \(Capabilities.describe(me.scopes))): create one with pitlane token create.")
@@ -140,7 +143,7 @@ final class AppModel: ObservableObject {
 
     /// Opens the approval in the web UI, where a person decides as themselves.
     func review(_ a: Approval) {
-        openURL(links?.approval(a))
+        open(links?.approval(a))
     }
 
     func cancel(_ j: Job) {
@@ -166,7 +169,10 @@ final class AppModel: ObservableObject {
 
     // ---- links ----
 
+    /// Opens a web UI page (nil: the home page), or says why it cannot.
     func open(_ url: URL?) {
-        openURL(url ?? links?.home)
+        if openURL(url ?? links?.home) { return }
+        actionError = WebLinks.problem(webURL: settings.webURL)
+            ?? "There is no web UI address to open: check the server address in Settings."
     }
 }

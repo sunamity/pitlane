@@ -55,7 +55,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let url = (response.notification.request.content.userInfo["url"] as? String).flatMap(URL.init(string:))
         let dismissed = response.actionIdentifier == UNNotificationDismissActionIdentifier
         DispatchQueue.main.async { [weak self] in
-            if !dismissed, let u = url { self?.onOpen?(u) }
+            if !dismissed, let u = url, WebLinks.isWebURL(u) { self?.onOpen?(u) }
             completionHandler()
         }
     }

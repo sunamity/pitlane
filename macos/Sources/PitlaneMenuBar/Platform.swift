@@ -174,6 +174,10 @@ enum StatusIcon {
     }
 }
 
-func openURL(_ url: URL?) {
-    if let u = url { NSWorkspace.shared.open(u) }
+/// Opens a web UI page in the default browser: only http and https, never another scheme
+/// (a file, a script, another app). False when it did not open anything.
+@discardableResult
+func openURL(_ url: URL?) -> Bool {
+    guard let u = url, WebLinks.isWebURL(u) else { return false }
+    return NSWorkspace.shared.open(u)
 }

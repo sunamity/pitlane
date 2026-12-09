@@ -10,11 +10,40 @@ public struct WebLinks: Equatable, Sendable {
         self.base = base
     }
 
-    /// The web UI address: `override` when given, else the server's.
+    /// The web UI address: `override` when given, else the server's. Only an http or https
+    /// address with a host: anything else (javascript:, file:, an app's scheme) gives nil.
     public init?(server: String, override: String? = nil) {
-        let o = override.map(normalizeServer) ?? ""
-        guard let u = URL(string: o.isEmpty ? normalizeServer(server) : o), u.scheme != nil, u.host != nil else { return nil }
+        let o = (override ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = WebLinks.address(o.isEmpty ? server : o) else { return nil }
         base = u
+    }
+
+    /// Whether the app may open this URL in the browser: http or https, with a host.
+    public static func isWebURL(_ u: URL) -> Bool {
+        guard let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = u.host, !host.isEmpty else { return false }
+        return true
+    }
+
+    /// An address as typed (`pitlane.example.com:7420` means http), if it is a web address.
+    public static func address(_ s: String) -> URL? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        // "name:rest" without "//" is a scheme (javascript:, mailto:) unless rest is a port.
+        if !t.contains("://"), !t.hasPrefix("["), let colon = t.firstIndex(of: ":") {
+            let rest = t[t.index(after: colon)...].prefix { $0 != "/" }
+            if rest.isEmpty || !rest.allSatisfy({ $0.isASCII && $0.isNumber }) { return nil }
+        }
+        guard let u = URL(string: normalizeServer(t)), isWebURL(u) else { return nil }
+        return u
+    }
+
+    /// Why the web UI address of the settings is not usable, in plain words; nil when it is
+    /// empty (the server's own address) or an http or https address.
+    public static func problem(webURL: String) -> String? {
+        let t = webURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || address(t) != nil { return nil }
+        return "The web UI address must be an http or https address, e.g. https://pitlane.example.com; leave it empty for the server's own."
     }
 
     public var home: URL { page("/") }

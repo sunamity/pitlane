@@ -741,35 +741,54 @@ install_app() {
 		say "    [dry-run] unpack $zip as $app_dir/Pitlane.app"
 		return 0
 	fi
-	rm -rf "$TMPD/app"
+	# Unpacked next to the target (the same volume, so the moves below are renames), then
+	# swapped in: the old copy aside, the new one in, the old one removed. A running copy keeps
+	# running meanwhile; open_app quits it and starts the new one at the end.
+	new=$app_dir/Pitlane.app
+	stage=$app_dir/.pitlane-app.$$
+	old=$app_dir/.Pitlane.app.old.$$
+	rm -rf "$stage" "$old"
 	unpacked=0
-	if mkdir -p "$TMPD/app"; then
+	if mkdir -p "$stage"; then
 		if have ditto; then
-			ditto -x -k "$TMPD/$zip" "$TMPD/app" </dev/null && unpacked=1
+			ditto -x -k "$TMPD/$zip" "$stage" </dev/null && unpacked=1
 		else
-			unzip -q "$TMPD/$zip" -d "$TMPD/app" </dev/null && unpacked=1
+			unzip -q "$TMPD/$zip" -d "$stage" </dev/null && unpacked=1
 		fi
 	fi
-	if [ "$unpacked" = 0 ] || [ ! -d "$TMPD/app/Pitlane.app" ]; then
+	if [ "$unpacked" = 0 ] || [ ! -d "$stage/Pitlane.app" ]; then
+		rm -rf "$stage"
 		warn "could not unpack Pitlane.app from $zip; continuing without the menu bar app"
 		return 0
 	fi
-	new=$app_dir/Pitlane.app
-	# A running copy is quit first; open_app starts the new one.
-	if have pkill; then pkill -x Pitlane </dev/null 2>/dev/null || true; fi
-	rm -rf "$new.new.$$"
-	if ! { mkdir -p "$app_dir" && mv "$TMPD/app/Pitlane.app" "$new.new.$$" && rm -rf "$new" && mv "$new.new.$$" "$new"; }; then
-		rm -rf "$new.new.$$"
-		warn "could not install $new; continuing without the menu bar app"
+	if [ -e "$new" ] && ! mv "$new" "$old"; then
+		rm -rf "$stage"
+		warn "could not replace $new; continuing with the installed menu bar app"
 		return 0
 	fi
+	if ! mv "$stage/Pitlane.app" "$new"; then
+		if [ -e "$old" ]; then mv "$old" "$new"; fi
+		rm -rf "$stage"
+		warn "could not install $new; continuing without the new menu bar app"
+		return 0
+	fi
+	rm -rf "$stage" "$old"
 	mkdir -p "$(dirname "$marker")" && printf '%s\n' "$want" >"$marker"
 	APP=$new APP_NEW=1
 }
 
-# open_app opens a newly installed menu bar app once.
+# open_app opens a newly installed menu bar app once. A copy still running from before the
+# update is quit first (and given a few seconds to go), so open starts the new one instead of
+# bringing up the old.
 open_app() {
 	[ "$APP_NEW" = 1 ] || return 0
+	if have pkill && pkill -x Pitlane </dev/null 2>/dev/null; then
+		i=0
+		while [ "$i" -lt 5 ] && have pgrep && pgrep -x Pitlane </dev/null >/dev/null 2>&1; do
+			sleep 1
+			i=$((i + 1))
+		done
+	fi
 	step "Opening Pitlane.app: its icon is in the menu bar"
 	run open "$APP" || warn "could not open $APP; open it from Finder"
 }

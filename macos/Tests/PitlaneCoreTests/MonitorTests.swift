@@ -172,9 +172,37 @@ final class MonitorTests: XCTestCase {
         m.start(token: "pl_test")
         let s1 = try await t.openStream(1)
         await eventually("live") { m.state.connection == .live }
-        s1.yield(Array("data: ".utf8) + [UInt8](repeating: 0x61, count: SSEParser.defaultMaxEventBytes + 1))
+        // The server writes id: before data:; the event is too large to take.
+        s1.yield(Array("id: 30\nevent: job.finished\ndata: ".utf8) + [UInt8](repeating: 0x61, count: SSEParser.defaultMaxEventBytes + 1))
         await eventually("offline") { if case .offline(let why) = m.state.connection { return why.contains("larger") } else { return false } }
-        _ = try await t.openStream(2)
+        // The reconnect resumes after the skipped event instead of replaying it.
+        let s2 = try await t.openStream(2)
+        let again = try XCTUnwrap(t.requests.last { $0.url?.path == "/v1/events" })
+        XCTAssertEqual(again.value(forHTTPHeaderField: "Last-Event-ID"), "30")
+        var seen = [Int64]()
+        m.onEvent = { seen.append($0.seq) }
+        s2.yield(event(31, EventType.approvalDecided, at: Date()))
+        await eventually("the next event") { seen == [31] }
+        XCTAssertEqual(t.streamCount, 2)
+        m.stop()
+    }
+
+    /// A server that answers 200 and drops at once is retried with growing delays; the backoff
+    /// starts over only once a connection delivers an event or a ping.
+    func testBackoffResetsOnlyWhenTheStreamSpeaks() async throws {
+        let srv = Server()
+        let (m, t) = makeMonitor(srv, now: { Date() })
+        m.backoff = Backoff(initial: 0.01, maximum: 0.05, jitter: 0)
+        m.start(token: "pl_test")
+        let s1 = try await t.openStream(1)
+        await eventually("live") { m.state.connection == .live }
+        s1.finish(throwing: URLError(.networkConnectionLost))
+        let s2 = try await t.openStream(2)
+        s2.finish(throwing: URLError(.networkConnectionLost))
+        let s3 = try await t.openStream(3)
+        XCTAssertEqual(m.backoff.attempt, 2) // two 200s that said nothing did not reset it
+        s3.yield(Array(": ping\n\n".utf8))
+        await eventually("reset") { m.backoff.attempt == 0 }
         m.stop()
     }
 

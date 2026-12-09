@@ -41,6 +41,9 @@ private struct SignInSection: View {
             }
             SecureField("Token", text: $token, prompt: Text(model.hasToken ? "saved in the Keychain" : "pl_…"))
             TextField("Web UI address", text: $webURL, prompt: Text("optional: the tunnel's https address"))
+            if let why = WebLinks.problem(webURL: webURL) {
+                Text(why).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 if let cli = model.cliLogin, token.isEmpty {
                     Button("Use the pitlane CLI's login") {

@@ -120,6 +120,28 @@ final class FormatAndLinksTests: XCTestCase {
         XCTAssertNil(WebLinks(server: ""))
     }
 
+    /// The app opens only http and https pages: a web UI address of another scheme is refused,
+    /// with a message for Settings and the sign-in.
+    func testOnlyWebAddresses() throws {
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "pitlane-evil://open", "mailto:someone@example.com",
+                    "ftp://pitlane.example.com/", "https://", "http:///path", "data:text/html,hi"] {
+            XCTAssertNil(WebLinks.address(bad), bad)
+            XCTAssertNil(WebLinks(server: "pitlane.example.ts.net:7420", override: bad), bad)
+            XCTAssertNil(WebLinks(server: bad), bad)
+            let why = try XCTUnwrap(WebLinks.problem(webURL: bad), bad)
+            XCTAssertTrue(why.contains("http or https"), why)
+            if let u = URL(string: bad) { XCTAssertFalse(WebLinks.isWebURL(u), bad) }
+        }
+        for good in ["https://pitlane.example.com/ui/", "pitlane.example.ts.net:7420", "http://100.64.0.1:7420", "localhost:7420", "[::1]:7420"] {
+            XCTAssertNotNil(WebLinks.address(good), good)
+            XCTAssertNil(WebLinks.problem(webURL: good), good)
+        }
+        XCTAssertNil(WebLinks.problem(webURL: "  ")) // empty: the server's own address
+        XCTAssertTrue(WebLinks.isWebURL(URL(string: "HTTPS://pitlane.example.com/approvals")!))
+        XCTAssertFalse(WebLinks.isWebURL(URL(string: "javascript:alert(1)")!))
+        XCTAssertFalse(WebLinks.isWebURL(URL(string: "file:///tmp/x.html")!))
+    }
+
     func testClientRequests() async throws {
         let c = PitlaneClient(server: "pitlane.example.ts.net:7420/", token: " pl_secret\n")
         let server = await c.server

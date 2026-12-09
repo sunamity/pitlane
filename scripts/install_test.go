@@ -959,9 +959,16 @@ func TestInstallMacApp(t *testing.T) {
 				t.Fatalf("app: %v %q", err, got)
 			}
 			calls := e.calls()
-			// Opened once, after the join and doctor.
+			// Opened once, after the join and doctor; a running copy is quit only once the new
+			// one is in place, just before it opens.
 			if strings.Count(calls, "open "+app+"\n") != 1 || strings.Index(calls, "open "+app) < strings.Index(calls, "pitlane doctor") {
 				t.Fatalf("calls:\n%s", calls)
+			}
+			if i := strings.Index(calls, "pkill -x Pitlane"); i < strings.Index(calls, "ditto ") || i < strings.Index(calls, "pitlane doctor") || i > strings.Index(calls, "open "+app) {
+				t.Fatalf("quit the running app out of order:\n%s", calls)
+			}
+			if leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(app), ".*")); len(leftovers) != 0 {
+				t.Fatalf("left behind: %v", leftovers)
 			}
 
 			// Again: the app matches SHA256SUMS, so it is neither downloaded nor opened again.

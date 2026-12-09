@@ -180,6 +180,7 @@ private struct Notice: View {
 /// A row that opens a page of the web UI when clicked.
 @MainActor
 private struct LinkRow<Content: View>: View {
+    @EnvironmentObject var model: AppModel
     let url: URL?
     let content: () -> Content
     @State var hover = false
@@ -198,7 +199,7 @@ private struct LinkRow<Content: View>: View {
         .contentShape(Rectangle())
         .background(hover ? Color.primary.opacity(0.07) : Color.clear)
         .onHover { hover = $0 }
-        .onTapGesture { openURL(url) }
+        .onTapGesture { model.open(url) }
     }
 }
 
