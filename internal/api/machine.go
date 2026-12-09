@@ -34,6 +34,10 @@ type InviteResult struct {
 	JoinCommand string `json:"join_command"`
 	// Steps are the ways to get a new machine onto the server's network, for people.
 	Steps []string `json:"steps"`
+	// AgentPrompt is the invite as a prompt for a coding agent on the new machine: run the install
+	// command, ask before installing prerequisites, and the gh command when the server is not
+	// reachable yet.
+	AgentPrompt string `json:"agent_prompt,omitempty"`
 	// Warning is set when the server URL will not work from another machine (loopback).
 	Warning string `json:"warning,omitempty"`
 }

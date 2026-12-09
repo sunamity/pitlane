@@ -36,6 +36,7 @@ func TestMachineInviteOutput(t *testing.T) {
 		GHInstallCommand: "gh release download -R example-org/pitlane -p install.sh -O - | PITLANE_JOIN_CODE=plj_x sh -s -- --server http://pitlane.example.ts.net:7420",
 		JoinCommand:      "PITLANE_JOIN_CODE=plj_x pitlane machine join --server http://pitlane.example.ts.net:7420",
 		Steps:            []string{"(a) one", "(b) two", "(c) three"},
+		AgentPrompt:      "Add this machine to Pitlane",
 		Warning:          "loopback",
 	}
 	ta := newTestApp(t, f)
@@ -55,6 +56,16 @@ func TestMachineInviteOutput(t *testing.T) {
 	}
 	if !strings.Contains(ta.errb.String(), "warning: loopback") {
 		t.Errorf("stderr %q", ta.errb.String())
+	}
+
+	if strings.Contains(out, "Add this machine to Pitlane") {
+		t.Errorf("the prompt only comes with --prompt:\n%s", out)
+	}
+
+	// --prompt prints the prompt alone, for a coding agent on the new machine.
+	ta.out.b.Reset()
+	if code := ta.run("machine", "invite", "--prompt"); code != 0 || ta.out.String() != "Add this machine to Pitlane\n" {
+		t.Fatalf("--prompt: exit %d %q", code, ta.out.String())
 	}
 
 	ta.out.b.Reset()

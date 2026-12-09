@@ -437,6 +437,7 @@ export interface InviteResult {
   gh_install_command?: string
   join_command?: string
   steps?: string[] | null
+  agent_prompt?: string
   warning?: string
 }
 

@@ -67,7 +67,9 @@ test("log in, follow a job's live log, cancel it, add a machine", async ({ page 
   await expect(dialog).toContainText(`${env("PITLANE_E2E_URL")}/install.sh`)
   await expect(dialog).toContainText(/PITLANE_JOIN_CODE='?plj_[a-z2-7]{32}/)
   await expect(dialog).toContainText(/--server '?http:\/\/127\.0\.0\.1/)
-  await expect(dialog.locator("[data-invite-steps] li")).not.toHaveCount(0)
+  // The prompt for a coding agent holds the same install command.
+  await expect(dialog.getByRole("region", { name: "Agent prompt" })).toContainText(`${env("PITLANE_E2E_URL")}/install.sh`)
+  await expect(dialog.getByRole("button", { name: "Copy agent prompt" })).toBeVisible()
   await expect(dialog).not.toContainText("--code plj_")
 })
 
@@ -326,7 +328,7 @@ test("a machine without a join code asks to join; the admin approves it under Pe
   await login(page, env("PITLANE_E2E_ADMIN"))
   await page.goto("/machines")
   await page.getByRole("button", { name: "Add machine" }).click()
-  await expect(page.getByRole("dialog").locator("[data-invite-no-code]")).toContainText("run the installer with only --server and approve it here")
+  await expect(page.getByRole("dialog").locator("[data-invite-no-code]")).toContainText("run the installer with only --server, then approve the machine here under Pending")
   await page.keyboard.press("Escape")
   await expect(page.getByRole("heading", { name: /^Pending/ })).toHaveCount(0)
 

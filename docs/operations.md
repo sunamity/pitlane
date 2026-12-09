@@ -199,6 +199,8 @@ A brand-new machine cannot fetch `install.sh` before it reaches the server, so t
 - **(b) With `gh`.** If `gh` is signed in on the machine, it fetches the installer from the release instead, and the installer sets up Tailscale itself: `gh release download vX.Y.Z -R <owner/name> -p install.sh -O - | PITLANE_JOIN_CODE=… [TS_AUTHKEY=…] sh -s -- --server … [--share-link URL]`. The invite prints this line when the server knows its release repository (`release_repo`, or the build's).
 - **(c) Shared node.** In your own tailnet: accept the share link from the server's admin, then run the install command. `pitlane machine invite --share-link URL` puts the link into the `gh` line (b); the installer opens it and waits for the server.
 
+**With a coding agent.** `pitlane machine invite --prompt` (and the **Add machine** dialog on the Machines page) gives the invite as a prompt to paste into a coding agent on the new machine. The agent runs the install command, asks you before the installer installs anything (re-running it with `--yes` once you agree), asks you for sudo passwords and sign-ins, and uses the `gh` line when the server does not answer yet. The prompt holds the join code, so the agent's provider sees it; it works once and expires.
+
 **On the machine**, the installer:
 
 1. detects the OS and CPU, and checks for Tailscale, a container runtime (OrbStack or Docker Desktop on macOS; Docker Engine or Podman's Docker socket on Linux) and, on macOS, Homebrew;

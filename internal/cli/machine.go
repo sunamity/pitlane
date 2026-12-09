@@ -109,16 +109,20 @@ func (a *App) cmdMachine(ctx context.Context, args []string) int {
 }
 
 func (a *App) machineInvite(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine invite", "[--ttl 24h] [--label l]... [--cpus N] [--memory 8GiB] [--share-link URL]")
+	cf := a.newFlags("machine invite", "[--ttl 24h] [--label l]... [--cpus N] [--memory 8GiB] [--share-link URL] [--prompt]")
 	cpus := cf.Float64("cpus", 0, "the machine's CPU budget, put into the install command (default: all)")
 	memory := cf.String("memory", "", "the machine's memory budget, put into the install command (default: half)")
-	ttl := cf.String("ttl", "", "how long the code is valid (default 24h)")
+	ttl := cf.String("ttl", "", "how long the code is valid (default 24h, 1h with --prompt)")
 	var labels multi
 	labels.split = true
 	cf.Var(&labels, "label", "suggested label for the machine (repeatable)")
 	share := cf.String("share-link", "", "Tailscale share link to the server machine, for a person in their own tailnet (goes into the gh install command)")
+	prompt := cf.Bool("prompt", false, "print only a prompt for a coding agent on the new machine, which runs the right install command")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
+	}
+	if *prompt && *ttl == "" {
+		*ttl = "1h" // the code goes into the agent's chat, so it lives briefly
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
@@ -130,6 +134,16 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 	}
 	if inv.JoinCommand == "" { // a server from before install commands
 		inv.JoinCommand = "PITLANE_JOIN_CODE=" + inv.Code + " pitlane machine join --server " + c.Server
+	}
+	if *prompt && !cf.c.json {
+		if inv.AgentPrompt == "" {
+			return a.fail(cf.c, errors.New("the server is older than --prompt; run the install command it prints without --prompt"))
+		}
+		fmt.Fprintln(a.Stdout, inv.AgentPrompt)
+		if inv.Warning != "" {
+			fmt.Fprintf(a.Stderr, "warning: %s\n", inv.Warning)
+		}
+		return 0
 	}
 	if cf.c.json {
 		a.printJSON(map[string]any{"invite": inv, "command": inv.JoinCommand, "install_command": inv.InstallCommand})
