@@ -10,11 +10,12 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-cd "$HERE"
-VERSION=${PITLANE_VERSION:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}
+# OUT_DIR is relative to where the script was run from.
 OUT=${OUT_DIR:-$HERE/dist}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+cd "$HERE"
+VERSION=${PITLANE_VERSION:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}
 APP=$OUT/Pitlane.app
 ZIP=$OUT/pitlane-macos-app.zip
 

@@ -148,7 +148,11 @@ jobs:
       - name: build Pitlane.app
         env:
           OUT_DIR: dist
-        run: macos/build-app.sh
+        run: |
+          macos/build-app.sh
+          # The bundle starts: the flag uninstall.sh uses runs and exits.
+          dist/Pitlane.app/Contents/MacOS/Pitlane --unregister-login-item
+          plutil -p dist/Pitlane.app/Contents/Info.plist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pitlane-macos-app
