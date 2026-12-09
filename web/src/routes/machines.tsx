@@ -450,7 +450,7 @@ export function MachinesPage() {
           </Button>}
         </div>
         {can("admin") && <PendingRequests now={now} machines={ms.map((m) => m.name)} />}
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 gap-3">
           {machines.isError ? (
             <LoadError error={machines.error} what="machines" />
           ) : machines.isPending ? (

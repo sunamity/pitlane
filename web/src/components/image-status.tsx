@@ -79,7 +79,7 @@ export function ImagesTable({ images, now, canDelete, showProject }: { images: P
   const head = [...(showProject ? ["Project"] : []), "Key", "Platform", "State", "Built", "Last used", ""]
   return (
     <>
-      <DataTable head={head}>
+      <DataTable head={head} label="Images">
         {images.map((im) => (
           <tr key={`${im.key}/${im.platform}`} data-image={`${im.project}/${im.platform}`}>
             {showProject && (

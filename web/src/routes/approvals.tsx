@@ -11,6 +11,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
 import { useSession } from "@/lib/session"
+import { cn, scrollBox } from "@/lib/utils"
 import { FilterChip } from "@/routes/queue"
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
@@ -25,9 +26,9 @@ const code = "rounded-[4px] bg-muted px-1 font-mono text-[0.92em]"
 /** How agents ask, for the empty state. */
 function HowTo() {
   return (
-    <div className="mx-auto max-w-lg space-y-2 text-left text-sm text-muted-foreground">
+    <div className="mx-auto w-full max-w-lg space-y-2 text-left text-sm text-muted-foreground">
       <p>An agent attaches screenshots (light and dark, before and after), a video or a preview link, then asks:</p>
-      <pre className="overflow-x-auto rounded-md border bg-subtle px-3 py-2 font-mono text-xs leading-5 text-foreground">{`pitlane attach --pr 42 --image after-light.png --variant light --role after
+      <pre tabIndex={0} role="region" aria-label="Commands" className={cn("overflow-x-auto rounded-md border bg-subtle px-3 py-2 font-mono text-xs leading-5 text-foreground", scrollBox)}>{`pitlane attach --pr 42 --image after-light.png --variant light --role after
 pitlane attach --pr 42 --image after-dark.png --variant dark --role after
 pitlane request-approval --pr 42 --summary "New empty state"
 pitlane approvals --pr 42 --wait   # 0 approved · 3 changes requested`}</pre>

@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import * as api from "@/lib/api/client"
 import { ApiError } from "@/lib/api/http"
 import { formatDateTime } from "@/lib/format"
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 
 export function Field({ label, hint, children, className }: { label: string; hint?: string; children: React.ReactNode; className?: string }) {
   return (
@@ -92,7 +92,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                 <span className="text-right text-2xs text-muted-foreground">Works once · expires {formatDateTime(inv.expires_at)}</span>
               </div>
               <div className="group relative rounded-md border bg-subtle">
-                <pre className="overflow-x-auto px-3 py-2.5 pr-20 font-mono text-xs leading-5">
+                <pre tabIndex={0} role="region" aria-label="Join command" className={cn("overflow-x-auto rounded-md px-3 py-2.5 pr-20 font-mono text-xs leading-5", scrollBox)}>
                   <span className="text-faint select-none">$ </span>
                   {breakCommand(command)}
                 </pre>

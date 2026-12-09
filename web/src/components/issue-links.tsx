@@ -169,7 +169,7 @@ export function IssueLinks({ issue: i, now }: { issue: Issue; now: number }) {
   const links = i.links ?? []
   if (links.length === 0) return <p className="text-xs text-muted-foreground">None yet. Pull requests and jobs that name {i.key} show up here.</p>
   return (
-    <div className="grid gap-px" data-issue-links>
+    <div className="grid grid-cols-1 gap-px" data-issue-links>
       {links.map((l) => {
         const k = `${l.kind}:${l.ref}`
         if (l.kind === "pr") {

@@ -1,9 +1,9 @@
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 
 /** Read-only YAML with quiet highlighting: keys muted, strings normal, numbers and booleans accented. */
 export function YamlBlock({ source, className }: { source: string; className?: string }) {
   return (
-    <pre className={cn("overflow-x-auto font-mono text-xs leading-5", className)}>
+    <pre tabIndex={0} role="region" aria-label="YAML" className={cn("overflow-x-auto font-mono text-xs leading-5", scrollBox, className)}>
       {source.split("\n").map((line, i) => {
         const m = /^(\s*)(- )?([^:]+?):( .*)?$/.exec(line)
         if (!m) {

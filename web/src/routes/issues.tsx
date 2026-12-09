@@ -23,7 +23,7 @@ import { formatAge, formatDateTime } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { assigneeName, assigneeValue, countText, priorityLabel, statusLabel, useIssueList, useIssueProjects, useIssueUpdate } from "@/lib/issues"
 import { useSession } from "@/lib/session"
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 import { FilterChip } from "@/routes/queue"
 
 export interface IssuesSearch {
@@ -370,7 +370,7 @@ function PhoneTabs({ search, counts }: { search: IssuesSearch; counts: Record<st
     { value: "closed", label: "Closed" },
   ]
   return (
-    <div role="tablist" aria-label="Status" className="flex items-center gap-1 overflow-x-auto border-b px-3 py-1.5 [scrollbar-width:none]" data-status-tabs>
+    <div role="tablist" aria-label="Status" className="flex items-center gap-1 overflow-x-auto border-b px-3 py-1.5 [scrollbar-width:none]" data-status-tabs data-scroll-x>
       {tabs.map((t) => {
         const on = search.status === t.value
         return (
@@ -509,7 +509,7 @@ function Column({ status, items, more, canEdit, closed, phone, dragging, onDrag,
           </Tooltip>
         )}
       </header>
-      <div className="grid gap-1.5">
+      <div className="grid grid-cols-1 gap-1.5">
         {items.slice(0, limit).map((i) => (
           <Card key={i.key} issue={i} canEdit={canEdit} onDrag={onDrag} onStatus={(s) => onMove(i, s)} />
         ))}
@@ -537,7 +537,13 @@ function Board({ issues, more, closed, canEdit, phone, search }: { issues: Issue
     if (i && i.status !== status) update.mutate({ issue: i, patch: { status } })
   }
   return (
-    <div className={cn(phone ? "flex snap-x gap-2 overflow-x-auto px-2 py-2 [scrollbar-width:none]" : "grid grid-cols-4 items-start gap-2 px-3 py-3")} data-board>
+    // On a phone the columns scroll sideways: a tab stop, so the arrow keys scroll them too.
+    <div
+      className={cn(phone ? "flex snap-x gap-2 overflow-x-auto px-2 py-2 [scrollbar-width:none] focus-visible:ring-inset" : "grid grid-cols-4 items-start gap-2 px-3 py-3", phone && scrollBox)}
+      {...(phone && { tabIndex: 0, role: "region", "aria-label": "Board" })}
+      data-board
+      data-scroll-x
+    >
       {COLUMNS.map((s) => (
         <Column
           key={s}

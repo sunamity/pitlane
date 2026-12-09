@@ -126,7 +126,7 @@ function EditDialog({ settings, open, onOpenChange }: { settings: Settings; open
           <DialogTitle className="text-base">Edit settings</DialogTitle>
           <DialogDescription>Durations like 30s, 10m, 30d; sizes like 32MiB.</DialogDescription>
         </DialogHeader>
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 gap-3">
           {GROUPS.map((g) => (
             <React.Fragment key={g.title}>
               <h3 className="mt-1 text-xs font-medium text-muted-foreground">{g.title}</h3>
@@ -204,7 +204,7 @@ export function SettingsPage() {
         ) : !s ? (
           <Skeleton className="h-72 rounded-lg" />
         ) : (
-          <div className="grid gap-5">
+          <div className="grid grid-cols-1 gap-5">
             {GROUPS.map((g, i) => (
               <section key={g.title}>
                 <h2 className="mb-2 text-xs font-medium text-muted-foreground">{g.title}</h2>

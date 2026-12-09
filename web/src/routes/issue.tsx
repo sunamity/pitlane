@@ -31,11 +31,11 @@ import { assigneeName, canSeeIssues, issueKeyOf, priorityLabel, statusLabel, use
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
-function When({ iso, now }: { iso: string; now: number }) {
+function When({ iso, now, className }: { iso: string; now: number; className?: string }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span className="text-faint tabular">{formatAgo(iso, now)}</span>
+        <span className={cn("text-faint tabular", className)}>{formatAgo(iso, now)}</span>
       </TooltipTrigger>
       <TooltipContent>{formatDateTime(iso)}</TooltipContent>
     </Tooltip>
@@ -147,7 +147,7 @@ function Title({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
   }
   return (
     <h1
-      className={cn("-mx-2 rounded-md px-2 py-1 text-lg leading-snug font-semibold tracking-[-0.01em] text-pretty", canEdit && "cursor-text hover:bg-hover")}
+      className={cn("-mx-2 rounded-md px-2 py-1 text-lg leading-snug font-semibold tracking-[-0.01em] text-pretty wrap-anywhere", canEdit && "cursor-text hover:bg-hover")}
       onClick={canEdit ? () => edit.start() : undefined}
       title={canEdit ? "Click to edit" : undefined}
       data-issue-title
@@ -314,7 +314,7 @@ function Change({ e, now }: { e: IssueActivity; now: number }) {
   return (
     <li className="flex min-w-0 items-start gap-2.5 py-1 text-xs text-muted-foreground" data-activity={e.kind} data-seq={e.seq}>
       <span className="grid h-4 w-[18px] shrink-0 place-items-center">{icon}</span>
-      <span className="min-w-0 leading-4">
+      <span className="min-w-0 leading-4 wrap-anywhere">
         <span className="font-medium text-foreground/90">{e.by}</span> {text} · <When iso={e.at} now={now} />
       </span>
     </li>
@@ -327,8 +327,10 @@ function Comment({ e, now, attachments }: { e: IssueActivity; now: number; attac
       <div className="rounded-lg border bg-card px-3 pt-2 pb-2.5">
         <div className="mb-1 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <Avatar name={e.by} className="size-4 text-[8px]" />
-          <span className="truncate font-medium text-foreground/90">{e.by}</span>
-          <When iso={e.at} now={now} />
+          <span className="truncate font-medium text-foreground/90" title={e.by}>
+            {e.by}
+          </span>
+          <When iso={e.at} now={now} className="shrink-0 whitespace-nowrap" />
         </div>
         <div data-comment-body><Markdown source={e.body ?? ""} /></div>
         {attachments.length > 0 && <Evidence attachments={attachments} className="mt-3" />}
@@ -519,9 +521,11 @@ function Composer({ issue: i }: { issue: Issue }) {
 
 // ---- side panel ----
 
-function Prop({ k, children }: { k: string; children: React.ReactNode }) {
+/** A label in a column of its own and its value beside it: the fields, and (meta) the history
+ * lines under the links. */
+function Prop({ k, meta, children }: { k: string; meta?: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[84px_minmax(0,1fr)] items-center gap-2 py-px text-sm">
+    <div className={cn("grid grid-cols-[84px_minmax(0,1fr)] gap-2", meta ? "items-baseline text-xs text-muted-foreground" : "items-center py-px text-sm")} data-issue-meta={meta}>
       <dt className="text-xs text-muted-foreground">{k}</dt>
       <dd className="min-w-0">{children}</dd>
     </div>
@@ -575,7 +579,7 @@ function Fields({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
     )
   const agentLink = a?.kind === "agent" ? httpUrl(a.link) : undefined
   return (
-    <dl className="grid gap-0.5" data-issue-fields>
+    <dl className="grid grid-cols-1 gap-0.5" data-issue-fields>
       <Prop k="Status">
         {canEdit ? (
           <StatusMenu value={i.status} onChange={(s) => set({ status: s })}>
@@ -641,42 +645,29 @@ function SidePanel({ issue: i, canEdit, now }: { issue: Issue; canEdit: boolean;
         <h2 className="mb-2 text-xs font-medium text-muted-foreground">Links</h2>
         <IssueLinks issue={i} now={now} />
       </section>
-      <section className="px-4 py-3.5 text-xs text-muted-foreground">
-        <dl className="grid gap-1">
-          <div className="flex gap-1.5">
-            <dt>Created by</dt>
-            <dd className="min-w-0 truncate text-foreground/85">{i.created_by}</dd>
-            <dd className="ml-auto">
-              <When iso={i.created_at} now={now} />
-            </dd>
-          </div>
-          <div className="flex gap-1.5">
-            <dt>Updated</dt>
-            <dd className="ml-auto">
-              <When iso={i.updated_at} now={now} />
-            </dd>
-          </div>
+      <section className="px-4 py-3.5">
+        <dl className="grid grid-cols-1 gap-1">
+          <Prop k="Created by" meta="created">
+            <span className="wrap-anywhere text-foreground/85">{i.created_by}</span> <span className="text-faint">·</span> <When iso={i.created_at} now={now} className="text-foreground/85" />
+          </Prop>
+          <Prop k="Updated" meta="updated">
+            <When iso={i.updated_at} now={now} className="text-foreground/85" />
+          </Prop>
           {i.closed_at && (
-            <div className="flex gap-1.5">
-              <dt>Closed</dt>
-              <dd className="ml-auto">
-                <When iso={i.closed_at} now={now} />
-              </dd>
-            </div>
+            <Prop k="Closed" meta="closed">
+              <When iso={i.closed_at} now={now} className="text-foreground/85" />
+            </Prop>
           )}
           {i.external && (
-            <div className="flex gap-1.5">
-              <dt>Imported from</dt>
-              <dd className="ml-auto min-w-0 truncate">
-                {httpUrl(i.external.url) ? (
-                  <a href={httpUrl(i.external.url)} target="_blank" rel="noopener noreferrer" className="hover:text-foreground">
-                    {i.external.system} {i.external.id}
-                  </a>
-                ) : (
-                  `${i.external.system} ${i.external.id}`
-                )}
-              </dd>
-            </div>
+            <Prop k="Imported from" meta="imported">
+              {httpUrl(i.external.url) ? (
+                <a href={httpUrl(i.external.url)} target="_blank" rel="noopener noreferrer" className="wrap-anywhere text-foreground/85 hover:text-foreground">
+                  {i.external.system} {i.external.id}
+                </a>
+              ) : (
+                <span className="wrap-anywhere text-foreground/85">{`${i.external.system} ${i.external.id}`}</span>
+              )}
+            </Prop>
           )}
         </dl>
       </section>
@@ -787,8 +778,8 @@ export function IssuePage() {
   return (
     <Page crumbs={[{ label: "Issues", to: "/issues" }, { label: <span className="font-mono text-xs">{i.key}</span> }]} className="flex flex-col overflow-y-auto lg:overflow-hidden">
       <LinkStatesProvider projects={(projects ?? []).filter((p) => p.name === i.project)}>
-        <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,1fr)_300px]" data-issue-page={i.key}>
-          <div className="min-h-0 lg:overflow-y-auto">
+        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px]" data-issue-page={i.key}>
+          <div className="min-h-0 min-w-0 lg:overflow-y-auto">
             <div className="mx-auto max-w-3xl px-4 pt-4 pb-8 md:px-6 md:pt-5">
               <div className="flex items-center gap-1.5">
                 <span className="font-mono text-xs text-muted-foreground" data-issue-key>
@@ -802,7 +793,7 @@ export function IssuePage() {
                   </TooltipTrigger>
                   <TooltipContent>Copy {i.key}: mention it in branches, commits and pull requests</TooltipContent>
                 </Tooltip>
-                <span className="ml-auto truncate text-2xs text-faint">{i.project}</span>
+                <span className="ml-auto min-w-0 truncate text-2xs text-faint">{i.project}</span>
               </div>
               <div className="mt-0.5 mb-3">
                 <Title issue={i} canEdit={canEdit} />

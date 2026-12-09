@@ -6,13 +6,13 @@ import { Button } from "@/components/ui/button"
 import * as api from "@/lib/api/client"
 import { ApiError } from "@/lib/api/http"
 import type { ApplyResult } from "@/lib/api/types"
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 
 /** A unified diff with added and removed lines tinted. */
 export function DiffBlock({ diff, className }: { diff: string; className?: string }) {
   if (!diff.trim()) return <p className={cn("text-xs text-muted-foreground", className)}>No changes.</p>
   return (
-    <pre className={cn("overflow-x-auto rounded-md border bg-subtle py-2 font-mono text-xs leading-5", className)}>
+    <pre tabIndex={0} role="region" aria-label="Changes" className={cn("overflow-x-auto rounded-md border bg-subtle py-2 font-mono text-xs leading-5", scrollBox, className)}>
       {diff.replace(/\n$/, "").split("\n").map((l, i) => (
         <div
           key={i}
@@ -80,7 +80,7 @@ export function ProjectEditor({ project, initial, onApplied }: { project?: strin
   })
   const stale = preview && preview.yaml !== yaml
   return (
-    <div className="grid gap-3">
+    <div className="grid grid-cols-1 gap-3">
       <textarea
         value={yaml}
         onChange={(e) => setYaml(e.target.value)}
@@ -106,7 +106,7 @@ export function ProjectEditor({ project, initial, onApplied }: { project?: strin
         </span>
       </div>
       {preview && !stale && (
-        <div className="grid gap-1.5">
+        <div className="grid grid-cols-1 gap-1.5">
           {preview.result.note && <p className="text-xs text-st-lost">{preview.result.note}</p>}
           <DiffBlock diff={preview.result.diff} className="max-h-[360px]" />
         </div>
