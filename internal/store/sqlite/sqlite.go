@@ -133,6 +133,11 @@ CREATE TABLE IF NOT EXISTS attachments (
 	created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS attachments_by ON attachments (org, uploaded_by_fold);
 CREATE INDEX IF NOT EXISTS attachments_subject ON attachments (org, project, subject, round);
+CREATE TABLE IF NOT EXISTS approval_marked (
+	org TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, seq INTEGER NOT NULL, attachment TEXT NOT NULL,
+	screenshot TEXT NOT NULL, marks TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL,
+	PRIMARY KEY (org, project, subject, seq, attachment));
+CREATE INDEX IF NOT EXISTS approval_marked_attachment ON approval_marked (org, attachment);
 CREATE TABLE IF NOT EXISTS issue_projects (
 	org TEXT NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, next_number INTEGER NOT NULL,
 	PRIMARY KEY (org, project), UNIQUE (org, key));
@@ -260,6 +265,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// An imported issue's fields as the source had them at its last import (JSON; '' for none):
 	// a re-import overwrites only what the source changed since (ImportIssue).
 	{"issues", "imported_values", "TEXT NOT NULL DEFAULT ''", ""},
+	// A decision's marks on the round's screenshots (JSON []api.ApprovalMark; '' for none). The
+	// screenshots rendered with them are rows of approval_marked, a table of its own.
+	{"approval_entries", "marks", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

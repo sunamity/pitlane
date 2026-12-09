@@ -297,10 +297,20 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 		if err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '')`, org, project, subject, seq, api.EntryDecided, r.round, ms(t.now), actor, api.FoldName(actor),
-			head, d.Decision, d.Comment); err != nil {
+		marks, marked, err := t.checkMarks(ctx, org, r, d, seq)
+		if err != nil {
 			return err
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source, marks)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?)`, org, project, subject, seq, api.EntryDecided, r.round, ms(t.now), actor, api.FoldName(actor),
+			head, d.Decision, d.Comment, marks); err != nil {
+			return err
+		}
+		for _, m := range marked {
+			if _, err := t.ExecContext(ctx, `INSERT INTO approval_marked (org, project, subject, seq, attachment, screenshot, marks, file, size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				org, project, subject, seq, m.Attachment, m.Screenshot, toJSON(m.Marks), m.File, m.Size); err != nil {
+				return err
+			}
 		}
 		r.state = d.Decision
 		if _, err := t.ExecContext(ctx, `UPDATE approvals SET state = ?, decided_at = ?, updated_at = ? WHERE org = ? AND id = ?`,
@@ -308,13 +318,77 @@ func (s *Store) DecideApproval(ctx context.Context, org, project, subject string
 			return err
 		}
 		if err := t.record(ctx, api.Event{Org: org, Type: api.EvApprovalDecided, Actor: actor, Project: project,
-			Data: map[string]any{"approval": r.id, "decision": d.Decision, "request": r.request, "round": r.round}}); err != nil {
+			Data: map[string]any{"approval": r.id, "decision": d.Decision, "request": r.request, "round": r.round, "marks": len(d.Marks)}}); err != nil {
 			return err
 		}
 		out, err = h.view(ctx, r, true)
 		return err
 	})
 	return out, err
+}
+
+// checkMarks checks that a decision's marks (store.CheckMarks) name image files of r's round,
+// and returns them as stored (JSON, ” for none), each naming its screenshot, with the marked
+// screenshots d carries: only of screenshots marked, each with the numbers drawn on it.
+func (t *txn) checkMarks(ctx context.Context, org string, r approvalRow, d api.DecideRequest, seq int) (string, []api.MarkedImage, error) {
+	if len(d.Marks) == 0 {
+		return "", nil, nil
+	}
+	as, err := attachments(ctx, t, `WHERE org = ? AND project = ? AND subject = ? AND round = ?`, org, r.project, r.subject, r.round)
+	if err != nil {
+		return "", nil, err
+	}
+	byID := map[string]api.Attachment{}
+	for _, a := range as {
+		byID[a.ID] = a
+	}
+	numbers := map[string][]int{}
+	for i, m := range d.Marks {
+		a, ok := byID[m.Attachment]
+		switch {
+		case !ok:
+			return "", nil, api.E(api.CodeBadRequest, "approvals.get", "mark %d: %s is not an attachment of round %d of %s %s", m.N, m.Attachment, r.round, r.project, r.subject)
+		case a.Kind != api.AttachImage || !a.Stored():
+			return "", nil, api.E(api.CodeBadRequest, "", "mark %d: attachment %s is not a screenshot (an image file)", m.N, m.Attachment)
+		}
+		d.Marks[i].Screenshot = api.ScreenshotName(a)
+		numbers[a.ID] = append(numbers[a.ID], m.N)
+	}
+	var marked []api.MarkedImage
+	for _, m := range d.Marked {
+		if numbers[m.Attachment] == nil || m.File == "" {
+			continue
+		}
+		m.Screenshot, m.Marks, m.Path = api.ScreenshotName(byID[m.Attachment]), numbers[m.Attachment], api.MarkedPath(m.Attachment, seq)
+		marked = append(marked, m)
+	}
+	return toJSON(d.Marks), marked, nil
+}
+
+func (s *Store) MarkedImages(ctx context.Context, org, attachment string) ([]api.MarkedImage, error) {
+	return markedImages(ctx, s.db, `WHERE org = ? AND attachment = ?`, org, attachment)
+}
+
+// markedImages reads approval_marked rows, in the order they were written, with the seq of the
+// decision of each.
+func markedImages(ctx context.Context, q querier, where string, args ...any) ([]api.MarkedImage, error) {
+	rows, err := q.QueryContext(ctx, `SELECT project, seq, attachment, screenshot, marks, file, size FROM approval_marked `+where+` ORDER BY rowid`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []api.MarkedImage
+	for rows.Next() {
+		var m api.MarkedImage
+		var project, marks string
+		var seq int
+		if err := rows.Scan(&project, &seq, &m.Attachment, &m.Screenshot, &marks, &m.File, &m.Size); err != nil {
+			return nil, err
+		}
+		m.Marks, m.Path = fromJSON[[]int](marks), api.MarkedPath(m.Attachment, seq)
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Approval(ctx context.Context, org, project, subject string) (api.Approval, error) {
@@ -482,6 +556,10 @@ func (s *Store) DeleteAttachment(ctx context.Context, org, id, actor string, ope
 		if _, err := t.ExecContext(ctx, `DELETE FROM attachments WHERE org = ? AND id = ?`, org, id); err != nil {
 			return err
 		}
+		// Its marked copies show what it shows (the caller removes their files).
+		if _, err := t.ExecContext(ctx, `DELETE FROM approval_marked WHERE org = ? AND attachment = ?`, org, id); err != nil {
+			return err
+		}
 		if !ok {
 			return nil
 		}
@@ -528,7 +606,14 @@ func (s *Store) PurgeApprovals(ctx context.Context, org string, before time.Time
 					files = append(files, a)
 				}
 			}
-			for _, table := range []string{"attachments", "approval_entries", "approvals"} {
+			ms, err := markedImages(ctx, t, `WHERE org = ? AND project = ? AND subject = ?`, org, ps[0], ps[1])
+			if err != nil {
+				return err
+			}
+			for _, m := range ms {
+				files = append(files, api.Attachment{Project: ps[0], Subject: ps[1], File: m.File})
+			}
+			for _, table := range []string{"attachments", "approval_marked", "approval_entries", "approvals"} {
 				if _, err := t.ExecContext(ctx, `DELETE FROM `+table+` WHERE org = ? AND project = ? AND subject = ?`, org, ps[0], ps[1]); err != nil {
 					return err
 				}
@@ -541,7 +626,8 @@ func (s *Store) PurgeApprovals(ctx context.Context, org string, before time.Time
 }
 
 func (s *Store) AttachmentFiles(ctx context.Context, org string) (map[string]map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT project, file FROM attachments WHERE org = ? AND file != ''`, org)
+	rows, err := s.db.QueryContext(ctx, `SELECT project, file FROM attachments WHERE org = ?1 AND file != ''
+		UNION ALL SELECT project, file FROM approval_marked WHERE org = ?1`, org)
 	if err != nil {
 		return nil, err
 	}
@@ -641,32 +727,50 @@ func (h *heads) view(ctx context.Context, r approvalRow, full bool) (api.Approva
 	if !full {
 		where += ` AND (seq = ? OR (kind = 'decided' AND round = ?))`
 	}
-	rows, err := q.QueryContext(ctx, `SELECT seq, kind, round, at, by, head_sha, summary, decision, comment, source FROM approval_entries `+where+` ORDER BY seq`,
+	rows, err := q.QueryContext(ctx, `SELECT seq, kind, round, at, by, head_sha, summary, decision, comment, source, marks FROM approval_entries `+where+` ORDER BY seq`,
 		org, r.project, r.subject, r.request, r.round)
 	if err != nil {
 		return a, err
 	}
 	var entries []api.ApprovalEntry
+	marked := false
 	for rows.Next() {
 		var e api.ApprovalEntry
 		var at int64
-		if err := rows.Scan(&e.Seq, &e.Kind, &e.Round, &at, &e.By, &e.HeadSHA, &e.Summary, &e.Decision, &e.Comment, &e.Source); err != nil {
+		var marks string
+		if err := rows.Scan(&e.Seq, &e.Kind, &e.Round, &at, &e.By, &e.HeadSHA, &e.Summary, &e.Decision, &e.Comment, &e.Source, &marks); err != nil {
 			rows.Close()
 			return a, err
 		}
 		e.At = fromMs(at)
+		if marks != "" {
+			e.Marks, marked = fromJSON[[]api.ApprovalMark](marks), true
+		}
 		entries = append(entries, e)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return a, err
 	}
+	if marked {
+		ms, err := markedImages(ctx, q, `WHERE org = ? AND project = ? AND subject = ?`, org, r.project, r.subject)
+		if err != nil {
+			return a, err
+		}
+		for i, e := range entries {
+			for _, m := range ms {
+				if len(e.Marks) > 0 && m.Path == api.MarkedPath(m.Attachment, e.Seq) {
+					entries[i].Marked = append(entries[i].Marked, m)
+				}
+			}
+		}
+	}
 	for _, e := range entries {
 		switch {
 		case e.Seq == r.request:
 			a.Summary, a.RequestedBy, a.RequestedAt, a.RequestSHA = e.Summary, e.By, e.At, e.HeadSHA
 		case e.Kind == api.EntryDecided && e.Round == r.round && api.Decided(r.state):
-			a.Decision = &api.ApprovalDecision{Decision: e.Decision, By: e.By, At: e.At, HeadSHA: e.HeadSHA, Comment: e.Comment}
+			a.Decision = &api.ApprovalDecision{Decision: e.Decision, By: e.By, At: e.At, HeadSHA: e.HeadSHA, Comment: e.Comment, Marks: e.Marks, Marked: e.Marked}
 		}
 	}
 	if full {
