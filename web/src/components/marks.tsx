@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import * as api from "@/lib/api/client"
 import type { ApprovalMark, Attachment, MarkedImage } from "@/lib/api/types"
+import { clamp01, shapeOf } from "@/lib/mark-shape"
 import { plural } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -115,21 +116,23 @@ function Labels({ marks }: { marks: Shape[] }) {
 }
 
 /** A screenshot at its own aspect with marks drawn over it; children go over it too (the drawing
- * surface). */
-function Shot({ a, marks, active, draft, children, className }: { a: Attachment; marks: Shape[]; active?: number; draft?: Shape | null; children?: React.ReactNode; className?: string }) {
+ * surface). With fit, a tall one is scaled down to at most 70% of the screen's height, centered:
+ * the page stays scrollable beside and below it (the drawing surface takes every touch on it). */
+function Shot({ a, marks, active, draft, children, fit }: { a: Attachment; marks: Shape[]; active?: number; draft?: Shape | null; children?: React.ReactNode; fit?: boolean }) {
   const ref = React.useRef<HTMLDivElement>(null)
   const { w, h } = useSize(ref)
-  return (
+  const shot = (
     <div
       ref={ref}
+      data-shot
       className={cn(
         "relative overflow-hidden rounded-md border bg-subtle select-none",
         a.variant === "dark" && "bg-[oklch(0.17_0.004_286)]",
         a.variant === "light" && "bg-[oklch(0.985_0.001_286)]",
-        className,
+        fit && "max-w-full",
       )}
     >
-      <img src={api.attachmentUrl(a.id)} alt={a.caption || "Screenshot"} draggable={false} className="block h-auto w-full" />
+      <img src={api.attachmentUrl(a.id)} alt={a.caption || "Screenshot"} draggable={false} className={cn("block h-auto", fit ? "max-h-[70svh] w-auto max-w-full" : "w-full")} />
       {w > 0 && (
         <svg className="pointer-events-none absolute inset-0 size-full overflow-visible" viewBox={`0 0 ${w} ${h}`} aria-hidden>
           {marks.map((m) => (
@@ -142,39 +145,7 @@ function Shot({ a, marks, active, draft, children, className }: { a: Attachment;
       {children}
     </div>
   )
-}
-
-const clamp01 = (v: number) => Math.min(1, Math.max(0, v))
-const round4 = (v: number) => Math.round(v * 10000) / 10000
-
-/** The shape a drag from p to q draws with tool; a tap (no drag) draws a box around the spot, or an
- * arrow pointing at it. */
-function shapeOf(tool: "rect" | "arrow", p: [number, number], q: [number, number]): Omit<api.NewMark, "attachment" | "text"> {
-  const tap = Math.hypot(q[0] - p[0], q[1] - p[1]) < 0.015
-  if (tool === "arrow") {
-    let tail = p
-    if (tap) tail = [clamp01(q[0] - 0.08 < 0 ? q[0] + 0.08 : q[0] - 0.08), clamp01(q[1] - 0.1 < 0 ? q[1] + 0.1 : q[1] - 0.1)]
-    const pts: [number, number][] = [
-      [round4(tail[0]), round4(tail[1])],
-      [round4(q[0]), round4(q[1])],
-    ]
-    return { shape: "arrow", points: pts, x: Math.min(pts[0]![0], pts[1]![0]), y: Math.min(pts[0]![1], pts[1]![1]), w: Math.abs(pts[0]![0] - pts[1]![0]), h: Math.abs(pts[0]![1] - pts[1]![1]) }
-  }
-  let x0 = Math.min(p[0], q[0])
-  let y0 = Math.min(p[1], q[1])
-  let x1 = Math.max(p[0], q[0])
-  let y1 = Math.max(p[1], q[1])
-  if (tap) {
-    x0 = clamp01(q[0] - 0.08)
-    x1 = clamp01(q[0] + 0.08)
-    y0 = clamp01(q[1] - 0.06)
-    y1 = clamp01(q[1] + 0.06)
-  }
-  if (x1 - x0 < 0.01) x1 = Math.min(1, x0 + 0.01)
-  if (y1 - y0 < 0.01) y1 = Math.min(1, y0 + 0.01)
-  const x = round4(x0)
-  const y = round4(y0)
-  return { shape: "rect", x, y, w: round4(Math.min(x1 - x0, 1 - x)), h: round4(Math.min(y1 - y0, 1 - y)) }
+  return fit ? <div className="flex min-w-0 justify-center">{shot}</div> : shot
 }
 
 /** One mark in a list: its number, its comment, and with onChange, editing and deleting. */
@@ -328,7 +299,7 @@ export function Marker({
         </Button>
       </div>
       <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_16rem]">
-        <Shot a={a} marks={here} active={editingN} draft={draft}>
+        <Shot a={a} marks={here} active={editingN} draft={draft} fit>
           <div
             ref={surface}
             data-mark-surface

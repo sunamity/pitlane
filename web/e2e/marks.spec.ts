@@ -60,7 +60,6 @@ async function dragMouse(page: Page, surface: Locator, from: [number, number], t
   await page.mouse.up()
 }
 
-/** Drags with a finger (touch events, which the browser turns into pointer events). */
 /** A finger drags from one point of surface to another; during runs before it lifts. */
 async function dragTouch(page: Page, surface: Locator, from: [number, number], to: [number, number], during?: () => Promise<void>) {
   const b = (await surface.boundingBox())!
@@ -117,6 +116,10 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
       files[t] = join(work, `${t}.png`)
       await page.screenshot({ path: files[t] })
     }
+    // And a tall one: a whole page on a phone.
+    await page.setViewportSize({ width: 390, height: 2400 })
+    files.tall = join(work, "tall.png")
+    await page.screenshot({ path: files.tall })
     await page.evaluate(() => localStorage.removeItem("pitlane-theme"))
     const attach = (t: "light" | "dark", caption: string, file = files[t]!) =>
       (JSON.parse(asAgent(["attach", ...at, "--image", file, "--variant", t, "--role", "after", "--caption", caption, "--json"])) as { id: string }[])[0]!.id
@@ -277,6 +280,7 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
 
     // The next round: new evidence; the card shows the previous round's marks on the old screenshots.
     const fixed = attach("light", "Inbox, tidied")
+    const tall = attach("light", "Inbox on a phone", files.tall)
     asAgent(["request-approval", ...at, "--head", fake("inbox 2"), "--summary", "Moved the review link into the card; more contrast."])
     await owner.goto("/approvals")
     const next = owner.locator(`[data-approval="${SUBJECT}"]`)
@@ -285,7 +289,7 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     await expect(prev).toContainText("Two things on the inbox.")
     await expect(prev.locator("[data-marked-shot]")).toHaveCount(2)
     await expect(prev.locator("[data-mark-label]")).toHaveCount(2)
-    await expect(next.locator("[data-gallery] [data-attachment]")).toHaveCount(1)
+    await expect(next.locator("[data-gallery] [data-attachment]")).toHaveCount(2)
     if (shots) {
       for (const t of ["light", "dark"] as const) {
         await theme(owner, t)
@@ -336,6 +340,35 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     await phoneMarker.locator("[data-mark-editor] textarea").press("Escape")
     await phone.locator("[data-previous-round]").scrollIntoViewIfNeeded()
     await shot(owner, "marks-next-round-dark-390")
+
+    // A tall screenshot is scaled down to fit while marking, so a finger beside it still scrolls
+    // the page (on it, the finger draws).
+    await phone.locator(`[data-mark-open="${tall}"]`).tap()
+    const tallMarker = phone.locator(`[data-marker="${tall}"]`)
+    await imagesLoaded(owner, tallMarker)
+    const tallSurface = tallMarker.locator("[data-mark-surface]")
+    await tallSurface.scrollIntoViewIfNeeded()
+    const sb = (await tallSurface.boundingBox())!
+    const mb = (await tallMarker.boundingBox())!
+    expect(sb.height, "the tall screenshot fits the screen").toBeLessThanOrEqual(844 * 0.7 + 1)
+    expect(sb.x - mb.x, "room beside it").toBeGreaterThan(40)
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+    await shot(owner, "marks-tall-dark-390")
+    // The marker sits low on the page, so swipe towards the top, where there is room to scroll.
+    const beside = await scrolled()
+    expect(beside, "the page is scrolled down to the marker").toBeGreaterThan(100)
+    {
+      // The finger moves down beside the screenshot, which scrolls the page up.
+      const cdp = await owner.context().newCDPSession(owner)
+      const finger = (y: number) => [{ x: mb.x + 16, y, id: 1 }]
+      const y0 = sb.y + sb.height * 0.3
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: finger(y0) })
+      for (let i = 1; i <= 12; i++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: finger(y0 + 25 * i) })
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+      await cdp.detach()
+    }
+    await expect.poll(scrolled, { message: "a finger beside the screenshot scrolls the page" }).toBeLessThan(beside)
+    await tallMarker.locator("[data-marker-done]").tap()
     const approved = plAsync(["approvals", ...at, "--wait"], agentEnv)
     await phone.locator("[data-approve]").tap()
     await expect(owner.getByText("Approved Tidy the inbox")).toBeVisible()
