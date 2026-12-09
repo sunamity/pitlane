@@ -194,18 +194,22 @@ function Meta({ a, now }: { a: Approval; now: number }) {
         <span className="inline-flex min-w-0 items-center gap-1" data-agent>
           <BotIcon className="size-3.5 shrink-0" />
           {link ? (
-            <a href={link} target="_blank" rel="noopener noreferrer" className="max-w-64 truncate hover:text-foreground">
+            <a href={link} target="_blank" rel="noopener noreferrer" className="max-w-64 truncate hover:text-foreground" title={agentLabel}>
               {agentLabel}
             </a>
           ) : (
-            <span className="max-w-64 truncate">{agentLabel}</span>
+            <span className="max-w-64 truncate" title={agentLabel}>
+              {agentLabel}
+            </span>
           )}
         </span>
       )}
       {a.requested_by && a.requested_at && (
         <span className="inline-flex items-center gap-1.5">
           <Avatar name={a.requested_by} className="size-4 text-[8px]" />
-          <span className="max-w-40 truncate">{a.requested_by}</span>
+          <span className="max-w-40 truncate" title={a.requested_by}>
+            {a.requested_by}
+          </span>
           <span className="text-faint tabular">· {formatAgo(a.requested_at, now)}</span>
         </span>
       )}
@@ -249,7 +253,9 @@ export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; 
             <div className="mb-1 flex items-center gap-2">
               <ApprovalStateBadge a={a} />
               <SubjectRef pr={a.pr} icon />
-              <span className="min-w-0 truncate text-2xs text-faint">{a.project}</span>
+              <span className="min-w-0 truncate text-2xs text-faint" title={a.project}>
+                {a.project}
+              </span>
             </div>
             <h2 className="text-[15px] leading-snug font-semibold text-balance wrap-anywhere text-foreground">
               {url ? (

@@ -157,7 +157,7 @@ export function ProjectPage() {
               </TabsList>
               <TabsContent value="config" className="grid grid-cols-1 gap-4">
                 <ProjectImages project={name} now={now} builds={hasBuild(cur.spec)} />
-                <DataTable head={["Scope", "Command", "Image", "Cost", "Services", "Requires"]}>
+                <DataTable head={["Scope", "Command", "Image", "Cost", "Services", "Requires"]} label="Scopes">
                   {Object.entries(cur.spec.scopes ?? {}).map(([sname, s]) => (
                     <tr key={sname}>
                       <td className="font-medium">{sname}</td>

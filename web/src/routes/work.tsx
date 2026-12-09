@@ -35,7 +35,7 @@ import { isForbidden } from "@/lib/api/http"
 import { useHotkeys } from "@/lib/hotkeys"
 import { useSession } from "@/lib/session"
 import { canSeeWork } from "@/lib/work"
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 import { FilterChip } from "@/routes/queue"
 
 export interface WorkSearch {
@@ -532,7 +532,7 @@ function VCSSetup({ project }: { project: string }) {
       <p>
         Add <code className={code}>vcs</code> to the project to see its pull requests by stage, with their checks, reviews and the next release:
       </p>
-      <pre className="overflow-x-auto rounded-md border bg-subtle px-3 py-2 font-mono text-xs text-foreground">{`vcs:
+      <pre tabIndex={0} role="region" aria-label="Project YAML" className={cn("overflow-x-auto rounded-md border bg-subtle px-3 py-2 font-mono text-xs text-foreground", scrollBox)}>{`vcs:
   provider: github
   repo: example-org/${project}
   default_branch: main

@@ -127,6 +127,7 @@ export function ProfilesPage() {
           </EmptyState>
         ) : (
           <DataTable
+            label="Profiles"
             head={[
               "Scope",
               <span key="r" className="block text-right">Runs</span>,

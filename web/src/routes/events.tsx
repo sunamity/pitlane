@@ -1,3 +1,4 @@
+import type * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { ServerIcon } from "lucide-react"
@@ -86,6 +87,12 @@ function describe(e: PitlaneEvent) {
   }
 }
 
+/** Gives a truncated element its whole text as its title when hovered (a description is markup,
+ * not a string, until it is rendered). */
+function titleFromText(e: React.MouseEvent<HTMLElement>) {
+  e.currentTarget.title = e.currentTarget.textContent ?? ""
+}
+
 export function EventsPage() {
   const now = useNow(10_000)
   const { type } = useSearch({ from: "/app/events" })
@@ -131,18 +138,24 @@ export function EventsPage() {
                     {e.actor?.startsWith("machine:") ? (
                       <>
                         <ServerIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="max-w-[calc(100%-1.5rem)] min-w-0 truncate font-medium sm:max-w-[50%] sm:shrink-0">{e.actor.slice("machine:".length)}</span>
+                        <span className="max-w-[calc(100%-1.5rem)] min-w-0 truncate font-medium sm:max-w-none sm:shrink-0" title={e.actor.slice("machine:".length)}>
+                          {e.actor.slice("machine:".length)}
+                        </span>
                       </>
                     ) : e.actor ? (
                       <>
                         <Avatar name={e.actor} />
-                        <span className="max-w-[calc(100%-1.5rem)] min-w-0 truncate font-medium sm:max-w-[50%] sm:shrink-0">{e.actor}</span>
+                        <span className="max-w-[calc(100%-1.5rem)] min-w-0 truncate font-medium sm:max-w-none sm:shrink-0" title={e.actor}>
+                          {e.actor}
+                        </span>
                       </>
                     ) : (
                       <span className="shrink-0 text-muted-foreground">system</span>
                     )}
                     {/* On a phone the description takes its own line under who did it. */}
-                    <span className="min-w-0 basis-full truncate text-muted-foreground sm:basis-auto [&_b]:text-foreground">{describe(e)}</span>
+                    <span className="min-w-0 basis-full truncate text-muted-foreground sm:basis-auto [&_b]:text-foreground" onMouseEnter={titleFromText}>
+                      {describe(e)}
+                    </span>
                   </span>
                   <span className="text-xs text-muted-foreground tabular" title={formatDateTime(e.at)}>
                     {formatAgo(e.at, now)}

@@ -23,7 +23,7 @@ import { formatAge, formatDateTime } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
 import { assigneeName, assigneeValue, countText, priorityLabel, statusLabel, useIssueList, useIssueProjects, useIssueUpdate } from "@/lib/issues"
 import { useSession } from "@/lib/session"
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 import { FilterChip } from "@/routes/queue"
 
 export interface IssuesSearch {
@@ -537,7 +537,13 @@ function Board({ issues, more, closed, canEdit, phone, search }: { issues: Issue
     if (i && i.status !== status) update.mutate({ issue: i, patch: { status } })
   }
   return (
-    <div className={cn(phone ? "flex snap-x gap-2 overflow-x-auto px-2 py-2 [scrollbar-width:none]" : "grid grid-cols-4 items-start gap-2 px-3 py-3")} data-board data-scroll-x>
+    // On a phone the columns scroll sideways: a tab stop, so the arrow keys scroll them too.
+    <div
+      className={cn(phone ? "flex snap-x gap-2 overflow-x-auto px-2 py-2 [scrollbar-width:none] focus-visible:ring-inset" : "grid grid-cols-4 items-start gap-2 px-3 py-3", phone && scrollBox)}
+      {...(phone && { tabIndex: 0, role: "region", "aria-label": "Board" })}
+      data-board
+      data-scroll-x
+    >
       {COLUMNS.map((s) => (
         <Column
           key={s}

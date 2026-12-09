@@ -1,7 +1,7 @@
 import * as React from "react"
 import ReactMarkdown, { type Components, defaultUrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { cn } from "@/lib/utils"
+import { cn, scrollBox } from "@/lib/utils"
 
 // Job descriptions come from submitters (mostly agents), so they are untrusted. Raw HTML is
 // dropped (skipHtml), images are not loaded, and links keep only http(s) and mailto targets.
@@ -33,7 +33,11 @@ const components: Components = {
       <code className="rounded-[4px] border border-border/70 bg-muted px-1 py-px font-mono text-[0.92em] box-decoration-clone wrap-anywhere">{children}</code>
     ),
   // A code block keeps its lines and scrolls sideways inside its own box.
-  pre: ({ children }) => <pre className="my-2 max-w-full overflow-x-auto rounded-md border bg-subtle p-3 text-xs leading-5 wrap-normal">{children}</pre>,
+  pre: ({ children }) => (
+    <pre tabIndex={0} role="region" aria-label="Code block" className={cn("my-2 max-w-full overflow-x-auto rounded-md border bg-subtle p-3 text-xs leading-5 wrap-normal", scrollBox)}>
+      {children}
+    </pre>
+  ),
   h1: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-foreground first:mt-0">{children}</h3>,
   h2: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-foreground first:mt-0">{children}</h3>,
   h3: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-foreground first:mt-0">{children}</h3>,
@@ -41,7 +45,7 @@ const components: Components = {
   hr: () => <hr className="my-3 border-border" />,
   // A table wider than the text scrolls sideways inside its own box; its words do not break.
   table: ({ children }) => (
-    <div className="my-2 max-w-full overflow-x-auto" data-scroll-x>
+    <div tabIndex={0} role="region" aria-label="Table" className={cn("my-2 max-w-full overflow-x-auto rounded-[2px]", scrollBox)} data-scroll-x>
       <table className="text-xs wrap-normal [&_td]:border [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:px-2 [&_th]:py-1 [&_th]:text-left">{children}</table>
     </div>
   ),

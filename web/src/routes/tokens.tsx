@@ -166,7 +166,7 @@ export function TokensPage() {
         ) : tokens.isPending ? (
           <Skeleton className="h-48 rounded-lg" />
         ) : (
-          <DataTable head={["Name", "Scope", "Created", ""]}>
+          <DataTable head={["Name", "Scope", "Created", ""]} label="Tokens">
             {(tokens.data ?? []).map((t) => (
               <tr key={t.name}>
                 <td>

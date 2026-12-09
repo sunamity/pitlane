@@ -327,7 +327,9 @@ function Comment({ e, now, attachments }: { e: IssueActivity; now: number; attac
       <div className="rounded-lg border bg-card px-3 pt-2 pb-2.5">
         <div className="mb-1 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <Avatar name={e.by} className="size-4 text-[8px]" />
-          <span className="truncate font-medium text-foreground/90">{e.by}</span>
+          <span className="truncate font-medium text-foreground/90" title={e.by}>
+            {e.by}
+          </span>
           <When iso={e.at} now={now} className="shrink-0 whitespace-nowrap" />
         </div>
         <div data-comment-body><Markdown source={e.body ?? ""} /></div>

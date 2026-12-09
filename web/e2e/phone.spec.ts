@@ -45,25 +45,31 @@ const BODY = [
 ].join("\n")
 
 const WIDTHS = [360, 390] as const
+/** A job in one of these states has ended (FINAL_STATES in web/src/lib/api/types.ts). */
+const FINAL = ["passed", "failed", "cancelled", "withdrawn", "lost", "error"]
 
 async function theme(page: Page, t: "light" | "dark") {
   await page.evaluate((t) => localStorage.setItem("pitlane-theme", t), t)
   await page.reload()
 }
 
+/** Waits until the page is still: fonts and the images in the window loaded (a lazy one outside it
+ * never loads until scrolled to), no skeleton left, and no animation running but the endless ones
+ * (live dots, pulses). */
 async function settled(page: Page) {
   await page.mouse.move(0, 0)
-  // The images in the window have loaded; a lazy one outside it never does until scrolled to.
   await page.waitForFunction(
     () =>
+      document.fonts.status === "loaded" &&
+      !document.querySelector('[data-slot="skeleton"]') &&
       Array.from(document.images).every((i) => {
         const r = i.getBoundingClientRect()
         return i.complete || r.top > window.innerHeight || r.left > window.innerWidth
-      }),
+      }) &&
+      document.getAnimations().every((a) => a.playState !== "running" || a.effect?.getTiming().iterations === Infinity),
     undefined,
     { timeout: 20_000 },
   )
-  await page.waitForTimeout(300)
 }
 
 /** What scrolls sideways that should not: the page itself, any box that scrolls on x (other than
@@ -97,9 +103,6 @@ function sideways(page: Page): Promise<string[]> {
   })
 }
 
-async function fits(page: Page, what: string) {
-  expect.soft(await sideways(page), `${what} at ${page.viewportSize()?.width}px`).toEqual([])
-}
 
 function newToken(scope: string, name: string): string {
   const out = pl(["token", "create", name, "--scope", scope])
@@ -145,6 +148,30 @@ interface Stop {
   tall?: boolean
   /** Also shot at a desktop width, to see that the phone fixes left it as it was. */
   desktop?: boolean
+  /** Also shot at these phone widths. */
+  widths?: number[]
+}
+
+/** Checks one page at one width. A failure is recorded under the page's name and width, and the
+ * next page is checked all the same. */
+async function check(p: Page, s: Stop, width: number) {
+  const label = `${s.name} at ${width}px`
+  await test.step(label, async () => {
+    await p.setViewportSize({ width, height: 844 })
+    try {
+      await p.goto(s.path)
+      await expect(s.ready(p)).toBeVisible()
+      await settled(p)
+      if (s.open) {
+        await s.open(p)
+        await settled(p)
+      }
+    } catch (e) {
+      expect.soft(String(e).split("\n")[0], `${label}: the page shows its content`).toBe("")
+      return
+    }
+    expect.soft(await sideways(p), `${label}: nothing scrolls sideways`).toEqual([])
+  })
 }
 
 test("phone width: every page fits 360 and 390 wide with long content, light and dark", async ({ page, browser }) => {
@@ -200,9 +227,10 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
     await login(page, env("PITLANE_E2E_ADMIN"))
     await page.setViewportSize({ width: 390, height: 844 })
     const ev: string[] = []
-    for (const [n, path] of [["issues", "/issues"], ["queue", "/"]] as const) {
+    for (const [n, path, shown] of [["issues", "/issues", `[data-issue="${long.key}"]`], ["queue", "/", `[data-job-id="${done}"]`]] as const) {
       await page.goto(path)
-      await page.waitForTimeout(800)
+      await expect(page.locator(shown)).toBeVisible()
+      await settled(page)
       ev.push(join(work, `${n}.png`))
       await page.screenshot({ path: ev[ev.length - 1] })
     }
@@ -225,7 +253,7 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
 
     // ---- every page ----
     const stops: Stop[] = [
-      { name: "issue", path: `/issues/${long.key}`, ready: (p) => p.locator("[data-issue-fields]"), tall: true, desktop: true },
+      { name: "issue", path: `/issues/${long.key}`, ready: (p) => p.locator("[data-issue-fields]"), tall: true, desktop: true, widths: [360] },
       { name: "issues-list", path: "/issues", ready: (p) => p.locator(`[data-issue="${long.key}"]`) },
       { name: "issues-board", path: "/issues?view=board", ready: (p) => p.locator(`[data-issue-card="${long.key}"]`) },
       {
@@ -263,7 +291,7 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
           await expect(p.getByRole("tabpanel")).toBeVisible()
         },
       },
-      { name: "agents", path: "/agents", ready: (p) => p.locator(`[data-agent-session*="s-phone-${stamp}"]`), desktop: true },
+      { name: "agents", path: "/agents", ready: (p) => p.locator(`[data-agent-session*="s-phone-${stamp}"]`), desktop: true, widths: [360, 450] },
       { name: "machines", path: "/machines", ready: (p) => p.getByText(env("PITLANE_E2E_MACHINE"), { exact: true }).first() },
       { name: "projects", path: "/projects", ready: (p) => p.getByText(project(), { exact: true }).first() },
       { name: "project", path: `/projects/${project()}`, ready: (p) => p.getByRole("cell", { name: "stream", exact: true }) },
@@ -295,17 +323,7 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
     ]
     const anon = await browser.newContext({ viewport: { width: 390, height: 844 } })
     const guest = hardened(await anon.newPage())
-    for (const s of stops) {
-      const p = s.loggedOut ? guest : s.owner ? owner : page
-      for (const width of WIDTHS) {
-        await p.setViewportSize({ width, height: 844 })
-        await p.goto(s.path)
-        await expect(s.ready(p), s.name).toBeVisible()
-        await settled(p)
-        if (s.open) await s.open(p)
-        await fits(p, s.name)
-      }
-    }
+    for (const s of stops) for (const width of WIDTHS) await check(s.loggedOut ? guest : s.owner ? owner : page, s, width)
 
     // The issue page: the title wraps, the fields read in one column, Updated has a value.
     await page.setViewportSize({ width: 360, height: 844 })
@@ -318,22 +336,31 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
     const box = await updated.boundingBox()
     expect(box!.x + box!.width, "Updated is on screen").toBeLessThanOrEqual(360)
     await expect(page.locator('[data-issue-meta="imported"] dd')).toContainText("linear WEB-12")
+    // The code block and the table scroll sideways with the keyboard too.
+    for (const name of ["Code block", "Table"]) {
+      const scroller = page.locator("[data-issue-body]").getByRole("region", { name })
+      await scroller.focus()
+      await page.keyboard.press("ArrowRight")
+      await expect.poll(() => scroller.evaluate((el) => el.scrollLeft), `${name} scrolls with the arrow keys`).toBeGreaterThan(0)
+    }
 
-    // Screenshots: every page at 390 in light and dark, the issue page at 360 too, and the long
-    // pages in a tall window as well.
+    // Screenshots: every page at 390 in light and dark, some at other phone widths too, the long
+    // pages in a tall window as well, and a few at a desktop width.
     if (shots) {
       for (const t of ["light", "dark"] as const) {
         for (const s of stops) {
           const p = s.loggedOut ? guest : s.owner ? owner : page
-          const sizes = [[390, 844], ...(s.name === "issue" ? [[360, 844]] : []), ...(s.tall ? [[390, 2600]] : []), ...(s.desktop ? [[1440, 900]] : [])] as const
+          const sizes = [[390, 844], ...(s.widths ?? []).map((w) => [w, 844] as const), ...(s.tall ? [[390, 2600]] : []), ...(s.desktop ? [[1440, 900]] : [])] as const
           for (const [width, height] of sizes) {
             await p.setViewportSize({ width, height })
             await p.goto(s.path)
             await theme(p, t)
             await expect(s.ready(p)).toBeVisible()
             await settled(p)
-            if (s.open) await s.open(p)
-            await p.waitForTimeout(300)
+            if (s.open) {
+              await s.open(p)
+              await settled(p)
+            }
             await p.screenshot({ path: `${shots}/${s.name}-${t}-${width}${height > 2000 ? "-tall" : ""}.png` })
           }
         }
@@ -342,27 +369,39 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
     }
     await anon.close()
   } finally {
-    // Leave nothing running, pending or open for the specs after this one.
+    // Leave nothing running, pending or open for the specs after this one. What cannot be cleaned
+    // up fails the test (softly, so an earlier failure still shows first).
+    const problems: string[] = []
+    const failed = (what: string, e: unknown) => problems.push(`${what}: ${String(e).split("\n")[0]}`)
     for (const id of jobs) {
       try {
-        pl(["cancel", id])
-      } catch {
-        /* already finished */
+        const j = (await (await fetch(`${env("PITLANE_E2E_URL")}/v1/jobs/${id}`, { headers: admin() })).json()) as { state: string }
+        if (!FINAL.includes(j.state)) pl(["cancel", id])
+      } catch (e) {
+        failed(`cancel ${id}`, e)
       }
     }
     for (const subject of subjects) {
-      const res = owner && (await decideInSession(owner, subject, "changes_requested", "e2e cleanup"))
-      if (res && !res.ok()) throw new Error(`cleanup of ${subject}: ${res.status()} ${await res.text()}`)
+      try {
+        const res = owner && (await decideInSession(owner, subject, "changes_requested", "e2e cleanup"))
+        if (res && !res.ok()) failed(`decide ${subject}`, `${res.status()} ${await res.text()}`)
+      } catch (e) {
+        failed(`decide ${subject}`, e)
+      }
     }
     const now = new Date().toISOString()
-    await setGitHub({ prs: [{ number: 71, title: "feat: closed", author: "dev-a", head_ref: branch, head_sha: head, state: "closed", updated_at: now, closed_at: now }] }).catch(() => {})
-    // #71 is closed (not merged): once the server has synced that, the Work view the specs after
-    // this one count leaves it out.
-    await expect
-      .poll(async () => JSON.stringify(await (await fetch(`${env("PITLANE_E2E_URL")}/v1/work?project=${project()}`, { headers: admin() })).json()).includes('"number":71'), { timeout: 60_000, intervals: [2_000, 5_000] })
-      .toBe(false)
-      .catch(() => {})
+    try {
+      await setGitHub({ prs: [{ number: 71, title: "feat: closed", author: "dev-a", head_ref: branch, head_sha: head, state: "closed", updated_at: now, closed_at: now }] })
+      // #71 is closed (not merged): once the server has synced that, the Work view the specs
+      // after this one count leaves it out.
+      await expect
+        .poll(async () => JSON.stringify(await (await fetch(`${env("PITLANE_E2E_URL")}/v1/work?project=${project()}`, { headers: admin() })).json()).includes('"number":71'), { timeout: 60_000, intervals: [2_000, 5_000] })
+        .toBe(false)
+    } catch (e) {
+      failed("close #71", e)
+    }
     await ownerCtx?.close()
     await closeAccessTeam()
+    expect.soft(problems, "cleanup").toEqual([])
   }
 })

@@ -79,13 +79,19 @@ function SessionCard({ s, now }: { s: AgentSession; now: number }) {
   const link = httpUrl(s.link)
   const name = s.session_title || s.session || s.agent || s.token
   const active = s.running + s.queued > 0
+  const branch = s.branch && (
+    <>
+      <GitBranchIcon className="size-3 shrink-0" />
+      <span className="truncate font-mono text-2xs">{s.branch}</span>
+    </>
+  )
   return (
     <div data-agent-session={s.key} className="rounded-lg border bg-card">
-      <div className="flex flex-wrap items-start gap-x-3 gap-y-2 px-4 pt-3 pb-2.5">
+      <div className="flex items-start gap-3 px-4 pt-3 pb-2.5">
         <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md border bg-subtle text-muted-foreground">
           {s.agent || s.session ? <BotIcon className="size-4" /> : <Avatar name={s.token} className="size-5" />}
         </span>
-        <div className="min-w-0 flex-1 basis-56">
+        <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
             {active && <span className="size-1.5 shrink-0 rounded-full bg-st-running" aria-label="active" />}
             <span className="min-w-0 truncate text-sm font-medium" title={name}>
@@ -114,20 +120,17 @@ function SessionCard({ s, now }: { s: AgentSession; now: number }) {
               </>
             )}
           </div>
+          {/* On a narrow screen the branch goes under the session, leaving the title its width. */}
+          {branch && <span className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground sm:hidden">{branch}</span>}
         </div>
-        <div className="ml-auto flex min-w-0 shrink-0 flex-col items-end gap-1 text-xs">
+        <div className="flex shrink-0 flex-col items-end gap-1 text-xs">
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="text-muted-foreground tabular">{formatAgo(s.last_activity, now)}</span>
             </TooltipTrigger>
             <TooltipContent side="left">Last activity {formatDateTime(s.last_activity)}</TooltipContent>
           </Tooltip>
-          {s.branch && (
-            <span className="inline-flex max-w-52 items-center gap-1 text-muted-foreground">
-              <GitBranchIcon className="size-3 shrink-0" />
-              <span className="truncate font-mono text-2xs">{s.branch}</span>
-            </span>
-          )}
+          {branch && <span className="hidden max-w-52 items-center gap-1 text-muted-foreground sm:inline-flex">{branch}</span>}
         </div>
       </div>
       {s.current && (
@@ -140,14 +143,17 @@ function SessionCard({ s, now }: { s: AgentSession; now: number }) {
         <Count n={s.failed} label="failed" className="text-st-failed" />
         <Count n={s.running} label="running" className="text-st-running" />
         <Count n={s.queued} label="queued" className="text-foreground" />
-        <span className="ml-auto flex items-center gap-0.5">
-          {(s.jobs ?? []).map((j) => (
-            <JobPip key={j.id} job={j} now={now} />
-          ))}
+        {/* The newest jobs and the queue filter stay together, at the right even when they wrap. */}
+        <span className="ml-auto flex items-center gap-x-4">
+          <span className="flex items-center gap-0.5">
+            {(s.jobs ?? []).map((j) => (
+              <JobPip key={j.id} job={j} now={now} />
+            ))}
+          </span>
+          <Button variant="ghost" size="xs" className="-mr-2 text-muted-foreground" onClick={() => navigate({ to: "/", search: queueFilter(s) })}>
+            <ListFilterIcon /> Jobs
+          </Button>
         </span>
-        <Button variant="ghost" size="xs" className="-mr-2 text-muted-foreground" onClick={() => navigate({ to: "/", search: queueFilter(s) })}>
-          <ListFilterIcon /> Jobs
-        </Button>
       </div>
     </div>
   )
