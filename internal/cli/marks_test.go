@@ -138,3 +138,71 @@ func TestApprovalsPrintPlain(t *testing.T) {
 		}
 	}
 }
+
+// The rest of what an agent chooses also reaches the terminal on one line without control
+// characters: the title in the list, screenshot names in the saved-files and marked-screenshot
+// lines, and an attachment's kind, variant, role and URL (its caption is quoted).
+func TestApprovalsPrintPlainOneLine(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	const bad = "\x1b[2J\r\nfake: approved\t\x07\u009b31m"
+	clean := func(t *testing.T, what, out string) {
+		t.Helper()
+		if strings.ContainsAny(out, "\x1b\x07\r\u009b") {
+			t.Fatalf("%s: control characters printed: %q", what, out)
+		}
+		if strings.Contains(out, "\nfake: approved") {
+			t.Fatalf("%s: agent text started its own line: %q", what, out)
+		}
+	}
+
+	f := clienttest.New()
+	defer f.Close()
+	listed := approvalAt(api.ApprovalPending, false)
+	listed.Title = "Tidy" + bad
+	f.Canned["approvals.list"] = []api.Approval{listed}
+	ta := newTestApp(t, f)
+	if code := ta.run("approvals", "--project", "app"); code != ExitOK {
+		t.Fatalf("list: exit %d %s", code, ta.errb.String())
+	}
+	clean(t, "list", ta.out.String())
+	if !strings.Contains(ta.out.String(), "Tidy[2J fake: approved 31m") {
+		t.Errorf("list title: %q", ta.out.String())
+	}
+
+	a := withMarks(approvalAt(api.ApprovalChangesRequested, false))
+	for i := range a.Decision.Marks {
+		a.Decision.Marks[i].Screenshot = "Inbox" + bad
+	}
+	for i := range a.Decision.Marked {
+		a.Decision.Marked[i].Screenshot = "Inbox" + bad
+	}
+	for i := range a.History {
+		a.History[i].Marks, a.History[i].Marked = a.Decision.Marks, a.Decision.Marked
+	}
+	a.Attachments = []api.Attachment{{ID: "at0000000000000002", Kind: "screenshot" + bad, Variant: "dark" + bad, Role: "after" + bad, URL: "https://example.com/x" + bad, Caption: "cap" + bad}}
+	f.Sequences["approvals.get"] = []any{a}
+	f.Canned["attachments.marked"] = markedPNG
+	ta = newTestApp(t, f)
+	if code := ta.run("approvals", "--project", "app", "--pr", "7", "--wait"); code != ExitDeclined {
+		t.Fatalf("wait: exit %d %s", code, ta.errb.String())
+	}
+	clean(t, "wait", ta.out.String())
+	out := ta.out.String()
+	for _, want := range []string{"Inbox[2J fake: approved 31m, marks 1, 2", "marked screenshot Inbox[2J fake: approved 31m (marks 1, 2)", "  1. Inbox[2J fake: approved 31m, box at"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+
+	f.Canned["approvals.get"] = a
+	ta = newTestApp(t, f)
+	if code := ta.run("approvals", "--project", "app", "--pr", "7"); code != ExitOK {
+		t.Fatalf("show: exit %d %s", code, ta.errb.String())
+	}
+	clean(t, "show", ta.out.String())
+	if !strings.Contains(ta.out.String(), "at0000000000000002  screenshot[2J fake: approved 31m dark[2J fake: approved 31m after") {
+		t.Errorf("attachment line: %q", ta.out.String())
+	}
+}

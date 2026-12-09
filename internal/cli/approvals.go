@@ -235,14 +235,15 @@ func subjectFlag(subject string) string {
 }
 
 func attachmentText(at api.Attachment) string {
-	parts := []string{at.Kind}
+	// The agent that attached it chose these strings; the caption is quoted (control characters escaped).
+	parts := []string{plainLine(at.Kind)}
 	for _, s := range []string{at.Variant, at.Role} {
 		if s != "" {
-			parts = append(parts, s)
+			parts = append(parts, plainLine(s))
 		}
 	}
 	if at.URL != "" {
-		parts = append(parts, at.URL)
+		parts = append(parts, plainLine(at.URL))
 	} else {
 		parts = append(parts, api.FormatSize(at.Size))
 	}
@@ -336,7 +337,7 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 		tw := a.table()
 		fmt.Fprintln(tw, "STATE\tPROJECT\tSUBJECT\tTITLE\tFILES\tBY\tUPDATED")
 		for _, ap := range list {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", approvalState(ap), ap.Project, ap.Subject, truncate(dash(ap.Title), 48), len(ap.Attachments),
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", approvalState(ap), ap.Project, ap.Subject, truncate(dash(plainLine(ap.Title)), 48), len(ap.Attachments),
 				dash(cmp.Or(ap.RequestedBy, decidedBy(ap))), ago(ap.UpdatedAt))
 		}
 		tw.Flush()
@@ -422,7 +423,7 @@ func (a *App) waitApproval(ctx context.Context, cf *cmdFlags, c *client.Client, 
 		if len(files) > 0 {
 			fmt.Fprintln(a.Stdout, "\nmarked screenshots saved (the numbered marks drawn on them; read these files):")
 			for _, f := range files {
-				fmt.Fprintf(a.Stdout, "  %s  %s, marks %s\n", f.Path, f.Screenshot, joinInts(f.Marks))
+				fmt.Fprintf(a.Stdout, "  %s  %s, marks %s\n", plainLine(f.Path), plainLine(f.Screenshot), joinInts(f.Marks))
 			}
 		}
 	}
@@ -488,11 +489,11 @@ func (a *App) printMarks(marks []api.ApprovalMark, marked []api.MarkedImage, seq
 		if strings.TrimSpace(text) == "" {
 			text = "(no comment)"
 		}
-		fmt.Fprintf(w, "  %d. %s, %s: %s\n", m.N, plain(m.Screenshot), markWhere(m), strings.ReplaceAll(strings.TrimRight(text, "\n"), "\n", "\n     "))
+		fmt.Fprintf(w, "  %d. %s, %s: %s\n", m.N, plainLine(m.Screenshot), markWhere(m), strings.ReplaceAll(strings.TrimRight(text, "\n"), "\n", "\n     "))
 	}
 	for _, mi := range marked {
 		if seq > 0 {
-			fmt.Fprintf(w, "  marked screenshot %s (marks %s): pitlane attachment get %s --decision %d -o marked.png\n", mi.Screenshot, joinInts(mi.Marks), mi.Attachment, seq)
+			fmt.Fprintf(w, "  marked screenshot %s (marks %s): pitlane attachment get %s --decision %d -o marked.png\n", plainLine(mi.Screenshot), joinInts(mi.Marks), plainLine(mi.Attachment), seq)
 		}
 	}
 }
@@ -521,6 +522,17 @@ func indent(s string) string {
 
 // plain is text people or agents wrote, for the terminal: without control characters but
 // newlines and tabs, so none of it (an escape sequence) is the terminal's to act on.
+// plainLine is plain for a value printed on one line (a table cell, a list entry): newlines and
+// tabs become spaces too, so text from an agent cannot break the layout or fake a line.
+func plainLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, plain(s))
+}
+
 func plain(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
