@@ -135,10 +135,19 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 	if inv.JoinCommand == "" { // a server from before install commands
 		inv.JoinCommand = "PITLANE_JOIN_CODE=" + inv.Code + " pitlane machine join --server " + c.Server
 	}
-	if *prompt && !cf.c.json {
-		if inv.AgentPrompt == "" {
-			return a.fail(cf.c, errors.New("the server is older than --prompt; run the install command it prints without --prompt"))
+	if *prompt && inv.AgentPrompt == "" {
+		// The code exists now; say so, so it can be used the old way rather than wasted.
+		cmd := inv.InstallCommand
+		if cmd == "" {
+			cmd = inv.JoinCommand
 		}
+		return a.fail(cf.c, fmt.Errorf("the server is older than --prompt; the code it made works with this command:\n  %s", cmd))
+	}
+	if *prompt && cf.c.json {
+		a.printJSON(map[string]any{"invite": inv, "prompt": inv.AgentPrompt, "install_command": inv.InstallCommand})
+		return 0
+	}
+	if *prompt {
 		fmt.Fprintln(a.Stdout, inv.AgentPrompt)
 		if inv.Warning != "" {
 			fmt.Fprintf(a.Stderr, "warning: %s\n", inv.Warning)

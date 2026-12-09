@@ -62,10 +62,41 @@ func TestMachineInviteOutput(t *testing.T) {
 		t.Errorf("the prompt only comes with --prompt:\n%s", out)
 	}
 
-	// --prompt prints the prompt alone, for a coding agent on the new machine.
+	// A plain invite leaves the expiry to the server (24h).
+	if req.TTL != "" {
+		t.Fatalf("plain invite sent ttl %q", req.TTL)
+	}
+
+	// --prompt prints the prompt alone, for a coding agent on the new machine, with a 1h code.
 	ta.out.b.Reset()
 	if code := ta.run("machine", "invite", "--prompt"); code != 0 || ta.out.String() != "Add this machine to Pitlane\n" {
 		t.Fatalf("--prompt: exit %d %q", code, ta.out.String())
+	}
+	req = api.InviteRequest{}
+	json.Unmarshal(f.CallsOf("machines.invite")[1].Body, &req)
+	if req.TTL != "1h" {
+		t.Fatalf("--prompt sent ttl %q, want 1h", req.TTL)
+	}
+	// An explicit --ttl wins.
+	ta.out.b.Reset()
+	if code := ta.run("machine", "invite", "--prompt", "--ttl", "3h"); code != 0 {
+		t.Fatal(code)
+	}
+	req = api.InviteRequest{}
+	json.Unmarshal(f.CallsOf("machines.invite")[2].Body, &req)
+	if req.TTL != "3h" {
+		t.Fatalf("--prompt --ttl 3h sent ttl %q", req.TTL)
+	}
+	// --prompt --json puts the prompt at the top level.
+	ta.out.b.Reset()
+	if code := ta.run("machine", "invite", "--prompt", "--json"); code != 0 {
+		t.Fatal(code)
+	}
+	var pj struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal([]byte(ta.out.String()), &pj); err != nil || pj.Prompt != "Add this machine to Pitlane" {
+		t.Fatalf("--prompt --json: %v %q", err, ta.out.String())
 	}
 
 	ta.out.b.Reset()

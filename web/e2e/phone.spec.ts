@@ -302,6 +302,9 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
           await p.getByRole("button", { name: "Add machine" }).click()
           await p.getByRole("button", { name: "Create join code" }).click()
           await expect(p.getByRole("region", { name: "Agent prompt" })).toBeVisible()
+          // Open the other commands too, so their long lines are checked for sideways scroll.
+          await p.getByText("Other ways to join").click()
+          await expect(p.locator("[data-invite-other]")).toContainText("pitlane machine join")
         },
       },
       { name: "projects", path: "/projects", ready: (p) => p.getByText(project(), { exact: true }).first() },

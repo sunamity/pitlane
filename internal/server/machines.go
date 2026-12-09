@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
@@ -45,8 +46,10 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 		}
 		ttl = d
 	}
+	// The share link goes into commands and into the agent prompt's prose: one line, no spaces.
+	req.ShareLink = strings.TrimSpace(req.ShareLink)
 	if req.ShareLink != "" {
-		if u, err := url.Parse(req.ShareLink); err != nil || u.Scheme != "https" || u.Host == "" {
+		if u, err := url.Parse(req.ShareLink); err != nil || u.Scheme != "https" || u.Host == "" || !oneToken(req.ShareLink) {
 			return nil, api.E(api.CodeBadRequest, "", "share_link %q must be an https URL (a Tailscale share link)", req.ShareLink)
 		}
 	}
@@ -77,7 +80,17 @@ func (s *Server) inviteServer(r *http.Request) (string, error) {
 		return "", api.E(api.CodeBadRequest, "set public_url in serve.yaml so machines know the server's tailnet address",
 			"this page came through the tunnel (ui_listen), whose address machines cannot join through; set public_url in serve.yaml so machines know the server's tailnet address")
 	}
-	return s.publicURL(r), nil
+	server := s.publicURL(r)
+	if !oneToken(server) {
+		return "", api.E(api.CodeBadRequest, "", "the server URL %q has spaces or control characters; fix public_url in serve.yaml", server)
+	}
+	return server, nil
+}
+
+// oneToken reports whether s is non-empty and has no whitespace or control characters, so it can
+// stand on one line of a command or a prompt.
+func oneToken(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 }
 
 // inviteResult adds the install commands and the ways onto the server's network to an invite.
@@ -142,7 +155,8 @@ func agentPrompt(res api.InviteResult, shareLink string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Add this machine to Pitlane, the test runner server at %s. Run its installer:\n\n    %s\n\n", res.Server, res.InstallCommand)
 	b.WriteString("- The installer checks Docker, Tailscale and the server, and installs what is missing only with consent. " +
-		"Without a terminal it stops and says what it would install: tell me, and only if I agree, re-run it with --yes after `sh -s --`.\n")
+		"It either stops and says what it would install, or asks [y/N]. Never answer its questions yourself: tell me what it wants to install, " +
+		"and only after I agree, re-run it with --yes after `sh -s --`.\n")
 	b.WriteString("- If it needs a sudo password or a sign-in in the browser, ask me to do that. It waits up to 5 minutes for a Tailscale sign-in, so give it that long.\n")
 	b.WriteString("- If the server does not answer, this machine is not on the server's tailnet yet.")
 	if res.GHInstallCommand != "" {

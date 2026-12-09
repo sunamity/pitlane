@@ -1,7 +1,7 @@
 import * as React from "react"
 import { useMutation } from "@tanstack/react-query"
 import { BotIcon, CheckIcon, CopyIcon, TerminalIcon } from "lucide-react"
-import { useCopy } from "@/components/bits"
+import { CopyButton, useCopy } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -39,6 +39,8 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   // The join code stays in the environment (PITLANE_JOIN_CODE), never on a command line.
   const command = inv?.install_command ?? inv?.join_command ?? ""
   const prompt = inv?.agent_prompt ?? ""
+  const gh = inv?.gh_install_command ?? ""
+  const join = inv?.join_command ?? ""
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -100,6 +102,29 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                   {breakCommand(command)}
                 </pre>
               </Block>
+              <details data-invite-other className="group rounded-md border px-3 py-2 text-2xs text-muted-foreground">
+                <summary className="cursor-pointer text-xs font-medium text-foreground/90 select-none">Other ways to join</summary>
+                <div className="mt-2 grid min-w-0 gap-2.5">
+                  {[
+                    { label: "Not on the server's tailnet yet, with gh signed in (it sets up Tailscale first):", cmd: gh, what: "gh install command" },
+                    { label: "Pitlane already installed on the machine:", cmd: join, what: "join command" },
+                  ]
+                    .filter((c) => c.cmd && c.cmd !== command)
+                    .map((c) => (
+                      <div key={c.what} className="grid min-w-0 gap-1">
+                        <span className="text-pretty">{c.label}</span>
+                        <div className="flex min-w-0 items-start gap-2 rounded-md border bg-subtle px-3 py-2">
+                          <code className="min-w-0 flex-1 font-mono text-xs break-all text-foreground">{c.cmd}</code>
+                          <CopyButton text={c.cmd} label={`Copy ${c.what}`} message="Command copied" />
+                        </div>
+                      </div>
+                    ))}
+                  <p className="text-pretty">
+                    Own Tailscale account: ask the server's admin to share the server machine with you, accept the share link, then run the install command. For a CPU or memory budget, or a share link inside the gh command, create the invite with{" "}
+                    <code className="font-mono break-words">pitlane machine invite --cpus N --memory 8GiB --share-link URL</code>.
+                  </p>
+                </div>
+              </details>
               <p data-invite-meta className="text-2xs text-pretty text-muted-foreground">
                 Works once · expires {formatDateTime(inv.expires_at)}. The command needs the server's tailnet; the prompt also covers a machine that is not on it yet. Jobs get all CPUs and half the memory; change that on this page later.
               </p>
@@ -126,7 +151,7 @@ function Block({ icon, title, text, what, primary, children }: { icon: React.Rea
           {icon}
           {title}
         </span>
-        <Button size="xs" variant={primary ? "default" : "outline"} className={primary ? undefined : "bg-background shadow-none"} onClick={() => copy(text, `${what} copied`)} aria-label={`Copy ${what.toLowerCase()}`}>
+        <Button size="xs" variant={primary ? "default" : "outline"} className={primary ? undefined : "bg-background shadow-none"} onClick={() => copy(text, `${what} copied`)} aria-label={primary || copied ? undefined : `Copy ${what.toLowerCase()}`}>
           {copied ? <CheckIcon /> : <CopyIcon />}
           {copied ? "Copied" : primary ? "Copy prompt" : "Copy"}
         </Button>
