@@ -2,7 +2,7 @@
 // round's evidence with them, issues their body's and each comment's.
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
-import { ChevronLeftIcon, ChevronRightIcon, ExternalLinkIcon, XIcon } from "lucide-react"
+import { ChevronLeftIcon, ChevronRightIcon, ExternalLinkIcon, SquareDashedMousePointerIcon, XIcon } from "lucide-react"
 import { httpUrl } from "@/components/bits"
 import * as api from "@/lib/api/client"
 import type { Attachment } from "@/lib/api/types"
@@ -43,7 +43,16 @@ function distinct(images: Attachment[]): Distinct {
 
 const tagsOf = (a: Attachment, d: Distinct) => [d.role ? a.role : "", d.variant ? a.variant : ""].filter(Boolean).map((t) => cap(t!))
 
-function Tile({ a, tags, onOpen }: { a: Attachment; tags: string[]; onOpen: () => void }) {
+/** Marking the screenshots (a pending approval's decider): how many marks each has, which one is
+ * being marked, and opening one to mark it. */
+export interface MarkHooks {
+  counts: Record<string, number>
+  open?: string
+  onMark: (a: Attachment) => void
+}
+
+function Tile({ a, tags, onOpen, mark }: { a: Attachment; tags: string[]; onOpen: () => void; mark?: MarkHooks }) {
+  const count = mark?.counts[a.id] ?? 0
   const [loaded, setLoaded] = React.useState(false)
   return (
     <figure className="min-w-0" data-attachment={a.id} data-variant={a.variant} data-role={a.role}>
@@ -81,6 +90,21 @@ function Tile({ a, tags, onOpen }: { a: Attachment; tags: string[]; onOpen: () =
           )}
         </figcaption>
       )}
+      {mark && (
+        <button
+          type="button"
+          onClick={() => mark.onMark(a)}
+          aria-pressed={mark.open === a.id}
+          data-mark-open={a.id}
+          className={cn(
+            "mt-1 -ml-1.5 inline-flex h-8 items-center gap-1.5 rounded-md px-1.5 text-xs outline-none hover:bg-hover hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 md:h-7",
+            mark.open === a.id ? "bg-muted text-foreground" : count ? "text-foreground" : "text-muted-foreground",
+          )}
+        >
+          <SquareDashedMousePointerIcon className="size-3.5" />
+          {count ? plural(count, "mark") : "Mark"}
+        </button>
+      )}
     </figure>
   )
 }
@@ -90,7 +114,7 @@ type VariantFilter = "all" | "light" | "dark"
 /** Screenshots as a contact sheet: small tiles of one size, as many per row as fit (larger ones
  * when there are only a few), each with its caption. A tap opens the lightbox. With both light and
  * dark screenshots, a filter shows one theme. */
-export function Gallery({ images }: { images: Attachment[] }) {
+export function Gallery({ images, mark }: { images: Attachment[]; mark?: MarkHooks }) {
   const [open, setOpen] = React.useState<number | null>(null)
   const [variant, setVariant] = React.useState<VariantFilter>("all")
   if (images.length === 0) return null
@@ -126,7 +150,7 @@ export function Gallery({ images }: { images: Attachment[] }) {
         className={cn("grid gap-x-3 gap-y-4", images.length > 3 ? "grid-cols-[repeat(auto-fill,minmax(8rem,1fr))]" : "grid-cols-[repeat(auto-fill,minmax(14rem,1fr))]")}
       >
         {shown.map((a, i) => (
-          <Tile key={a.id} a={a} tags={tags(a)} onOpen={() => setOpen(i)} />
+          <Tile key={a.id} a={a} tags={tags(a)} onOpen={() => setOpen(i)} mark={mark} />
         ))}
       </div>
       <Lightbox images={shown} tags={tags} index={open} onIndex={setOpen} />
@@ -271,14 +295,15 @@ function Links({ links }: { links: Attachment[] }) {
 
 /** Attachments shown together: an approval round's evidence, an issue body's or a comment's
  * screenshots, videos and links. `empty` is said when there are none (nothing by default). */
-export function Evidence({ attachments, empty, className }: { attachments: Attachment[]; empty?: string; className?: string }) {
+export function Evidence({ attachments, empty, className, mark, children }: { attachments: Attachment[]; empty?: string; className?: string; mark?: MarkHooks; children?: React.ReactNode }) {
   const images = orderedImages(attachments)
   const videos = attachments.filter((a) => a.kind === "video" && !a.url)
   const links = attachments.filter((a) => !!a.url)
   if (attachments.length === 0) return empty ? <p className="text-sm text-muted-foreground">{empty}</p> : null
   return (
     <div className={cn("space-y-4", className)}>
-      <Gallery images={images} />
+      <Gallery images={images} mark={mark} />
+      {children}
       {videos.length > 0 && <Videos videos={videos} />}
       {links.length > 0 && <Links links={links} />}
     </div>

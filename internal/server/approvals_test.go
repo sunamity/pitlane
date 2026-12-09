@@ -684,7 +684,7 @@ func TestAttachmentsKeptAndDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.srv.store.DecideApproval(ctx, api.DefaultOrg, "demo", subject, api.DecideRequest{Decision: api.ApprovalApproved, Request: r.Request, Evidence: r.Evidence, HeadSHA: r.HeadSHA}, "owner"); err != nil {
+	if _, err := h.srv.store.DecideApproval(ctx, api.DefaultOrg, "demo", subject, api.DecideRequest{Decision: api.ApprovalApproved, Request: r.Request, Evidence: r.Evidence, HeadSHA: r.HeadSHA}, store.AttachLimits{}, "owner"); err != nil {
 		t.Fatal(err)
 	}
 	h.fail("DELETE", "/v1/attachments/"+b.ID, agent, nil, api.CodeConflict)

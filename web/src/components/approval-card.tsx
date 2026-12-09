@@ -15,6 +15,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import { Evidence, orderedImages } from "@/components/attachments"
+import { DraftMarks, Marker, MarksView, marksCount, numbered, type DraftMark } from "@/components/marks"
 import { Avatar, CommitChip, httpUrl, SubjectRef } from "@/components/bits"
 import { CollapsibleMarkdown, Markdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
@@ -24,7 +25,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
 import { ApiError } from "@/lib/api/http"
-import type { Approval, ApprovalEntry } from "@/lib/api/types"
+import type { Approval, ApprovalEntry, Attachment } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { formatAgo, formatDateTime, plural, shortSha } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -52,19 +53,29 @@ const approvalTitle = (a: Approval) => a.title || a.branch || a.subject
 
 // ---- deciding ----
 
-function Decide({ a }: { a: Approval }) {
+function Decide({ a, marks }: { a: Approval; marks: DraftMark[] }) {
   const qc = useQueryClient()
   const [mode, setMode] = React.useState<"idle" | "changes">("idle")
   const [comment, setComment] = React.useState("")
   const ref = React.useRef<HTMLTextAreaElement>(null)
   const what = a.pr ? `#${a.pr}` : approvalTitle(a)
+  // Changes requested need something said: the comment, or a mark's.
+  const said = !!comment.trim() || marks.some((x) => x.text?.trim())
   const m = useMutation({
-    mutationFn: (decision: "approved" | "changes_requested") => api.approvalsDecide(a.project, a.subject, { decision, comment: comment.trim() || undefined, request: a.request ?? 0, evidence: a.evidence, head_sha: a.head_sha }),
+    mutationFn: (decision: "approved" | "changes_requested") =>
+      api.approvalsDecide(a.project, a.subject, {
+        decision,
+        comment: comment.trim() || undefined,
+        request: a.request ?? 0,
+        evidence: a.evidence,
+        head_sha: a.head_sha,
+        marks: marks.length ? marks.map(({ id: _, ...x }) => x) : undefined,
+      }),
     onSuccess: (r) => {
       // Off the pending list at once; the approval.decided event refreshes the rest.
       qc.setQueryData<Approval[]>(q.approvals().queryKey, (old) => old?.filter((x) => x.id !== r.id))
       toast(r.state === "approved" ? `Approved ${what}` : `Asked for changes on ${what}`, {
-        description: r.state === "approved" ? "The agent's wait ends with approval." : "The agent reads your comment.",
+        description: r.state === "approved" ? "The agent's wait ends with approval." : marks.length ? "The agent reads your comment and marks." : "The agent reads your comment.",
       })
     },
     onError: (e) => {
@@ -80,6 +91,11 @@ function Decide({ a }: { a: Approval }) {
       data-decide
       className="sticky bottom-0 z-10 -mx-4 -mb-4 border-t bg-background/95 px-4 pt-3 pb-[max(env(safe-area-inset-bottom),12px)] backdrop-blur supports-[backdrop-filter]:bg-background/80 md:static md:mx-0 md:mb-0 md:border-t-0 md:bg-transparent md:p-0 md:backdrop-blur-none"
     >
+      {marks.length > 0 && (
+        <p className="mb-2 text-xs text-muted-foreground" data-marks-count={marks.length}>
+          {marksCount(marks.length)} on the screenshots go{marks.length === 1 ? "es" : ""} with your decision{mode === "changes" ? "" : ", also with Approve (as notes)"}.
+        </p>
+      )}
       {mode === "changes" && (
         <div className="mb-2.5 space-y-1.5">
           <Textarea
@@ -88,10 +104,10 @@ function Decide({ a }: { a: Approval }) {
             onChange={(e) => setComment(e.target.value)}
             maxLength={8192}
             rows={3}
-            placeholder="What should change? The agent reads this."
+            placeholder={marks.length ? "Anything else? Your marks go with it. The agent reads this." : "What should change? The agent reads this. Mark spots on the screenshots to point at them."}
             aria-label="What should change"
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && comment.trim()) m.mutate("changes_requested")
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && said) m.mutate("changes_requested")
               if (e.key === "Escape") setMode("idle")
             }}
           />
@@ -103,7 +119,7 @@ function Decide({ a }: { a: Approval }) {
             <Button variant="outline" className="h-10 md:h-8" onClick={() => setMode("idle")} disabled={m.isPending}>
               Cancel
             </Button>
-            <Button variant="destructive" className="h-10 md:h-8" disabled={!comment.trim() || m.isPending} onClick={() => m.mutate("changes_requested")} data-send-changes>
+            <Button variant="destructive" className="h-10 md:h-8" disabled={!said || m.isPending} onClick={() => m.mutate("changes_requested")} data-send-changes>
               <MessageSquareIcon />
               Request changes
             </Button>
@@ -145,6 +161,15 @@ function Entry({ e, now }: { e: ApprovalEntry; now: number }) {
         {e.round > 1 && <span className="text-faint">· round {e.round}</span>}
       </div>
       {e.comment && <Markdown source={e.comment} className="mt-1 border-l-2 pl-2.5 text-xs leading-5 text-foreground/80" />}
+      {(e.marks?.length ?? 0) > 0 && (
+        <ol className="mt-1 space-y-0.5 border-l-2 pl-2.5 text-xs leading-5 text-foreground/80" data-entry-marks>
+          {e.marks!.map((m) => (
+            <li key={m.n} className="wrap-anywhere">
+              <span className="font-medium tabular">{m.n}.</span> <span className="text-muted-foreground">{m.screenshot}:</span> {m.text || <span className="text-muted-foreground italic">No comment</span>}
+            </li>
+          ))}
+        </ol>
+      )}
     </li>
   )
 }
@@ -232,13 +257,73 @@ function DecisionLine({ a, now }: { a: Approval; now: number }) {
         {d.head_sha && <span className="font-mono text-2xs text-muted-foreground">at {shortSha(d.head_sha)}</span>}
       </div>
       {d.comment && <Markdown source={d.comment} className="mt-1.5 text-sm" />}
+      {(d.marks?.length ?? 0) > 0 && <MarksView marks={d.marks!} attachments={a.attachments} marked={d.marked} className="mt-2.5" />}
     </div>
   )
+}
+
+/** The previous round's decision, next to the new evidence: its comment and its marks on the old
+ * screenshots, so the person checks they were addressed. */
+function PreviousRound({ a }: { a: Approval }) {
+  const full = useQuery({ ...q.approval(a.project, a.subject), enabled: a.round > 1 && !a.history })
+  const src = a.history ? a : full.data
+  const prev = src?.history?.findLast((e) => e.kind === "decided" && e.round === a.round - 1)
+  const [open, setOpen] = React.useState(true)
+  if (!prev || (!prev.comment && !prev.marks?.length)) return null
+  const n = prev.marks?.length ?? 0
+  const earlier: Attachment[] = src?.earlier ?? []
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <section className="rounded-lg border border-dashed px-3 py-2" data-previous-round={prev.round}>
+        <CollapsibleTrigger className="group flex w-full items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground" data-previous-toggle>
+          <HistoryIcon className="size-3.5" />
+          <span className="font-medium text-foreground">
+            Previous round{n > 0 ? `: ${n} ${n === 1 ? "comment" : "comments"}` : ""}
+          </span>
+          <span className="truncate">
+            · {prev.decision === "approved" ? "approved" : "changes requested"} by {prev.by}
+          </span>
+          <ChevronDownIcon className="ml-auto size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-180" />
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          {prev.comment && <Markdown source={prev.comment} className="mt-2 border-l-2 pl-2.5 text-sm text-foreground/85" />}
+          {n > 0 && <MarksView marks={prev.marks!} attachments={earlier} marked={prev.marked} className="mt-2.5 pb-1" />}
+        </CollapsibleContent>
+      </section>
+    </Collapsible>
+  )
+}
+
+/** The marks a decider draws before deciding: the screenshot being marked, and the rest listed. */
+function useDraftMarks() {
+  const [marks, setMarks] = React.useState<DraftMark[]>([])
+  const [open, setOpen] = React.useState<string | undefined>()
+  const seq = React.useRef(0)
+  return {
+    marks,
+    open,
+    setOpen,
+    add: (m: Omit<DraftMark, "id">) => {
+      const id = `m${++seq.current}`
+      setMarks((ms) => [...ms, { ...m, id }])
+      return id
+    },
+    change: (id: string, text: string) => setMarks((ms) => ms.map((m) => (m.id === id ? { ...m, text } : m))),
+    remove: (id: string) => setMarks((ms) => ms.filter((m) => m.id !== id)),
+  }
 }
 
 export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; canDecide: boolean }) {
   const url = httpUrl(a.url)
   const pending = a.state === "pending"
+  const marking = pending && canDecide
+  const dm = useDraftMarks()
+  const images = orderedImages(a.attachments)
+  // Marks of screenshots no longer in the round (deleted meanwhile) are dropped: the server would refuse them.
+  const marks = numbered(dm.marks.filter((m) => images.some((x) => x.id === m.attachment)))
+  const counts: Record<string, number> = {}
+  for (const m of marks) counts[m.attachment] = (counts[m.attachment] ?? 0) + 1
+  const openShot = images.find((x) => x.id === dm.open)
   return (
     <article
       id={`approval-${a.id}`}
@@ -296,10 +381,18 @@ export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; 
       </header>
       <div className="space-y-4 px-4 pb-4">
         {a.summary && <CollapsibleMarkdown source={a.summary} collapsedHeight={132} data-summary />}
-        <Evidence attachments={a.attachments} empty="No screenshots, videos or links attached." />
+        <Evidence
+          attachments={a.attachments}
+          empty="No screenshots, videos or links attached."
+          mark={marking ? { counts, open: dm.open, onMark: (x) => dm.setOpen(dm.open === x.id ? undefined : x.id) } : undefined}
+        >
+          {marking && openShot && <Marker key={openShot.id} a={openShot} marks={marks} onAdd={dm.add} onChange={dm.change} onDelete={dm.remove} onClose={() => dm.setOpen(undefined)} />}
+          {marking && <DraftMarks marks={marks.filter((m) => m.attachment !== dm.open)} images={images} onChange={dm.change} onDelete={dm.remove} onOpen={dm.setOpen} />}
+        </Evidence>
+        {a.round > 1 && <PreviousRound a={a} />}
         <DecisionLine a={a} now={now} />
         <History a={a} now={now} />
-        {pending && canDecide && <Decide a={a} />}
+        {marking && <Decide a={a} marks={marks} />}
       </div>
     </article>
   )

@@ -198,8 +198,15 @@ type Store interface {
 	RequestApproval(ctx context.Context, org string, in ApprovalInput) (api.Approval, error)
 	// DecideApproval decides the pending request: conflict when nothing is pending, or when
 	// d.Request, d.Evidence or d.HeadSHA name another request, evidence or head than now; forbidden when actor
-	// requested or attached to the round. The decision records the request's commit.
-	DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) (api.Approval, error)
+	// requested or attached to the round. The decision records the request's commit. Its marks
+	// (store.CheckMarks) must name image files of the round (bad_request otherwise); d.Marked are
+	// the screenshots the caller drew them on, whose files the decision then names: those that
+	// fit under the caps (lim) with the stored attachments, the others not (the caller removes
+	// the files the decision does not name).
+	DecideApproval(ctx context.Context, org, project, subject string, d api.DecideRequest, lim AttachLimits, actor string) (api.Approval, error)
+	// CheckDecide runs DecideApproval's checks and records nothing: callers check a decision
+	// before drawing its marks.
+	CheckDecide(ctx context.Context, org, project, subject string, d api.DecideRequest, actor string) error
 	// Approval is one subject's approval with its history and earlier rounds' attachments
 	// (not_found when there is none).
 	Approval(ctx context.Context, org, project, subject string) (api.Approval, error)
@@ -215,12 +222,16 @@ type Store interface {
 	// With openOnly it deletes only from a round not yet decided (conflict otherwise), checked in
 	// the transaction; an issue's attachment has no rounds to decide.
 	DeleteAttachment(ctx context.Context, org, id, actor string, openOnly bool) (api.Attachment, error)
+	// MarkedImages are the marked copies of a screenshot attachment (api.MarkedImage, one per
+	// decision that marked it). DeleteAttachment deletes them with the attachment.
+	MarkedImages(ctx context.Context, org, attachment string) ([]api.MarkedImage, error)
 	// PurgeApprovals deletes approvals decided before `before`, or whose pull request closed or
-	// merged before it, with their history and attachments; it returns the stored attachments
-	// it deleted, whose files the caller removes, and how many approvals went.
+	// merged before it, with their history, attachments and marked screenshots; it returns the
+	// stored files it deleted (marked screenshots as attachments of their project), whose files
+	// the caller removes, and how many approvals went.
 	PurgeApprovals(ctx context.Context, org string, before time.Time) ([]api.Attachment, int, error)
-	// AttachmentFiles lists every stored attachment's project and file, for sweeping files
-	// no row names.
+	// AttachmentFiles lists every stored attachment's and marked screenshot's project and file,
+	// for sweeping files no row names.
 	AttachmentFiles(ctx context.Context, org string) (map[string]map[string]bool, error)
 
 	// Issues (architecture, "Issues"): per project, numbered from 1 and never reused, each with

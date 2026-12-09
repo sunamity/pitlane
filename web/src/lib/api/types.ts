@@ -745,6 +745,9 @@ export interface ApprovalEntry {
   summary?: string
   decision?: "approved" | "changes_requested"
   comment?: string
+  /** A decision's marks on the round's screenshots, and the screenshots drawn with them. */
+  marks?: ApprovalMark[] | null
+  marked?: MarkedImage[] | null
   source?: string
 }
 
@@ -754,6 +757,37 @@ export interface ApprovalDecision {
   at: string
   head_sha?: string
   comment?: string
+  marks?: ApprovalMark[] | null
+  marked?: MarkedImage[] | null
+}
+
+/** A comment on a spot of a screenshot of the round decided. Coordinates are fractions (0 to 1)
+ * of the screenshot's width and height, from its top left. */
+export interface ApprovalMark {
+  /** Its number, from 1, as drawn on the screenshot. */
+  n: number
+  attachment: string
+  shape?: "rect" | "arrow"
+  /** The box (of an arrow: the box around it). */
+  x: number
+  y: number
+  w: number
+  h: number
+  /** An arrow's tail and head. */
+  points?: [number, number][] | null
+  /** Plain text the decider wrote. */
+  text?: string
+  /** The screenshot's name: its caption, role and variant. */
+  screenshot?: string
+}
+
+/** A screenshot with a decision's marks drawn on it by the server (attachments.marked at path). */
+export interface MarkedImage {
+  attachment: string
+  screenshot: string
+  marks: number[]
+  path: string
+  size: number
 }
 
 /** approvals.list / approvals.get: one subject's approval (a pull request, or a branch). */

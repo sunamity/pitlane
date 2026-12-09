@@ -192,7 +192,9 @@ test("issues: list and filters, board, issue page, new issue, read login, phone"
     await expect(row(page, sync.key)).toBeVisible()
     await expect(row(page, vat.key)).toHaveCount(0)
     await page.goto("/issues")
+    await expect(row(page, webhooks.key)).toBeVisible() // the page is up, and its keys with it
     await page.keyboard.press("/")
+    await expect(page.getByRole("textbox", { name: "Filter issues" })).toBeFocused()
     await page.keyboard.type("webhook")
     await expect.poll(() => keysShown(page)).toEqual([webhooks.key])
     await expect(page).toHaveURL(/q=webhook/)

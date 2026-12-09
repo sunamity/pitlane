@@ -3,6 +3,7 @@ import { json, raw, upload, type Query } from "./http"
 import type {
   AgentSession,
   Approval,
+  ApprovalMark,
   ApplyResult,
   ApproveRequest,
   Attachment,
@@ -83,8 +84,14 @@ export const approvalsList = (state: "pending" | "decided") => json<Approval[]>(
 export const approvalsGet = (project: string, subject: string) => json<Approval>("GET", approvalPath(project, subject))
 /** approvals.decide, naming the request, evidence and head commit the card showed: the server
  * refuses (conflict) when any changed, and only a person's web session may decide. */
-export const approvalsDecide = (project: string, subject: string, d: { decision: "approved" | "changes_requested"; comment?: string; request: number; evidence: number; head_sha?: string }) =>
+export const approvalsDecide = (
+  project: string,
+  subject: string,
+  d: { decision: "approved" | "changes_requested"; comment?: string; request: number; evidence: number; head_sha?: string; marks?: NewMark[] },
+) =>
   json<Approval>("POST", `${approvalPath(project, subject)}/decide`, { body: d })
+/** A mark as a decision sends it: the server numbers them in order. */
+export type NewMark = Pick<ApprovalMark, "attachment" | "shape" | "x" | "y" | "w" | "h" | "points" | "text">
 /** The URL of a stored attachment's file (the session cookie authenticates it). */
 export const attachmentUrl = (id: string) => `/v1/attachments/${enc(id)}`
 

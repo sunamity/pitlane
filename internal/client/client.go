@@ -5,15 +5,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -551,4 +555,110 @@ func (c *Client) AttachFile(ctx context.Context, project, subject string, meta u
 	}
 	defer f.Close()
 	return c.Attach(ctx, project, subject, meta, f)
+}
+
+// Marked downloads a screenshot with decision seq's marks drawn on it (attachments.marked) into w.
+func (c *Client) Marked(ctx context.Context, attachment string, seq int, w io.Writer) error {
+	return c.Do(ctx, "attachments.marked", map[string]string{"id": attachment, "decision": strconv.Itoa(seq)}, nil, nil, w)
+}
+
+// MarkedFile is a marked screenshot saved to a local file.
+type MarkedFile struct {
+	Path       string `json:"path"`       // the local PNG
+	Attachment string `json:"attachment"` // the screenshot marked
+	Screenshot string `json:"screenshot"`
+	Marks      []int  `json:"marks"` // the numbers drawn on it
+}
+
+// SaveMarked downloads the marked screenshots of decision d into dir (MarkedDir when ""), a
+// private directory (PrivateDir), as <project>-<subject>-r<round>-<attachment>-marked.png
+// (MarkedName). Each is written to a new file of its own (mode 0600), then renamed into place: a
+// file or link already at that name is replaced, never written through.
+func (c *Client) SaveMarked(ctx context.Context, a api.Approval, d *api.ApprovalEntry, dir string) ([]MarkedFile, error) {
+	if d == nil || len(d.Marked) == 0 {
+		return nil, nil
+	}
+	var err error
+	if dir == "" {
+		dir, err = MarkedDir()
+	} else {
+		err = PrivateDir(dir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []MarkedFile
+	for _, m := range d.Marked {
+		path := filepath.Join(dir, MarkedName(a.Project, a.Subject, d.Round, m.Attachment))
+		f, err := os.CreateTemp(dir, ".marked-*.png") // O_EXCL, 0600
+		if err != nil {
+			return out, err
+		}
+		err = c.Marked(ctx, m.Attachment, d.Seq, f)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = os.Rename(f.Name(), path)
+		}
+		if err != nil {
+			os.Remove(f.Name())
+			return out, err
+		}
+		out = append(out, MarkedFile{Path: path, Attachment: m.Attachment, Screenshot: m.Screenshot, Marks: m.Marks})
+	}
+	return out, nil
+}
+
+// markedNameMax bounds the project and subject part of a marked screenshot's file name, in bytes:
+// the whole name stays well under the 255 bytes file systems allow.
+const markedNameMax = 120
+
+// MarkedName is the file name of attachment's marked screenshot in a decision of round: the
+// project and subject (a long one shortened, with a hash of it kept unique) and the attachment.
+func MarkedName(project, subject string, round int, attachment string) string {
+	safe := strings.NewReplacer("/", "-", ":", "-", "\\", "-", " ", "-").Replace
+	name := safe(project + "-" + subject)
+	if len(name) > markedNameMax {
+		sum := sha256.Sum256([]byte(name))
+		cut := markedNameMax - 13
+		for cut > 0 && !utf8.RuneStart(name[cut]) {
+			cut--
+		}
+		name = name[:cut] + "-" + hex.EncodeToString(sum[:6])
+	}
+	return fmt.Sprintf("%s-r%d-%s-marked.png", name, round, safe(attachment))
+}
+
+// MarkedDir is where an agent's tools save the marked screenshots of a decision: pitlane/marked
+// in the user's cache directory, private to the user (PrivateDir).
+func MarkedDir() (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("no directory to save the marked screenshots in: %w", err)
+	}
+	dir := filepath.Join(cache, "pitlane", "marked")
+	return dir, PrivateDir(dir)
+}
+
+// PrivateDir makes dir (mode 0700) when it is missing, and refuses one that is a symbolic link
+// or another user's; one the group or others may open is made the user's alone (chmod 0700).
+func PrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory (a symbolic link?): remove it", dir)
+	}
+	if err := checkOwner(dir, fi); err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return os.Chmod(dir, 0o700)
+	}
+	return nil
 }
