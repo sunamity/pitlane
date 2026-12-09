@@ -82,12 +82,16 @@ case $3 in
 tailscale-app) mkdir -p "$PITLANE_APPS_DIR/Tailscale.app/Contents/MacOS" && cp "$STUB_DIR/tailscale" "$PITLANE_APPS_DIR/Tailscale.app/Contents/MacOS/Tailscale" ;;
 orbstack) mkdir -p "$PITLANE_APPS_DIR/OrbStack.app" ;;
 esac`,
+	// launchctl print gui/UID answers while the user has a desktop session (state/no-gui: none,
+	// as on a build machine reached over SSH).
 	"launchctl": `#!/bin/sh
-echo "launchctl $*" >>"$STUB_LOG"`,
+echo "launchctl $*" >>"$STUB_LOG"
+case $1 in print) [ ! -f "$STUB_STATE/no-gui" ] ;; esac`,
 	// ditto -x -k ZIP DIR: the test's zip is a stand-in; it unpacks to a bundle whose
-	// executable is the zip's content.
+	// executable is the zip's content (state/bad-zip: a zip that does not unpack).
 	"ditto": `#!/bin/sh
 echo "ditto $*" >>"$STUB_LOG"
+[ -f "$STUB_STATE/bad-zip" ] && { echo "ditto: Couldn't read PKZip signature" >&2; exit 1; }
 mkdir -p "$4/Pitlane.app/Contents/MacOS" && cp "$3" "$4/Pitlane.app/Contents/MacOS/Pitlane" && chmod 0755 "$4/Pitlane.app/Contents/MacOS/Pitlane"`,
 	"pkill": `#!/bin/sh
 echo "pkill $*" >>"$STUB_LOG"
@@ -924,16 +928,17 @@ func (e *env) serveApp(content string) string {
 	return file
 }
 
-// On macOS the installer installs the menu bar app into ~/Applications, verified against the
-// signed SHA256SUMS like the binary, and opens it once; a rerun keeps an app that is current;
-// --no-app skips it; a release without the app is installed without it.
+// The menu bar app is opt-in (--app, for a person's Mac): the installer then installs it into
+// ~/Applications, verified against the signed SHA256SUMS like the binary, and opens it once; a
+// rerun keeps an app that is current; a release without the app is installed without it. By
+// default (a build machine), and with the old --no-app, there is no app.
 func TestInstallMacApp(t *testing.T) {
 	for _, sh := range shells(t) {
 		t.Run(filepath.Base(sh), func(t *testing.T) {
 			e := newEnv(t, "darwin", "arm64")
 			e.asUser()
 			e.touch("docker-up")
-			code, out := e.install(sh, "--server", e.url, "--code", "c", "--no-service")
+			code, out := e.install(sh, "--server", e.url, "--code", "c", "--no-service", "--app")
 			if code != 0 {
 				t.Fatalf("exit %d:\n%s", code, out)
 			}
@@ -944,7 +949,7 @@ func TestInstallMacApp(t *testing.T) {
 			}
 
 			e.serveApp(fakeApp)
-			code, out = e.install(sh, "--server", e.url, "--code", "c", "--no-service")
+			code, out = e.install(sh, "--server", e.url, "--code", "c", "--no-service", "--app")
 			if code != 0 {
 				t.Fatalf("exit %d:\n%s", code, out)
 			}
@@ -961,7 +966,7 @@ func TestInstallMacApp(t *testing.T) {
 
 			// Again: the app matches SHA256SUMS, so it is neither downloaded nor opened again.
 			os.WriteFile(e.log, nil, 0o644)
-			code, out = e.install(sh, "--server", e.url, "--code", "c", "--no-service")
+			code, out = e.install(sh, "--server", e.url, "--code", "c", "--no-service", "--app")
 			if code != 0 {
 				t.Fatalf("rerun exit %d:\n%s", code, out)
 			}
@@ -971,25 +976,83 @@ func TestInstallMacApp(t *testing.T) {
 			}
 		})
 	}
-	t.Run("no-app", func(t *testing.T) {
-		e := newEnv(t, "darwin", "amd64")
-		e.asUser()
-		e.touch("docker-up")
-		e.serveApp(fakeApp)
-		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--no-app")
-		if code != 0 {
-			t.Fatalf("exit %d:\n%s", code, out)
-		}
-		if strings.Contains(out, "menu bar app") || strings.Contains(e.calls(), "ditto") {
-			t.Fatalf("--no-app installed the app:\n%s\n%s", out, e.calls())
-		}
-	})
+	// Without --app (a build machine), or with the old --no-app, there is no app.
+	for _, args := range [][]string{nil, {"--no-app"}} {
+		t.Run("default "+strings.Join(args, " "), func(t *testing.T) {
+			e := newEnv(t, "darwin", "amd64")
+			e.asUser()
+			e.touch("docker-up")
+			e.serveApp(fakeApp)
+			code, out := e.install(shells(t)[0], append([]string{"--server", e.url, "--code", "c", "--no-service"}, args...)...)
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			if strings.Contains(out, "menu bar app") || strings.Contains(e.calls(), "ditto") || strings.Contains(e.calls(), "open ") {
+				t.Fatalf("installed the app without --app:\n%s\n%s", out, e.calls())
+			}
+			if !strings.Contains(e.calls(), "machine join") {
+				t.Fatalf("no join:\n%s", e.calls())
+			}
+		})
+	}
 	t.Run("linux", func(t *testing.T) {
 		e := newEnv(t, "linux", "amd64")
 		e.touch("docker-up")
 		e.serveApp(fakeApp)
-		if code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service"); code != 0 || strings.Contains(out, "menu bar app") {
+		if code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--app"); code != 0 || strings.Contains(out, "menu bar app") {
 			t.Fatalf("exit %d:\n%s", code, out)
+		}
+	})
+	// --app on a Mac where the user has no desktop session (a build machine over SSH): no app,
+	// and the machine is still set up.
+	t.Run("no desktop session", func(t *testing.T) {
+		e := newEnv(t, "darwin", "arm64")
+		e.asUser()
+		e.touch("docker-up")
+		e.touch("no-gui")
+		e.serveApp(fakeApp)
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--app")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "output", out, "not installing the menu bar app: tester has no desktop session")
+		if strings.Contains(e.calls(), "ditto") || strings.Contains(e.calls(), "open ") || !strings.Contains(e.calls(), "machine join") {
+			t.Fatalf("calls:\n%s", e.calls())
+		}
+	})
+	// The app is optional: SHA256SUMS lists it but the server cannot hand it out (404), so the
+	// installer warns and still joins.
+	t.Run("download fails", func(t *testing.T) {
+		e := newEnv(t, "darwin", "arm64")
+		e.asUser()
+		e.touch("docker-up")
+		os.Remove(e.serveApp(fakeApp))
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--app")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "output", out, "warning: could not download "+api.MacAppFile+" although the server's SHA256SUMS lists it; continuing without the menu bar app")
+		if strings.Contains(out, "app:     ") || strings.Contains(e.calls(), "open ") || !strings.Contains(e.calls(), "machine join") {
+			t.Fatalf("output:\n%s\ncalls:\n%s", out, e.calls())
+		}
+		if _, err := os.Stat(filepath.Join(e.vars["HOME"], "Applications", "Pitlane.app")); err == nil {
+			t.Fatal("an app after a failed download")
+		}
+	})
+	// A zip that matches SHA256SUMS but does not unpack: the same.
+	t.Run("unpack fails", func(t *testing.T) {
+		e := newEnv(t, "darwin", "arm64")
+		e.asUser()
+		e.touch("docker-up")
+		e.touch("bad-zip")
+		e.serveApp(fakeApp)
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--app")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "output", out, "warning: could not unpack Pitlane.app from "+api.MacAppFile+"; continuing without the menu bar app")
+		if strings.Contains(e.calls(), "open ") || !strings.Contains(e.calls(), "machine join") {
+			t.Fatalf("calls:\n%s", e.calls())
 		}
 	})
 	// A zip that does not match the signed SHA256SUMS stops the installer before the join.
@@ -999,7 +1062,7 @@ func TestInstallMacApp(t *testing.T) {
 		e.touch("docker-up")
 		file := e.serveApp(fakeApp)
 		os.WriteFile(file, []byte(fakeApp+"# evil\n"), 0o644)
-		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service")
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--app")
 		if code == 0 || !strings.Contains(out, "checksum mismatch for "+api.MacAppFile) {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
@@ -1012,7 +1075,7 @@ func TestInstallMacApp(t *testing.T) {
 		e.asUser()
 		e.touch("docker-up")
 		e.serveApp(fakeApp)
-		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--dry-run")
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--dry-run", "--app")
 		if code != 0 {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
