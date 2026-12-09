@@ -120,6 +120,19 @@ func TestDownloads(t *testing.T) {
 			t.Errorf("%s: %d %q", p, status, body)
 		}
 	}
+	if resp, _ := h.do("GET", "/dl/"+api.MacAppFile, "", nil); resp.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("%s: content type %q", api.MacAppFile, resp.Header.Get("Content-Type"))
+	}
+	// The macOS app is optional (releases before it have none): doctor does not miss it.
+	os.Remove(filepath.Join(dir, api.MacAppFile))
+	h.fail("GET", "/dl/"+api.MacAppFile, "", nil, api.CodeNotFound)
+	h.call("GET", "/v1/doctor", h.admin, nil, &d)
+	for _, c := range d.Checks {
+		if c.Name == "downloads" && strings.Contains(c.Detail, "missing") {
+			t.Fatalf("doctor downloads without the optional app: %+v", c)
+		}
+	}
+
 	// A directory under an allowed name is not served either.
 	os.Remove(filepath.Join(dir, "pitlane-linux-arm64"))
 	os.Mkdir(filepath.Join(dir, "pitlane-linux-arm64"), 0o755)

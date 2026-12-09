@@ -12,7 +12,8 @@
 #
 # It checks for Tailscale and a container runtime (and Homebrew on macOS), installs what is
 # missing after asking, signs in to Tailscale, starts the runtime, waits for the server, downloads
-# pitlane from the server, joins, and runs `pitlane doctor`. Re-running it is safe. Run with
+# pitlane from the server, joins, and runs `pitlane doctor`. On macOS it also installs the
+# Pitlane menu bar app into ~/Applications (--no-app skips it). Re-running it is safe. Run with
 # --help for the options.
 #
 # Trust: the server's SHA256SUMS must carry a valid signature (SHA256SUMS.sig) by the release
@@ -57,6 +58,7 @@ Usage: [PITLANE_JOIN_CODE=CODE] install.sh --server URL [options]
                       when your machine is in another tailnet: opened in the browser to accept
   --yes               install missing prerequisites without asking
   --no-service        do not install the agent service; run `pitlane agent` yourself
+  --no-app            macOS: do not install the Pitlane menu bar app into ~/Applications
   --dry-run           show what would happen; change nothing
   --verify-only       only check this script file, and the server's SHA256SUMS, against the
                       release signature, then exit (needs --server; not with a piped script)
@@ -160,7 +162,7 @@ parse_args() {
 	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-}
 	unset PITLANE_JOIN_CODE TS_AUTHKEY
 	SERVER='' NAME='' CPUS='' MEMORY='' LABELS='' SHARE_LINK='' WAIT=''
-	YES=0 NO_SERVICE=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
+	YES=0 NO_SERVICE=0 NO_APP=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--*=*) # --opt=value is --opt value
@@ -181,6 +183,7 @@ parse_args() {
 		--share-link) need_value "$@" && SHARE_LINK=$2 && shift ;;
 		--yes | -y) YES=1 ;;
 		--no-service) NO_SERVICE=1 ;;
+		--no-app) NO_APP=1 ;;
 		--dry-run) DRY_RUN=1 ;;
 		--verify-only) VERIFY_ONLY=1 ;;
 		--insecure-skip-signature) SKIP_SIG=1 ;;
@@ -273,6 +276,7 @@ wait_server() {
 	if dry; then
 		say "    [dry-run] would wait for $SERVER/healthz"
 		say "    [dry-run] would download SHA256SUMS, SHA256SUMS.sig and pitlane-$OS-$ARCH from $SERVER/dl/, verify, install and join"
+		if [ "$OS" = darwin ] && [ "$NO_APP" = 0 ]; then say "    [dry-run] would download pitlane-macos-app.zip, verify it and install Pitlane.app into ~/Applications"; fi
 		step "Dry run done: nothing was changed."
 		exit 0
 	fi
@@ -686,6 +690,70 @@ install_binary() {
 	esac
 }
 
+# ---- macOS menu bar app ----
+
+# install_app installs Pitlane.app into ~/Applications from the server's pitlane-macos-app.zip,
+# verified against the signed SHA256SUMS exactly like the binary (a mismatch stops the
+# installer). Releases from before the app have no line for it; then there is nothing to
+# install. A file curl fetched carries no quarantine attribute, so the ad-hoc signed app opens
+# without a Gatekeeper prompt. APP_NEW=1 when it was (re)installed: open_app then opens it once.
+install_app() {
+	APP_NEW=0 APP=''
+	[ "$OS" = darwin ] && [ "$NO_APP" = 0 ] || return 0
+	if [ "$(id -u)" = 0 ]; then
+		say "    not installing the menu bar app as root: run the installer as yourself for it"
+		return 0
+	fi
+	zip=pitlane-macos-app.zip
+	want=$(awk -v f="$zip" '$2 == f || $2 == "*" f { print $1; exit }' "$TMPD/SHA256SUMS")
+	if [ -z "$want" ]; then
+		step "Menu bar app: not in the server's release (it predates the app); skipping"
+		return 0
+	fi
+	app_dir=${HOME:-/nonexistent}/Applications
+	APP=$app_dir/Pitlane.app
+	marker=${HOME:-/nonexistent}/.config/pitlane/macos-app.sha256
+	if [ -d "$APP" ] && [ "$(cat "$marker" 2>/dev/null)" = "$want" ]; then
+		step "Menu bar app is up to date: $APP"
+		return 0
+	fi
+	step "Downloading the menu bar app ($zip) from the server"
+	dl "$SERVER/dl/$zip" "$TMPD/$zip" || die "the server has no $zip to download although its SHA256SUMS lists it. On the server, run: pitlane release fetch (or re-run with --no-app)"
+	got=$(sha256_of "$TMPD/$zip")
+	[ "$got" = "$want" ] || die "checksum mismatch for $zip (SHA256SUMS: $want, downloaded: $got); not installing"
+	say "    checksum verified"
+	step "Installing Pitlane.app to $app_dir"
+	if dry; then
+		say "    [dry-run] unpack $zip as $APP"
+		return 0
+	fi
+	rm -rf "$TMPD/app"
+	mkdir -p "$TMPD/app" || die "cannot unpack $zip"
+	if have ditto; then
+		ditto -x -k "$TMPD/$zip" "$TMPD/app" </dev/null || die "cannot unpack $zip"
+	else
+		unzip -q "$TMPD/$zip" -d "$TMPD/app" </dev/null || die "cannot unpack $zip"
+	fi
+	[ -d "$TMPD/app/Pitlane.app" ] || die "$zip holds no Pitlane.app; not installing"
+	mkdir -p "$app_dir" || die "cannot create $app_dir"
+	# A running copy is quit first; open_app starts the new one.
+	if have pkill; then pkill -x Pitlane </dev/null 2>/dev/null || true; fi
+	rm -rf "$APP.new.$$"
+	if ! { mv "$TMPD/app/Pitlane.app" "$APP.new.$$" && rm -rf "$APP" && mv "$APP.new.$$" "$APP"; }; then
+		rm -rf "$APP.new.$$"
+		die "cannot install $APP"
+	fi
+	mkdir -p "$(dirname "$marker")" && printf '%s\n' "$want" >"$marker"
+	APP_NEW=1
+}
+
+# open_app opens a newly installed menu bar app once.
+open_app() {
+	[ "$APP_NEW" = 1 ] || return 0
+	step "Opening Pitlane.app: its icon is in the menu bar"
+	run open "$APP" || warn "could not open $APP; open it from Finder"
+}
+
 # ---- join ----
 
 join() {
@@ -743,6 +811,7 @@ summary() {
 	say "  pitlane: $BIN"
 	say "  agent:   $service"
 	say "  doctor:  $doctor"
+	if [ -n "$APP" ]; then say "  app:     $APP (menu bar; sign in with a token: docs/macos-app.md)"; fi
 	say "  remove:  $BIN machine leave, then delete $BIN (or run uninstall.sh from the release)"
 }
 
@@ -774,8 +843,10 @@ main() {
 	setup_runtime
 	wait_server
 	install_binary
+	install_app
 	join
 	summary
+	open_app
 }
 
 main "$@"

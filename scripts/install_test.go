@@ -84,6 +84,18 @@ orbstack) mkdir -p "$PITLANE_APPS_DIR/OrbStack.app" ;;
 esac`,
 	"launchctl": `#!/bin/sh
 echo "launchctl $*" >>"$STUB_LOG"`,
+	// ditto -x -k ZIP DIR: the test's zip is a stand-in; it unpacks to a bundle whose
+	// executable is the zip's content.
+	"ditto": `#!/bin/sh
+echo "ditto $*" >>"$STUB_LOG"
+mkdir -p "$4/Pitlane.app/Contents/MacOS" && cp "$3" "$4/Pitlane.app/Contents/MacOS/Pitlane" && chmod 0755 "$4/Pitlane.app/Contents/MacOS/Pitlane"`,
+	"pkill": `#!/bin/sh
+echo "pkill $*" >>"$STUB_LOG"
+exit 1`,
+	"security": `#!/bin/sh
+echo "security $*" >>"$STUB_LOG"`,
+	"defaults": `#!/bin/sh
+echo "defaults $*" >>"$STUB_LOG"`,
 	"systemctl": `#!/bin/sh
 echo "systemctl $*" >>"$STUB_LOG"`,
 	// Not on PATH by default: tests that have Tailscale installed link it in; brew copies it.
@@ -882,4 +894,153 @@ func TestUninstallRemoveOnServer(t *testing.T) {
 			t.Fatalf("a dry run changed something:\n%s", e.calls())
 		}
 	})
+}
+
+// fakeApp is the stand-in content of pitlane-macos-app.zip; the ditto stub makes it the app's
+// executable, which logs how it is run.
+const fakeApp = `#!/bin/sh
+echo "Pitlane.app $*" >>"$STUB_LOG"
+`
+
+// asUser makes id report a regular user, also when the test runs as root (the installer puts
+// the app into the home of the user it runs as, never root's).
+func (e *env) asUser() {
+	e.t.Helper()
+	idPath, err := exec.LookPath("id")
+	if err != nil {
+		e.t.Skip("no id")
+	}
+	stub := filepath.Join(e.vars["PATH"], "id")
+	os.Remove(stub)
+	os.WriteFile(stub, []byte("#!/bin/sh\ncase $1 in -u) echo 501 ;; -un) echo tester ;; *) exec "+idPath+" \"$@\" ;; esac\n"), 0o755)
+}
+
+// serveApp puts a signed pitlane-macos-app.zip on the server.
+func (e *env) serveApp(content string) string {
+	e.t.Helper()
+	file := filepath.Join(server.DefaultDownloadsDir(filepath.Join(e.dir, "data")), api.MacAppFile)
+	os.WriteFile(file, []byte(content), 0o644)
+	e.addSigned(api.MacAppFile, file)
+	return file
+}
+
+// On macOS the installer installs the menu bar app into ~/Applications, verified against the
+// signed SHA256SUMS like the binary, and opens it once; a rerun keeps an app that is current;
+// --no-app skips it; a release without the app is installed without it.
+func TestInstallMacApp(t *testing.T) {
+	for _, sh := range shells(t) {
+		t.Run(filepath.Base(sh), func(t *testing.T) {
+			e := newEnv(t, "darwin", "arm64")
+			e.asUser()
+			e.touch("docker-up")
+			code, out := e.install(sh, "--server", e.url, "--code", "c", "--no-service")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			mustContain(t, "output", out, "Menu bar app: not in the server's release (it predates the app); skipping")
+			app := filepath.Join(e.vars["HOME"], "Applications", "Pitlane.app")
+			if _, err := os.Stat(app); err == nil || strings.Contains(e.calls(), "open ") {
+				t.Fatalf("an app without one on the server:\n%s", e.calls())
+			}
+
+			e.serveApp(fakeApp)
+			code, out = e.install(sh, "--server", e.url, "--code", "c", "--no-service")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			mustContain(t, "output", out, "Downloading the menu bar app ("+api.MacAppFile+")", "Installing Pitlane.app to "+filepath.Dir(app),
+				"Opening Pitlane.app", "app:     "+app)
+			if got, err := os.ReadFile(filepath.Join(app, "Contents", "MacOS", "Pitlane")); err != nil || string(got) != fakeApp {
+				t.Fatalf("app: %v %q", err, got)
+			}
+			calls := e.calls()
+			// Opened once, after the join and doctor.
+			if strings.Count(calls, "open "+app+"\n") != 1 || strings.Index(calls, "open "+app) < strings.Index(calls, "pitlane doctor") {
+				t.Fatalf("calls:\n%s", calls)
+			}
+
+			// Again: the app matches SHA256SUMS, so it is neither downloaded nor opened again.
+			os.WriteFile(e.log, nil, 0o644)
+			code, out = e.install(sh, "--server", e.url, "--code", "c", "--no-service")
+			if code != 0 {
+				t.Fatalf("rerun exit %d:\n%s", code, out)
+			}
+			mustContain(t, "rerun", out, "Menu bar app is up to date: "+app)
+			if strings.Contains(e.calls(), "open ") || strings.Contains(e.calls(), "ditto") {
+				t.Fatalf("rerun:\n%s", e.calls())
+			}
+		})
+	}
+	t.Run("no-app", func(t *testing.T) {
+		e := newEnv(t, "darwin", "amd64")
+		e.asUser()
+		e.touch("docker-up")
+		e.serveApp(fakeApp)
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service", "--no-app")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		if strings.Contains(out, "menu bar app") || strings.Contains(e.calls(), "ditto") {
+			t.Fatalf("--no-app installed the app:\n%s\n%s", out, e.calls())
+		}
+	})
+	t.Run("linux", func(t *testing.T) {
+		e := newEnv(t, "linux", "amd64")
+		e.touch("docker-up")
+		e.serveApp(fakeApp)
+		if code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service"); code != 0 || strings.Contains(out, "menu bar app") {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+	})
+	// A zip that does not match the signed SHA256SUMS stops the installer before the join.
+	t.Run("tampered", func(t *testing.T) {
+		e := newEnv(t, "darwin", "arm64")
+		e.asUser()
+		e.touch("docker-up")
+		file := e.serveApp(fakeApp)
+		os.WriteFile(file, []byte(fakeApp+"# evil\n"), 0o644)
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--no-service")
+		if code == 0 || !strings.Contains(out, "checksum mismatch for "+api.MacAppFile) {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		if _, err := os.Stat(filepath.Join(e.vars["HOME"], "Applications", "Pitlane.app")); err == nil || strings.Contains(e.calls(), "machine join") {
+			t.Fatalf("installed a tampered app or joined:\n%s", e.calls())
+		}
+	})
+	t.Run("dry run", func(t *testing.T) {
+		e := newEnv(t, "darwin", "arm64")
+		e.asUser()
+		e.touch("docker-up")
+		e.serveApp(fakeApp)
+		code, out := e.install(shells(t)[0], "--server", e.url, "--code", "c", "--dry-run")
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		mustContain(t, "dry run", out, "[dry-run] unpack "+api.MacAppFile+" as ")
+		if _, err := os.Stat(filepath.Join(e.vars["HOME"], "Applications")); err == nil || strings.Contains(e.calls(), "open ") {
+			t.Fatal("a dry run installed the app")
+		}
+	})
+}
+
+// On macOS the uninstaller removes the menu bar app, its login item (through the app), its
+// token in the Keychain and its settings.
+func TestUninstallMacApp(t *testing.T) {
+	e := newEnv(t, "darwin", "arm64")
+	app := filepath.Join(e.vars["HOME"], "Applications", "Pitlane.app")
+	os.MkdirAll(filepath.Join(app, "Contents", "MacOS"), 0o755)
+	os.WriteFile(filepath.Join(app, "Contents", "MacOS", "Pitlane"), []byte(fakeApp), 0o755)
+	code, out := e.uninstall("--yes")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if _, err := os.Stat(app); err == nil {
+		t.Fatal("the app is still there")
+	}
+	mustContain(t, "output", out, "Removing the menu bar app "+app)
+	mustContain(t, "calls", e.calls(), "Pitlane.app --unregister-login-item\n", "pkill -x Pitlane\n",
+		"security delete-generic-password -s dev.pitlane.menubar\n", "defaults delete dev.pitlane.menubar\n")
+	if strings.Index(e.calls(), "--unregister-login-item") > strings.Index(e.calls(), "pkill") {
+		t.Fatalf("the login item must go before the app quits:\n%s", e.calls())
+	}
 }

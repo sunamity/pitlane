@@ -1,7 +1,8 @@
 #!/bin/sh
 # Pitlane machine uninstaller: stops and removes the agent service and its config
-# (`pitlane machine leave`), then deletes the pitlane binary. Tailscale, the container runtime
-# and Docker volumes stay; it prints how to remove them.
+# (`pitlane machine leave`), then deletes the pitlane binary. On macOS it also quits and removes
+# the Pitlane menu bar app with its login item, its token in the Keychain and its settings.
+# Tailscale, the container runtime and Docker volumes stay; it prints how to remove them.
 #
 #   sh uninstall.sh [--yes] [--dry-run]
 #
@@ -11,7 +12,8 @@
 # here), it offers to do that too (--yes: does it).
 #
 # For tests only: PITLANE_BIN_DIR (where pitlane is installed; then only there), PITLANE_SERVE_YAML
-# (the server's serve.yaml instead of /etc/pitlane/serve.yaml).
+# (the server's serve.yaml instead of /etc/pitlane/serve.yaml), PITLANE_APPS_DIR (instead of
+# /Applications).
 
 set -u
 
@@ -150,6 +152,45 @@ remove_on_server() {
 	fi
 }
 
+# APP_ID is the menu bar app's bundle id: its settings domain and its Keychain service.
+APP_ID=dev.pitlane.menubar
+
+# find_apps lists every Pitlane.app the installer (~/Applications) or a person (/Applications)
+# put in place, one per line.
+find_apps() {
+	for a in "${HOME:-/nonexistent}/Applications/Pitlane.app" "${PITLANE_APPS_DIR:-/Applications}/Pitlane.app"; do
+		[ -d "$a" ] && printf '%s\n' "$a"
+	done
+}
+
+# remove_apps quits the menu bar app, unregisters its login item (the app does that itself:
+# Pitlane --unregister-login-item), deletes it, and forgets its token (Keychain) and settings.
+remove_apps() {
+	[ -n "$APPS" ] || return 0
+	printf '%s\n' "$APPS" | while IFS= read -r a; do
+		[ -n "$a" ] || continue
+		step "Removing the menu bar app $a"
+		if [ -x "$a/Contents/MacOS/Pitlane" ]; then
+			run "$a/Contents/MacOS/Pitlane" --unregister-login-item || warn "could not remove its login item; remove it in System Settings, General, Login Items"
+		fi
+		if have pkill; then run pkill -x Pitlane || true; fi
+		if [ -w "$(dirname "$a")" ]; then
+			run rm -rf "$a"
+		elif have sudo; then
+			run sudo rm -rf "$a"
+		else
+			warn "cannot remove $a: no write access and no sudo"
+		fi
+	done
+	if have security; then
+		run security delete-generic-password -s "$APP_ID" >/dev/null 2>&1 || true
+	fi
+	if have defaults; then
+		run defaults delete "$APP_ID" >/dev/null 2>&1 || true
+	fi
+	run rm -f "${HOME:-/nonexistent}/.config/pitlane/macos-app.sha256"
+}
+
 main() {
 	YES=0 DRY_RUN=0
 	while [ $# -gt 0 ]; do
@@ -181,10 +222,12 @@ main() {
 		bins=$(command -v pitlane)
 	fi
 	BIN=$(printf '%s\n' "$bins" | head -n 1)
+	APPS=''
+	[ "$OS" = Darwin ] && APPS=$(find_apps)
 
-	if [ -n "$bins" ]; then
+	if [ -n "$bins$APPS" ]; then
 		say "This removes the Pitlane agent service and its config from this machine, and:"
-		printf '%s\n' "$bins" | sed 's/^/  /'
+		printf '%s\n' "$bins" "$APPS" | sed '/^$/d; s/^/  /'
 	else
 		say "No pitlane binary found; only the agent service and config (if any) can be removed."
 	fi
@@ -201,6 +244,7 @@ main() {
 	fi
 	# Before the binary goes: it is what talks to the server.
 	remove_on_server
+	remove_apps
 	printf '%s\n' "$bins" | while IFS= read -r b; do
 		[ -n "$b" ] || continue
 		step "Removing $b"
