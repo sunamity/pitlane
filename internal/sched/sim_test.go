@@ -95,7 +95,7 @@ type simResult struct {
 	maxWait        time.Duration
 	util           float64 // true CPU-seconds / (budget x makespan)
 	preemptions    int
-	classOver      int // times more full jobs ran than the limit allows
+	classOver      int // times more full jobs ran on one machine than the limit allows
 	admitOver      int // admissions that broke the memory rule
 	memOver        int // event times where true current memory exceeded a budget
 	hostOver       int // event times where Pitlane's and the other work's memory exceeded a host
@@ -221,7 +221,7 @@ func (s *sim) jobMem(j *simJob, at time.Time) int64 {
 }
 
 func (s *sim) state() *State {
-	st := &State{Now: s.now, Classes: map[string]int{}, Policy: s.cfg.policy}
+	st := &State{Now: s.now, Policy: s.cfg.policy}
 	st.Policy.Limits = s.limits
 	var uses []Use
 	for _, m := range s.machines {
@@ -248,9 +248,6 @@ func (s *sim) state() *State {
 			}
 			sm.Running = append(sm.Running, r)
 			sm.Used = sm.Used.add(r.holds())
-			if j.typ.class != "" {
-				st.Classes[j.typ.class]++
-			}
 			uses = append(uses, Use{Key: j.fair, CPUs: j.need.CPUs, Start: j.start, Est: r.Est})
 		}
 		// Waiting: the agent polls while its scheduled jobs leave room.
@@ -448,21 +445,23 @@ func (s *sim) audit(st *State, m *Machine, j Job) {
 		if h.Priority <= j.Priority {
 			break
 		}
-		if st.fits(m, h) && st.classOpen(h.Class) && st.allowed(m, h, i) == "" {
+		if st.fits(m, h) && st.allowed(m, h, i) == "" {
 			s.res.tierViolations++
 		}
 	}
 }
 
 func (s *sim) check() {
-	full := 0
+	full := map[string]int{}
 	for _, j := range s.jobs {
 		if j.running && j.typ.class == "full" {
-			full++
+			full[j.machine]++
 		}
 	}
-	if lim, ok := s.limits["full"]; ok && full > lim {
-		s.res.classOver++
+	for _, n := range full {
+		if lim, ok := s.limits["full"]; ok && n > lim {
+			s.res.classOver++
+		}
 	}
 	for _, m := range s.machines {
 		if s.actualMem(m, s.now) > m.budget.Mem {

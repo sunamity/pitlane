@@ -241,7 +241,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N] [--log-max SIZE] [--retention D] [--reserve-after D] [scheduling flags]   (--limit class= removes a limit)")
 	limits := kv{}
-	cf.Var(limits, "limit", "class limit class=N (repeatable)")
+	cf.Var(limits, "limit", "class limit class=N: at most N running jobs of that class on each machine, 0 holds the class (repeatable)")
 	leaseTTL := cf.String("lease-ttl", "", "lease TTL, e.g. 30s")
 	maxAttempts := cf.Int("max-attempts", 0, "attempts before a job is lost")
 	logMax := cf.String("log-max", "", "per-job log cap, e.g. 32MiB")

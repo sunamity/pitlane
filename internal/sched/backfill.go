@@ -143,6 +143,9 @@ func (s *State) soonest(j Job, used []Resources, rel [][]release) (k int, at tim
 			continue
 		}
 		able = true
+		if !s.classOpenOn(m, j.Class) {
+			continue // at its class limit now; when that frees is not predicted
+		}
 		if t, x, ok := s.roomAt(m, used[n], rel[n], j.Need); ok && (k < 0 || t.Before(at)) {
 			k, at, extra = n, t, x
 		}

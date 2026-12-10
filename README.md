@@ -22,7 +22,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Your working tree:** runs the checkout as it is, uncommitted changes included. No push, no CI round trip.
 - **Services and caches:** Postgres or any container beside the job, with readiness checks, and cache volumes per project. A cache can sync a subdirectory between machines through the server, so a new machine starts warm.
 - **No registry:** machines build the image from your repository and share it through the server.
-- **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, class limits and each host's free memory.
+- **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, per-machine class limits and each host's free memory.
 - **Predictable queue:** every queued job says why it waits and when and where it should start.
 - **Live:** logs stream to the CLI and the web UI. Exit codes and output files come back.
 - **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint. Jobs show which agent session asked for them.
