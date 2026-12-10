@@ -59,6 +59,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `projects_apply`, `projects_rollback` | Change project configs; `dry_run` shows the diff (admin). |
 | `settings_get`, `settings_put` | Class limits, lease TTL, max attempts, scheduling knobs (put: admin). |
 | `profiles_list` | Learned usage per scope against its declared cost, and the cost the scheduler uses. |
+| `caches_list` | Synced caches the server holds per project and cache: entries, bytes, last used. |
 | `images_list`, `images_delete` | Project images the machines built, per key and platform (built, building, missing); delete one (admin). |
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
 | `events_list`, `usage_report`, `doctor`, `schema` | Audit trail (`job` selects one job's events), usage, health checks, the full contract. |

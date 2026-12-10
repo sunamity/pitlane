@@ -7,6 +7,7 @@ image: ghcr.io/example/web-app-test:2026-12
 caches:                         # named volumes per machine, kept across jobs and shared by them: re-creatable data only
   npm: /root/.npm
   runtime-cache: /root/.cache/runtime   # a runtime cache: what a tool downloads on first use, once per machine
+  turbo: { path: /cache/turbo, sync: shared }   # /cache/turbo/shared is shared between machines: only content-addressed files, filled by a passing job
 env:
   CI: "true"
   TZ: UTC

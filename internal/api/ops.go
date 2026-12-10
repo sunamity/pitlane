@@ -49,6 +49,10 @@ var (
 	pathPlatform = Param{"platform", "string", "platform slug: linux-amd64 or linux-arm64"}
 	qImageJob    = Param{"job", "string", "the leased job that needs the image"}
 
+	pathCache  = Param{"cache", "string", "cache name in the project's spec (a shared cache with sync)"}
+	qCacheName = Param{"name", "string", "entry name below the synced directory (plain relative path, at most 4 segments)"}
+	qCacheJob  = Param{"job", "string", "the leased job whose project's cache it is"}
+
 	pathProject    = Param{"project", "string", "project name"}
 	pathSubject    = Param{"subject", "string", "what the approval is about: pr:<number> or branch:<name> (URL-escaped, e.g. branch:agent%2Fx)"}
 	pathAttachID   = Param{"id", "string", "attachment id"}
@@ -145,6 +149,9 @@ var Ops = []Op{
 	{Name: "machine.image_lease", Method: "POST", Path: "/v1/images/{key}/{platform}/lease", Scope: ScopeMachine, Summary: "Become the one machine that builds an image, for as long as the job holds its lease; code image_building names the machine that does, build_refused says why this one may not (its base, build_labels).", Query: []Param{pathKey, pathPlatform, qImageJob, qLease}, In: ImageLeaseRequest{}, Out: ImageLease{}},
 	{Name: "machine.image_release", Method: "DELETE", Path: "/v1/images/{key}/{platform}/lease", Scope: ScopeMachine, Summary: "Give up a build lease (the build failed), so a waiting machine can try.", Query: []Param{pathKey, pathPlatform, qImageJob, qLease}},
 	{Name: "machine.image_put", Method: "PUT", Path: "/v1/images/{key}/{platform}", Scope: ScopeMachine, Summary: "Upload the built image (raw docker-save tar, at most image_max) under the build lease; it must hold exactly the image's tag.", Query: []Param{pathKey, pathPlatform, qImageJob, qLease}, Body: "raw", Out: Image{}},
+	{Name: "machine.cache_list", Method: "GET", Path: "/v1/caches/{cache}", Scope: ScopeMachine, Summary: "The entries (name, size) the server holds of a synced cache of the leased job's project; the cache must be declared with sync in the job's spec.", Query: []Param{pathCache, qCacheJob, qLease}, Out: CacheListing{}},
+	{Name: "machine.cache_get", Method: "GET", Path: "/v1/caches/{cache}/entry", Scope: ScopeMachine, Summary: "Download one synced cache entry (raw bytes); marks it used. 404 when the server has none.", Query: []Param{pathCache, qCacheName, qCacheJob, qLease}, Body: "raw"},
+	{Name: "machine.cache_put", Method: "PUT", Path: "/v1/caches/{cache}/entry", Scope: ScopeMachine, Summary: "Upload one synced cache entry (raw bytes, at most cache_entry_max). Entries are content-addressed: one the server has is kept as it is (created: false).", Query: []Param{pathCache, qCacheName, qCacheJob, qLease}, Body: "raw", Out: CachePutResult{}},
 
 	// projects and settings
 	{Name: "projects.list", Method: "GET", Path: "/v1/projects", Scope: ScopeRead, Summary: "Projects at their current version.", Out: []Project{}, MCP: true},
@@ -154,6 +161,7 @@ var Ops = []Op{
 	{Name: "projects.rollback", Method: "POST", Path: "/v1/projects/{project}/rollback", Scope: ScopeAdmin, Summary: "Re-apply an earlier version as a new version.", Query: []Param{{"project", "string", "project name"}}, In: RollbackRequest{}, Out: ApplyResult{}, MCP: true},
 	{Name: "images.list", Method: "GET", Path: "/v1/images", Scope: ScopeRead, Summary: "Images built from project repositories: per key and platform, built (size, machine, age), building (on which machine) or missing.", Query: []Param{qProject}, Out: []Image{}, MCP: true},
 	{Name: "images.delete", Method: "DELETE", Path: "/v1/images/{key}", Scope: ScopeAdmin, Summary: "Delete a stored image (every platform, or one); the next job that needs it builds it again.", Query: []Param{pathKey, {"platform", "string", "only this platform slug (linux-amd64, linux-arm64)"}}, Out: []Image{}, MCP: true},
+	{Name: "caches.list", Method: "GET", Path: "/v1/caches", Scope: ScopeRead, Summary: "Synced caches the server holds, per project and cache: entries, bytes and when one was last used or added.", Query: []Param{qProject}, Out: []CacheSummary{}, MCP: true},
 	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeRead, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, scheduling knobs.", Out: Settings{}, MCP: true},
 	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeRead, Summary: "Learned usage per project scope: measured estimate against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
 	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},

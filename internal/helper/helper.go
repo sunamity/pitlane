@@ -31,14 +31,14 @@ const (
 
 var shaRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
-// Main runs a helper subcommand: haves | checkout | chown.
+// Main runs a helper subcommand: haves | checkout | chown | cache-list | cache-install | cache-export.
 func Main(ctx context.Context, args []string) error {
 	return run(ctx, args, os.Stdout, os.Stderr)
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pitlane helper haves|checkout|chown [flags]")
+		return errors.New("usage: pitlane helper haves|checkout|chown|cache-list|cache-install|cache-export [flags]")
 	}
 	switch args[0] {
 	case "haves":
@@ -84,8 +84,46 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return chownTree(*workspace, uid, gid)
+	case "cache-list":
+		fs := flag.NewFlagSet("cache-list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "", "synced cache directory (required)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *dir == "" {
+			return errors.New("cache-list: --dir is required")
+		}
+		return CacheList(*dir, stdout)
+	case "cache-install":
+		fs := flag.NewFlagSet("cache-install", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		from := fs.String("from", "/stage", "directory holding the entries to install")
+		to := fs.String("to", "", "synced cache directory (required)")
+		root := fs.String("root", "", "the cache volume's mount point")
+		owner := fs.String("uid", "", "give what is created to uid[:gid] (for non-root job images)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *to == "" {
+			return errors.New("cache-install: --to is required")
+		}
+		return CacheInstall(*from, *to, *root, *owner)
+	case "cache-export":
+		fs := flag.NewFlagSet("cache-export", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "", "synced cache directory (required)")
+		out := fs.String("out", "/stage", "directory to copy the entries to")
+		names := fs.String("names", "/stage/.names", "file listing the entry names, one per line")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *dir == "" {
+			return errors.New("cache-export: --dir is required")
+		}
+		return CacheExport(*dir, *out, *names)
 	}
-	return fmt.Errorf("unknown helper command %q (want haves, checkout or chown)", args[0])
+	return fmt.Errorf("unknown helper command %q (want haves, checkout, chown, cache-list, cache-install or cache-export)", args[0])
 }
 
 // git runs git with args and returns trimmed stdout.

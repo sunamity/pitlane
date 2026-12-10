@@ -64,6 +64,13 @@ const GROUPS: { title: string; fields: Field[] }[] = [
     ],
   },
   {
+    title: "Shared caches",
+    fields: [
+      { key: "cache_sync_max", help: "Synced cache entries of every project together; past it the least recently used go.", placeholder: "20GiB", off: "0: no cap" },
+      { key: "cache_entry_max", help: "Largest synced cache entry a machine may upload.", placeholder: "1GiB" },
+    ],
+  },
+  {
     title: "Approvals",
     fields: [
       { key: "attachment_max", help: "Largest screenshot or video an agent may attach for approval.", placeholder: "25MiB" },

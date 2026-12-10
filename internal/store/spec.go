@@ -113,6 +113,11 @@ func ValidateSpec(s api.ProjectSpec) error {
 				checkReady(bad, where, *def.Ready, jobTimeout)
 			}
 			checkCaches(bad, where, def.Caches)
+			for _, cn := range slices.Sorted(maps.Keys(def.Caches)) {
+				if def.Caches[cn].Sync != "" {
+					bad("%scache %s: sync belongs on the project's or the scope's cache of that name, not a service's", where, cn)
+				}
+			}
 		}
 	}
 	if s.VCS != nil {
@@ -211,6 +216,14 @@ func checkCaches(bad func(string, ...any), where string, caches map[string]api.C
 			bad("%scache %s: path %q must be a clean absolute path other than /, like /root/.cache/deps", where, name, p)
 		case reservedPath(p) != "":
 			bad("%scache %s: path %q is under %s, which a cache cannot replace", where, name, p, reservedPath(p))
+		}
+		if sy := caches[name].Sync; sy != "" {
+			switch {
+			case caches[name].PerJob:
+				bad("%scache %s: a per_job cache cannot sync (it is empty for every job)", where, name)
+			case !api.ValidCacheSync(sy):
+				bad("%scache %s: sync %q must be a plain subdirectory name like shared (at most three levels, no dots at the start)", where, name, sy)
+			}
 		}
 	}
 }
@@ -524,10 +537,20 @@ func settingSizes(s *api.Settings) []sizeSetting {
 		{"log_max", "32MiB", &s.LogMax, 64 << 10, false, "a size of at least 64KiB"},
 		{"image_max", "8GiB", &s.ImageMax, 1 << 20, false, "a size of at least 1MiB"},
 		{"images_total_max", "50GiB", &s.ImagesTotalMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
+		{"cache_sync_max", "20GiB", &s.CacheSyncMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
+		{"cache_entry_max", "1GiB", &s.CacheEntryMax, 1 << 20, false, "a size of at least 1MiB"},
 		{"attachment_max", "25MiB", &s.AttachmentMax, 64 << 10, false, "a size of at least 64KiB, like 25MiB"},
 		{"attachments_project_max", "2GiB", &s.AttachmentsProjectMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
 		{"attachments_total_max", "10GiB", &s.AttachmentsTotalMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
 	}
+}
+
+// CacheSyncLimits are cache_sync_max (0: no cap) and cache_entry_max in bytes.
+func CacheSyncLimits(s api.Settings) (total, entry int64) {
+	n := valid(s)
+	total, _ = api.ParseSize(n.CacheSyncMax)
+	entry, _ = api.ParseSize(n.CacheEntryMax)
+	return total, entry
 }
 
 // AttachmentLimits are the approval settings in bytes: one attachment, one project's, all

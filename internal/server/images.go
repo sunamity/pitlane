@@ -472,6 +472,7 @@ const staleUpload = 6 * time.Hour
 func (s *Server) sweepUploads(cutoff time.Time) {
 	sweepFiles(filepath.Join(s.imagesDir(), ".tmp"), cutoff, nil)
 	sweepFiles(filepath.Join(s.attachmentsDir(), ".tmp"), cutoff, nil)
+	s.caches.SweepTmp(cutoff)
 }
 
 // sweepFiles deletes the regular files in dir last written before cutoff (zero: all), except

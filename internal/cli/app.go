@@ -146,6 +146,7 @@ func commands() []command {
 		{"events", "List or follow (-f) the event stream", (*App).cmdEvents},
 		{"usage", "Metered usage", (*App).cmdUsage},
 		{"profiles", "Learned usage per scope against the declared cost", (*App).cmdProfiles},
+		{"caches", "Synced caches the server holds, per project: entries, size, last used", (*App).cmdCaches},
 		{"images", "Images built from project repositories (images delete KEY to remove one)", (*App).cmdImages},
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
 		{"work", "Pull requests and branches by stage, synced with the VCS", (*App).cmdWork},

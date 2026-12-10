@@ -32,7 +32,7 @@ Key facts for agents:
 
 ## Examples
 
-- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, services with readiness checks, scopes, an `allow_command` run scope), and one whose image the machines build from the repository (`build:`, no registry)
+- [examples/projects/](examples/projects/): project specs for Node.js, Python and Go (caches, a cache synced between machines, services with readiness checks, scopes, an `allow_command` run scope), and one whose image the machines build from the repository (`build:`, no registry)
 - [examples/images/node/Dockerfile](examples/images/node/Dockerfile): a project image FROM any base
 
 ## Key commands
@@ -44,5 +44,5 @@ Key facts for agents:
 - `pitlane machines`, `pitlane machine invite|join|requests|approve|reject|leave|drain|pause|resume|budget|remove` (`machine budget NAME --cpus N --memory 8GiB` sets it on the server until `--reset`)
 - New machine: `pitlane machine invite` prints `curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>` (secrets in the environment, never argv); the installer verifies the release signature of SHA256SUMS; the server serves binaries fetched with `pitlane release fetch`. Without a code the machine asks to join and shows a verification code; an admin runs `pitlane machine approve <code>` (setting `join_requests: on|off`)
 - `pitlane issue create|list|view|update|comment|attach|link|unlink [--json]`; admins import a Linear team: `LINEAR_API_KEY=… pitlane issue import linear --team WEB --project P [--state all] [--dry-run]` (docs/operations.md, Import from Linear)
-- `pitlane project apply FILE [--dry-run]`, `pitlane project get|history|rollback`, `pitlane settings`
+- `pitlane project apply FILE [--dry-run]`, `pitlane project get|history|rollback`, `pitlane settings`, `pitlane caches [--project P]` (synced caches: a shared cache with `sync: <subdir>` shares that content-addressed subdirectory between machines through the server; docs/operations.md, Share build caches)
 - `pitlane token create NAME --scope submit|operate|admin`, `pitlane tokens`, `pitlane events -f`, `pitlane doctor`, `pitlane schema`, `pitlane mcp`
