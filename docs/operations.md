@@ -114,10 +114,21 @@ pitlane project apply examples/projects/node.yaml --dry-run   # validates and sh
 pitlane project apply examples/projects/node.yaml
 pitlane project history web-app
 pitlane project rollback web-app --version 1                  # re-applies v1 as a new version
-pitlane settings set --limit full=1                           # at most one `class: full` job anywhere
+pitlane settings set --limit full=1                           # at most one `class: full` job on each machine
 ```
 
 Queued jobs keep the spec they were submitted with; a new version affects only new jobs. A repository can carry `.pitlane.yml` with `project: <name>` so that `pitlane run` there needs no `--project`.
+
+### Share build caches between machines
+
+A machine new to a project starts with empty cache volumes. Declare a **synced** subdirectory on a shared cache and the machines share what is in it through the server (architecture §4, [Synced caches](architecture.md#synced-caches)):
+
+```yaml
+caches:
+  turbo: { path: /cache/turbo, sync: shared }   # only /cache/turbo/shared is synced
+```
+
+The synced directory must hold content-addressed files (a name is never rewritten with other contents): Turborepo's `<hash>.tar.zst` and metadata, sccache, a Bazel disk cache. A job pulls what its volume lacks before it starts and pushes its new entries after it **passed**, so the job decides what is shared: have a passing run copy the entries it wants to share into the synced directory, for example `cp -n .turbo/cache/* /cache/turbo/shared/` at the end of the full suite, and point the tool at a local directory (`TURBO_CACHE_DIR=/cache/turbo/local`) so unfinished work never lands there. Failed jobs push nothing, and a failed pull or push only logs a line (`cache turbo: pull stopped, the job runs colder`) and never fails a job. `pitlane caches` shows what the server holds per project; `cache_sync_max` (default `20GiB`) and `cache_entry_max` (default `1GiB`) bound it.
 
 ### From `image` to `build`
 
@@ -422,6 +433,7 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 | `pitlane.db` (+ `-wal`, `-shm`) | jobs, projects and versions, settings, machines, tokens (hashed), events, the pull requests and release state synced for the Work view |
 | `git/` | one bare mirror per project; snapshot commits of dirty work trees exist only here |
 | `images/` | project images the machines built (`<org>/<project>/<key>/<platform>.tar` and `.json`); machines can build them again, so a backup may skip them |
+| `caches/` | synced cache entries (`<org>/<project>/<cache>/<name>`); machines push them again, so a backup may skip them |
 | `logs/` | job logs |
 | `admin.token` | the bootstrap admin secret |
 | `csrf.key` | keys the CSRF tokens of people logged in through `auth` (without it, they reload the UI once) |
@@ -446,6 +458,7 @@ What grows, and what bounds it (settings via `pitlane settings`, agent fields in
 - **Finished jobs** (database rows with their outputs, and their log files): kept for `retention` (setting, default `30d`; `0` keeps everything). Once an hour the server deletes jobs that ended longer ago and logs one summary line. Queued and running jobs are never deleted. Events (the audit log) are kept.
 - **Git mirrors** (`git/`): in the same pass, the server drops a mirror's record of every commit that no stored job uses and that nobody has uploaded, negotiated or submitted within `retention`, then runs `git gc --prune=now` on that mirror (only on Pitlane's own mirrors, only when it dropped something). Ancestors of kept commits stay.
 - **Images** (`images/`): each image a project builds is stored once per key and platform, as the `docker save` tar of the whole image (base layers included, so typically a few hundred MiB). An upload is refused above `image_max` (default `8GiB`). Once an hour the server deletes images not used (submitted, built or loaded) within `image_retention` (default `14d`; `0` keeps every image), but always keeps each project's newest `image_keep` keys per platform (default 3), images being built and images a queued or running job needs. `images_total_max` (default `50GiB`; `0` no cap) caps them all together: past it, after each upload and hourly, the least recently used go first (again never one an unfinished job needs). Unfinished uploads are cleared at start and after 6 hours. Plan for about `image_keep` × platforms × image size per project, plus what changed within `image_retention`, within `images_total_max`; `pitlane doctor` shows the disk images take and each project's last build, `pitlane images` lists them, and `pitlane images delete <key>` removes one (the next job that needs it builds it again).
+- **Synced caches** (`caches/`): the entries machines push from the `sync` directory of a shared cache after a passed job (architecture §4, Synced caches). One entry is at most `cache_entry_max` (default `1GiB`); all together are capped by `cache_sync_max` (default `20GiB`; `0` no cap): past it, after each upload and hourly, the least recently used go first (an entry counts as used when it is stored or served). Machines hold their own copies in their cache volumes, kept for `volume_retention`. `pitlane caches` lists them per project (entries, size, last used) and `pitlane doctor` shows the disk they take. To drop a project's, delete its directory under `caches/`.
 - **Approval attachments** (`attachments/`): screenshots and videos agents attach for approval (architecture §11), and to issues (§12, under the same caps; approval retention never deletes an issue's). One file is at most `attachment_max` (default `25MiB`), one project's at most `attachments_project_max` (default `2GiB`), all of them `attachments_total_max` (default `10GiB`); an upload past a cap is refused, never evicting evidence (`0` lifts a project or total cap). Once an hour the server deletes approvals decided, or whose pull request closed or merged, more than `approval_retention` ago (default `14d`; `0` keeps them), and drafts untouched that long, with their files; and files no approval names once 6 hours old. A decision with marks on screenshots (architecture §11) keeps a copy of each marked screenshot with the marks drawn on it, a PNG next to the original: these copies count against `attachments_project_max` and `attachments_total_max` like uploads (a copy that would not fit is not kept; the decision and its marks are), and go with the approval (or the screenshot, when it is deleted). `pitlane doctor` shows the disk they take.
 - **Pull requests** (the Work view): merged and closed ones are deleted 14 days after they closed, and anything no sync wrote for 7 days (a project whose `vcs` was removed) in the same hourly pass, whatever `retention` says.
 - **Machines:** each agent keeps a git mirror volume per project (`pitlane-git-<hash>`) and the project's shared cache volumes (`pitlane-cache-<hash>`; per-job caches go with their job). It removes those no job has used for `volume_retention` (agent config, default `14d`; `0` keeps them), checking hourly while it runs no job, and at start. When each was last used is kept in `volumes.json` in the agent's `work_dir`. It only considers volumes labelled with its own name and `install_id` and `dev.pitlane.mirror=1` or `dev.pitlane.cache=1`; other images and anything else are left to you. Images it built or loaded (`pitlane.local/<org>/<project>:<key>`) stay on the machine for the next job; their tags go once unused for `volume_retention` too, by exact tag (the image itself only when nothing else holds it). Mirror and cache volumes named after the project by earlier versions (`pitlane-git-<project>`, `pitlane-cache-<project>-<name>`) carry the same labels, so they are removed the same way once unused for `volume_retention`.
@@ -456,7 +469,7 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 
 | Symptom | Check | Usual fix |
 | --- | --- | --- |
-| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit`, `held for #3`, `starts ~3m on build-1`, `host of build-1 has 3.1GiB free, job needs 4GiB`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
+| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit on every machine`, `held for #3`, `starts ~3m on build-1`, `host of build-1 has 3.1GiB free, job needs 4GiB`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
 | Machines look busy but run little | `pitlane profiles`: declared costs far above the measured ones (`doctor` warns) | Lower the cost in the project config; the scheduler already packs by the measured cost after 3 passed runs |
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
 | Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |

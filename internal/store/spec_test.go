@@ -107,6 +107,17 @@ func TestValidateReadyAndCaches(t *testing.T) {
 			sc.Services = map[string]api.Service{"svc": {Image: "x:1", Caches: map[string]api.Cache{"data": {Path: "/d", PerJob: true}}}}
 			s.Scopes["unit"] = sc
 		}, "cache data is per_job in one place and shared in another"},
+		"sync per_job": {func(s *api.ProjectSpec) {
+			s.Caches = map[string]api.Cache{"c": {Path: "/c", PerJob: true, Sync: "shared"}}
+		}, "cache c: a per_job cache cannot sync"},
+		"sync dots": {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/c", Sync: "../x"}} }, `cache c: sync "../x"`},
+		"sync abs":  {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/c", Sync: "/x"}} }, `cache c: sync "/x"`},
+		"sync deep": {func(s *api.ProjectSpec) { s.Caches = map[string]api.Cache{"c": {Path: "/c", Sync: "a/b/c/d"}} }, `cache c: sync "a/b/c/d"`},
+		"sync service": {func(s *api.ProjectSpec) {
+			sc := s.Scopes["unit"]
+			sc.Services = map[string]api.Service{"svc": {Image: "x:1", Caches: map[string]api.Cache{"d": {Path: "/d", Sync: "s"}}}}
+			s.Scopes["unit"] = sc
+		}, "scope unit: service svc: cache d: sync belongs on the project's or the scope's cache"},
 		"ready past job timeout": {func(s *api.ProjectSpec) {
 			s.Timeout = "10m"
 			setReady(s, api.Ready{TCP: 1, Timeout: "11m"})
@@ -387,6 +398,17 @@ scopes:
 	if y := RenderYAML(spec); !strings.Contains(y, "deps: /root/.deps") || !strings.Contains(y, "per_job: true") ||
 		!strings.Contains(y, "shared: /opt/shared") {
 		t.Errorf("yaml:\n%s", y)
+	}
+	// A synced cache is the object form, with the subdirectory that syncs.
+	sy, _, err := ParseSpec([]byte("project: p\nimage: x\ncaches:\n  turbo: {path: /cache/turbo, sync: shared}\nscopes: {}\n"))
+	if err != nil || sy.Caches["turbo"] != (api.Cache{Path: "/cache/turbo", Sync: "shared"}) {
+		t.Fatalf("synced cache: %+v %v", sy.Caches, err)
+	}
+	if b, err := json.Marshal(sy.Caches); err != nil || string(b) != `{"turbo":{"path":"/cache/turbo","sync":"shared"}}` {
+		t.Errorf("synced json: %s %v", b, err)
+	}
+	if y := RenderYAML(sy); !strings.Contains(y, "sync: shared") {
+		t.Errorf("synced yaml:\n%s", y)
 	}
 	for _, bad := range []string{`{path: /x, perjob: true}`, `[/x]`} {
 		if _, _, err := ParseSpec([]byte("project: p\nimage: x\ncaches:\n  c: " + bad + "\nscopes: {}\n")); err == nil {

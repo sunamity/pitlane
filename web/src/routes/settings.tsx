@@ -64,6 +64,13 @@ const GROUPS: { title: string; fields: Field[] }[] = [
     ],
   },
   {
+    title: "Shared caches",
+    fields: [
+      { key: "cache_sync_max", help: "Synced cache entries of every project together; past it the least recently used go.", placeholder: "20GiB", off: "0: no cap" },
+      { key: "cache_entry_max", help: "Largest synced cache entry a machine may upload.", placeholder: "1GiB" },
+    ],
+  },
+  {
     title: "Approvals",
     fields: [
       { key: "attachment_max", help: "Largest screenshot or video an agent may attach for approval.", placeholder: "25MiB" },
@@ -150,7 +157,7 @@ function EditDialog({ settings, open, onOpenChange }: { settings: Settings; open
           ))}
           <div className="grid gap-1.5">
             <span className="font-mono text-xs">limits</span>
-            <span className="text-2xs text-muted-foreground">At most this many jobs of a class run at once, across all machines.</span>
+            <span className="text-2xs text-muted-foreground">At most this many jobs of a class run at once on each machine.</span>
             {limits.map(([k, v], i) => (
               <div key={i} className="flex items-center gap-2">
                 <Input value={k} placeholder="class" onChange={(e) => setLimits(limits.map((x, j) => (j === i ? [e.target.value, x[1]] : x)))} className="h-8 flex-1 text-sm" aria-label="Class" />
@@ -209,7 +216,7 @@ export function SettingsPage() {
               <section key={g.title}>
                 <h2 className="mb-2 text-xs font-medium text-muted-foreground">{g.title}</h2>
                 <div className="rounded-lg border bg-card">
-                  {i === 0 && <Row k="limits" v={Object.entries(s.limits ?? {}).map(([c, n]) => `${c}: ${n}`).join(", ") || "none"} help="At most this many jobs of a class run at once, across all machines." />}
+                  {i === 0 && <Row k="limits" v={Object.entries(s.limits ?? {}).map(([c, n]) => `${c}: ${n}`).join(", ") || "none"} help="At most this many jobs of a class run at once on each machine." />}
                   {g.fields.map((f) => (
                     <Row key={f.key} k={f.key} v={s[f.key] == null ? `${f.placeholder} (default)` : String(s[f.key])} help={f.help} off={f.off} />
                   ))}

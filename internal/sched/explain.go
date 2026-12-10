@@ -126,6 +126,9 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		return fmt.Sprintf("no machine has %s memory", api.FormatMem(j.Need.Mem))
 	}
 	if !s.classOpen(j.Class) {
+		if s.Policy.Limits[j.Class] > 0 {
+			return j.Class + " class at limit on every machine"
+		}
 		return j.Class + " class at limit"
 	}
 	blocker, holder := "", ""

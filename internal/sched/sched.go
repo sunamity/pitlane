@@ -162,7 +162,6 @@ type State struct {
 	Now      time.Time
 	Machines []Machine
 	Queue    []Job
-	Classes  map[string]int     // running jobs per class, all machines
 	Fair     map[string]float64 // decayed CPU-seconds per fairness key; nil: fair share off
 	Policy   Policy
 
@@ -348,7 +347,7 @@ func (s *State) fits(m *Machine, j Job) bool {
 
 // fitsBudget is fits without the host: Pitlane's own accounting only.
 func (s *State) fitsBudget(m *Machine, j Job) bool {
-	return m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.free(m), j.Need)
+	return m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
 }
 
 // roomFor is the scheduler's one capacity test: whether m, holding used, has room for need within
@@ -385,24 +384,51 @@ func (s *State) everFits(m *Machine, j Job) bool {
 	return m.State == Active && m.Online && hasLabels(m.Labels, j.Requires) && fitsIn(s.capacity(m), j.Need)
 }
 
-func (s *State) classOpen(class string) bool { return ClassOpen(class, s.Classes, s.Policy.Limits) }
+// classOpen reports whether j's class may start on some machine that could take it: no limit,
+// or a limit above 0 with a machine below it. A limit of 0 holds the class entirely.
+func (s *State) classOpen(class string) bool {
+	limit, ok := s.Policy.Limits[class]
+	if class == "" || !ok {
+		return true
+	}
+	if limit <= 0 {
+		return false
+	}
+	for i := range s.Machines {
+		if m := &s.Machines[i]; m.State == Active && m.Online && s.classOpenOn(m, class) {
+			return true
+		}
+	}
+	return false
+}
+
+// classOpenOn reports whether one more job of class may start on m: class limits apply per machine.
+func (s *State) classOpenOn(m *Machine, class string) bool {
+	running := 0
+	for _, r := range m.Running {
+		if r.Class == class {
+			running++
+		}
+	}
+	return ClassOpen(class, running, s.Policy.Limits)
+}
 
 // Eligible reports whether the named machine could take j right now (fit and class limit),
-// ignoring the queue: backfill, packing and holds. It needs only Machines, Classes and Policy,
+// ignoring the queue: backfill, packing and holds. It needs only Machines and Policy,
 // and does no other work, for jobs.submit --if-idle.
 func (s *State) Eligible(name string, j Job) bool {
 	m := s.machine(name)
-	return m != nil && s.fits(m, j) && s.classOpen(j.Class)
+	return m != nil && s.fits(m, j)
 }
 
-// ClassOpen reports whether one more job of class may start given the running count per class.
-// A class without a limit is unlimited; a limit of 0 holds the class entirely.
-func ClassOpen(class string, running, limits map[string]int) bool {
+// ClassOpen reports whether one more job of class may start on a machine already running
+// that many of it. A class without a limit is unlimited; a limit of 0 holds the class entirely.
+func ClassOpen(class string, running int, limits map[string]int) bool {
 	if class == "" {
 		return true
 	}
 	limit, ok := limits[class]
-	return !ok || running[class] < limit
+	return !ok || running < limit
 }
 
 // Pick decides which job the named machine takes now.
@@ -422,7 +448,7 @@ func (s *State) pick(name string, holds bool) Decision {
 		if len(cands) == window || (len(cands) > 0 && j.Priority != cands[0].Priority) {
 			break
 		}
-		if s.fits(m, j) && s.classOpen(j.Class) && s.allowed(m, j, i) == "" {
+		if s.fits(m, j) && s.allowed(m, j, i) == "" {
 			cands = append(cands, j)
 		}
 	}

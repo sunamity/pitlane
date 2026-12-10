@@ -34,7 +34,7 @@ func qj(id string, prio int, seq int64, need Resources) Job {
 var plain = Policy{CPUOvercommit: 1, PackWindow: 1}
 
 func state(p Policy, ms []Machine, q ...Job) *State {
-	return &State{Now: t0, Machines: ms, Queue: q, Classes: map[string]int{}, Policy: p}
+	return &State{Now: t0, Machines: ms, Queue: q, Policy: p}
 }
 
 func pickID(t *testing.T, s *State, m string) string {
@@ -147,23 +147,71 @@ func TestHeldMemory(t *testing.T) {
 
 func TestClassLimit(t *testing.T) {
 	limits := map[string]int{"full": 1, "off": 0}
-	if !ClassOpen("", map[string]int{}, limits) || !ClassOpen("other", map[string]int{"other": 9}, limits) {
+	if !ClassOpen("", 0, limits) || !ClassOpen("other", 9, limits) {
 		t.Error("no class, or a class without limit, is open")
 	}
-	if !ClassOpen("full", map[string]int{}, limits) || ClassOpen("full", map[string]int{"full": 1}, limits) {
+	if !ClassOpen("full", 0, limits) || ClassOpen("full", 1, limits) {
 		t.Error("full: open at 0, closed at 1")
 	}
-	if ClassOpen("off", map[string]int{}, limits) {
+	if ClassOpen("off", 0, limits) {
 		t.Error("limit 0 holds the class")
 	}
 	full := qj("full", 9, 1, res(6, 24))
 	full.Class = "full"
 	p := plain
 	p.Limits = map[string]int{"full": 1}
-	s := state(p, []Machine{mach("m", 16, 64)}, full, qj("unit", 0, 2, res(2, 4)))
-	s.Classes = map[string]int{"full": 1}
+	m := busy(mach("m", 16, 64), "r", res(1, 1), t0, 0)
+	m.Running[0].Class = "full"
+	s := state(p, []Machine{m}, full, qj("unit", 0, 2, res(2, 4)))
 	if pickID(t, s, "m") != "unit" {
 		t.Fatal("class at its limit is skipped")
+	}
+}
+
+func TestClassLimitPerMachine(t *testing.T) {
+	p := plain
+	p.Limits = map[string]int{"full": 1}
+	f := func(id string, seq int64) Job {
+		j := qj(id, 0, seq, res(1, 1))
+		j.Class = "full"
+		return j
+	}
+	// m1 already runs a full job; m2 is free.
+	m1 := busy(mach("m1", 16, 64), "r", res(1, 1), t0, 0)
+	m1.Running[0].Class = "full"
+	s := state(p, []Machine{m1, mach("m2", 16, 64)}, f("a", 1))
+	if d := s.Pick("m1"); d.OK {
+		t.Fatalf("m1 is at its limit: %+v", d)
+	}
+	if got := pickID(t, s, "m2"); got != "a" {
+		t.Fatalf("m2 has room: %q", got)
+	}
+	if w := s.Explain()["a"]; w.Reason != "starting" {
+		t.Fatalf("a starts on m2: %+v", w)
+	}
+	// Both machines run one: the queued job waits, and says so.
+	m2 := busy(mach("m2", 16, 64), "r2", res(1, 1), t0, 0)
+	m2.Running[0].Class = "full"
+	s = state(p, []Machine{m1, m2}, f("a", 1))
+	if s.Pick("m1").OK || s.Pick("m2").OK {
+		t.Fatal("every machine is at its limit")
+	}
+	if w := s.Explain()["a"]; w.Reason != "full class at limit on every machine" {
+		t.Fatalf("reason: %+v", w)
+	}
+	// Two queued jobs: each idle machine takes one, never two on one machine.
+	s = state(p, []Machine{mach("m1", 16, 64), mach("m2", 16, 64)}, f("a", 1), f("b", 2))
+	if got := pickID(t, s, "m1"); got != "a" {
+		t.Fatalf("m1: %q", got)
+	}
+	m1 = busy(mach("m1", 16, 64), "a", res(1, 1), t0, 0)
+	m1.Running[0].Class = "full"
+	s = state(p, []Machine{m1, mach("m2", 16, 64)}, f("b", 2))
+	if s.Pick("m1").OK {
+		t.Fatal("m1 takes no second full job")
+	}
+	if got := pickID(t, s, "m2"); got != "b" {
+		t.Fatalf("m2: %q", got)
 	}
 }
 
@@ -839,7 +887,9 @@ func TestPreemptUsesShadow(t *testing.T) {
 
 // Eligible needs only machines, class counts and the policy.
 func TestEligibleWithoutQueue(t *testing.T) {
-	s := &State{Machines: []Machine{busy(mach("m", 4, 8), "r", res(3, 1), t0, 0)}, Classes: map[string]int{"full": 1},
+	m := busy(mach("m", 4, 8), "r", res(3, 1), t0, 0)
+	m.Running[0].Class = "full"
+	s := &State{Machines: []Machine{m},
 		Policy: Policy{Limits: map[string]int{"full": 1}}}
 	if !s.Eligible("m", Job{Need: res(1, 1)}) || s.Eligible("m", Job{Need: res(2, 1)}) || s.Eligible("m", Job{Need: res(1, 1), Class: "full"}) {
 		t.Fatal("eligible")

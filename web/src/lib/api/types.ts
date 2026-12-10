@@ -176,6 +176,9 @@ export interface Settings {
   image_retention: string
   image_keep: number
   images_total_max: string
+  // Synced caches.
+  cache_sync_max: string
+  cache_entry_max: string
   /** Machines need every one of these labels to build images (others load them). */
   build_labels?: string[] | null
   // Approvals.

@@ -241,7 +241,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	cf := a.newFlags("settings", "[get] | set [--limit class=N]... [--lease-ttl D] [--max-attempts N] [--log-max SIZE] [--retention D] [--reserve-after D] [scheduling flags]   (--limit class= removes a limit)")
 	limits := kv{}
-	cf.Var(limits, "limit", "class limit class=N (repeatable)")
+	cf.Var(limits, "limit", "class limit class=N: at most N running jobs of that class on each machine, 0 holds the class (repeatable)")
 	leaseTTL := cf.String("lease-ttl", "", "lease TTL, e.g. 30s")
 	maxAttempts := cf.Int("max-attempts", 0, "attempts before a job is lost")
 	logMax := cf.String("log-max", "", "per-job log cap, e.g. 32MiB")
@@ -262,6 +262,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	imageRetention := cf.String("image-retention", "", "keep images used within this long, e.g. 14d (0 = keep every image)")
 	imageKeep := cf.Int("image-keep", 0, "keep each project's newest N image keys per platform whatever their age")
 	imagesTotalMax := cf.String("images-total-max", "", "cap on all stored images together, e.g. 50GiB (0 = no cap)")
+	cacheSyncMax := cf.String("cache-sync-max", "", "cap on all synced cache entries together, e.g. 20GiB (0 = no cap)")
+	cacheEntryMax := cf.String("cache-entry-max", "", "largest synced cache entry a machine may upload, e.g. 1GiB")
 	buildLabels := cf.String("build-labels", "", "only machines with all these labels build images, comma-separated (none = any machine)")
 	joinRequests := cf.String("join-requests", "", "let machines without a join code ask to join, for an admin to approve: on or off")
 	respectHost := cf.String("respect-host-memory", "", "keep a job off a machine whose host, its other work counted, lacks the job's memory: on or off")
@@ -274,7 +276,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
 		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" || *respectHost != "" ||
-		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *buildLabels != "" ||
+		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *cacheSyncMax != "" || *cacheEntryMax != "" || *buildLabels != "" ||
 		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != ""
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "" || *joinRequests != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
@@ -314,7 +316,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		for _, f := range []struct{ val, dst *string }{{logMax, &s.LogMax}, {retention, &s.Retention}, {reserveAfter, &s.ReserveAfter},
 			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill},
 			{buildTimeout, &s.BuildTimeout}, {imageMax, &s.ImageMax}, {imageRetention, &s.ImageRetention}, {joinRequests, &s.JoinRequests},
-			{imagesTotalMax, &s.ImagesTotalMax}, {respectHost, &s.RespectHostMemory}, {attachmentMax, &s.AttachmentMax}, {attachmentsProjectMax, &s.AttachmentsProjectMax},
+			{imagesTotalMax, &s.ImagesTotalMax}, {cacheSyncMax, &s.CacheSyncMax}, {cacheEntryMax, &s.CacheEntryMax}, {respectHost, &s.RespectHostMemory}, {attachmentMax, &s.AttachmentMax}, {attachmentsProjectMax, &s.AttachmentsProjectMax},
 			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
@@ -376,6 +378,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill), dash(s.RespectHostMemory), dash(s.JoinRequests))
 	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
 		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
+	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax))
 	fmt.Fprintf(a.Stdout, "attachment_max: %s\nattachments_project_max: %s\nattachments_total_max: %s\napproval_retention: %s\n",
 		dash(s.AttachmentMax), dash(s.AttachmentsProjectMax), dash(s.AttachmentsTotalMax), dash(s.ApprovalRetention))
 	return 0

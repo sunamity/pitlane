@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/cachestore"
 	"github.com/sunamity/pitlane/internal/gitrelay"
 	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
@@ -55,11 +56,12 @@ type Options struct {
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
 type Server struct {
-	opts  Options
-	store store.Store
-	relay *gitrelay.Relay
-	log   *slog.Logger
-	vcs   *vcs.Syncer // the Work view's sync of pull requests and releases
+	opts   Options
+	store  store.Store
+	relay  *gitrelay.Relay
+	caches *cachestore.Store // synced cache entries (caches.go)
+	log    *slog.Logger
+	vcs    *vcs.Syncer // the Work view's sync of pull requests and releases
 
 	handlerMap map[string]handler
 
@@ -167,6 +169,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.store, s.relay = st, relay
+	s.caches = cachestore.New(filepath.Join(opts.DataDir, "caches"), nil)
 	s.vcs = vcs.New(st, vcs.Options{TokenFile: opts.GitHubTokenFile, APIURL: opts.GitHubAPIURL, Now: opts.Now, Logger: opts.Logger})
 	s.handlerMap = s.handlers()
 	s.sweepUploads(time.Time{}) // no upload runs before the server serves
@@ -256,6 +259,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 		return
 	}
 	s.retainImages(ctx, org, st, now)
+	s.enforceCacheQuota(org, st, nil)
 	s.retainApprovals(ctx, org, st, now)
 	keepFor := store.Retention(st)
 	if keepFor == 0 {

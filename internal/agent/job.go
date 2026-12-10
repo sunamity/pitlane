@@ -89,6 +89,8 @@ type job struct {
 	services   map[string]string // service name -> container id
 	limits     []memLimit        // each container's memory limits, the job container first
 	image      *api.JobImage     // where the job's built image came from (builds only)
+	sync       *cacheSync        // synced caches: pulled before the job, pushed after a pass
+	synced     []syncedCache
 }
 
 // memLimit is a container's hard memory limit and the declared one it may be below.
@@ -145,6 +147,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 
 	rep := j.execute(ctx)
 	rep.Image = j.image
+	j.pushCaches(ctx, rep)
 	// Why the job ended is decided now: a shutdown that starts during cleanup must not drop a
 	// result that is already complete.
 	cause := context.Cause(ctx)
@@ -298,6 +301,12 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	if err := j.volume(ctx, wsVol, nil, true); err != nil {
 		return j.fail(ctx, err)
 	}
+	if j.synced = syncedCaches(spec, func(n string) string { return j.cacheVolume(n, false) }); len(j.synced) > 0 {
+		j.sync = &cacheSync{srv: a.mc, vol: helperCaches{j: j, uid: uid}, jobID: l.JobID, lease: l.LeaseID,
+			stage: filepath.Join(j.dir, "cache"), logf: j.logf,
+			pullTimeout: cachePullTimeout, pullMax: cachePullMax, pushTimeout: cachePushTimeout, pushMax: cachePushMax}
+		j.sync.Pull(ctx, j.synced)
+	}
 	mounts := []docker.Mount{
 		{Type: "volume", Source: wsVol, Target: pathWorkspace},
 		{Type: "volume", Source: mirrorVol, Target: pathMirror, ReadOnly: true},
@@ -369,6 +378,15 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	}
 	j.limits = append([]memLimit{{id: id, hard: hard, declared: memory}}, j.limits...)
 	return j.runCommand(ctx, id, outDir)
+}
+
+// pushCaches uploads the synced caches' new entries after a passed job: failed, cancelled and
+// stopped jobs push nothing, since what they left in the cache is not known to be good.
+func (j *job) pushCaches(ctx context.Context, rep *api.Report) {
+	if j.sync == nil || rep.State != api.StatePassed || context.Cause(ctx) != nil {
+		return
+	}
+	j.sync.Push(ctx, j.synced)
 }
 
 // runCommand starts the job container, streams its log, and waits for the exit, a timeout, a
