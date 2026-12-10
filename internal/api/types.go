@@ -190,6 +190,13 @@ type ScopeSpec struct {
 	Timeout      string             `json:"timeout,omitempty" yaml:"timeout,omitempty"` // Go duration, default the project's
 	// Preemptible jobs may be stopped and requeued for a higher-priority job (architecture §3).
 	Preemptible bool `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
+	// Shards fans every run of the scope out into this many shard jobs (2 to MaxShards) that
+	// run at once, each with PITLANE_SHARD (1..N) and PITLANE_SHARDS (N) in its env. A
+	// submission may ask for fewer (SubmitRequest.Shards).
+	Shards int `json:"shards,omitempty" yaml:"shards,omitempty"`
+	// ShardCost is what one shard takes (cpus and memory; the class stays the scope's), when
+	// that is less than the whole scope's cost. Default: Cost.
+	ShardCost *Cost `json:"shard_cost,omitempty" yaml:"shard_cost,omitempty"`
 }
 
 // ProjectSpec is what `projects.apply` takes, as JSON or YAML (also the .pitlane.yml overlay).
@@ -375,11 +382,17 @@ type SubmitRequest struct {
 	// when its scope is preemptible).
 	Preemptible bool   `json:"preemptible,omitempty"`
 	RequestID   string `json:"request_id,omitempty"` // idempotency key
+	// Shards runs the scope as this many shards: at most the scope's shards, or MaxShards for a
+	// scope that declares none; 1 runs one plain job. 0: the scope's own.
+	Shards int `json:"shards,omitempty"`
 }
 
+// SubmitResult is the job submitted, or, for a sharded run, its group (Job is then empty: a
+// client that does not know groups fails instead of following one shard).
 type SubmitResult struct {
-	Job    Job  `json:"job"`
-	Joined bool `json:"joined"` // an identical active job existed and is returned instead
+	Job    Job    `json:"job"`
+	Joined bool   `json:"joined"` // an identical active job (or group) existed and is returned instead
+	Group  *Group `json:"group,omitempty"`
 }
 
 // JobSpec is the frozen, resolved description a machine runs.
@@ -433,16 +446,21 @@ type Job struct {
 	Priority    int               `json:"priority"`
 	DedupeKey   string            `json:"dedupe_key,omitempty"`
 	Handoff     bool              `json:"handoff,omitempty"`
-	State       string            `json:"state"`
-	Attempt     int               `json:"attempt"`
-	Machine     string            `json:"machine,omitempty"`
-	ExitCode    *int              `json:"exit_code,omitempty"`
-	Reason      string            `json:"reason,omitempty"`
-	SubmittedBy string            `json:"submitted_by"` // token name
-	CreatedAt   time.Time         `json:"created_at"`
-	StartedAt   *time.Time        `json:"started_at,omitempty"`
-	FinishedAt  *time.Time        `json:"finished_at,omitempty"`
-	CancelReq   bool              `json:"cancel_requested,omitempty"`
+	// Group, Shard and Shards place a shard job in its group (SubmitResult.Group); empty or 0
+	// for a plain job.
+	Group       string     `json:"group,omitempty"`
+	Shard       int        `json:"shard,omitempty"`
+	Shards      int        `json:"shards,omitempty"`
+	State       string     `json:"state"`
+	Attempt     int        `json:"attempt"`
+	Machine     string     `json:"machine,omitempty"`
+	ExitCode    *int       `json:"exit_code,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	SubmittedBy string     `json:"submitted_by"` // token name
+	CreatedAt   time.Time  `json:"created_at"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	CancelReq   bool       `json:"cancel_requested,omitempty"`
 
 	// Scheduling (architecture §3).
 	Preemptible bool `json:"preemptible,omitempty"`

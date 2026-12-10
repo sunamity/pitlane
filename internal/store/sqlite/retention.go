@@ -11,8 +11,11 @@ import (
 func (s *Store) Purge(ctx context.Context, org string, before time.Time) (int, error) {
 	var ids []string
 	err := s.tx(ctx, func(t *txn) error {
-		rows, err := t.QueryContext(ctx, `SELECT id FROM jobs WHERE org = ? AND finished_at IS NOT NULL AND finished_at < ?
-			AND state IN ('passed', 'failed', 'cancelled', 'withdrawn', 'lost', 'error')`, org, ms(before))
+		// A group's jobs go together, once every one of them has ended before the cutoff.
+		rows, err := t.QueryContext(ctx, `SELECT id FROM jobs WHERE org = ?1 AND finished_at IS NOT NULL AND finished_at < ?2
+			AND state IN ('passed', 'failed', 'cancelled', 'withdrawn', 'lost', 'error')
+			AND (group_id = '' OR group_id NOT IN (SELECT group_id FROM jobs WHERE org = ?1 AND group_id != ''
+				AND (finished_at IS NULL OR finished_at >= ?2 OR state IN ('queued', 'running'))))`, org, ms(before))
 		if err != nil {
 			return err
 		}
@@ -37,7 +40,11 @@ func (s *Store) Purge(ctx context.Context, org string, before time.Time) (int, e
 				return err
 			}
 		}
-		return nil
+		if _, err := t.ExecContext(ctx, `DELETE FROM job_groups WHERE org = ? AND id NOT IN (SELECT group_id FROM jobs WHERE group_id != '')`, org); err != nil {
+			return err
+		}
+		_, err = t.ExecContext(ctx, `DELETE FROM requests WHERE org = ? AND job_id LIKE 'g%' AND job_id NOT IN (SELECT id FROM job_groups)`, org)
+		return err
 	})
 	if err != nil {
 		return 0, err

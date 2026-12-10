@@ -13,6 +13,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -79,6 +80,20 @@ func ValidateSpec(s api.ProjectSpec) error {
 		}
 		if sc.Cost.Class != "" && !ValidName(sc.Cost.Class) {
 			bad("scope %s: cost.class %q is invalid", name, sc.Cost.Class)
+		}
+		if sc.Shards != 0 && (sc.Shards < 2 || sc.Shards > api.MaxShards) {
+			bad("scope %s: shards %d must be between 2 and %d", name, sc.Shards, api.MaxShards)
+		}
+		if c := sc.ShardCost; c != nil {
+			if c.CPUs <= 0 {
+				bad("scope %s: shard_cost.cpus must be > 0", name)
+			}
+			if m, err := api.ParseSize(c.Memory); err != nil || m <= 0 {
+				bad("scope %s: shard_cost.memory %q must be a size like 2GiB", name, c.Memory)
+			}
+			if c.Class != "" {
+				bad("scope %s: shard_cost.class is not allowed (cost.class covers every shard)", name)
+			}
 		}
 		if sc.Timeout != "" {
 			checkDuration(bad, "scope "+name+": timeout", sc.Timeout)
@@ -453,6 +468,44 @@ func Resolve(p api.Project, req api.SubmitRequest, in ImageInputs) (api.JobSpec,
 	return spec, key, nil
 }
 
+// ShardCount is how many shards a submission runs as: the request's, within the scope's (or
+// api.MaxShards for a scope that declares none), else the scope's. 1 or 0 is a plain job.
+func ShardCount(sc api.ScopeSpec, req int) (int, error) {
+	limit := api.MaxShards
+	if sc.Shards > 0 {
+		limit = sc.Shards
+	}
+	switch {
+	case req < 0 || req > limit:
+		return 0, api.E(api.CodeBadRequest, "pass shards between 1 and the scope's shards", "shards %d is out of range: this scope allows at most %d", req, limit)
+	case req > 0:
+		return req, nil
+	}
+	return sc.Shards, nil
+}
+
+// ApplyShard makes spec the job of one shard (1..shards) of a sharded run: its env says which,
+// and the scope's shard_cost replaces the cost of the job container (the class stays).
+func ApplyShard(spec *api.JobSpec, sc api.ScopeSpec, shard, shards int) {
+	spec.Env = maps.Clone(spec.Env)
+	if spec.Env == nil {
+		spec.Env = map[string]string{}
+	}
+	spec.Env[api.EnvShard] = strconv.Itoa(shard)
+	spec.Env[api.EnvShards] = strconv.Itoa(shards)
+	if c := sc.ShardCost; c != nil {
+		spec.Cost = api.Cost{CPUs: c.CPUs, Memory: c.Memory, Class: spec.Cost.Class}
+	}
+}
+
+// GroupDedupeKey is the dedupe key of a sharded run: the plain key and the shard count.
+func GroupDedupeKey(key string, shards int) string {
+	if key == "" {
+		return ""
+	}
+	return key + "/shards:" + strconv.Itoa(shards)
+}
+
 // DefaultDedupeKey is project/scope/commit, plus a hash of a custom command and a hash of the
 // submission's env (the extra env on top of the project's and scope's, all keys in order) when
 // either is given. Two submissions join only if they ask for the same run. Project and scope env
@@ -726,6 +779,15 @@ func ProfileKey(project, scope, command string) string {
 		key += "/" + hex.EncodeToString(sum[:6])
 	}
 	return key
+}
+
+// ShardProfileKey is the usage profile of one shard of a run of `shards`: separate from the
+// scope's unsharded runs, and from runs split another way.
+func ShardProfileKey(key string, shards int) string {
+	if shards < 2 {
+		return key
+	}
+	return key + "#" + strconv.Itoa(shards)
 }
 
 // FairKey is the fairness key of a job: its requester label, else the submitting token's name.

@@ -51,6 +51,7 @@ type Profile struct {
 	Project     string    `json:"project"`
 	Scope       string    `json:"scope"`
 	CommandHash string    `json:"command_hash,omitempty"` // allow_command scopes: sha256 of the command, 12 hex digits
+	Shards      int       `json:"shards,omitempty"`       // sharded runs: the profile of one shard of a run of this many
 	Declared    Resources `json:"declared"`               // the job's declared cost with its services
 	Estimate    Estimate  `json:"estimate"`
 	// Active reports whether the estimate is used for scheduling (at least 3 passed runs).

@@ -179,6 +179,11 @@ function Header({ job: j, now }: { job: Job; now: number }) {
             <span className="mt-[3px] shrink-0 rounded-[5px] border px-1.5 py-px text-2xs font-medium text-muted-foreground">{stateLabel(j.state)}</span>
           </div>
           <Summary job={j} now={now} />
+          {j.group && (
+            <Link to="/groups/$id" params={{ id: j.group }} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground" data-group-link>
+              Shard {j.shard} of {j.shards} <ChevronRightIcon className="size-3" /> all shards
+            </Link>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {j.state === "queued" && can("operate") && (

@@ -133,6 +133,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	issue := addIssueFlag(cf)
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
+	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
 	jc := addJobContext(cf)
 	cmdArgs, _, err := cf.parse(args, true)
@@ -176,11 +177,14 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	branch, repo := gitsnap.Where(ctx, wd)
 	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repo,
-		Priority: *prio, Preemptible: *preemptible})
+		Priority: *prio, Preemptible: *preemptible, Shards: *shards})
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	o := followOpts{Sink: a.Stdout, Quiet: cf.c.json, Joined: res.Joined}
+	if res.Group != nil {
+		return a.runGroup(ctx, c, cf.c, res, o, *detach, short(commit))
+	}
 	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
 	if *detach {
 		if cf.c.json {
@@ -209,6 +213,9 @@ func (a *App) finish(c common, out outcome) int {
 	if c.json {
 		a.printJSON(out)
 		return out.Exit
+	}
+	if out.Summary != "" {
+		fmt.Fprintf(a.Stderr, "pitlane: %s\n", out.Summary)
 	}
 	fmt.Fprintf(a.Stderr, "pitlane: %s\n", out.Line())
 	return out.Exit
@@ -266,6 +273,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	issue := addIssueFlag(cf)
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
+	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
 	detach := cf.Bool("detach", false, "print the job and return at once")
 	logFile := cf.String("log", "", "append log bytes to this file (default stdout)")
 	outDir := cf.String("out-dir", "", "write the job's output files here when it ends")
@@ -336,7 +344,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	branch, repoName := gitsnap.Where(ctx, *repo)
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repoName,
-		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible}
+		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible, Shards: *shards}
 	if len(env) == 0 {
 		req.Env = nil
 	}
@@ -353,6 +361,9 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	}
 	o := followOpts{Handoff: *handoff, ClaimTimeout: *claimTimeout, RaceCmd: *raceCmd,
 		DeclineOnRequeue: *declineRequeue, OnStart: *onStart, Quiet: cf.c.json, Joined: res.Joined}
+	if res.Group != nil {
+		return a.submitGroup(ctx, c, cf.c, res, o, *detach, short(commit), *logFile, *outDir, *onStart, done)
+	}
 	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
 	if *detach {
 		if cf.c.json {
@@ -389,7 +400,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdWait(ctx context.Context, args []string) int {
-	cf := a.newFlags("wait", "JOB [--log FILE]")
+	cf := a.newFlags("wait", "JOB|GROUP [--log FILE]")
 	logFile := cf.String("log", "", "append the job's log to this file while waiting")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
@@ -398,6 +409,9 @@ func (a *App) cmdWait(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if api.IsGroupID(pos[0]) {
+		return a.waitGroupCmd(ctx, c, cf.c, pos[0], *logFile)
 	}
 	j, err := c.Job(ctx, pos[0])
 	if err != nil {
@@ -425,7 +439,7 @@ func (a *App) cmdWait(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdLogs(ctx context.Context, args []string) int {
-	cf := a.newFlags("logs", "JOB [-f]")
+	cf := a.newFlags("logs", "JOB|GROUP [-f]")
 	follow := cf.Bool("f", false, "follow until the job ends")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
@@ -434,6 +448,9 @@ func (a *App) cmdLogs(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if api.IsGroupID(pos[0]) {
+		return a.groupLogs(ctx, c, cf.c, pos[0], *follow)
 	}
 	var off int64
 	for {
@@ -520,7 +537,7 @@ func (a *App) cmdJobs(ctx context.Context, args []string) int {
 		if j.ExitCode != nil {
 			exit = fmt.Sprint(*j.ExitCode)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, j.Project, j.Scope, short(j.Commit),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, j.Project, scopeShard(j), short(j.Commit),
 			dash(j.Machine), exit, ago(j.CreatedAt), dash(jobReason(j)), labelString(j.Labels))
 	}
 	tw.Flush()
@@ -586,7 +603,7 @@ func (a *App) printJob(j api.Job) {
 }
 
 func (a *App) cmdJob(ctx context.Context, args []string) int {
-	cf := a.newFlags("job", "JOB")
+	cf := a.newFlags("job", "JOB|GROUP")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
@@ -594,6 +611,18 @@ func (a *App) cmdJob(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if api.IsGroupID(pos[0]) {
+		g, err := c.Group(ctx, pos[0])
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		if cf.c.json {
+			a.printJSON(g)
+		} else {
+			a.printGroup(g)
+		}
+		return 0
 	}
 	j, err := c.Job(ctx, pos[0])
 	if err != nil {
@@ -608,7 +637,7 @@ func (a *App) cmdJob(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdCancel(ctx context.Context, args []string) int {
-	cf := a.newFlags("cancel", "JOB | --label k=v... [--project p] [--state s]")
+	cf := a.newFlags("cancel", "JOB | GROUP | --label k=v... [--project p] [--state s]")
 	labels := kv{}
 	cf.Var(labels, "label", "cancel every queued or running job with these labels (repeatable)")
 	project := cf.String("project", "", "with --label: only this project")
@@ -628,7 +657,9 @@ func (a *App) cmdCancel(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	var res api.CancelResult
-	if len(pos) == 1 {
+	if len(pos) == 1 && api.IsGroupID(pos[0]) {
+		res, err = c.CancelGroup(ctx, pos[0], *reason)
+	} else if len(pos) == 1 {
 		res, err = c.Cancel(ctx, pos[0], *reason)
 	} else {
 		res, err = c.CancelMatching(ctx, api.JobFilter{Labels: labels, Project: *project, States: states.vals}, *reason)
@@ -676,7 +707,7 @@ func (a *App) cmdPrioritize(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdOutputs(ctx context.Context, args []string) int {
-	cf := a.newFlags("outputs", "JOB --out-dir DIR")
+	cf := a.newFlags("outputs", "JOB|GROUP --out-dir DIR")
 	dir := cf.String("out-dir", "", "directory to write the files into (required unless --json)")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
@@ -688,6 +719,9 @@ func (a *App) cmdOutputs(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if api.IsGroupID(pos[0]) {
+		return a.groupOutputsCmd(ctx, c, cf.c, pos[0], *dir)
 	}
 	files, err := c.Outputs(ctx, pos[0])
 	if err != nil {

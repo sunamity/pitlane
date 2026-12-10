@@ -27,23 +27,24 @@ type Param struct {
 }
 
 var (
-	pathID   = Param{"id", "string", "job id"}
-	qWait    = Param{"wait_ms", "integer", "long-poll up to this many ms (max 60000)"}
-	qOffset  = Param{"offset", "integer", "byte offset into the job log"}
-	qLease   = Param{"lease", "string", "lease id from the lease"}
-	qMem     = Param{"mem", "integer", "bytes the job's containers (job and services) use now, from container stats; optional"}
-	qState   = Param{"state", "string", "comma-separated states"}
-	qProject = Param{"project", "string", "project name"}
-	qLabel   = Param{"label", "string", "label filter k=v; repeat or comma-separate for several"}
-	qLimit   = Param{"limit", "integer", "max items"}
-	qSince   = Param{"since", "integer", "event sequence to start after"}
-	qTypes   = Param{"types", "string", "comma-separated event types"}
-	qHave    = Param{"have", "string", "comma-separated commits the machine already has"}
-	qHours   = Param{"hours", "integer", "window in hours (default 24, max 168)"}
-	qNewest  = Param{"newest", "boolean", "newest first: the latest `limit` events after `since`"}
-	qJob     = Param{"job", "string", "only events about this job id"}
-	qRequest = Param{"ref", "string", "join request id or its verification code (e.g. KITE-4821)"}
-	qVerify  = Param{"code", "string", "the verification code (e.g. KITE-4821) exactly as a person read it off the joining machine's screen; never a request id"}
+	pathID    = Param{"id", "string", "job id"}
+	pathGroup = Param{"id", "string", "group id (g...)"}
+	qWait     = Param{"wait_ms", "integer", "long-poll up to this many ms (max 60000)"}
+	qOffset   = Param{"offset", "integer", "byte offset into the job log"}
+	qLease    = Param{"lease", "string", "lease id from the lease"}
+	qMem      = Param{"mem", "integer", "bytes the job's containers (job and services) use now, from container stats; optional"}
+	qState    = Param{"state", "string", "comma-separated states"}
+	qProject  = Param{"project", "string", "project name"}
+	qLabel    = Param{"label", "string", "label filter k=v; repeat or comma-separate for several"}
+	qLimit    = Param{"limit", "integer", "max items"}
+	qSince    = Param{"since", "integer", "event sequence to start after"}
+	qTypes    = Param{"types", "string", "comma-separated event types"}
+	qHave     = Param{"have", "string", "comma-separated commits the machine already has"}
+	qHours    = Param{"hours", "integer", "window in hours (default 24, max 168)"}
+	qNewest   = Param{"newest", "boolean", "newest first: the latest `limit` events after `since`"}
+	qJob      = Param{"job", "string", "only events about this job id"}
+	qRequest  = Param{"ref", "string", "join request id or its verification code (e.g. KITE-4821)"}
+	qVerify   = Param{"code", "string", "the verification code (e.g. KITE-4821) exactly as a person read it off the joining machine's screen; never a request id"}
 
 	pathKey      = Param{"key", "string", "image key (32 hex digits)"}
 	pathPlatform = Param{"platform", "string", "platform slug: linux-amd64 or linux-arm64"}
@@ -83,6 +84,11 @@ var Ops = []Op{
 	{Name: "jobs.cancel_matching", Method: "POST", Path: "/v1/jobs/cancel", Scope: ScopeOperate, Summary: "Cancel every queued or running job matching a filter (e.g. labels branch=x).", In: CancelRequest{}, Out: CancelResult{}, MCP: true},
 	{Name: "jobs.withdraw", Method: "POST", Path: "/v1/jobs/{id}/withdraw", Scope: ScopeSubmit, Summary: "Take back a queued handoff job no machine has claimed (code not_queued if one did).", Query: []Param{pathID}, Out: Job{}, MCP: true},
 	{Name: "jobs.prioritize", Method: "POST", Path: "/v1/jobs/{id}/prioritize", Scope: ScopeOperate, Summary: "Move a queued job to the front of the queue.", Query: []Param{pathID}, Out: Job{}, MCP: true},
+	{Name: "groups.list", Method: "GET", Path: "/v1/groups", Scope: ScopeRead, Summary: "List sharded runs (groups), newest first, filtered by state, project and labels; each with its shard jobs.", Query: []Param{qState, qProject, qLabel, qLimit}, Out: []Group{}, MCP: true},
+	{Name: "groups.get", Method: "GET", Path: "/v1/groups/{id}", Scope: ScopeRead, Summary: "One sharded run: its state (passed when every shard passed, failed when any failed) and the latest job of each shard. Logs and outputs are the shard jobs' (logs.get, outputs.get with a shard's job id).", Query: []Param{pathGroup}, Out: Group{}, MCP: true},
+	{Name: "groups.wait", Method: "GET", Path: "/v1/groups/{id}/wait", Scope: ScopeRead, Summary: "Wait until every shard of the group is final or wait_ms passes; returns the group either way.", Query: []Param{pathGroup, qWait}, Out: Group{}, MCP: true},
+	{Name: "groups.cancel", Method: "POST", Path: "/v1/groups/{id}/cancel", Scope: ScopeSubmit, Summary: "Cancel every queued or running shard of the group (submitters: their own groups; operate: any).", Query: []Param{pathGroup}, In: CancelRequest{}, Out: CancelResult{}, MCP: true},
+	{Name: "groups.retry", Method: "POST", Path: "/v1/groups/{id}/retry", Scope: ScopeSubmit, Summary: "Run again the shards of a finished group that did not pass (or just `shard`): each gets a new job at its place in the group, the others keep their results. The group is running again.", Query: []Param{pathGroup}, In: RetryRequest{}, Out: Group{}, MCP: true},
 	{Name: "logs.get", Method: "GET", Path: "/v1/jobs/{id}/log", Scope: ScopeRead, Summary: "Job log from offset; long-polls with wait_ms for new bytes or a state change. State in X-Pitlane-* headers.", Query: []Param{pathID, qOffset, qWait}, Body: "raw", MCP: true},
 	{Name: "outputs.get", Method: "GET", Path: "/v1/jobs/{id}/outputs", Scope: ScopeRead, Summary: "Files the job wrote to $PITLANE_OUT (name -> base64 bytes).", Query: []Param{pathID}, Out: map[string][]byte{}, MCP: true},
 

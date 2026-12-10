@@ -73,6 +73,12 @@ CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs (org, created_at);
+CREATE TABLE IF NOT EXISTS job_groups (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, org TEXT NOT NULL, project TEXT NOT NULL,
+	scope TEXT NOT NULL, commit_sha TEXT NOT NULL, project_ver INTEGER NOT NULL, labels TEXT NOT NULL,
+	priority INTEGER NOT NULL, dedupe_key TEXT NOT NULL, submitted_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+	shards INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, branch TEXT NOT NULL, repo TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS job_groups_dedupe ON job_groups (org, dedupe_key) WHERE dedupe_key != '';
 CREATE TABLE IF NOT EXISTS requests (
 	org TEXT NOT NULL, token TEXT NOT NULL, request_id TEXT NOT NULL, job_id TEXT NOT NULL,
 	joined INTEGER NOT NULL, PRIMARY KEY (org, token, request_id));
@@ -236,6 +242,10 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "repo", "TEXT NOT NULL DEFAULT ''", ""},   // SubmitRequest.Repo
 	{"jobs", "phase", "TEXT NOT NULL DEFAULT ''", ""},  // what the running attempt does (api.Phase*)
 	{"jobs", "image", "TEXT NOT NULL DEFAULT ''", ""},  // api.JobImage of the last report
+	// Sharded runs (api.Group): the group a shard job belongs to, its place (1..shards) and the count.
+	{"jobs", "group_id", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "shard", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"jobs", "shards", "INTEGER NOT NULL DEFAULT 0", ""},
 	// A machine budget set on the server (machines.set_budget), NULL when none: it wins over the
 	// cpus/memory the machine reports (its own budget, which stay as reported).
 	{"machines", "cpus_override", "REAL", ""},
@@ -284,6 +294,7 @@ const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
 const addedIndexes = `
 DROP INDEX IF EXISTS jobs_profile;
 DROP INDEX IF EXISTS jobs_profile_passed;
+CREATE INDEX IF NOT EXISTS jobs_group ON jobs (org, group_id) WHERE group_id != '';
 CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
 CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE branch != '';
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');

@@ -5,6 +5,7 @@ import { ApprovalsPage, type ApprovalsSearch } from "@/routes/approvals"
 import { EventsPage } from "@/routes/events"
 import { IssuePage } from "@/routes/issue"
 import { IssuesPage, type IssuesSearch } from "@/routes/issues"
+import { GroupPage } from "@/routes/group"
 import { JobPage } from "@/routes/job"
 import { LoginPage } from "@/routes/login"
 import { MachinesPage } from "@/routes/machines"
@@ -67,6 +68,7 @@ const issues = createRoute({
 })
 const issue = createRoute({ getParentRoute: () => app, path: "/issues/$key", component: IssuePage })
 const job = createRoute({ getParentRoute: () => app, path: "/jobs/$id", component: JobPage })
+const group = createRoute({ getParentRoute: () => app, path: "/groups/$id", component: GroupPage })
 const machines = createRoute({
   getParentRoute: () => app,
   path: "/machines",
@@ -108,7 +110,7 @@ const settings = createRoute({ getParentRoute: () => app, path: "/settings", com
 const tokens = createRoute({ getParentRoute: () => app, path: "/tokens", component: TokensPage })
 const usage = createRoute({ getParentRoute: () => app, path: "/usage", component: UsagePage })
 
-const routeTree = root.addChildren([login, app.addChildren([queue, approvals, work, issues, issue, job, agents, machines, projects, project, images, profiles, events, settings, tokens, usage])])
+const routeTree = root.addChildren([login, app.addChildren([queue, approvals, work, issues, issue, job, group, agents, machines, projects, project, images, profiles, events, settings, tokens, usage])])
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true })
 

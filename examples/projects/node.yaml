@@ -32,6 +32,11 @@ scopes:
         image: "redis:7-alpine"
         ready: { command: [redis-cli, ping], timeout: 30s }   # or { tcp: 6379 }, or { http: URL }
     timeout: 45m
+  full:                         # the whole suite split over machines: PITLANE_SHARD of PITLANE_SHARDS
+    command: npx vitest run --shard="$PITLANE_SHARD/$PITLANE_SHARDS"
+    shards: 4                   # four jobs at once; `pitlane run --scope full --shards 2` runs two
+    cost: { cpus: 2, memory: 4GiB }
+    shard_cost: { cpus: 3, memory: 6GiB }   # optional: what one shard asks for, in place of cost
   e2e:
     command: npm run test:e2e
     cost: { cpus: 6, memory: 12GiB, class: full }   # cap with: pitlane settings set --limit full=1

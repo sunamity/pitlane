@@ -131,6 +131,8 @@ func commands() []command {
 		{"wait", "Wait for a job; exit with its result", (*App).cmdWait},
 		{"logs", "Print a job's log (-f to follow)", (*App).cmdLogs},
 		{"jobs", "List jobs", (*App).cmdJobs},
+		{"groups", "List sharded runs, each with its shards", (*App).cmdGroups},
+		{"retry", "Run the shards of a sharded run that did not pass again (--shard N: one)", (*App).cmdRetry},
 		{"job", "Show one job", (*App).cmdJob},
 		{"cancel", "Cancel a job, or every job matching labels", (*App).cmdCancel},
 		{"withdraw", "Take back a queued hand-off job", (*App).cmdWithdraw},
@@ -222,6 +224,11 @@ const exitCodesHelp = `Exit codes of pitlane run, submit and wait:
   130     cancelled, or interrupted with Ctrl-C/SIGTERM (the job is cancelled,
           or withdrawn if it was still queued; a job the submission joined is
           left running for its other submitters: result "error detached")
+
+A sharded run (a scope with shards) exits 0 when every shard passed. Otherwise
+it exits with the code of the worst shard: a shard's own exit code (the lowest
+shard that failed), else 2 (a shard ended in "error"), 4 (lost) or 130 (every
+other shard was cancelled). Interrupting it cancels every shard.
 
 A job's own exit code can collide with 2, 3, 4 or 130. Hand-off callers should
 read --result-file instead, which holds exactly one line:

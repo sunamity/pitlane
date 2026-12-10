@@ -67,6 +67,19 @@ type Store interface {
 	// estimate, and for queued jobs their scheduling cost, why they wait and when they are
 	// predicted to start.
 	Annotate(ctx context.Context, org string, jobs []api.Job) error
+	// Sharded runs. Submit of a scope with shards returns a group (SubmitResult.Group): one job
+	// per shard, each scheduled on its own. A group's state derives from the latest job of each
+	// shard; a failed shard cancels the shards still queued. Group is not_found for an unknown
+	// id; GroupState is the state alone, for long polls; Groups lists newest first (f.States
+	// match the derived state).
+	Group(ctx context.Context, org, id string) (api.Group, error)
+	GroupState(ctx context.Context, org, id string) (string, error)
+	Groups(ctx context.Context, org string, f api.JobFilter) ([]api.Group, error)
+	// CancelGroup cancels every queued or running shard; ownerOnly as for Cancel.
+	CancelGroup(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error)
+	// RetryGroup queues a new job for shard (0: every finished shard that did not pass),
+	// keeping the other shards' results.
+	RetryGroup(ctx context.Context, org, id string, shard int, actor string) (api.Group, error)
 	// Cancel ends a queued job or asks a running one to stop. ownerOnly restricts it to the
 	// actor's own jobs (submit scope).
 	Cancel(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error)

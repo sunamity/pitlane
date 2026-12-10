@@ -228,6 +228,47 @@ func (c *Client) WaitFinal(ctx context.Context, id string) (api.Job, error) {
 	}
 }
 
+func (c *Client) Group(ctx context.Context, id string) (api.Group, error) {
+	var out api.Group
+	return out, c.Do(ctx, "groups.get", idPath(id), nil, nil, &out)
+}
+
+// WaitGroup long-polls once for up to waitMs (server max 60000).
+func (c *Client) WaitGroup(ctx context.Context, id string, waitMs int64) (api.Group, error) {
+	var out api.Group
+	q := url.Values{"wait_ms": {strconv.FormatInt(waitMs, 10)}}
+	return out, c.Do(ctx, "groups.wait", idPath(id), q, nil, &out)
+}
+
+func (c *Client) ListGroups(ctx context.Context, f api.JobFilter) ([]api.Group, error) {
+	q := url.Values{}
+	if len(f.States) > 0 {
+		q.Set("state", strings.Join(f.States, ","))
+	}
+	if f.Project != "" {
+		q.Set("project", f.Project)
+	}
+	for k, v := range f.Labels {
+		q.Add("label", k+"="+v)
+	}
+	if f.Limit > 0 {
+		q.Set("limit", strconv.Itoa(f.Limit))
+	}
+	var out []api.Group
+	return out, c.Do(ctx, "groups.list", nil, q, nil, &out)
+}
+
+func (c *Client) CancelGroup(ctx context.Context, id, reason string) (api.CancelResult, error) {
+	var out api.CancelResult
+	return out, c.Do(ctx, "groups.cancel", idPath(id), nil, api.CancelRequest{Reason: reason}, &out)
+}
+
+// RetryGroup runs shard again (0: every finished shard that did not pass).
+func (c *Client) RetryGroup(ctx context.Context, id string, shard int) (api.Group, error) {
+	var out api.Group
+	return out, c.Do(ctx, "groups.retry", idPath(id), nil, api.RetryRequest{Shard: shard}, &out)
+}
+
 func (c *Client) ListJobs(ctx context.Context, f api.JobFilter) ([]api.Job, error) {
 	q := url.Values{}
 	if len(f.States) > 0 {

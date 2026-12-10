@@ -87,6 +87,10 @@ export interface ScopeSpec {
   /** Added to the project's caches; the same name takes the scope's entry. */
   caches?: Record<string, Cache> | null
   timeout?: string
+  /** Fan a run out into this many shard jobs (PITLANE_SHARD of PITLANE_SHARDS). */
+  shards?: number
+  /** What one shard asks for, in place of cost. */
+  shard_cost?: Cost
 }
 
 export interface ProjectSpec {
@@ -275,6 +279,10 @@ export interface Job {
   priority: number
   dedupe_key?: string
   handoff?: boolean
+  /** Set on a shard: its group's id, its place (1..shards) and the shard count. */
+  group?: string
+  shard?: number
+  shards?: number
   state: JobState
   attempt: number
   machine?: string
@@ -346,6 +354,31 @@ export interface JobFilter {
   project?: string
   labels?: Record<string, string>
   limit?: number
+}
+
+/** One run of a sharded scope: the parent of its shard jobs. */
+export interface Group {
+  id: string
+  org: string
+  project: string
+  scope: string
+  commit: string
+  project_version: number
+  state: JobState
+  shards: number
+  labels?: Record<string, string> | null
+  title?: string
+  description?: string
+  branch?: string
+  repo?: string
+  priority: number
+  submitted_by: string
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  /** The latest job of each shard, in shard order. */
+  jobs: Job[] | null
+  counts: Record<string, number> | null
 }
 
 export interface CancelResult {

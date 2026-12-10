@@ -23,6 +23,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Services and caches:** Postgres or any container beside the job, with readiness checks, and cache volumes per project.
 - **No registry:** machines build the image from your repository and share it through the server.
 - **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, class limits and each host's free memory.
+- **Sharded suites:** one scope fans out into N shard jobs on different machines at once (`shards: N`, `PITLANE_SHARD` of `PITLANE_SHARDS`); the run passes when every shard does, and one exit code and one view cover them.
 - **Predictable queue:** every queued job says why it waits and when and where it should start.
 - **Live:** logs stream to the CLI and the web UI. Exit codes and output files come back.
 - **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint. Jobs show which agent session asked for them.
@@ -77,6 +78,10 @@ scopes:
   unit:
     command: npm test
     cost: { cpus: 2, memory: 4GiB }
+  full:
+    command: npx vitest run --shard=$PITLANE_SHARD/$PITLANE_SHARDS
+    shards: 4                    # four jobs at once; override with: pitlane run --shards 2
+    cost: { cpus: 2, memory: 4GiB }   # per shard
   run:
     allow_command: true          # pitlane run -- <any command>
     cost: { cpus: 2, memory: 4GiB }

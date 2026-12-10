@@ -23,6 +23,10 @@ type outcome struct {
 	Code   *int     `json:"exit_code,omitempty"`
 	Reason string   `json:"reason,omitempty"`
 	Job    *api.Job `json:"job,omitempty"`
+	// Group is the sharded run this outcome is the result of (Job is then unset); Summary says
+	// how the shards fared.
+	Group   *api.Group `json:"group,omitempty"`
+	Summary string     `json:"summary,omitempty"`
 }
 
 // Line is the --result-file line.
@@ -121,6 +125,10 @@ func (a *App) follow(ctx context.Context, c *client.Client, job api.Job, o follo
 		failures     int
 	)
 	defer hooks.Wait()
+	tag := job.ID
+	if job.Shards > 0 {
+		tag += " (shard " + job.ShardLabel() + ")"
+	}
 
 	startHook := func(machine string) {
 		if started || o.OnStart == "" {
@@ -199,12 +207,12 @@ func (a *App) follow(ctx context.Context, c *client.Client, job api.Job, o follo
 		if ch.State != "" && (ch.State != state || ch.Attempt != attempt) {
 			switch ch.State {
 			case api.StateRunning:
-				a.status(o, "job %s running on %s (attempt %d)", job.ID, ch.Machine, ch.Attempt)
+				a.status(o, "job %s running on %s (attempt %d)", tag, ch.Machine, ch.Attempt)
 				sawRunning = true
 				startHook(ch.Machine)
 			case api.StateQueued:
 				if sawRunning || ch.Attempt > firstAttempt {
-					a.status(o, "job %s requeued (attempt %d)", job.ID, ch.Attempt)
+					a.status(o, "job %s requeued (attempt %d)", tag, ch.Attempt)
 					queuedAt, claimFired = time.Now(), false
 					if o.DeclineOnRequeue {
 						if res, done := withdraw("requeued"); done {
