@@ -114,7 +114,7 @@ pitlane project apply examples/projects/node.yaml --dry-run   # validates and sh
 pitlane project apply examples/projects/node.yaml
 pitlane project history web-app
 pitlane project rollback web-app --version 1                  # re-applies v1 as a new version
-pitlane settings set --limit full=1                           # at most one `class: full` job anywhere
+pitlane settings set --limit full=1                           # at most one `class: full` job on each machine
 ```
 
 Queued jobs keep the spec they were submitted with; a new version affects only new jobs. A repository can carry `.pitlane.yml` with `project: <name>` so that `pitlane run` there needs no `--project`.
@@ -456,7 +456,7 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 
 | Symptom | Check | Usual fix |
 | --- | --- | --- |
-| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit`, `held for #3`, `starts ~3m on build-1`, `host of build-1 has 3.1GiB free, job needs 4GiB`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
+| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit on every machine`, `held for #3`, `starts ~3m on build-1`, `host of build-1 has 3.1GiB free, job needs 4GiB`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
 | Machines look busy but run little | `pitlane profiles`: declared costs far above the measured ones (`doctor` warns) | Lower the cost in the project config; the scheduler already packs by the measured cost after 3 passed runs |
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
 | Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |

@@ -252,7 +252,7 @@ type RollbackRequest struct {
 
 // Settings are the server-wide knobs, managed as a resource (admin).
 type Settings struct {
-	Limits      map[string]int `json:"limits"`       // class -> max running jobs of that class, all machines
+	Limits      map[string]int `json:"limits"`       // class -> max running jobs of that class on each machine
 	LeaseTTL    string         `json:"lease_ttl"`    // default "30s"
 	MaxAttempts int            `json:"max_attempts"` // default 2
 	// LogMax caps one job's stored log (all attempts). Log bytes past it are dropped, once marked

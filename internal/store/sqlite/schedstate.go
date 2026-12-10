@@ -61,7 +61,6 @@ type base struct {
 	settings api.Settings
 	set      store.Sched
 	views    map[string]*machineView
-	classes  map[string]int
 	queue    []sched.Job
 	declared map[string]sched.Resources // queued job -> declared cost
 	est      map[string]*sched.Estimate
@@ -189,7 +188,7 @@ func runningMemNow(ctx context.Context, q querier, org string) (map[string]int64
 
 // state derives the scheduler's State at now.
 func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string, host hostInput) *sched.State {
-	st := &sched.State{Now: now, Classes: b.classes, Policy: b.set.Policy, Queue: slices.Clone(b.queue)}
+	st := &sched.State{Now: now, Policy: b.set.Policy, Queue: slices.Clone(b.queue)}
 	for _, name := range slices.Sorted(maps.Keys(b.views)) {
 		m := b.views[name].sched // a copy; its Running slice is shared and never changed
 		if r, ok := seen[name]; ok {
@@ -245,11 +244,11 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 	}
 	b := &base{settings: st, set: store.SchedSettings(st), declared: map[string]sched.Resources{},
 		warm: map[string]map[string]time.Time{}, ended: map[string]fairRow{}}
-	views, info, err := machineViews(ctx, t, org)
+	views, err := machineViews(ctx, t, org)
 	if err != nil {
 		return nil, err
 	}
-	b.views, b.classes = views, info.classes
+	b.views = views
 
 	// Queue.
 	keyOf := map[string]string{}

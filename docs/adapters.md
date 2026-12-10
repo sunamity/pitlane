@@ -233,7 +233,7 @@ Withdrawing can lose a race: a machine may claim the job at the same moment. The
 
 **Cancelling.** To abort a handed-off job, send SIGTERM (or SIGINT) to the `pitlane submit` process, the same signal the queue already uses for local jobs. It cancels the remote job (or withdraws it if still queued), writes `cancelled` and exits 130. Don't SIGKILL it first: the remote job would keep running. As a fallback, an `operate` token can run `pitlane cancel --label local-queue.job=<id>`.
 
-**Class caveat: hand off light scopes only.** Pitlane enforces class limits such as `full: 1` across all its machines, but it cannot see what the local queue runs. If full suites run both locally and through Pitlane, two can run at once. Hand off only scopes whose class the local queue does not also enforce (typically lint and unit), or route every job of that class through Pitlane.
+**Class caveat: hand off light scopes only.** Pitlane enforces class limits such as `full: 1` per machine, on the machines it manages, but it cannot see what the local queue runs. If full suites run both locally and through Pitlane, two can run on one machine at once. Hand off only scopes whose class the local queue does not also enforce (typically lint and unit), or route every job of that class through Pitlane.
 
 ### (b) Agent runtime adapter
 
