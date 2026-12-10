@@ -178,7 +178,26 @@ A project, a scope or a service may declare `build: {context, dockerfile, args}`
 - A **shared** cache (`deps: /root/.cache/deps`) persists across jobs and is mounted read-write by every job of the project on the machine at the same time. It must only hold data that can be re-created: package and build caches, downloaded runtimes.
 - A **per-job** cache (`db-data: {path: /var/lib/postgresql/data, per_job: true}`) is a fresh, empty volume for each job, shared only by the job and its services and removed with the job. It suits a service's data directory: two concurrent jobs' databases never share one. A name is per-job everywhere in a scope or nowhere.
 
+A shared cache may also **sync** a subdirectory between machines through the server ([Synced caches](#synced-caches), below).
+
 A shared cache's volume is `pitlane-cache-<hash>`, the hash of org, project and cache name, labelled `dev.pitlane.project` and `dev.pitlane.cache.name`, so no two projects' names can collide. (Volumes named `pitlane-cache-<project>-<name>` and `pitlane-git-<project>` by earlier versions are no longer used; they age out through the pruning below.) The agent removes mirror and shared cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
+
+### Synced caches
+
+A shared cache may declare a **synced subdirectory**, so a machine new to a project does not start cold:
+
+```yaml
+caches: { turbo: { path: /cache/turbo, sync: shared } }   # /cache/turbo/shared is synced between machines
+```
+
+Only the files under `<path>/<sync>` (`sync` is one to three plain directory names) move; the rest of the volume stays local. That directory must be **content-addressed**: a file name is never rewritten with other contents and new names only appear, as with Turborepo's `<hash>.tar.zst` and its metadata, sccache or a Bazel disk cache. Per-job caches and a service's caches cannot sync (`sync` is set on the project's or the scope's cache; a scope's entry of the same name wins, as always).
+
+- **Pull before the job.** After the volumes exist and before the checkout, the agent asks the server for the entries (`machine.cache_list`: name and size) of that project's cache, and downloads the ones the volume lacks (`machine.cache_get`). Each goes to a temporary name in a staging directory on the host and is then installed into the volume by a helper container (`pitlane helper cache-install`: copied to a temporary name inside the synced directory and linked into place, so a half-written file is never visible and a name the volume has is kept as it is). A pull is bounded: 5 minutes and 4 GiB for all of the job's caches (entries that no longer fit are skipped, smaller ones still come). It logs one line per cache (`[pitlane] cache turbo: pulled 12 entries (340MiB) in 4.2s`). **A pull never fails the job**: any error (server unreachable, a failed download, a full disk) is logged as `pull stopped, the job runs colder`, what arrived before it is kept, and the job starts.
+- **Push after a passed job only.** When the job passes, and before it reports, the agent compares the volume's synced directory (`pitlane helper cache-list`) with the server's and uploads what the server lacks (`machine.cache_put`, within 5 minutes and 2 GiB; one line in the log). Failed, cancelled, errored, preempted and out-of-memory jobs push nothing, because what they left in the cache is not known to be good. **The job decides what lands there**: it writes its entries to the synced directory only when it wants them shared. For example a script copies the new Turbo entries into `/cache/turbo/shared` after its full suite passed, while Turbo itself keeps writing to a local directory beside it. A failed push is logged and ignored.
+- **Server storage.** Entries are files at `caches/<org>/<project>/<cache>/<name>` in the server's data dir (names may nest up to four levels). An upload goes to a temporary file under `caches/.tmp` and is linked into place when complete, so the first upload of a name wins and a repeated upload is a no-op (`created: false`), whatever its bytes. One entry is at most `cache_entry_max` (setting, default `1GiB`). All entries together are capped by `cache_sync_max` (default `20GiB`; `0` no cap): past it, after each upload and hourly, the least recently used go first (an entry is used when it is stored or served; the file's modification time is the record, so nothing is added to the database). Unfinished uploads are cleared at start and after 6 hours.
+- **Access.** Pull and push are machine calls under the lease of a job: the project and the cache come from the leased job, never from the request, so a machine reaches only the synced caches of the projects it is running a job of, and only while it holds that job's lease (a stale lease is refused like for images). The cache must be one the job's spec declares with `sync`. Entry names are checked on both sides (a plain relative path of at most four segments of `A-Z a-z 0-9 _ . - + = @ ,`, none starting with a dot): `..`, absolute paths, empty or hidden segments are refused, and links in the store are never served. Large files stream in both directions.
+- **Trust.** A machine that holds a job's lease can add entries to its project's cache that other machines then use in their jobs of that project: the same power its job already has over the project's work, extended to the machines that pull. The first upload of a name stays; a bad entry is removed by deleting its file under `caches/<org>/<project>/<cache>/` on the server, and from the volumes of machines that already pulled it. Share only data that is fine to share between a project's machines.
+- **Visibility.** `pitlane caches [--project P]` (`caches.list`, MCP `caches_list`) lists each project's synced caches with entries, bytes and when one was last used or added; `pitlane doctor` shows the disk they take; the settings are in `pitlane settings` and the web UI's Settings page.
 
 *Runtime cache.* Tools that download their own binaries or images on first use (a database runtime, a browser, a toolchain manager) keep them in a directory under the home directory. Declaring that directory as a cache, e.g. `runtime-cache: /root/.cache/<tool>`, makes the download happen once per machine instead of once per job.
 
@@ -190,7 +209,7 @@ Projects are server-side **resources**, versioned and managed through the API:
 # what `pitlane projects apply` takes (also valid as an optional .pitlane.yml overlay in a repo)
 project: example
 image: registry.example.com/test-image:2026-12   # or build: { context: ci, dockerfile: ci/Dockerfile, args: { NODE: "22" } } (§4, Images)
-caches: { deps: /root/.cache/deps, build: /root/.cache/build, runtime-cache: /root/.cache/runtime }
+caches: { deps: /root/.cache/deps, build: /root/.cache/build, runtime-cache: /root/.cache/runtime, turbo: { path: /cache/turbo, sync: shared } }   # sync: shared between machines (§4, Caches)
 env: { CI: "true", TZ: UTC }
 setup:
   - ./scripts/install-deps.sh
@@ -454,7 +473,7 @@ issues: { key: WEB, expose: submit }   # both optional
 
 **Right after v0.1:** the web UI (§9), in its own PR.
 
-**Later:** a shared build cache over the tailnet, and a cleaned-up history for the open-source release. A Homebrew tap when the repository is public: while it is private, a tap would need extra authentication plumbing, so machines install through the server (`GET /install.sh`, binaries fetched once with `pitlane release fetch`).
+**Later:** a cleaned-up history for the open-source release. A Homebrew tap when the repository is public: while it is private, a tap would need extra authentication plumbing, so machines install through the server (`GET /install.sh`, binaries fetched once with `pitlane release fetch`).
 
 ## 15. Open questions
 

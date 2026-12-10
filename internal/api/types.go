@@ -320,6 +320,11 @@ type Settings struct {
 	// ImagesTotalMax caps the disk all stored images take together: past it, the least recently
 	// used go first (never one an unfinished job needs). Default "50GiB"; "0" no cap.
 	ImagesTotalMax string `json:"images_total_max"`
+	// CacheSyncMax caps the disk all synced cache entries take together (architecture §4,
+	// Caches): past it, the least recently used go first. Default "20GiB"; "0" no cap.
+	CacheSyncMax string `json:"cache_sync_max"`
+	// CacheEntryMax caps one uploaded cache entry. Default "1GiB".
+	CacheEntryMax string `json:"cache_entry_max"`
 	// BuildLabels limits who builds images: only machines with every one of these labels get a
 	// build lease (others load what they build). Empty: any machine.
 	BuildLabels []string `json:"build_labels,omitempty"`

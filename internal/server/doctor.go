@@ -68,7 +68,7 @@ func (s *Server) doctor(c *call) (any, error) {
 			s.opts.DownloadsDir, strings.Join(missing, ", ")), "")
 	}
 
-	checks = append(checks, s.imagesCheck(ctx, org))
+	checks = append(checks, s.imagesCheck(ctx, org), s.cachesCheck(ctx, org))
 	if used, err := s.attachmentsUsage(); err != nil {
 		add("attachments", false, err.Error(), "check "+s.attachmentsDir())
 	} else {

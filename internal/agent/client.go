@@ -269,3 +269,62 @@ func (c *machineClient) postJSON(ctx context.Context, path string, q url.Values,
 	resp.Body.Close()
 	return nil
 }
+
+// cacheQuery is the query of the machine.cache_* calls: the leased job names the project.
+func cacheQuery(jobID, lease, name string) url.Values {
+	q := url.Values{"job": {jobID}, "lease": {lease}}
+	if name != "" {
+		q.Set("name", name)
+	}
+	return q
+}
+
+func cachePath(cache, leaf string) string {
+	p := "/v1/caches/" + url.PathEscape(cache)
+	if leaf != "" {
+		p += "/" + leaf
+	}
+	return p
+}
+
+// CacheList is the entries the server holds of the job project's synced cache.
+func (c *machineClient) CacheList(ctx context.Context, jobID, lease, cache string) ([]api.CacheEntry, error) {
+	resp, err := c.do(ctx, "GET", cachePath(cache, ""), cacheQuery(jobID, lease, ""), nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var l api.CacheListing
+	if err := json.NewDecoder(resp.Body).Decode(&l); err != nil {
+		return nil, fmt.Errorf("decode cache listing: %w", err)
+	}
+	return l.Entries, nil
+}
+
+// CacheGet downloads one entry to w and returns its size, checked against the Content-Length.
+func (c *machineClient) CacheGet(ctx context.Context, jobID, lease, cache, name string, w io.Writer) (int64, error) {
+	resp, err := c.do(ctx, "GET", cachePath(cache, "entry"), cacheQuery(jobID, lease, name), nil, "")
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	n, err := io.Copy(w, resp.Body)
+	if err == nil && resp.ContentLength >= 0 && n != resp.ContentLength {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// CachePut uploads one entry; created is false when the server already had it.
+func (c *machineClient) CachePut(ctx context.Context, jobID, lease, cache, name string, r io.Reader) (bool, error) {
+	resp, err := c.do(ctx, "PUT", cachePath(cache, "entry"), cacheQuery(jobID, lease, name), r, "application/octet-stream")
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	var res api.CachePutResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&res); err != nil {
+		return false, fmt.Errorf("decode cache upload reply: %w", err)
+	}
+	return res.Created, nil
+}
