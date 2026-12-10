@@ -51,7 +51,14 @@ func (s *Server) submit(c *call) (any, error) {
 		return nil, err
 	}
 	// The request's labels: a submission that joined an existing job is linked too.
-	s.linkSubmittedJob(c.r.Context(), c, res.Job, req.Labels[api.LabelIssue])
+	ref := res.Job.ID
+	if res.Group != nil {
+		ref = res.Group.ID
+		if res.Group, err = s.shownGroup(c, *res.Group); err != nil {
+			return nil, err
+		}
+	}
+	s.linkSubmittedJob(c.r.Context(), c, req.Project, ref, req.Labels[api.LabelIssue])
 	return res, nil
 }
 
@@ -218,4 +225,95 @@ func (s *Server) logsGet(c *call) (any, error) {
 
 func (s *Server) outputsGet(c *call) (any, error) {
 	return s.store.Outputs(c.r.Context(), c.org(), c.r.PathValue("id"))
+}
+
+// shownGroup adds the scheduler's view to a group's shard jobs, with env values redacted for a
+// read-only caller.
+func (s *Server) shownGroup(c *call, g api.Group) (*api.Group, error) {
+	if err := s.store.Annotate(c.r.Context(), c.org(), g.Jobs); err != nil {
+		return nil, err
+	}
+	if !api.SeesSecrets(c.p.Scopes) {
+		for i := range g.Jobs {
+			g.Jobs[i] = api.RedactJob(g.Jobs[i])
+		}
+	}
+	return &g, nil
+}
+
+func (s *Server) groupsList(c *call) (any, error) {
+	labels, err := labelsParam(c)
+	if err != nil {
+		return nil, err
+	}
+	limit, err := queryInt(c, "limit", 100)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := s.store.Groups(c.r.Context(), c.org(), api.JobFilter{States: list(c, "state"), Project: c.r.URL.Query().Get("project"),
+		Labels: labels, Limit: int(min(limit, 1000))})
+	if err != nil {
+		return nil, err
+	}
+	for i := range groups {
+		g, err := s.shownGroup(c, groups[i])
+		if err != nil {
+			return nil, err
+		}
+		groups[i] = *g
+	}
+	return groups, nil
+}
+
+func (s *Server) groupsGet(c *call) (any, error) {
+	g, err := s.store.Group(c.r.Context(), c.org(), c.r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	return s.shownGroup(c, g)
+}
+
+func (s *Server) groupsWait(c *call) (any, error) {
+	wait, err := waitParam(c)
+	if err != nil {
+		return nil, err
+	}
+	id := c.r.PathValue("id")
+	err = s.poll(c.r.Context(), wait, func() (bool, error) {
+		state, err := s.store.GroupState(c.r.Context(), c.org(), id)
+		return api.Final(state), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.groupsGet(c)
+}
+
+func (s *Server) groupsCancel(c *call) (any, error) {
+	var req api.CancelRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	ownerOnly := !api.ScopeAllows(c.p.Scopes, api.ScopeOperate)
+	return s.store.CancelGroup(c.r.Context(), c.org(), c.r.PathValue("id"), req.Reason, c.p.Name, ownerOnly)
+}
+
+func (s *Server) groupsRetry(c *call) (any, error) {
+	var req api.RetryRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	id := c.r.PathValue("id")
+	g, err := s.store.Group(c.r.Context(), c.org(), id)
+	if err != nil {
+		return nil, err
+	}
+	if !api.SameSubmitter(g.SubmittedBy, c.p.Name) && !api.ScopeAllows(c.p.Scopes, api.ScopeOperate) {
+		return nil, api.E(api.CodeForbidden, "ask a token with operate scope", "group %s was submitted by %s", id, g.SubmittedBy)
+	}
+	g, err = s.store.RetryGroup(c.r.Context(), c.org(), id, req.Shard, c.p.Name)
+	if err != nil {
+		return nil, err
+	}
+	return s.shownGroup(c, g)
 }

@@ -10,6 +10,7 @@ export const q = {
   me: () => queryOptions({ queryKey: ["me"], queryFn: api.me, staleTime: 60_000 }),
   jobs: (f: JobFilter = {}) => queryOptions({ queryKey: ["jobs", f], queryFn: () => api.jobsList(f) }),
   job: (id: string) => queryOptions({ queryKey: ["job", id], queryFn: () => api.jobsGet(id) }),
+  group: (id: string) => queryOptions({ queryKey: ["group", id], queryFn: () => api.groupsGet(id) }),
   stats: (f: { project?: string; labels?: Record<string, string> } = {}) =>
     queryOptions({ queryKey: ["stats", f], queryFn: () => api.jobsStats(f) }),
   outputs: (id: string) => queryOptions({ queryKey: ["outputs", id], queryFn: () => api.outputsGet(id) }),

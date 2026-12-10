@@ -500,3 +500,60 @@ func TestIssueTools(t *testing.T) {
 		}
 	}
 }
+
+// jobs_run on a sharded scope waits for the group and returns it with the log tail of each shard
+// that did not pass; logs_tail takes the group id.
+func TestJobsRunSharded(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, k := range []string{"AUTHOR", "COMMITTER"} {
+		t.Setenv("GIT_"+k+"_NAME", "tester")
+		t.Setenv("GIT_"+k+"_EMAIL", "tester@example.invalid")
+	}
+	repo := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "init"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	f := clienttest.New()
+	defer f.Close()
+	f.OnNegotiate = func(string, api.NegotiateRequest) api.NegotiateResult { return api.NegotiateResult{Present: true} }
+	go func() {
+		for len(f.GroupJobs("g1")) == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		jobs := f.GroupJobs("g1")
+		for i, j := range jobs {
+			f.Start(j.ID, "m1")
+			f.AppendLog(j.ID, fmt.Sprintf("log of shard %d\n", i+1))
+		}
+		f.Finish(jobs[0].ID, api.StatePassed, clienttest.Exit(0), "")
+		f.Finish(jobs[1].ID, api.StateFailed, clienttest.Exit(2), "")
+	}()
+	s := start(t, fakeClient(f))
+	v, isErr := s.tool(1, "jobs_run", map[string]any{"project": "p", "scope": "full", "repo_path": repo, "shards": 2, "wait_seconds": 10})
+	if isErr {
+		t.Fatalf("jobs_run: %v", v)
+	}
+	g := v["group"].(map[string]any)
+	shards := v["shards"].([]any)
+	first, second := shards[0].(map[string]any), shards[1].(map[string]any)
+	if g["state"] != "failed" || v["done"] != true || v["summary"] != "1 of 2 shards passed" || len(shards) != 2 ||
+		first["log_tail"] != nil || second["state"] != "failed" || second["exit_code"].(float64) != 2 || second["log_tail"] != "log of shard 2\n" {
+		t.Fatalf("group result: %v", v)
+	}
+	var req api.SubmitRequest
+	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
+	if req.Shards != 2 {
+		t.Fatalf("request %+v", req)
+	}
+	tail, isErr := s.tool(2, "logs_tail", map[string]any{"id": "g1", "lines": 5})
+	if isErr || len(tail["shards"].([]any)) != 2 || tail["shards"].([]any)[0].(map[string]any)["log_tail"] != "log of shard 1\n" {
+		t.Fatalf("logs_tail on a group: %v", tail)
+	}
+	wait, isErr := s.tool(3, "groups_wait", map[string]any{"id": "g1", "wait_ms": 10})
+	if isErr || wait["state"] != "failed" {
+		t.Fatalf("groups_wait: %v", wait)
+	}
+}

@@ -66,6 +66,8 @@ func Run(t *testing.T, open Factory) {
 		{"ServiceCost", testServiceCost},
 		{"LogCap", testLogCap},
 		{"Purge", testPurge},
+		{"ShardProfiles", testShardProfiles},
+		{"ShardPurge", testShardPurge},
 		{"Reservation", testReservation},
 		{"Profiles", testProfiles},
 		{"MemoryPressure", testMemoryPressure},

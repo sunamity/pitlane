@@ -11,6 +11,7 @@ function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
   if (t.startsWith("job.")) {
     const keys: (readonly unknown[])[] = [["jobs"], ["stats"], ["events"]]
     if (ev.job_id) keys.push(["job", ev.job_id])
+    if (typeof ev.data?.group === "string") keys.push(["group", ev.data.group])
     // Machines change when a job takes or frees room; agent sessions when a job comes or goes.
     if (["job.started", "job.finished", "job.requeued", "job.preempted"].includes(t)) keys.push(["machines"])
     // Agent sessions and work items change when a job comes, starts or ends.

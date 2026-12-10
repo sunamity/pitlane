@@ -36,6 +36,7 @@ type Fake struct {
 	changed chan struct{}
 	seq     int
 	Jobs    map[string]*api.Job
+	Groups  map[string]*api.Group // a sharded run's fixed fields; state and shards derive from Jobs
 	logs    map[string][]byte
 	outputs map[string]map[string][]byte
 	Calls   []Call
@@ -62,7 +63,7 @@ type Fake struct {
 
 // New starts a fake server; it is closed with t.Cleanup by the caller (Close).
 func New() *Fake {
-	f := &Fake{changed: make(chan struct{}), Jobs: map[string]*api.Job{}, logs: map[string][]byte{},
+	f := &Fake{changed: make(chan struct{}), Jobs: map[string]*api.Job{}, Groups: map[string]*api.Group{}, logs: map[string][]byte{},
 		outputs: map[string]map[string][]byte{}, Canned: map[string]any{}, Sequences: map[string][]any{}, Errors: map[string]*api.Error{}}
 	mux := http.NewServeMux()
 	for _, op := range api.Ops {
@@ -170,12 +171,69 @@ func (f *Fake) SetOutputs(id string, o map[string][]byte) {
 	f.outputs[id] = o
 }
 
-// Finish ends a job; exit may be nil.
+// Finish ends a job; exit may be nil. A failed shard cancels the queued shards of its group, as
+// the server does.
 func (f *Fake) Finish(id, state string, exit *int, reason string) {
 	f.mutate(id, func(j *api.Job) {
 		now := time.Now()
 		j.State, j.ExitCode, j.Reason, j.FinishedAt = state, exit, reason, &now
+		if j.Group != "" && api.Failed(state) {
+			for _, o := range f.Jobs {
+				if o.Group == j.Group && o.State == api.StateQueued {
+					o.State, o.Reason, o.FinishedAt = api.StateCancelled, "shard "+j.ShardLabel()+" failed", &now
+				}
+			}
+		}
 	})
+}
+
+// group is a group as the server shows it: its shards' latest jobs and their state. Call with
+// f.mu held.
+func (f *Fake) group(id string) (api.Group, bool) {
+	meta := f.Groups[id]
+	if meta == nil {
+		return api.Group{}, false
+	}
+	g := *meta
+	var jobs []api.Job
+	for _, j := range f.Jobs {
+		if j.Group == id {
+			jobs = append(jobs, *j)
+		}
+	}
+	g.Jobs = api.LatestShards(jobs)
+	g.Counts, g.State = api.GroupCounts(g.Jobs), api.GroupState(g.Jobs, g.Shards)
+	return g, true
+}
+
+// AddGroup creates a sharded run of n queued shard jobs and returns its id.
+func (f *Fake) AddGroup(project, scope string, n int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.newGroup(api.SubmitRequest{Project: project, Scope: scope, Shards: n})
+}
+
+func (f *Fake) newGroup(req api.SubmitRequest) string {
+	f.seq++
+	id := fmt.Sprintf("g%d", f.seq)
+	f.Groups[id] = &api.Group{ID: id, Org: api.DefaultOrg, Project: req.Project, Scope: req.Scope, Commit: req.Commit, Shards: req.Shards,
+		Labels: req.Labels, SubmittedBy: "test", CreatedAt: time.Now()}
+	for i := 1; i <= req.Shards; i++ {
+		f.seq++
+		f.Jobs[fmt.Sprintf("j%d", f.seq)] = &api.Job{ID: fmt.Sprintf("j%d", f.seq), Org: api.DefaultOrg, Seq: int64(f.seq), Project: req.Project,
+			Scope: req.Scope, Commit: req.Commit, Labels: req.Labels, State: api.StateQueued, SubmittedBy: "test", CreatedAt: time.Now(),
+			Group: id, Shard: i, Shards: req.Shards, Spec: api.JobSpec{Env: map[string]string{api.EnvShard: fmt.Sprint(i), api.EnvShards: fmt.Sprint(req.Shards)}}}
+	}
+	f.bump()
+	return id
+}
+
+// GroupJobs returns a group's shard jobs in shard order (copies).
+func (f *Fake) GroupJobs(id string) []api.Job {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g, _ := f.group(id)
+	return g.Jobs
 }
 
 // StartAndFinish runs and ends a job in one step, as if it happened between two client polls.
@@ -243,6 +301,11 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, api.SubmitResult{Job: *existing, Joined: true})
 			return
 		}
+		if req.Shards >= 2 {
+			g, _ := f.group(f.newGroup(req))
+			writeJSON(w, 200, api.SubmitResult{Group: &g})
+			return
+		}
 		f.seq++
 		j := &api.Job{ID: fmt.Sprintf("j%d", f.seq), Org: api.DefaultOrg, Seq: int64(f.seq), Project: req.Project,
 			Scope: req.Scope, Commit: req.Commit, Labels: req.Labels, Priority: req.Priority, Handoff: req.Handoff,
@@ -256,6 +319,53 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 		f.Jobs[j.ID] = j
 		f.bump()
 		writeJSON(w, 200, api.SubmitResult{Job: *j})
+	case "groups.get", "groups.wait":
+		g, ok := f.group(path["id"])
+		if !ok {
+			writeErr(w, api.E(api.CodeNotFound, "groups.list", "no group %s", path["id"]))
+			return
+		}
+		if op.Name == "groups.wait" {
+			ms, _ := strconv.Atoi(r.URL.Query().Get("wait_ms"))
+			deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
+			for !api.Final(g.State) && time.Now().Before(deadline) && r.Context().Err() == nil {
+				f.waitChange(time.Until(deadline), r.Context().Done())
+				g, _ = f.group(path["id"])
+			}
+		}
+		writeJSON(w, 200, g)
+	case "groups.list":
+		out := []api.Group{}
+		for id := range f.Groups {
+			g, _ := f.group(id)
+			out = append(out, g)
+		}
+		sort.Slice(out, func(a, b int) bool { return out[a].ID > out[b].ID })
+		writeJSON(w, 200, out)
+	case "groups.cancel":
+		g, ok := f.group(path["id"])
+		if !ok {
+			writeErr(w, api.E(api.CodeNotFound, "groups.list", "no group %s", path["id"]))
+			return
+		}
+		res := api.CancelResult{Cancelled: []string{}, Stopping: []string{}}
+		for _, sj := range g.Jobs {
+			j := f.Jobs[sj.ID]
+			switch j.State {
+			case api.StateQueued:
+				j.State = api.StateCancelled
+				res.Cancelled = append(res.Cancelled, j.ID)
+			case api.StateRunning:
+				j.CancelReq = true
+				res.Stopping = append(res.Stopping, j.ID)
+				go func(id string) {
+					time.Sleep(20 * time.Millisecond)
+					f.Finish(id, api.StateCancelled, nil, "cancelled")
+				}(j.ID)
+			}
+		}
+		f.bump()
+		writeJSON(w, 200, res)
 	case "jobs.get":
 		if j := job(); j != nil {
 			writeJSON(w, 200, j)

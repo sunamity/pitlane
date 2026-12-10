@@ -15,7 +15,7 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description, branch, repo, phase, image`
+	title, description, branch, repo, phase, image, group_id, shard, shards`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
@@ -25,7 +25,7 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards)
 	if err != nil {
 		return j, err
 	}
@@ -251,6 +251,10 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		err := t.QueryRowContext(ctx, `SELECT job_id, joined FROM requests WHERE org = ? AND token = ? AND request_id = ?`,
 			org, sub.Actor, req.RequestID).Scan(&id, &joined)
 		if err == nil {
+			if api.IsGroupID(id) {
+				g, err := getGroup(ctx, t, org, id)
+				return api.SubmitResult{Group: &g, Joined: joined}, err
+			}
 			j, err := getJob(ctx, t, org, id)
 			return api.SubmitResult{Job: j, Joined: joined}, err
 		}
@@ -275,6 +279,12 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	spec, key, err := store.Resolve(p, req, sub.Images)
 	if err != nil {
 		return api.SubmitResult{}, err
+	}
+
+	if n, err := store.ShardCount(p.Spec.Scopes[req.Scope], req.Shards); err != nil {
+		return api.SubmitResult{}, err
+	} else if n >= 2 {
+		return t.submitGroup(ctx, org, sub, p, spec, key, text, n)
 	}
 
 	res, found, err := t.findActive(ctx, org, key)
@@ -346,8 +356,12 @@ func (t *txn) remember(ctx context.Context, org string, sub store.Submission, re
 	if sub.Request.RequestID == "" {
 		return nil
 	}
+	id := res.Job.ID
+	if res.Group != nil {
+		id = res.Group.ID
+	}
 	_, err := t.ExecContext(ctx, `INSERT INTO requests (org, token, request_id, job_id, joined) VALUES (?, ?, ?, ?, ?)`,
-		org, sub.Actor, sub.Request.RequestID, res.Job.ID, res.Joined)
+		org, sub.Actor, sub.Request.RequestID, id, res.Joined)
 	return err
 }
 
@@ -485,7 +499,13 @@ func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, re
 	if exit != nil {
 		data["exit_code"] = *exit
 	}
-	return t.emit(ctx, jobEvent(api.EvJobFinished, actor, j, data))
+	if err := t.emit(ctx, jobEvent(api.EvJobFinished, actor, j, data)); err != nil {
+		return err
+	}
+	if j.Group != "" && api.Failed(state) {
+		return t.failGroup(ctx, j, actor)
+	}
+	return nil
 }
 
 func (s *Store) Withdraw(ctx context.Context, org, id, actor string) (api.Job, error) {

@@ -297,7 +297,7 @@ func (s *Server) issuesImport(c *call) (any, error) {
 // linkSubmittedJob links a job submitted with the label issue=<KEY-N> (id) to that issue of the
 // job's project (source auto), when the caller may write the project's issues. Best-effort: the
 // label may mean something else to whoever set it, and the job is queued either way.
-func (s *Server) linkSubmittedJob(ctx context.Context, c *call, j api.Job, id string) {
+func (s *Server) linkSubmittedJob(ctx context.Context, c *call, project, ref, id string) {
 	if id == "" {
 		return
 	}
@@ -305,16 +305,16 @@ func (s *Server) linkSubmittedJob(ctx context.Context, c *call, j api.Job, id st
 	if err != nil {
 		return
 	}
-	project, err := s.store.IssueProject(ctx, c.org(), key)
-	if err != nil || project != j.Project {
+	issueProject, err := s.store.IssueProject(ctx, c.org(), key)
+	if err != nil || issueProject != project {
 		return
 	}
 	p, err := s.store.Project(ctx, c.org(), project)
 	if err != nil || !issuesVisible(c, p) {
 		return
 	}
-	if _, err := s.store.LinkIssue(ctx, c.org(), project, n, api.IssueLink{Kind: api.LinkJob, Ref: j.ID, Source: api.LinkAuto, By: c.p.Name}); err != nil &&
+	if _, err := s.store.LinkIssue(ctx, c.org(), project, n, api.IssueLink{Kind: api.LinkJob, Ref: ref, Source: api.LinkAuto, By: c.p.Name}); err != nil &&
 		!api.IsCode(err, api.CodeNotFound) {
-		s.log.Warn("issues: linking a submitted job", "job", j.ID, "issue", id, "err", err)
+		s.log.Warn("issues: linking a submitted job", "job", ref, "issue", id, "err", err)
 	}
 }

@@ -149,12 +149,14 @@ function ApprovalLink({ project, l }: { project: string; l: IssueLink }) {
 function JobLink({ l, now }: { l: IssueLink; now: number }) {
   const s = useLinkStates()
   const listed = s.job(l.ref)
-  const one = useQuery({ ...q.job(l.ref), enabled: !listed, retry: false, meta: { showsNotFound: true } })
-  const j = listed ?? one.data
+  const isGroup = l.ref.startsWith("g")
+  const one = useQuery({ ...q.job(l.ref), enabled: !listed && !isGroup, retry: false, meta: { showsNotFound: true } })
+  const grp = useQuery({ ...q.group(l.ref), enabled: isGroup, retry: false, meta: { showsNotFound: true } })
+  const j = listed ?? one.data ?? grp.data
   return (
     <LinkRow
       icon={j ? <StatusIcon state={j.state} /> : <SquareTerminalIcon className="size-3.5" />}
-      to={{ to: "/jobs/$id", params: { id: l.ref } }}
+      to={isGroup ? { to: "/groups/$id", params: { id: l.ref } } : { to: "/jobs/$id", params: { id: l.ref } }}
       title={j ? jobLabel(j) : l.ref}
       state={j && <>{stateLabel(j.state).toLowerCase()} · {formatAgo(j.finished_at ?? j.started_at ?? j.created_at, now)}</>}
     >

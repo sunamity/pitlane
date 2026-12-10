@@ -36,11 +36,14 @@ func (t *txn) record(ctx context.Context, ev api.Event) error {
 // jobEvent is an event about a job, carrying its labels (so consumers filter without a lookup)
 // and its title, if any, in data.
 func jobEvent(typ, actor string, j api.Job, data map[string]any) api.Event {
+	if data == nil {
+		data = map[string]any{}
+	}
 	if j.Title != "" {
-		if data == nil {
-			data = map[string]any{}
-		}
 		data["title"] = j.Title
+	}
+	if j.Group != "" {
+		data["group"], data["shard"], data["shards"] = j.Group, j.Shard, j.Shards
 	}
 	return api.Event{Org: j.Org, Type: typ, Actor: actor, JobID: j.ID, Machine: j.Machine, Project: j.Project, Labels: j.Labels, Data: data}
 }

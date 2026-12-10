@@ -16,6 +16,7 @@ import type {
   IssueUpdate,
   CancelResult,
   InviteResult,
+  Group,
   Job,
   JobFilter,
   JobStats,
@@ -57,6 +58,9 @@ export const jobsStats = (f: { project?: string; labels?: Record<string, string>
 export const agentsList = (hours?: number) => json<AgentSession[] | null>("GET", "/v1/agents", { query: { hours } }).then((a) => a ?? [])
 export const jobsGet = (id: string) => json<Job>("GET", `/v1/jobs/${enc(id)}`)
 export const jobsCancel = (id: string, reason?: string) => json<CancelResult>("POST", `/v1/jobs/${enc(id)}/cancel`, { body: { reason } })
+export const groupsGet = (id: string) => json<Group>("GET", `/v1/groups/${enc(id)}`)
+export const groupsCancel = (id: string, reason?: string) => json<CancelResult>("POST", `/v1/groups/${enc(id)}/cancel`, { body: { reason } })
+export const groupsRetry = (id: string, shard?: number) => json<Group>("POST", `/v1/groups/${enc(id)}/retry`, { body: { shard } })
 export const jobsPrioritize = (id: string) => json<Job>("POST", `/v1/jobs/${enc(id)}/prioritize`)
 export const outputsGet = (id: string) => json<Record<string, string> | null>("GET", `/v1/jobs/${enc(id)}/outputs`).then((o) => o ?? {})
 

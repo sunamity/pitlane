@@ -76,6 +76,7 @@ func buildTools() []tool {
 			"title":        {"type": "string", "description": "one line saying what the job is for, shown to people (at most 120 characters)"},
 			"description":  {"type": "string", "description": "markdown: what the change does, why it is being tested, links to the PR or issue (at most 8 KiB)"},
 			"priority":     {"type": "integer"},
+			"shards":       {"type": "integer", "description": "run as this many shards at once (at most the scope's shards; 1: one plain job); a sharded scope returns {group, done, shards, summary} instead of {job, log_tail}"},
 			"wait_seconds": {"type": "integer", "description": "how long to wait for the result (default 300, max 3600; 0 returns at once)"},
 		}, []string{"project"}),
 		call: jobsRun,
@@ -83,7 +84,7 @@ func buildTools() []tool {
 		Name:        "logs_tail",
 		Description: "The last lines of a job's log, with the job's state.",
 		InputSchema: jsonschema.Object(map[string]jsonschema.Schema{
-			"id":    {"type": "string", "description": "job id"},
+			"id":    {"type": "string", "description": "job id, or a group id (g...) for the tail of each shard's log"},
 			"lines": {"type": "integer", "description": "number of lines (default 100)"},
 		}, []string{"id"}),
 		call: logsTail,
@@ -372,11 +373,68 @@ func logsTail(ctx context.Context, c *client.Client, args map[string]any) (any, 
 	if n <= 0 {
 		n = 100
 	}
+	if api.IsGroupID(id) {
+		g, err := c.Group(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		shards, err := shardTails(ctx, c, g, int(n), false)
+		return map[string]any{"state": g.State, "shards": shards}, err
+	}
 	ch, b, err := fullLog(ctx, c, id)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"state": ch.State, "attempt": ch.Attempt, "machine": ch.Machine, "log_size": len(b), "log_tail": tail(b, int(n))}, nil
+}
+
+// shardTails is each shard's state and the last n lines of its log (only the shards that did
+// not pass when failedOnly).
+func shardTails(ctx context.Context, c *client.Client, g api.Group, n int, failedOnly bool) ([]map[string]any, error) {
+	out := []map[string]any{}
+	for _, j := range g.Jobs {
+		e := map[string]any{"shard": j.ShardLabel(), "job": j.ID, "state": j.State, "machine": j.Machine}
+		if j.ExitCode != nil {
+			e["exit_code"] = *j.ExitCode
+		}
+		if j.Reason != "" {
+			e["reason"] = j.Reason
+		}
+		if !failedOnly || j.State != api.StatePassed {
+			_, b, err := fullLog(ctx, c, j.ID)
+			if err != nil {
+				return nil, err
+			}
+			e["log_tail"] = tail(b, n)
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// groupRun waits for a sharded run until deadline and returns the group with the tail of every
+// shard that did not pass.
+func groupRun(ctx context.Context, c *client.Client, res api.SubmitResult, deadline time.Time) (any, error) {
+	g, err := *res.Group, error(nil)
+	for !api.Final(g.State) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		if g, err = c.WaitGroup(ctx, g.ID, min(left.Milliseconds(), 60000)); err != nil {
+			return nil, err
+		}
+	}
+	shards, err := shardTails(ctx, c, g, 100, true)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"group": g, "joined": res.Joined, "done": api.Final(g.State), "shards": shards,
+		"summary": fmt.Sprintf("%d of %d shards passed", g.Counts[api.StatePassed], g.Shards)}
+	if !api.Final(g.State) {
+		out["next"] = "groups_wait {\"id\":\"" + g.ID + "\"} or logs_tail with the group id"
+	}
+	return out, nil
 }
 
 func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
@@ -416,7 +474,7 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	}
 	branch, repoName := gitsnap.Where(ctx, repo)
 	req := api.SubmitRequest{Project: project, Scope: scope, Commit: commit, Command: command, Priority: int(intArg(args, "priority", 0)),
-		Title: str(args["title"]), Description: str(args["description"]), Branch: branch, Repo: repoName}
+		Title: str(args["title"]), Description: str(args["description"]), Branch: branch, Repo: repoName, Shards: int(intArg(args, "shards", 0))}
 	if labels = api.WithAgentLabels(labels, os.Getenv); len(labels) > 0 {
 		req.Labels = labels
 	}
@@ -424,8 +482,11 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	if err != nil {
 		return nil, err
 	}
-	job := res.Job
 	deadline := time.Now().Add(time.Duration(wait) * time.Second)
+	if res.Group != nil {
+		return groupRun(ctx, c, res, deadline)
+	}
+	job := res.Job
 	for !api.Final(job.State) {
 		left := time.Until(deadline)
 		if left <= 0 {

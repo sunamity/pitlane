@@ -56,6 +56,9 @@ func TestReadScopeRedactsEnv(t *testing.T) {
 		if op.Name == "attachments.get" || op.Name == "attachments.marked" {
 			continue // a file, by an attachment id: TestApprovals
 		}
+		if strings.HasPrefix(op.Path, "/v1/groups/") {
+			continue // by a group id: TestShardedRun
+		}
 		p := path.Replace(op.Path)
 		if op.Name == "logs.get" {
 			p += "?wait_ms=0"

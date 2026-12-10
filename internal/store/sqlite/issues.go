@@ -492,7 +492,11 @@ func (s *Store) LinkIssue(ctx context.Context, org, project string, number int, 
 		}
 		if l.Kind == api.LinkJob {
 			var p string
-			err := t.QueryRowContext(ctx, `SELECT project FROM jobs WHERE org = ? AND id = ?`, org, l.Ref).Scan(&p)
+			table := "jobs"
+			if api.IsGroupID(l.Ref) {
+				table = "job_groups" // a sharded run
+			}
+			err := t.QueryRowContext(ctx, `SELECT project FROM `+table+` WHERE org = ? AND id = ?`, org, l.Ref).Scan(&p)
 			switch {
 			case errors.Is(err, sql.ErrNoRows):
 				return notFound("job", l.Ref, "jobs.list")

@@ -221,7 +221,7 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 	bySHA := map[string][]api.Job{}
 	byBranch := map[string][]api.Job{} // newest first
 	var branches []string              // newest activity first
-	for _, j := range jobs {
+	for _, j := range CollapseGroups(jobs) {
 		if !RepoMatches(j.Repo, repo) {
 			continue
 		}
@@ -292,4 +292,69 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 		out[i] = api.WorkStage{Stage: st, Items: items}
 	}
 	return out
+}
+
+// CollapseGroups replaces the shard jobs of each group with one job standing for the group
+// (its id, the state derived from its latest shards, the earliest start and the latest end), at
+// the place of the group's newest job. Plain jobs pass through.
+func CollapseGroups(jobs []api.Job) []api.Job {
+	members := map[string][]api.Job{}
+	for _, j := range jobs {
+		if j.Group != "" {
+			members[j.Group] = append(members[j.Group], j)
+		}
+	}
+	if len(members) == 0 {
+		return jobs
+	}
+	out := make([]api.Job, 0, len(jobs))
+	for _, j := range jobs {
+		if j.Group == "" {
+			out = append(out, j)
+			continue
+		}
+		all, ok := members[j.Group]
+		if !ok {
+			continue
+		}
+		delete(members, j.Group)
+		latest := api.LatestShards(all)
+		g := j
+		for _, m := range all {
+			g.Seq = max(g.Seq, m.Seq)
+		}
+		g.ID, g.Shard, g.Machine, g.Attempt = j.Group, 0, "", 0
+		g.State = api.GroupState(latest, len(latest))
+		g.CreatedAt, g.StartedAt, g.FinishedAt, g.ExitCode = all[0].CreatedAt, nil, nil, nil
+		g.WaitReason, g.EstimatedStart, g.EstimatedMachine = "", nil, ""
+		done := true
+		for _, m := range latest {
+			g.CreatedAt = minTime(g.CreatedAt, m.CreatedAt)
+			if m.StartedAt != nil && (g.StartedAt == nil || m.StartedAt.Before(*g.StartedAt)) {
+				g.StartedAt = m.StartedAt
+			}
+			if m.State == api.StateQueued && g.WaitReason == "" {
+				g.WaitReason, g.EstimatedStart, g.EstimatedMachine = m.WaitReason, m.EstimatedStart, m.EstimatedMachine
+			}
+			if !api.Final(m.State) {
+				done = false
+			}
+		}
+		if done {
+			for _, m := range latest {
+				if m.FinishedAt != nil && (g.FinishedAt == nil || m.FinishedAt.After(*g.FinishedAt)) {
+					g.FinishedAt = m.FinishedAt
+				}
+			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }

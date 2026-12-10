@@ -570,7 +570,11 @@ func (s *Store) Profiles(ctx context.Context, org, project string) ([]api.Profil
 	out := []api.Profile{}
 	for _, k := range keys {
 		p := api.Profile{Project: k.project, Scope: k.scope, Declared: api.Resources{CPUs: k.declared.CPUs, Memory: k.declared.Mem}}
-		if _, hash, ok := strings.Cut(strings.TrimPrefix(k.key, k.project+"/"+k.scope), "/"); ok {
+		rest := strings.TrimPrefix(k.key, k.project+"/"+k.scope)
+		if cut, n, ok := strings.Cut(rest, "#"); ok {
+			rest, p.Shards = cut, atoi(n)
+		}
+		if _, hash, ok := strings.Cut(rest, "/"); ok {
 			p.CommandHash = hash
 		}
 		e := sched.Learn(samples[k.key], set.MemoryHeadroom)
