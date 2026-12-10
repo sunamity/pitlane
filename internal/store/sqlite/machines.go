@@ -27,19 +27,14 @@ type runningRow struct {
 	fair string // fairness key
 }
 
-type runningInfo struct {
-	classes map[string]int // running jobs per class, all machines
-}
-
 // machineViews loads every machine of the org with its running jobs and the capacity they take:
 // their scheduling cost, frozen when they were leased (the declared cost for jobs leased before
 // costs were learned).
-func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, runningInfo, error) {
-	info := runningInfo{classes: map[string]int{}}
+func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, cpus_override, memory_override, server_budget, labels, platform, version,
 		state, last_seen FROM machines WHERE org = ?`, org)
 	if err != nil {
-		return nil, info, err
+		return nil, err
 	}
 	views := map[string]*machineView{}
 	for rows.Next() {
@@ -52,7 +47,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &overCPUs, &overMem, &m.ServerBudget, &labels, &m.Platform, &m.Version,
 			&m.State, &seen); err != nil {
 			rows.Close()
-			return nil, info, err
+			return nil, err
 		}
 		m.Budget, m.MachineBudget = own, &own
 		if overCPUs.Valid && overMem.Valid {
@@ -66,14 +61,14 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, info, err
+		return nil, err
 	}
 
 	rows, err = q.QueryContext(ctx, `SELECT id, machine, project, priority, cpus, mem, sched_cpus, sched_mem, class, started_at,
 		COALESCE(json_extract(spec, '$.timeout_s'), 0), preemptible, stop, stop_for, profile_key, fair_key, mem_now
 		FROM jobs WHERE org = ? AND state = 'running' ORDER BY seq`, org)
 	if err != nil {
-		return nil, info, err
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -84,7 +79,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var memNow, timeout int64
 		if err := rows.Scan(&r.run.ID, &machine, &r.run.Project, &r.run.Priority, &declared.CPUs, &declared.Mem, &frozen.CPUs,
 			&frozen.Mem, &r.run.Class, &started, &timeout, &r.run.Preemptible, &r.run.Stop.Reason, &r.run.Stop.For, &r.key, &r.fair, &memNow); err != nil {
-			return nil, info, err
+			return nil, err
 		}
 		r.run.Need = declared
 		if frozen.CPUs > 0 {
@@ -94,9 +89,6 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 			r.run.Started = fromMs(started.Int64)
 		}
 		r.run.Timeout = time.Duration(timeout) * time.Second
-		if r.run.Class != "" {
-			info.classes[r.run.Class]++
-		}
 		r.run.Mem = max(r.run.Need.Mem, memNow) // it holds the larger of its scheduled and measured memory
 		r.run.MemNow = memNow
 		if v, ok := views[machine]; ok {
@@ -106,7 +98,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 			v.running = append(v.running, r)
 		}
 	}
-	return views, info, rows.Err()
+	return views, rows.Err()
 }
 
 // inForce is the budget a machine is counted at when one is set on the server: that one, if its
@@ -127,7 +119,7 @@ func inForce(set, own api.Budget, applied bool) api.Budget {
 }
 
 func (s *Store) Machines(ctx context.Context, org string) ([]api.Machine, error) {
-	views, _, err := machineViews(ctx, s.db, org)
+	views, err := machineViews(ctx, s.db, org)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +142,7 @@ func (s *Store) export(org string, v *machineView, now time.Time) api.Machine {
 }
 
 func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.Machine, error) {
-	views, _, err := machineViews(ctx, q, org)
+	views, err := machineViews(ctx, q, org)
 	if err != nil {
 		return api.Machine{}, err
 	}
