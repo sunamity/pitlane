@@ -235,7 +235,7 @@ keychain() {
   run security list-keychains -d user -s "$KC" ${kcs[@]+"${kcs[@]}"}
 
   if [[ $DRY == 1 ]]; then
-    IDENTITY="<Developer ID Application: … (APPLE_TEAM_ID) from security find-identity -v -p codesigning>"
+    IDENTITY="<the Developer ID Application identity of APPLE_TEAM_ID, from security find-identity>"
     run security find-identity -v -p codesigning "$KC"
   else
     found=$(find_identity)
