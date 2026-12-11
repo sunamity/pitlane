@@ -205,7 +205,7 @@ func (a *App) entry(ctx context.Context, fn func(context.Context, []string) erro
 }
 
 func (a *App) printHelp(w io.Writer) {
-	fmt.Fprintln(w, "pitlane: self-hosted test control plane. Usage: pitlane <command> [flags]")
+	fmt.Fprintln(w, "pitlane: self-hosted test runner for teams and their AI agents. Usage: pitlane <command> [flags]")
 	fmt.Fprintln(w)
 	for _, c := range commands() {
 		fmt.Fprintf(w, "  %-11s %s\n", c.name, c.summary)
