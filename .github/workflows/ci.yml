@@ -28,7 +28,11 @@ jobs:
       - name: go vet
         run: go vet ./...
       - name: shellcheck
-        run: for s in sh bash dash; do shellcheck -s "$s" scripts/install.sh scripts/uninstall.sh; done
+        run: |
+          for s in sh bash dash; do shellcheck -s "$s" scripts/install.sh scripts/uninstall.sh; done
+          shellcheck macos/*.sh macos/integration/run.sh
+      - name: the app's signing choices (build-app.sh --dry-run)
+        run: macos/build-app-test.sh
       - name: go test
         env:
           PITLANE_TEST_DOCKER_HOST: unix:///var/run/docker.sock # a throwaway runner
@@ -145,11 +149,16 @@ jobs:
         run: swift --version && swift test
       - name: integration (pitlane serve + the app's core)
         run: macos/integration/run.sh
+      - name: the app's signing choices (build-app.sh --dry-run)
+        run: macos/build-app-test.sh
       - name: build Pitlane.app
+        # Signed ad hoc: pull requests (forks too) get no secrets, and this job uses none.
+        # Release builds are signed and notarized in release.yml.
         env:
           OUT_DIR: dist
         run: |
           macos/build-app.sh
+          codesign --verify --strict --verbose=2 dist/Pitlane.app
           # The bundle starts: the flag uninstall.sh uses runs and exits.
           dist/Pitlane.app/Contents/MacOS/Pitlane --unregister-login-item
           plutil -p dist/Pitlane.app/Contents/Info.plist

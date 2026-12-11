@@ -24,7 +24,14 @@ open ~/Applications/Pitlane.app
 
 The key fetched from the server proves only that the files match what the server holds; for a check against the key itself, compare it with `RELEASE_KEY` in `scripts/install.sh` of the repository. The zip is also on each GitHub release.
 
-**Gatekeeper.** The app is signed ad hoc, not with an Apple Developer ID, and not notarized. A file that `curl` downloads carries no quarantine attribute, so the app opens without a prompt, as above and through the installer. A zip downloaded with a browser (the GitHub release page) is quarantined, and macOS refuses to open the app ("cannot be opened because the developer cannot be verified" or "is damaged"). Verify the zip as above, then either right-click the app, Open, and confirm, or remove the attribute: `xattr -dr com.apple.quarantine ~/Applications/Pitlane.app`.
+**Gatekeeper.** A released app is signed with Pitlane's Apple Developer ID and notarized by Apple, with the ticket stapled to it. So it opens without a Gatekeeper prompt however it was downloaded: through the installer, with `curl` as above, or with a browser from the GitHub release page. To check a copy:
+
+```sh
+spctl -a -vv ~/Applications/Pitlane.app      # accepted, source=Notarized Developer ID
+codesign -dv ~/Applications/Pitlane.app      # Authority=Developer ID Application: …, flags=0x10000(runtime)
+```
+
+A build of your own (`build-app.sh` without the signing secrets) and a release built without them are signed ad hoc only. A browser's download of such a zip is quarantined and macOS refuses to open it ("cannot be opened because the developer cannot be verified" or "is damaged"): verify the zip as above, then right-click the app, Open, and confirm, or remove the attribute with `xattr -dr com.apple.quarantine ~/Applications/Pitlane.app`. A file `curl` fetched carries no quarantine attribute, so it opens either way.
 
 A server whose release predates the app has no `pitlane-macos-app.zip`: run `pitlane release fetch` on the server for a newer release (it is optional there, and `pitlane doctor` does not ask for it).
 
@@ -60,7 +67,7 @@ So `operate` is the scope to give it. `read` is enough to watch jobs and machine
 
 **Plain http and App Transport Security.** macOS lets apps use plain `http://` only to some hosts. Pitlane.app allows it to `*.ts.net` names (MagicDNS on the tailnet, which WireGuard encrypts), to `localhost`, `.local` names, names without a dot and IP addresses. For any other host, e.g. `http://pitlane.example.com:7420`, macOS blocks the connection: the app says so ("macOS blocks plain http to … (App Transport Security): use https, or the server's *.ts.net name") instead of just showing offline. Use the server's `*.ts.net` address, or https (a tunnel, or `tailscale serve`).
 
-**The Keychain after an update.** The app is signed ad hoc, so each build has a different signature, and macOS may not hand the token saved by an older build to a newer one. The app never waits on a Keychain prompt for it: when it cannot read the token, the menu and Settings say so and ask you to sign in again (paste the token, or make a new one). If saving then fails because the old item is still there, delete it and sign in again:
+**The Keychain after an update.** Released apps are signed with the same Developer ID, so macOS sees an update as the same app and the token stays readable. An ad hoc signed build (one of your own, or a release from before the app was signed) is a different app each time, and macOS may not hand the token saved by one build to another; that also happens once when you move from such a build to a signed release. The app never waits on a Keychain prompt for it: when it cannot read the token, the menu and Settings say so and ask you to sign in again (paste the token, or make a new one). If saving then fails because the old item is still there, delete it and sign in again:
 
 ```sh
 security delete-generic-password -s dev.pitlane.menubar
@@ -127,7 +134,7 @@ Revoke its token on the server: `pitlane token revoke macbook-menubar`.
 ## Limits
 
 - One server at a time.
-- Not notarized: see Gatekeeper above. No automatic updates: the machine installer with `--app` updates it on a machine; elsewhere, download the new zip. After an update you may have to sign in again (the Keychain, above).
+- No automatic updates: the machine installer with `--app` updates it on a machine; elsewhere, download the new zip. With an unsigned (ad hoc) build you may have to sign in again after an update (the Keychain, above).
 - It does not decide approvals; it opens them in the web UI.
 - Plain http only to `*.ts.net`, local names and IP addresses (App Transport Security, above).
 - "Your jobs" are by token name (above); a token shared by several people counts for each of them.
@@ -142,7 +149,42 @@ The app is a Swift package in [`macos/`](../macos): `PitlaneCore` (Foundation on
 cd macos
 swift test                          # the core's tests
 integration/run.sh                  # against a real pitlane serve (needs Go)
-./build-app.sh                      # dist/Pitlane.app and dist/pitlane-macos-app.zip
+./build-app.sh                      # dist/Pitlane.app and dist/pitlane-macos-app.zip (ad hoc signed)
+./build-app-test.sh                 # build-app.sh's signing choices, as a dry run (any OS)
 ```
+
+`build-app.sh` signs ad hoc unless `CSC_LINK` is set; with the six variables below it signs with the Developer ID, notarizes and staples, as a release does. `build-app.sh --sign-only dist/Pitlane.app --dry-run` prints what it would run for the variables set, without running anything or printing a secret.
+
+### For maintainers: signing and notarization
+
+The release workflow (`release.yml`, job `macos-app`) passes these repository secrets to `build-app.sh`:
+
+| secret | what it is |
+|---|---|
+| `CSC_LINK` | base64 of a `.p12` holding the **Developer ID Application** certificate and its private key |
+| `CSC_KEY_PASSWORD` | the password of that `.p12` |
+| `APPLE_TEAM_ID` | the team ID (10 characters), the one in the certificate's name `Developer ID Application: <name> (<team ID>)` |
+| `APPLE_API_KEY_ID` | the key ID of an App Store Connect API key, for `notarytool` |
+| `APPLE_API_ISSUER` | that key's issuer ID (a UUID) |
+| `APPLE_API_KEY_P8_BASE64` | base64 of that key's `AuthKey_<key ID>.p8` file |
+
+With them, `build-app.sh` imports the `.p12` into a temporary keychain, signs the executable and then the bundle (`codesign --force --options runtime --timestamp`, the hardened runtime, no entitlements), submits the zipped app with `xcrun notarytool submit --wait` (printing `notarytool log` when Apple refuses it), staples the ticket, checks it with `stapler validate`, `spctl --assess --type execute -vv` (it must say `source=Notarized Developer ID`) and `codesign --verify --strict`, and zips the stapled app. The keychain and the key file are removed on exit, and no secret value is printed. The released `pitlane-macos-app.zip` is that zip, listed in the signed `SHA256SUMS` like every release file. Without `CSC_LINK` a release still goes out, signed ad hoc, with a warning on the run; with `CSC_LINK` but another secret missing, it fails, naming it.
+
+To make them (an Apple Developer Program membership, as the Account Holder or an Admin):
+
+- **The certificate.** In Xcode, Settings, Accounts, Manage Certificates, add a *Developer ID Application* certificate (or create one at developer.apple.com, Certificates, from a certificate signing request made with Keychain Access). In Keychain Access, under *My Certificates*, right-click *Developer ID Application: …* (with its private key under it), Export, as a `.p12` with a password. Then `base64 -i Certificates.p12 | pbcopy` for `CSC_LINK`, and the password for `CSC_KEY_PASSWORD`. The team ID is in the certificate's name and at developer.apple.com, Membership details.
+- **The API key.** In App Store Connect, Users and Access, Integrations, App Store Connect API, Team Keys, generate a key with the **Developer** role. Note its key ID and the issuer ID shown above the list, and download `AuthKey_<key ID>.p8` (only once possible). Then `base64 -i AuthKey_<key ID>.p8 | pbcopy` for `APPLE_API_KEY_P8_BASE64`.
+- `gh secret set CSC_LINK -R <owner/repo>` (and so on) stores each; the values never go into the repository.
+
+**Testing them before a release.** The manual workflow `macos-sign` (`.github/workflows/macos-sign.yml`) builds the app from a branch or tag, signs, notarizes and staples it exactly as a release does, and uploads the zip as the artifact `pitlane-macos-app-notarized`; it publishes nothing. Run it from Actions, macos-sign, Run workflow (choose the branch or tag, and optionally the version to stamp in), or:
+
+```sh
+gh workflow run macos-sign.yml -R <owner/repo> --ref main [-f version=v0.9.0-rc.1]
+gh run download -R <owner/repo> -n pitlane-macos-app-notarized <run id>
+```
+
+Unlike a release it never falls back to ad hoc: a missing secret fails it, naming which. The CI workflow (`ci.yml`) never uses these secrets: pull requests, forks included, build an ad hoc signed app.
+
+**Renewing.** A Developer ID Application certificate lasts five years; apps signed and timestamped before it expires keep opening. Export the new one and replace `CSC_LINK` and `CSC_KEY_PASSWORD`. A revoked API key: generate another and replace the three `APPLE_API_*` secrets.
 
 The core's tests decode the server's recorded answers (`macos/Tests/PitlaneCoreTests/Fixtures`); `go test ./internal/server -run TestMacOS` checks that they still match the server, and `PITLANE_UPDATE_MACOS_FIXTURES=1` rewrites them.

@@ -1,0 +1,58 @@
+name: macos-sign
+
+# By hand (Actions, macos-sign, Run workflow, or `gh workflow run macos-sign.yml --ref <branch or
+# tag>`): builds Pitlane.app from the chosen ref, signs it with the Developer ID, notarizes and
+# staples it, exactly as a release does, and uploads the zip as the artifact
+# pitlane-macos-app-notarized. A test of the signing secrets before a release; it publishes
+# nothing. Unlike a release it never falls back to ad hoc: a missing secret fails it, named.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stamp into the app (e.g. v0.9.0-rc.1); empty: the tag at the ref, else dev"
+        required: false
+        default: ""
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+jobs:
+  macos-app:
+    name: sign and notarize Pitlane.app
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Gatekeeper assessments on (for the spctl check)
+        run: spctl --status | grep -q 'assessments enabled' || sudo spctl --global-enable || sudo spctl --master-enable || true
+      - name: build, sign and notarize Pitlane.app
+        env:
+          PITLANE_VERSION: ${{ inputs.version }}
+          PITLANE_REQUIRE_SIGNING: "1"
+          OUT_DIR: dist
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: macos/build-app.sh
+      - name: remove a leftover signing keychain
+        # build-app.sh removes it on exit; this covers a cancelled run.
+        if: always()
+        run: |
+          for kc in "$RUNNER_TEMP"/pitlane-sign.*/pitlane-signing.keychain-db; do
+            [ ! -e "$kc" ] || security delete-keychain "$kc"
+          done
+          rm -rf "$RUNNER_TEMP"/pitlane-sign.*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pitlane-macos-app-notarized
+          path: dist/pitlane-macos-app.zip
+          if-no-files-found: error
+          retention-days: 14
