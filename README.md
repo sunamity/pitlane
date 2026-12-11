@@ -28,9 +28,10 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Live:** logs stream to the CLI and the web UI. Exit codes and output files come back.
 - **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint. Jobs show which agent session asked for them.
 - **Work view:** pull requests by stage, from building to released, with checks, reviews, the latest job per scope and the next release.
-- **Approvals:** agents attach screenshots, videos and preview links. A person approves in the web UI, and the agent waits for the decision.
-- **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service.
-- **macOS menu bar app:** approvals waiting for you (each opens in the web UI, where you decide as yourself), your running and recent jobs, and this Mac's machine. On your own Mac that also runs jobs, the machine installer adds it with `--app`. See [the menu bar app](docs/macos-app.md).
+- **Approvals:** agents attach screenshots, videos and preview links. A person approves in the web UI, and the agent waits for the decision. The person can mark spots on a screenshot with numbered comments; the agent gets each comment plus a copy of the screenshot with the marks drawn on, and the next round shows the old marks to check.
+- **Issues:** each project has its own issue tracker (`WEB-12`), with a list and a board in the web UI, the `pitlane issue` command and MCP tools for agents. A pull request that mentions an issue links to it, and merging one that says `Fixes WEB-12` closes it. `pitlane issue import linear` brings a Linear team's issues over with their numbers. See [Issues](docs/architecture.md#12-issues).
+- **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service. **Add machine** in the web UI (or `pitlane machine invite --prompt`) also gives a prompt to paste into a coding agent on the new machine, which checks what is missing and runs the right command.
+- **macOS menu bar app:** approvals waiting for you (each opens in the web UI, where you decide as yourself), your running and recent jobs, and this Mac's machine, with notifications when an approval waits, your job fails, or a pull request merges or a release goes out. On your own Mac that also runs jobs, the machine installer adds it with `--app`. See [the menu bar app](docs/macos-app.md).
 - **Private over Tailscale:** the server listens only on your tailnet, never on a public interface. Scoped tokens, or Cloudflare Access for the web UI. Machines need no git or registry access. Releases are signed.
 
 <table>
