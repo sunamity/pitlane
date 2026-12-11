@@ -1,6 +1,6 @@
 # Pitlane
 
-> Self-hosted, technology-agnostic control plane for test runs. Jobs (project + scope + commit) run in a fresh container from the project's own image on whichever joined machine has free capacity. Everything, setup included, is available as HTTP API, MCP tools (`pitlane mcp`) and a JSON CLI generated from one operation table.
+> A self-hosted test runner for teams and their AI agents: it runs your test suites on every machine you already own. Jobs (project + scope + commit) run in a fresh container from the project's own image on whichever joined machine has free capacity. Everything, setup included, is available as HTTP API, MCP tools (`pitlane mcp`) and a JSON CLI generated from one operation table.
 
 Key facts for agents:
 - Run tests remotely like local ones: `pitlane run --project P --scope S` (or `pitlane run --project P -- <cmd>` on an `allow_command` scope). It ships the dirty work tree as a snapshot, streams the log, and exits with the job's exit code. 130 = cancelled, 3 = not taken, 4 = lost, 2 = usage/server error or job state `error` (`pitlane help exit-codes`).
