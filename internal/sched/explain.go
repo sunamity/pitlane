@@ -178,7 +178,7 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 func (s *State) shortOf(j Job) string {
 	if m := s.closest(j); m != nil {
 		if !m.hasSlot(len(m.Running)) {
-			return "waiting for a free job slot"
+			return "waiting for a free job slot on " + m.Name
 		}
 		if j.Need.CPUs > s.free(m).CPUs+cpuEpsilon {
 			return fmt.Sprintf("needs %s CPU", fmtCPU(j.Need.CPUs))

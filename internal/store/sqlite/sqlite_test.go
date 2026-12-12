@@ -147,7 +147,7 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if !strings.Contains(strings.Join(plan, "\n"), "jobs_profile_runs") {
 		t.Fatalf("profile query plan: %v", plan)
 	}
-	if _, err := s.SetMachineBudget(ctx, "default", "m1", &api.Budget{Jobs: 1}, "admin"); err != nil {
+	if _, err := s.SetMachineBudget(ctx, "default", "m1", &api.BudgetUpdate{Jobs: new(1)}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	// A row a pre-release build queued without queued_at is repaired at the next open.

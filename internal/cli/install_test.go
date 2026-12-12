@@ -216,21 +216,21 @@ func TestMachineJoinRequestMode(t *testing.T) {
 	defer f.Close()
 	f.Canned["machines.request"] = api.JoinAskResult{ID: "jr_1", Secret: "plr_s", Verify: "KITE-4821"}
 	f.JoinStatuses = []api.JoinRequestStatus{{State: api.RequestPending}, {State: api.RequestPending},
-		{State: api.RequestJoined, Machine: &api.Machine{Name: "studio", Budget: api.Budget{CPUs: 2, Memory: "6GiB"}, Labels: []string{"gpu"}}}}
+		{State: api.RequestJoined, Machine: &api.Machine{Name: "studio", Budget: api.Budget{CPUs: 2, Memory: "6GiB", Jobs: 1}, Labels: []string{"gpu"}}}}
 
 	ta := newTestApp(t, nil)
-	if code := ta.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--label", "mac", "--no-service"); code != 0 {
+	if code := ta.run("machine", "join", "--server", f.URL, "--memory", "4GiB", "--jobs", "3", "--label", "mac", "--no-service"); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
 	}
 	out := ta.out.String()
-	for _, want := range []string{"Waiting for approval… verification code KITE-4821", "`pitlane machine approve KITE-4821`", "Machines → Pending", `Joined as "studio" (2 cpus, 6GiB)`} {
+	for _, want := range []string{"Waiting for approval… verification code KITE-4821", "`pitlane machine approve KITE-4821`", "Machines → Pending", `Joined as "studio" (2 cpu / 6GiB / 1 job)`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, out)
 		}
 	}
 	var ask api.JoinAsk
 	json.Unmarshal(f.CallsOf("machines.request")[0].Body, &ask)
-	if ask.Name != "box" || ask.Budget.Memory != "4GiB" || strings.Join(ask.Labels, ",") != "mac" || ask.Platform == "" || ask.InstallID == "" || len(ask.TokenHash) != 64 {
+	if ask.Name != "box" || ask.Budget.Memory != "4GiB" || ask.Budget.Jobs != 3 || strings.Join(ask.Labels, ",") != "mac" || ask.Platform == "" || ask.InstallID == "" || len(ask.TokenHash) != 64 {
 		t.Fatalf("request: %+v", ask)
 	}
 	polls := f.CallsOf("machines.request_status")
@@ -241,7 +241,7 @@ func TestMachineJoinRequestMode(t *testing.T) {
 	cfg, err := agent.LoadConfig(ta.Env.AgentConfigPath())
 	// The machine made its token: the request carried only its hash, and no call carried the token.
 	if err != nil || !strings.HasPrefix(cfg.Token, "plm_") || api.HashSecret(cfg.Token) != ask.TokenHash || cfg.Name != "studio" ||
-		cfg.Budget != (api.Budget{CPUs: 2, Memory: "6GiB"}) || strings.Join(cfg.Labels, ",") != "gpu" || cfg.InstallID != ask.InstallID {
+		cfg.Budget != (api.Budget{CPUs: 2, Memory: "6GiB", Jobs: 1}) || strings.Join(cfg.Labels, ",") != "gpu" || cfg.InstallID != ask.InstallID {
 		t.Fatalf("agent config: %+v %v", cfg, err)
 	}
 	for _, call := range f.Calls {
@@ -279,7 +279,7 @@ func TestMachineRequestsApproveReject(t *testing.T) {
 	defer f.Close()
 	f.Canned["machines.requests"] = []api.MachineRequest{{ID: "jr_1", Verify: "KITE-4821", Name: "box", Platform: "darwin/arm64",
 		Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Labels: []string{"mac"}, Source: "100.64.0.7", CreatedAt: time.Now().Add(-3 * time.Minute)}}
-	f.Canned["machines.approve"] = api.MachineRequest{ID: "jr_1", Verify: "KITE-4821", State: api.RequestApproved, Name: "studio", Budget: api.Budget{CPUs: 3, Memory: "8GiB"}}
+	f.Canned["machines.approve"] = api.MachineRequest{ID: "jr_1", Verify: "KITE-4821", State: api.RequestApproved, Name: "studio", Budget: api.Budget{CPUs: 3, Memory: "8GiB", Jobs: 1}}
 	f.Canned["machines.reject"] = api.MachineRequest{ID: "jr_1", Verify: "KITE-4821", State: api.RequestRejected, Name: "box", Source: "100.64.0.7"}
 
 	ta := newTestApp(t, f)
@@ -291,21 +291,27 @@ func TestMachineRequestsApproveReject(t *testing.T) {
 			t.Errorf("requests lacks %q:\n%s", want, ta.out.String())
 		}
 	}
-	if code := ta.run("machine", "approve", "KITE-4821", "--name", "studio", "--cpus", "3", "--label", "gpu,arm"); code != 0 {
+	if code := ta.run("machine", "approve", "KITE-4821", "--name", "studio", "--cpus", "3", "--jobs", "1", "--label", "gpu,arm"); code != 0 {
 		t.Fatalf("approve: %d %s", code, ta.errb.String())
 	}
 	call := f.CallsOf("machines.approve")[0]
 	var req api.ApproveRequest
 	json.Unmarshal(call.Body, &req)
-	if call.Path["code"] != "KITE-4821" || req.Name != "studio" || req.Budget.CPUs != 3 || req.Budget.Memory != "" || strings.Join(req.Labels, ",") != "gpu,arm" {
+	if call.Path["code"] != "KITE-4821" || req.Name != "studio" || req.Budget.CPUs != 3 || req.Budget.Memory != "" || req.Budget.Jobs == nil || *req.Budget.Jobs != 1 || strings.Join(req.Labels, ",") != "gpu,arm" {
 		t.Fatalf("approve call: %+v %+v", call, req)
 	}
-	if !strings.Contains(ta.out.String(), `Approved KITE-4821: "studio" (3 cpu / 8GiB) joins at its next poll.`) {
+	if !strings.Contains(ta.out.String(), `Approved KITE-4821: "studio" (3 cpu / 8GiB / 1 job) joins at its next poll.`) {
 		t.Fatalf("approve output: %s", ta.out.String())
 	}
 	if code := ta.run("machine", "reject", "jr_1"); code != 0 || f.CallsOf("machines.reject")[0].Path["ref"] != "jr_1" ||
 		!strings.Contains(ta.out.String(), "Rejected KITE-4821 (box from 100.64.0.7).") {
 		t.Fatalf("reject: %d %s", code, ta.out.String())
+	}
+	if code := ta.run("machine", "approve", "KITE-4821", "--jobs", "0"); code != 0 || string(f.CallsOf("machines.approve")[1].Body) != `{"budget":{"jobs":0}}` {
+		t.Fatalf("approve unlimited: %d %s", code, ta.errb.String())
+	}
+	if code := ta.run("machine", "approve", "KITE-4821", "--jobs", "-1"); code != ExitUsage {
+		t.Fatalf("negative jobs: %d", code)
 	}
 	if code := ta.run("machine", "approve"); code != ExitUsage {
 		t.Fatalf("approve without a code: %d", code)
@@ -381,6 +387,14 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 		t.Fatalf("pulls %q", ta.pulls)
 	}
 
+	for _, limit := range []int{2, 0} {
+		if code := ta.run("machine", "join", "--server", other, "--skip-if-joined", "--jobs", fmt.Sprint(limit)); code != 0 {
+			t.Fatalf("update jobs: %d %s", code, ta.errb.String())
+		}
+		if updated, err := agent.ReadConfig(cfgPath); err != nil || updated.Budget.Jobs != limit || updated.Budget.CPUs != 3 {
+			t.Fatalf("updated budget: %+v %v", updated, err)
+		}
+	}
 	// An option the agent cannot run with is refused before anything is written.
 	saved, _ := os.ReadFile(cfgPath)
 	if code := ta.run("machine", "join", "--server", other, "--code", "c2", "--skip-if-joined", "--cpus", "0"); code != ExitUsage {

@@ -168,13 +168,13 @@ func TestMachineJoinLinuxUserAndLeave(t *testing.T) {
 	defer f.Close()
 	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box", Labels: []string{"linux", "big"}}, Token: "machine-secret"}
 	ta := newTestApp(t, nil)
-	code := ta.run("machine", "join", "--server", f.URL, "--code", "C0DE", "--cpus", "6", "--memory", "16GiB", "--label", "linux,big")
+	code := ta.run("machine", "join", "--server", f.URL, "--code", "C0DE", "--cpus", "6", "--memory", "16GiB", "--jobs", "2", "--label", "linux,big")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
 	}
 	var jr api.JoinRequest
 	json.Unmarshal(f.CallsOf("machines.join")[0].Body, &jr)
-	if jr.Code != "C0DE" || jr.Name != "box" || jr.Budget.CPUs != 6 || jr.Budget.Memory != "16GiB" || len(jr.Labels) != 2 || f.CallsOf("machines.join")[0].Auth != "" {
+	if jr.Code != "C0DE" || jr.Name != "box" || jr.Budget.CPUs != 6 || jr.Budget.Memory != "16GiB" || jr.Budget.Jobs != 2 || len(jr.Labels) != 2 || f.CallsOf("machines.join")[0].Auth != "" {
 		t.Fatalf("join request %+v", jr)
 	}
 	cfgPath := filepath.Join(ta.home, ".config", "pitlane", "agent.yaml")
@@ -183,6 +183,9 @@ func TestMachineJoinLinuxUserAndLeave(t *testing.T) {
 		t.Fatalf("agent config: %v %v", err, st)
 	}
 	cfg, _ := agent.LoadConfig(cfgPath)
+	if cfg.Budget.Jobs != 2 {
+		t.Fatal("join did not save the requested job limit")
+	}
 	if cfg.Token != "machine-secret" || cfg.Server != f.URL || cfg.Name != "box" || cfg.Budget.Memory != "16GiB" {
 		t.Fatalf("config %+v", cfg)
 	}
@@ -404,7 +407,11 @@ func TestCommandsAgainstFake(t *testing.T) {
 	if string(calls[2].Body) != `{"jobs":1}` || string(calls[3].Body) != `{"cpus":4,"memory":"8GiB","jobs":2}` {
 		t.Fatalf("jobs requests: %s, %s", calls[2].Body, calls[3].Body)
 	}
-	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "0")
+	expect(0, "machine", "budget", "m1", "--jobs", "0")
+	if c := f.CallsOf("machines.set_budget")[4]; string(c.Body) != `{"jobs":0}` {
+		t.Fatalf("clear job limit: %s", c.Body)
+	}
+	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "0", "--reset")
 	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "-1")
 	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "1", "--reset")
 	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "1", "--cpus", "2")

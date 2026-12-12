@@ -371,7 +371,7 @@ func testSchedChanges(t *testing.T, e *env) {
 	ch = e.s.SchedChanges()
 	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("hello\n"), 3*gib, "")
 	e.must(err)
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, Version: "test"}))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.BudgetUpdate{CPUs: 8, Memory: "16GiB"}, Version: "test"}))
 	if fired(ch) {
 		t.Fatal("log bytes, memory under the schedule and an unchanged touch are not scheduling changes")
 	}
@@ -386,7 +386,7 @@ func testSchedChanges(t *testing.T, e *env) {
 	if fired(ch) {
 		t.Fatal("memory falling is not a scheduling change")
 	}
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 6, Memory: "16GiB"}}))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.BudgetUpdate{CPUs: 6, Memory: "16GiB"}}))
 	if !fired(ch) {
 		t.Fatal("a new budget is a scheduling change")
 	}
@@ -572,11 +572,11 @@ func testSnapshotCache(t *testing.T, e *env) {
 	if w := e.shown(j.ID).WaitReason; w != "no machine has 2 CPU" {
 		t.Fatalf("reason: %q", w)
 	}
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 2, Memory: "8GiB"}}))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.BudgetUpdate{CPUs: 2, Memory: "8GiB"}}))
 	if w := e.shown(j.ID).WaitReason; w != "starting" {
 		t.Fatalf("the new budget is seen: %q", w)
 	}
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.Budget{CPUs: 1, Memory: "8GiB"}}))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: api.BudgetUpdate{CPUs: 1, Memory: "8GiB"}}))
 	if l := e.claim(m); l != nil {
 		t.Fatal("budget lowered again")
 	}

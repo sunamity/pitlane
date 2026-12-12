@@ -68,7 +68,7 @@ pitlane run --project web-app --scope unit
 pitlane run --project web-app -- npm test -- -t checkout
 ```
 
-To run at most one job at a time on a particular machine, use `pitlane machine budget NAME --jobs 1` or set `budget.jobs: 1` in its agent config. Other machines keep their own capacity. By default only resource budgets and scheduling rules constrain concurrency.
+To run at most one job at a time on a particular machine, use `pitlane machine budget NAME --jobs 1` or set `budget.jobs: 1` in its agent config. Use `pitlane machine budget NAME --jobs 0` to restore just the machine’s own job limit. Other machines keep their own capacity. By default only resource budgets and scheduling rules constrain concurrency.
 
 A project spec:
 

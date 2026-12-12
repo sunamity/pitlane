@@ -236,22 +236,20 @@ func (s *State) reservation() *Shadow {
 	return nil
 }
 
-// closest is the machine that could fit j once idle and is closest to fitting it now (smallest
-// relative shortfall; ties by name), nil if none could.
+// closest prefers a machine with a free slot, then the smallest CPU/memory shortfall.
+// Ties go by name. It returns nil when no machine could fit j even once idle.
 func (s *State) closest(j Job) *Machine {
 	var best *Machine
-	bestShort := 0.0
+	bestSlot, bestShort := false, 0.0
 	for i := range s.Machines {
 		m := &s.Machines[i]
 		if !s.everFits(m, j) {
 			continue
 		}
+		slot := m.hasSlot(len(m.Running))
 		short := shortfall(s.free(m), j.Need)
-		if !m.hasSlot(len(m.Running)) {
-			short = 1
-		}
-		if best == nil || short < bestShort {
-			best, bestShort = m, short
+		if best == nil || (slot && !bestSlot) || (slot == bestSlot && short < bestShort) {
+			best, bestSlot, bestShort = m, slot, short
 		}
 	}
 	return best

@@ -98,7 +98,7 @@ func TestExplainedJobsAndLeaseWake(t *testing.T) {
 	}
 
 	var l api.Lease
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
 	if l.JobID != sub.Job.ID {
 		t.Fatalf("lease: %+v", l)
 	}
@@ -111,7 +111,7 @@ func TestExplainedJobsAndLeaseWake(t *testing.T) {
 	go func() {
 		var l2 api.Lease
 		start := time.Now()
-		h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 5000,
+		h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 5000,
 			Running: []string{l.JobID}}, &l2)
 		done <- result{l2, time.Since(start)}
 	}()
@@ -148,7 +148,7 @@ func TestHeartbeatPhase(t *testing.T) {
 	var sub api.SubmitResult
 	h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1}, &sub)
 	var l api.Lease
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
 	if l.JobID != sub.Job.ID || l.Org != api.DefaultOrg {
 		t.Fatalf("lease: %+v", l)
 	}
@@ -213,15 +213,15 @@ func TestMachineSetBudget(t *testing.T) {
 	name, mtok := h.joinMachine("build-box")
 	path := "/v1/machines/" + name + "/budget"
 	set, own := api.Budget{CPUs: 2, Memory: "4GiB"}, api.Budget{CPUs: 4, Memory: "8GiB"}
-	h.fail("POST", path, h.token("ops", "operate"), api.BudgetRequest{CPUs: 2, Memory: "4GiB"}, api.CodeForbidden)
-	h.fail("POST", path, mtok, api.BudgetRequest{CPUs: 2, Memory: "4GiB"}, api.CodeForbidden)
-	h.fail("POST", path, h.admin, api.BudgetRequest{CPUs: 2}, api.CodeBadRequest)
-	h.fail("POST", path, h.admin, api.BudgetRequest{CPUs: 2, Memory: "4GiB", Reset: true}, api.CodeBadRequest)
-	h.fail("POST", "/v1/machines/ghost/budget", h.admin, api.BudgetRequest{CPUs: 2, Memory: "4GiB"}, api.CodeNotFound)
+	h.fail("POST", path, h.token("ops", "operate"), api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}}, api.CodeForbidden)
+	h.fail("POST", path, mtok, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}}, api.CodeForbidden)
+	h.fail("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2}}, api.CodeBadRequest)
+	h.fail("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}, Reset: true}, api.CodeBadRequest)
+	h.fail("POST", "/v1/machines/ghost/budget", h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}}, api.CodeNotFound)
 
 	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, nil) // none set: 204
 	var m api.Machine
-	h.call("POST", path, h.admin, api.BudgetRequest{CPUs: 2, Memory: "4GiB"}, &m)
+	h.call("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}}, &m)
 	if m.Budget != set || m.BudgetOverride == nil || *m.BudgetOverride != set || *m.MachineBudget != own {
 		t.Fatalf("set: %+v", m)
 	}
@@ -240,7 +240,7 @@ func TestMachineSetBudget(t *testing.T) {
 	used := int64(2 << 30)
 	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{CPUs: 10, MemTotal: 16 << 30, MemUsed: &used}, &reply)
 	var res api.BudgetResult
-	h.call("POST", path, h.admin, api.BudgetRequest{CPUs: 12, Memory: "32GiB"}, &res)
+	h.call("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 12, Memory: "32GiB"}}, &res)
 	if len(res.Warnings) != 2 || !strings.Contains(res.Warnings[0], "12 cpus is more than the host has (10)") ||
 		!strings.Contains(res.Warnings[1], "32GiB is more than the host has (16GiB)") {
 		t.Fatalf("warnings: %q", res.Warnings)
@@ -249,13 +249,13 @@ func TestMachineSetBudget(t *testing.T) {
 	if res.Budget != own || *res.BudgetOverride != (api.Budget{CPUs: 12, Memory: "32GiB"}) || res.ServerBudget {
 		t.Fatalf("older agent: %+v", res.Machine)
 	}
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: own, WaitMs: 0, Running: []string{}, ServerBudget: true}, nil)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: own.Report(), WaitMs: 0, Running: []string{}, ServerBudget: true}, nil)
 	h.call("GET", "/v1/machine", mtok, nil, &self)
 	if !self.ServerBudget || self.Budget != (api.Budget{CPUs: 12, Memory: "32GiB"}) {
 		t.Fatalf("an agent that applies it: %+v", self)
 	}
 	res = api.BudgetResult{}
-	h.call("POST", path, h.admin, api.BudgetRequest{CPUs: 8, Memory: "16GiB"}, &res)
+	h.call("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 8, Memory: "16GiB"}}, &res)
 	if len(res.Warnings) != 0 {
 		t.Fatalf("within the host: %q", res.Warnings)
 	}
@@ -277,19 +277,20 @@ func TestMachineJobOverrides(t *testing.T) {
 	h := newHarness(t)
 	name, mtok := h.joinMachine("m1")
 	path := "/v1/machines/" + name + "/budget"
-	h.fail("POST", path, h.admin, api.BudgetRequest{Jobs: -1}, api.CodeBadRequest)
-	h.fail("POST", path, h.admin, api.BudgetRequest{Jobs: 1, Reset: true}, api.CodeBadRequest)
-	h.fail("POST", path, h.admin, api.BudgetRequest{Jobs: 1, CPUs: 2}, api.CodeBadRequest)
+	h.fail("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{Jobs: new(-1)}}, api.CodeBadRequest)
+	h.fail("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{Jobs: new(1)}, Reset: true}, api.CodeBadRequest)
+	h.fail("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{Jobs: new(1), CPUs: 2}}, api.CodeBadRequest)
 	own := api.Budget{CPUs: 4, Memory: "8GiB", Jobs: 1}
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: own, ServerBudget: true}, nil)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: own.Report(), ServerBudget: true}, nil)
 	for _, tc := range []struct {
 		req  api.BudgetRequest
 		want api.Budget
 	}{
-		{api.BudgetRequest{Jobs: 2}, api.Budget{Jobs: 2}},
-		{api.BudgetRequest{CPUs: 3, Memory: "6GiB"}, api.Budget{CPUs: 3, Memory: "6GiB", Jobs: 2}},
-		{api.BudgetRequest{Jobs: 3}, api.Budget{CPUs: 3, Memory: "6GiB", Jobs: 3}},
-		{api.BudgetRequest{CPUs: 2, Memory: "4GiB", Jobs: 4}, api.Budget{CPUs: 2, Memory: "4GiB", Jobs: 4}},
+		{api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{Jobs: new(2)}}, api.Budget{Jobs: 2}},
+		{api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 3, Memory: "6GiB"}}, api.Budget{CPUs: 3, Memory: "6GiB", Jobs: 2}},
+		{api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{Jobs: new(0)}}, api.Budget{CPUs: 3, Memory: "6GiB"}},
+		{api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{Jobs: new(3)}}, api.Budget{CPUs: 3, Memory: "6GiB", Jobs: 3}},
+		{api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB", Jobs: new(4)}}, api.Budget{CPUs: 2, Memory: "4GiB", Jobs: 4}},
 	} {
 		var m api.Machine
 		h.call("POST", path, h.admin, tc.req, &m)
@@ -306,5 +307,11 @@ func TestMachineJobOverrides(t *testing.T) {
 	h.call("POST", path, h.admin, api.BudgetRequest{Reset: true}, &reset)
 	if reset.Budget != own || reset.BudgetOverride != nil {
 		t.Fatalf("reset: %+v", reset)
+	}
+	h.call("POST", path, h.admin, map[string]int{"jobs": 2}, &api.Machine{})
+	var cleared api.Machine
+	h.call("POST", path, h.admin, map[string]int{"jobs": 0}, &cleared)
+	if cleared.BudgetOverride != nil || cleared.Budget != own {
+		t.Fatalf("clearing the only override: %+v", cleared)
 	}
 }

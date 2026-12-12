@@ -59,7 +59,7 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
       const b = startBudget(m)
       setCpus(String(b.cpus))
       setMemory(exactSize(b.memory))
-      setJobs(String(b.jobs ?? ""))
+      setJobs(String(m.budget_override?.jobs ?? ""))
       save.reset()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -71,13 +71,13 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
   const mem = memory.trim()
   const nJobs = Number(jobs)
   const start = m ? startBudget(m) : undefined
-  const validJobs = jobs === "" ? !start?.jobs : /^\d+$/.test(jobs) && Number.isSafeInteger(nJobs) && nJobs > 0
+  const validJobs = jobs === "" || (/^\d+$/.test(jobs) && Number.isSafeInteger(nJobs) && nJobs > 0)
   const valid = cpus.trim() !== "" && nCpus > 0 && PLAIN_SIZE.test(mem) && validJobs
   const memBytes = valid ? parseSize(mem) : 0
   const over = valid && !!host && ((!!host.cpus && nCpus > host.cpus) || (!!host.mem && memBytes > host.mem))
   // Saving the budget it starts from would change nothing, or freeze the machine's own as one set here.
   const pairChanged = !!start && (nCpus !== start.cpus || memBytes !== parseSize(start.memory))
-  const jobsChanged = nJobs !== (start?.jobs ?? 0)
+  const jobsChanged = nJobs !== (m?.budget_override?.jobs ?? 0)
   const unchanged = !pairChanged && !jobsChanged
   // Its agent asks for work up to its own budget: older than this feature, or not polled since its upgrade.
   const old = m && !m.server_budget
@@ -105,8 +105,8 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
               <Field label="Memory">
                 <Input value={memory} onChange={(e) => setMemory(e.target.value)} placeholder="8GiB" className="h-8 text-sm" aria-invalid={mem !== "" && !PLAIN_SIZE.test(mem)} />
               </Field>
-              <Field label="Maximum concurrent jobs" className="col-span-2" hint={validJobs ? undefined : "Enter a whole number of 1 or more."}>
-                <Input value={jobs} onChange={(e) => setJobs(e.target.value)} inputMode="numeric" placeholder={start?.jobs ? String(start.jobs) : "Unlimited"} className="h-8 text-sm tabular" aria-invalid={!validJobs} />
+              <Field label="Maximum concurrent jobs" className="col-span-2" hint={!validJobs ? "Enter a positive whole number or leave blank." : m.budget_override?.jobs ? "Clear to use the machine’s own limit." : undefined}>
+                <Input value={jobs} onChange={(e) => setJobs(e.target.value)} inputMode="numeric" placeholder={own?.jobs ? String(own.jobs) : "Unlimited"} className="h-8 text-sm tabular" aria-invalid={!validJobs} />
               </Field>
               <p className="col-span-2 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-muted-foreground tabular" data-budget-hint>
                 {hostLine && (

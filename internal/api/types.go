@@ -608,7 +608,7 @@ type Machine struct {
 	// server (ServerBudget false), the smaller of BudgetOverride and MachineBudget, per CPU and
 	// memory: that agent still asks for work up to its own.
 	Budget Budget `json:"budget"`
-	// MachineBudget is the machine's own budget, from its agent config (--cpus, --memory at
+	// MachineBudget is the machine's own budget, from its agent config (--cpus, --memory, --jobs at
 	// join), as it last reported it. BudgetOverride is a budget set on the server
 	// (machines.set_budget): it wins until an admin resets it, whatever the machine reports.
 	// Absent from servers older than this field; BudgetOverride is absent when none is set.
@@ -688,11 +688,11 @@ func (h HostStats) MemAvailable() (int64, bool) {
 // LeaseRequest long-polls for a job that fits the machine's free capacity (computed by the server
 // from the machine's budget and its running jobs). Budget/Labels update the machine's record.
 type LeaseRequest struct {
-	Budget  Budget   `json:"budget"`
-	Labels  []string `json:"labels,omitempty"`
-	Running []string `json:"running"` // job ids the agent is still running (lets the server spot drift)
-	WaitMs  int64    `json:"wait_ms"` // <= 60000
-	Version string   `json:"version"`
+	Budget  BudgetUpdate `json:"budget"`
+	Labels  []string     `json:"labels,omitempty"`
+	Running []string     `json:"running"` // job ids the agent is still running (lets the server spot drift)
+	WaitMs  int64        `json:"wait_ms"` // <= 60000
+	Version string       `json:"version"`
 	// ServerBudget says the agent asks for work up to a budget set on the server (it learns it
 	// from machine.stats) instead of its own Budget. Without it (older agents) the server counts
 	// the machine at no more than its own budget, whatever is set on the server.

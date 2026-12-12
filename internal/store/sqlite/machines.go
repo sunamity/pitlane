@@ -245,8 +245,8 @@ func (t *txn) freeMachineName(ctx context.Context, org, name string) (string, er
 }
 
 func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Touch) error {
-	if tm.Budget != (api.Budget{}) {
-		if err := store.ValidBudget(tm.Budget); err != nil {
+	if tm.Budget != (api.BudgetUpdate{}) {
+		if err := store.ValidBudget(tm.Budget.Apply(api.Budget{})); err != nil {
 			return err
 		}
 	}
@@ -265,10 +265,8 @@ func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Tou
 		if err != nil {
 			return err
 		}
-		budget, labels, version := old.budget, old.labels, old.vers
-		if tm.Budget != (api.Budget{}) {
-			budget = tm.Budget
-		}
+		// Older agents report CPU and memory only. Keep the approved job limit.
+		budget, labels, version := tm.Budget.Apply(old.budget), old.labels, old.vers
 		if tm.Labels != nil {
 			labels = toJSON(slices.Compact(slices.Sorted(slices.Values(tm.Labels))))
 		}
@@ -311,20 +309,20 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 	return out, err
 }
 
-func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.Budget, actor string) (api.Machine, error) {
+func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.BudgetUpdate, actor string) (api.Machine, error) {
 	query := `UPDATE machines SET cpus_override = NULL, memory_override = NULL, job_limit_override = NULL WHERE org = ? AND name = ?`
 	args := []any{org, name}
 	if b != nil {
 		if b.CPUs != 0 || b.Memory != "" {
-			if err := store.CheckBudget(*b); err != nil {
+			if err := store.CheckBudget(b.Apply(api.Budget{})); err != nil {
 				return api.Machine{}, err
 			}
-		} else if b.Jobs <= 0 {
-			return api.Machine{}, api.E(api.CodeBadRequest, "", "jobs must be positive")
+		} else if b.Jobs == nil || *b.Jobs < 0 {
+			return api.Machine{}, api.E(api.CodeBadRequest, "", "give a non-negative jobs count")
 		}
 		query = `UPDATE machines SET cpus_override = COALESCE(NULLIF(?, 0), cpus_override),
 			memory_override = COALESCE(NULLIF(?, ''), memory_override),
-			job_limit_override = COALESCE(NULLIF(?, 0), job_limit_override) WHERE org = ? AND name = ?`
+			job_limit_override = NULLIF(COALESCE(?, job_limit_override), 0) WHERE org = ? AND name = ?`
 		args = []any{b.CPUs, b.Memory, b.Jobs, org, name}
 	}
 	var out api.Machine

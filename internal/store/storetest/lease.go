@@ -363,8 +363,8 @@ func testReservation(t *testing.T, e *env) {
 	m1 := e.join("m1", 8, "32GiB")
 	m2 := e.join("m2", 2, "4GiB") // can never fit the big job
 	touch := func() {
-		e.must(e.s.TouchMachine(e.ctx, org, m1, store.Touch{Budget: api.Budget{CPUs: 8, Memory: "32GiB"}, Version: "test"}))
-		e.must(e.s.TouchMachine(e.ctx, org, m2, store.Touch{Budget: api.Budget{CPUs: 2, Memory: "4GiB"}, Version: "test"}))
+		e.must(e.s.TouchMachine(e.ctx, org, m1, store.Touch{Budget: api.BudgetUpdate{CPUs: 8, Memory: "32GiB"}, Version: "test"}))
+		e.must(e.s.TouchMachine(e.ctx, org, m2, store.Touch{Budget: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}, Version: "test"}))
 	}
 	finish := func(l *api.Lease) {
 		t.Helper()

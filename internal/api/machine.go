@@ -155,13 +155,37 @@ func (b *Budget) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// BudgetRequest updates the CPU/memory pair, the concurrent job limit, or both.
-// Omitted settings keep their overrides. Reset alone clears all overrides.
-type BudgetRequest struct {
+// BudgetUpdate distinguishes a missing job count (keep it) from zero (clear it).
+type BudgetUpdate struct {
 	CPUs   float64 `json:"cpus,omitempty"`
 	Memory string  `json:"memory,omitempty"`
-	Jobs   int     `json:"jobs,omitempty"`
-	Reset  bool    `json:"reset,omitempty"`
+	Jobs   *int    `json:"jobs,omitempty"`
+}
+
+// Report includes zero so an agent can remove its own limit.
+func (b Budget) Report() BudgetUpdate {
+	return BudgetUpdate{CPUs: b.CPUs, Memory: b.Memory, Jobs: new(b.Jobs)}
+}
+
+// Apply keeps the existing values for fields the caller left out.
+func (u BudgetUpdate) Apply(b Budget) Budget {
+	if u.CPUs != 0 {
+		b.CPUs = u.CPUs
+	}
+	if u.Memory != "" {
+		b.Memory = u.Memory
+	}
+	if u.Jobs != nil {
+		b.Jobs = *u.Jobs
+	}
+	return b
+}
+
+// BudgetRequest updates the CPU/memory pair, the concurrent job limit, or both.
+// Jobs set to zero clears just that override. Reset alone clears all overrides.
+type BudgetRequest struct {
+	BudgetUpdate
+	Reset bool `json:"reset,omitempty"`
 }
 
 // BudgetResult is machines.set_budget's answer: the machine, and warnings when the budget set is
@@ -181,12 +205,12 @@ type StatsReply struct {
 	Budget *Budget `json:"budget,omitempty"`
 }
 
-// ApproveRequest approves a join request. Zero fields keep what the machine asked for; labels,
+// ApproveRequest approves a join request. Omitted fields keep what the machine asked for. Labels,
 // when given, replace its labels.
 type ApproveRequest struct {
-	Name   string   `json:"name,omitempty"`
-	Budget Budget   `json:"budget,omitempty"`
-	Labels []string `json:"labels,omitempty"`
+	Name   string       `json:"name,omitempty"`
+	Budget BudgetUpdate `json:"budget,omitempty"`
+	Labels []string     `json:"labels,omitempty"`
 }
 
 // JoinRequestStatus is machines.request_status's answer: pending, or joined with the machine

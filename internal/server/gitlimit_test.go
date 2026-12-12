@@ -22,7 +22,7 @@ func TestGitConcurrencyLimit(t *testing.T) {
 	var sub api.SubmitResult
 	h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1}, &sub)
 	var l api.Lease
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
 
 	for i := 0; i < gitConcurrency; i++ { // every slot busy
 		h.srv.gitSlots <- struct{}{}

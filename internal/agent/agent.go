@@ -292,7 +292,7 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			continue
 		}
 		req := api.LeaseRequest{
-			Budget:  a.cfg.Budget,
+			Budget:  a.cfg.Budget.Report(),
 			Labels:  a.labels,
 			Running: a.runningIDs(),
 			WaitMs:  leaseWait.Milliseconds(),

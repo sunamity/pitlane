@@ -229,15 +229,7 @@ func (s *Store) ApproveJoin(ctx context.Context, org, code string, o api.Approve
 				return err
 			}
 		}
-		if o.Budget.CPUs != 0 {
-			r.Budget.CPUs = o.Budget.CPUs
-		}
-		if o.Budget.Memory != "" {
-			r.Budget.Memory = o.Budget.Memory
-		}
-		if o.Budget.Jobs != 0 {
-			r.Budget.Jobs = o.Budget.Jobs
-		}
+		r.Budget = o.Budget.Apply(r.Budget)
 		if err := store.CheckBudget(r.Budget); err != nil {
 			return err
 		}

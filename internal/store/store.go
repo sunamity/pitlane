@@ -157,7 +157,7 @@ type Store interface {
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	// SetMachineBudget updates a machine's CPU/memory pair and/or job limit, which wins over the
 	// one it reports until cleared with nil, and emits machine.budget.
-	SetMachineBudget(ctx context.Context, org, name string, b *api.Budget, actor string) (api.Machine, error)
+	SetMachineBudget(ctx context.Context, org, name string, b *api.BudgetUpdate, actor string) (api.Machine, error)
 	// BudgetOverride is the budget set on the server for a machine, nil when none (machine.stats).
 	BudgetOverride(ctx context.Context, org, name string) (*api.Budget, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error
@@ -365,7 +365,7 @@ type ApprovalFilter struct {
 
 // Touch is what a lease poll tells about the machine. Zero fields are left unchanged.
 type Touch struct {
-	Budget  api.Budget
+	Budget  api.BudgetUpdate
 	Labels  []string
 	Version string
 	// ServerBudget: the agent applies a budget set on the server (LeaseRequest.ServerBudget).

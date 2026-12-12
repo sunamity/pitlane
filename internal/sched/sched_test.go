@@ -903,7 +903,7 @@ func TestMachineJobSlots(t *testing.T) {
 	a.EstP90 = time.Minute
 	p := Policy{Backfill: true, CPUOvercommit: 2}
 	s := state(p, []Machine{m}, a, b)
-	if s.Eligible("m", a) || s.Pick("m").OK || s.Explain()["a"].Reason != "waiting for a free job slot" {
+	if s.Eligible("m", a) || s.Pick("m").OK || s.Explain()["a"].Reason != "waiting for a free job slot on m" {
 		t.Fatal("no free slots despite spare CPU and memory")
 	}
 	m.Running[0].Est = time.Minute
@@ -915,6 +915,26 @@ func TestMachineJobSlots(t *testing.T) {
 	m.JobLimit = 0
 	if !state(p, []Machine{m}, a).Pick("m").OK {
 		t.Fatal("unset job limit should allow another job")
+	}
+}
+
+func TestClosestJobSlot(t *testing.T) {
+	j := qj("j", 0, 1, res(4, 4))
+	a := busy(mach("a", 8, 8), "r1", res(8, 8), t0, 0)
+	a.JobLimit = 1
+	b := busy(mach("b", 8, 8), "r2", res(5, 1), t0, 0)
+	b.JobLimit = 1
+	// Both are full. Only b has most of the CPU and memory needed.
+	s := state(plain, []Machine{a, b}, j)
+	if got := s.Explain()[j.ID].Reason; got != "waiting for a free job slot on b" {
+		t.Fatalf("both out of slots: %q", got)
+	}
+	// The relative CPU shortfall is 1 on both machines. Only b has a free slot.
+	b = busy(mach("b", 8, 8), "r2", res(8, 1), t0, 0)
+	b.JobLimit = 2
+	s = state(plain, []Machine{a, b}, j)
+	if got := s.Explain()[j.ID].Reason; got != "needs 4 CPU" {
+		t.Fatalf("one with a slot: %q", got)
 	}
 }
 

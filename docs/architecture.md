@@ -276,6 +276,11 @@ Every operation exists in three forms generated from one definition: an HTTP end
 | Issues | `issues.list`, `issues.facets`, `issues.get`, `issues.get_number`, `issues.create`, `issues.update`, `issues.comment`, `issues.attach`, `issues.link`, `issues.unlink`, `issues.import` (§12) |
 | Images | `images.list` (built project images per key and platform: built, building, missing), `images.delete`; machines use `machine.image_get`, `machine.image_info`, `machine.image_lease`, `machine.image_release`, `machine.image_put` (§4, Images) |
 
+**Machine budget JSON (API change).** `Budget` now omits zero `cpus`, empty `memory` and zero `jobs`. Clients should accept partial overrides. For example, a jobs-only `budget_override` is `{"jobs":2}`. The machine's effective `budget` still includes CPU and memory. When limited, `free_jobs` includes zero if all slots are occupied.
+
+- `POST /v1/machines/{name}/budget` leaves omitted overrides unchanged. Send `{"jobs":0}` to restore only the machine's own job limit, or `{"reset":true}` alone to clear all overrides.
+- In `machines.approve`, omitting `budget.jobs` keeps the requested limit. In `machine.lease`, omission preserves the machine's own limit so older agents can poll after approval. An explicit `budget.jobs` of zero means unlimited in both operations.
+
 Agent-friendly by rule:
 
 - **Blocking calls return the job's result.** `pitlane run -- <cmd>` and `pitlane wait` exit with the test's own exit code; an agent treats a remote run like a local one.

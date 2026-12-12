@@ -463,7 +463,7 @@ export interface MachineRequest {
 /** machines.approve overrides; empty fields keep what the machine asked for. */
 export interface ApproveRequest {
   name?: string
-  budget?: { cpus?: number; memory?: string }
+  budget?: Partial<Budget>
   labels?: string[]
 }
 
