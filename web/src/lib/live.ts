@@ -16,6 +16,7 @@ function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
     if (["job.started", "job.finished", "job.requeued", "job.preempted"].includes(t)) keys.push(["machines"])
     // Agent sessions and work items change when a job comes, starts or ends.
     if (["job.queued", "job.started", "job.finished", "job.requeued", "job.preempted"].includes(t)) keys.push(["agents"], ["work"])
+    if (t === "job.queued") keys.push(["approvals"]) // A branch may have a new head.
     if (t === "job.finished") keys.push(["profiles"])
     return keys
   }

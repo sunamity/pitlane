@@ -515,6 +515,7 @@ export const EVENT_TYPES = [
   "image.deleted",
   "work.updated",
   "approval.requested",
+  "approval.withdrawn",
   "approval.decided",
   "attachment.added",
   "attachment.deleted",
@@ -777,7 +778,8 @@ export interface Attachment {
 
 export interface ApprovalEntry {
   seq: number
-  kind: "requested" | "decided"
+  kind: "requested" | "withdrawn" | "decided"
+  reason?: string
   round: number
   at: string
   by: string

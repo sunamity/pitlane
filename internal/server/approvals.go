@@ -111,7 +111,7 @@ func (s *Server) shownApproval(c *call, p api.Project, a api.Approval) api.Appro
 // approvalStates maps approvals.list's state filter to states.
 func approvalStates(v string) ([]string, error) {
 	switch v {
-	case "", api.ApprovalPending:
+	case "", api.ApprovalPending, "stale":
 		return []string{api.ApprovalPending}, nil
 	case "decided":
 		return []string{api.ApprovalApproved, api.ApprovalChangesRequested}, nil
@@ -120,7 +120,7 @@ func approvalStates(v string) ([]string, error) {
 	case "all":
 		return nil, nil
 	}
-	return nil, api.E(api.CodeBadRequest, "", "state %q: want pending, decided, draft or all", v)
+	return nil, api.E(api.CodeBadRequest, "", "state %q: want pending, stale, decided, draft or all", v)
 }
 
 func (s *Server) approvalsList(c *call) (any, error) {
@@ -133,7 +133,7 @@ func (s *Server) approvalsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := store.ApprovalFilter{Project: q.Get("project"), States: states, Subject: q.Get("subject"), Limit: int(limit)}
+	f := store.ApprovalFilter{Project: q.Get("project"), States: states, StaleOnly: q.Get("state") == "stale", Subject: q.Get("subject"), Limit: int(limit)}
 	projects := map[string]api.Project{}
 	if f.Project != "" {
 		p, err := s.store.Project(ctx, org, f.Project)
@@ -189,7 +189,7 @@ func (s *Server) approvalsGet(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Wait for a decision, or for the approval to move on: with round, only to the next round
+	// Wait for a decision, or for the approval to move on: with round, until withdrawal or the next round
 	// (a waiter on its round ignores new requests and evidence in it); else any change.
 	ctx, org := c.r.Context(), c.org()
 	var start store.ApprovalPosition
@@ -200,7 +200,7 @@ func (s *Server) approvalsGet(c *call) (any, error) {
 		}
 		moved := pos != start
 		if round > 0 {
-			moved = pos.Round != int(round)
+			moved = pos.Round != int(round) || pos.State == api.ApprovalDraft
 		}
 		return err != nil || api.Decided(pos.State) || moved, err
 	})
@@ -244,6 +244,25 @@ func (s *Server) approvalsRequest(c *call) (any, error) {
 	}
 	a, err := s.store.RequestApproval(c.r.Context(), c.org(), store.ApprovalInput{Project: p.Name, Subject: subject, Summary: req.Summary,
 		Title: req.Title, HeadSHA: req.HeadSHA, Agent: agentOf(req.Labels), Actor: c.p.Name, Only: only})
+	if err != nil {
+		return nil, err
+	}
+	return s.shownApproval(c, p, a), nil
+}
+
+func (s *Server) approvalsWithdraw(c *call) (any, error) {
+	p, subject, err := s.approvalSubject(c)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.approvalHidden(c, p, subject); err != nil {
+		return nil, err
+	}
+	var req api.WithdrawRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	a, err := s.store.WithdrawApproval(c.r.Context(), c.org(), p.Name, subject, req, c.p.Name, api.ScopeAllows(c.p.Scopes, api.ScopeAdmin))
 	if err != nil {
 		return nil, err
 	}

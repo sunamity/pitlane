@@ -20,6 +20,7 @@ import { Avatar, CommitChip, httpUrl, SubjectRef } from "@/components/bits"
 import { CollapsibleMarkdown, Markdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import * as api from "@/lib/api/client"
@@ -44,7 +45,7 @@ function ApprovalStateBadge({ a, className }: { a: Approval; className?: string 
   return (
     <span className={cn("inline-flex h-5 shrink-0 items-center gap-1.5 rounded-[5px] border border-border px-1.5 text-2xs font-medium whitespace-nowrap", s.cls, className)} data-approval-state={a.state}>
       <span className={cn("size-1.5 rounded-full", s.dot)} />
-      {s.label}
+      {a.state === "pending" && a.stale ? "Pending (stale)" : s.label}
     </span>
   )
 }
@@ -141,13 +142,54 @@ function Decide({ a, marks }: { a: Approval; marks: DraftMark[] }) {
   )
 }
 
+function Withdraw({ a, request }: { a: Approval; request: number }) {
+  const qc = useQueryClient()
+  const [open, setOpen] = React.useState(false)
+  const [reason, setReason] = React.useState("")
+  const m = useMutation({
+    mutationFn: () => api.approvalsWithdraw(a.project, a.subject, request, reason.trim()),
+    onSuccess: () => {
+      setOpen(false)
+      toast("Approval request withdrawn")
+    },
+    onError: (e) => toastError(e, "Could not withdraw the request"),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["approvals"] }),
+  })
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button size="sm" variant="ghost">Withdraw</Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Withdraw approval request?</DialogTitle>
+          <DialogDescription>
+            The request for <span className="wrap-anywhere">{a.subject}</span> will return to draft with its attachments and history. This won’t post a pull request comment.
+          </DialogDescription>
+        </DialogHeader>
+        <Textarea aria-label="Reason" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={8192} />
+        <DialogFooter>
+          <DialogClose asChild>
+            <Button variant="outline" disabled={m.isPending}>Cancel</Button>
+          </DialogClose>
+          <Button onClick={() => m.mutate()} disabled={m.isPending}>Withdraw</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 // ---- history ----
 
 function Entry({ e, now }: { e: ApprovalEntry; now: number }) {
-  const verb = e.kind === "requested" ? (e.source === "label" ? "labelled for approval" : "asked for approval") : e.decision === "approved" ? "approved" : "requested changes"
+  const verb = e.kind === "withdrawn"
+    ? "withdrew the request"
+    : e.kind === "requested"
+      ? e.source === "label" ? "labelled for approval" : "asked for approval"
+      : e.decision === "approved" ? "approved" : "requested changes"
   return (
     <li className="relative pb-3 pl-5 last:pb-0" data-entry={e.seq}>
-      <span className={cn("absolute top-1.5 left-0 size-2 rounded-full ring-2 ring-background", e.kind === "requested" ? "bg-st-queued" : e.decision === "approved" ? "bg-st-passed" : "bg-st-failed")} />
+      <span className={cn("absolute top-1.5 left-0 size-2 rounded-full ring-2 ring-background", e.kind !== "decided" ? "bg-st-queued" : e.decision === "approved" ? "bg-st-passed" : "bg-st-failed")} />
       <div className="flex flex-wrap items-center gap-x-1.5 text-xs">
         <span className="font-medium text-foreground">{e.by}</span>
         <span className="text-muted-foreground">{verb}</span>
@@ -160,6 +202,7 @@ function Entry({ e, now }: { e: ApprovalEntry; now: number }) {
         </Tooltip>
         {e.round > 1 && <span className="text-faint">· round {e.round}</span>}
       </div>
+      {e.reason && <p className="mt-1 border-l-2 pl-2.5 text-xs whitespace-pre-wrap wrap-anywhere">{e.reason}</p>}
       {e.comment && <Markdown source={e.comment} className="mt-1 border-l-2 pl-2.5 text-xs leading-5 text-foreground/80" />}
       {(e.marks?.length ?? 0) > 0 && (
         <ol className="mt-1 space-y-0.5 border-l-2 pl-2.5 text-xs leading-5 text-foreground/80" data-entry-marks>
@@ -174,7 +217,7 @@ function Entry({ e, now }: { e: ApprovalEntry; now: number }) {
   )
 }
 
-/** Every request and decision, newest first; read when opened (lists carry no history). */
+/** Every request, withdrawal and decision, newest first; read when opened (lists carry no history). */
 function History({ a, now }: { a: Approval; now: number }) {
   const [open, setOpen] = React.useState(false)
   const full = useQuery({ ...q.approval(a.project, a.subject), enabled: open && !a.history })
@@ -313,10 +356,10 @@ function useDraftMarks() {
   }
 }
 
-export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; canDecide: boolean }) {
+export function ApprovalCard({ a, now, canDecide, canWithdraw }: { a: Approval; now: number; canDecide: boolean; canWithdraw: boolean }) {
   const url = httpUrl(a.url)
   const pending = a.state === "pending"
-  const marking = pending && canDecide
+  const marking = pending && !a.stale && a.pr_state !== "closed" && a.pr_state !== "merged" && canDecide
   const dm = useDraftMarks()
   const images = orderedImages(a.attachments)
   // Marks of screenshots no longer in the round (deleted meanwhile) are dropped: the server would refuse them.
@@ -349,6 +392,7 @@ export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; 
               )}
             </h2>
           </div>
+          {pending && canWithdraw && a.request && <Withdraw key={a.request} a={a} request={a.request} />}
           {url && (
             <Button variant="ghost" size="icon-sm" asChild className="shrink-0 text-muted-foreground">
               <a href={url} target="_blank" rel="noopener noreferrer" aria-label={a.pr ? "Open the pull request" : "Open the branch"}>

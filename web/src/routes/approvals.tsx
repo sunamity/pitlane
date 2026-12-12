@@ -17,7 +17,7 @@ import { FilterChip } from "@/routes/queue"
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 export interface ApprovalsSearch {
-  tab?: "decided"
+  tab?: "decided" | "all"
   project?: string
 }
 
@@ -51,10 +51,10 @@ export function ApprovalsPage() {
   // its identity, never a session opened with a token.
   const canDecide = can("operate") && !!session.people
   const decideNote = !can("operate") ? "Deciding needs the operate scope" : canDecide ? null : cap(session.decide_hint || "decide in the web UI")
-  const decided = search.tab === "decided"
+  const tab = search.tab ?? "pending"
   const pending = useQuery(q.approvals())
-  const past = useQuery({ ...q.approvals("decided"), enabled: decided })
-  const list = decided ? past : pending
+  const past = useQuery({ ...q.approvals(search.tab ?? "decided"), enabled: !!search.tab })
+  const list = search.tab ? past : pending
   const all = list.data ?? []
   const projects = [...new Set([...(pending.data ?? []), ...(past.data ?? [])].map((a) => a.project))].sort()
   const shown = search.project ? all.filter((a) => a.project === search.project) : all
@@ -70,13 +70,16 @@ export function ApprovalsPage() {
     <Page crumbs={[{ label: "Approvals" }]}>
       <div className="flex min-h-full flex-col">
         <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1.5 md:px-4">
-          <Tabs value={decided ? "decided" : "pending"} onValueChange={(v) => set({ tab: v === "decided" ? "decided" : undefined })}>
+          <Tabs value={tab} onValueChange={(v) => set({ tab: v === "decided" || v === "all" ? v : undefined })}>
             <TabsList className="h-7" aria-label="Approvals">
               <TabsTrigger value="pending" className="gap-1.5 px-2 text-xs">
                 Pending <span className="tabular text-muted-foreground">{pendingCount}</span>
               </TabsTrigger>
               <TabsTrigger value="decided" className="px-2 text-xs">
                 Decided
+              </TabsTrigger>
+              <TabsTrigger value="all" className="px-2 text-xs">
+                All
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -100,7 +103,7 @@ export function ApprovalsPage() {
           )}
         </div>
 
-        <div className="mx-auto w-full max-w-3xl flex-1 space-y-3 py-0 md:space-y-4 md:p-5" data-approvals={decided ? "decided" : "pending"}>
+        <div className="mx-auto w-full max-w-3xl flex-1 space-y-3 py-0 md:space-y-4 md:p-5" data-approvals={tab}>
           {list.isError ? (
             <div className="p-4 md:p-0">
               <LoadError error={list.error} what="approvals" />
@@ -113,8 +116,8 @@ export function ApprovalsPage() {
             </div>
           ) : shown.length === 0 ? (
             <div className="p-4 md:p-0">
-              {decided ? (
-                <EmptyState icon={CheckCircle2Icon} title="Nothing decided yet" />
+              {search.tab ? (
+                <EmptyState icon={CheckCircle2Icon} title={tab === "decided" ? "Nothing decided yet" : "No approvals yet"} />
               ) : (
                 <EmptyState icon={InboxIcon} title="Nothing waits for approval">
                   <HowTo />
@@ -122,7 +125,7 @@ export function ApprovalsPage() {
               )}
             </div>
           ) : (
-            shown.map((a) => <ApprovalCard key={`${a.project}/${a.subject}`} a={a} now={now} canDecide={canDecide} />)
+            shown.map((a) => <ApprovalCard key={`${a.project}/${a.subject}`} a={a} now={now} canDecide={canDecide} canWithdraw={can("admin")} />)
           )}
         </div>
       </div>

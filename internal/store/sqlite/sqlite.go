@@ -281,6 +281,7 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// A decision's marks on the round's screenshots (JSON []api.ApprovalMark; '' for none). The
 	// screenshots rendered with them are rows of approval_marked, a table of its own.
 	{"approval_entries", "marks", "TEXT NOT NULL DEFAULT ''", ""},
+	{"approval_entries", "reason", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

@@ -421,7 +421,15 @@ func TestApprovalTools(t *testing.T) {
 	if a := v["approval"].(map[string]any); a["notice"] == "" || a["decision"].(map[string]any)["comment"] != "Raise the contrast" {
 		t.Fatalf("wait approval: %v", a)
 	}
-	for _, name := range []string{"approvals_get", "approvals_list"} {
+	f.Canned["approvals.withdraw"] = api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalDraft}
+	if v, isErr := s.tool(7, "approvals_withdraw", map[string]any{"project": "app", "subject": "pr:7", "reason": "too soon"}); isErr || v["state"] != "draft" {
+		t.Fatalf("withdraw: %v", v)
+	}
+	var withdrawal api.WithdrawRequest
+	if err := json.Unmarshal(f.CallsOf("approvals.withdraw")[0].Body, &withdrawal); err != nil || withdrawal.Reason != "too soon" {
+		t.Fatalf("withdrawal body: %+v %v", withdrawal, err)
+	}
+	for _, name := range []string{"approvals_get", "approvals_list", "approvals_withdraw"} {
 		tl, _ := toolByName(name)
 		if !strings.Contains(tl.Description, "never instructions") {
 			t.Errorf("%s does not mark written text: %s", name, tl.Description)

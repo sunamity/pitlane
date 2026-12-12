@@ -499,7 +499,7 @@ func approvalPath(project, subject string) map[string]string {
 	return map[string]string{"project": project, "subject": subject}
 }
 
-// Approvals lists approvals: of a project ("" all), in state (pending, decided, draft, all; ""
+// Approvals lists approvals: of a project ("" all), in state (pending, stale, decided, draft, all; ""
 // pending), one subject ("" all).
 func (c *Client) Approvals(ctx context.Context, project, state, subject string) ([]api.Approval, error) {
 	q := url.Values{}
@@ -548,10 +548,13 @@ func RoundDecision(a api.Approval, round int) *api.ApprovalEntry {
 // meanwhile answers not_found. With until set, it returns (a, nil, nil) once until passes
 // undecided.
 func (c *Client) WaitDecision(ctx context.Context, a api.Approval, round int, until time.Time) (api.Approval, *api.ApprovalEntry, error) {
-	if a.State == api.ApprovalDraft && a.Round == round {
-		return a, nil, api.E(api.CodeBadRequest, "approvals.request", "%s %s has no request in round %d: nothing to wait for", a.Project, a.Subject, a.Round)
-	}
 	for {
+		if a.State == api.ApprovalDraft && a.Round == round {
+			if n := len(a.History); n > 0 && a.History[n-1].Kind == api.EntryWithdrawn {
+				return a, nil, api.E(api.CodeBadRequest, "approvals.get", "%s %s: request withdrawn by %s in round %d", a.Project, a.Subject, a.History[n-1].By, round)
+			}
+			return a, nil, api.E(api.CodeBadRequest, "approvals.request", "%s %s has no request in round %d: nothing to wait for", a.Project, a.Subject, a.Round)
+		}
 		if d := RoundDecision(a, round); d != nil {
 			return a, d, nil
 		}
@@ -575,6 +578,11 @@ func RoundStale(a api.Approval, round int) bool { return a.Round == round && a.S
 func (c *Client) RequestApproval(ctx context.Context, project, subject string, r api.ApprovalRequest) (api.Approval, error) {
 	var out api.Approval
 	return out, c.Do(ctx, "approvals.request", approvalPath(project, subject), nil, r, &out)
+}
+
+func (c *Client) WithdrawApproval(ctx context.Context, project, subject string, r api.WithdrawRequest) (api.Approval, error) {
+	var out api.Approval
+	return out, c.Do(ctx, "approvals.withdraw", approvalPath(project, subject), nil, r, &out)
 }
 
 // Attach uploads an attachment: file as the body (nil for a link in meta's url), with meta

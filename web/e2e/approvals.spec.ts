@@ -194,7 +194,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     const waited = plAsync(["approvals", ...pr, "--wait"], agentEnv)
 
     // Where Cloudflare Access logs people in (run.sh sets it up on ui_listen), a token-login session
-    // decides nothing: the admin's page offers no buttons and says where to decide, and the API
+    // decides nothing: the admin sees no decision buttons and sees where to decide. The API
     // refuses it.
     await page.goto("/approvals")
     await expect(page.locator('[data-approval="branch:feat/queue-group"]')).toBeVisible()
@@ -315,6 +315,7 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
     await expect(reader.locator('[data-approval="branch:feat/queue-group"] [data-gallery] [data-attachment]')).toHaveCount(3)
     await expect(reader.locator("[data-decide]")).toHaveCount(0)
     await expect(reader.locator("[data-approve]")).toHaveCount(0)
+    await expect(reader.getByRole("button", { name: "Withdraw" })).toHaveCount(0)
     await expect(reader.getByText("Deciding needs the operate scope")).toBeVisible()
     await readCtx.close()
     pl(["project", "apply", writeTemp(file, original)])
@@ -351,6 +352,21 @@ test("an agent asks for approval with screenshots; the owner approves on a phone
       }
       await owner.evaluate(() => localStorage.removeItem("pitlane-theme"))
     }
+
+    // A request at an old commit is only in All and offers no decision.
+    const stale = owner.locator('[data-approval="pr:52"]')
+    const flags = ["--project", project(), "--pr", "52"]
+    pl(["request-approval", ...flags, "--head", fake("old head"), "--summary", "Old preview"])
+    try {
+      await owner.goto("/approvals")
+      await expect(owner.getByText("Nothing waits for approval")).toBeVisible()
+      await expect(stale).toHaveCount(0)
+      await owner.getByRole("tab", { name: "All", exact: true }).click()
+      await expect(stale).toContainText("Pending (stale)")
+      await expect(stale.locator("[data-decide]")).toHaveCount(0)
+    } finally {
+      pl(["approvals", "withdraw", ...flags])
+    }
   } finally {
     // Leave the project as run.sh made it, and nothing pending (the other specs' read login
     // must not see Work, and their Work view has no approvals lane).
@@ -379,3 +395,37 @@ function writeTemp(file: string, content: string): string {
   writeFileSync(file, content)
   return file
 }
+
+test("an admin withdraws a request without deciding it and keeps its evidence", async ({ page, browser }) => {
+  const agent = { PITLANE_TOKEN: newToken("operate") }
+  const subject = ["--project", project(), "--pr", "763"]
+  pl(["attach", ...subject, "--preview-url", "https://preview.example.com/pr-763"], agent)
+  pl(["request-approval", ...subject, "--summary", "Review the new layout"], agent)
+  const operator = await browser.newPage()
+  try {
+    await login(operator, agent.PITLANE_TOKEN)
+    await operator.goto("/approvals")
+    const other = operator.locator('[data-approval="pr:763"]')
+    await expect(other).toBeVisible()
+    await expect(other.getByRole("button", { name: "Withdraw" })).toHaveCount(0)
+
+    await login(page, env("PITLANE_E2E_ADMIN"))
+    await page.goto("/approvals")
+    const card = page.locator('[data-approval="pr:763"]')
+    await card.getByRole("button", { name: "Withdraw" }).click()
+    const dialog = page.getByRole("dialog")
+    await dialog.getByLabel("Reason").fill("Waiting for a new preview")
+    await dialog.getByRole("button", { name: "Withdraw" }).click()
+    await expect(card).toHaveCount(0)
+    await expect(other).toHaveCount(0)
+    await page.getByRole("tab", { name: "All", exact: true }).click()
+    await expect(card).toHaveAttribute("data-state", "draft")
+    await expect(card.locator("[data-decision]")).toHaveCount(0)
+    await expect(card.locator('a[href="https://preview.example.com/pr-763"]')).toBeVisible()
+    await card.locator("[data-history-toggle]").click()
+    await expect(card.locator("[data-history]")).toContainText("withdrew the request")
+    await expect(card.locator("[data-history]")).toContainText("Waiting for a new preview")
+  } finally {
+    await operator.close()
+  }
+})

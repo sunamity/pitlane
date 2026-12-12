@@ -696,3 +696,65 @@ func TestAttachmentsKeptAndDeleted(t *testing.T) {
 		t.Fatalf("events: %+v", evs)
 	}
 }
+
+func TestApprovalWithdraw(t *testing.T) {
+	h, gh := newApprovalHarness(t, nil)
+	h.applyVCS("read")
+	agent, other, operator := h.token("agent", "submit"), h.token("other", "submit"), h.token("ops", "operate")
+	request, withdraw := approvalPath("pr:7", "/request"), approvalPath("pr:7", "/withdraw")
+	h.call("POST", request, agent, api.ApprovalRequest{Summary: "review"}, &api.Approval{})
+	h.fail("POST", withdraw, other, nil, api.CodeForbidden)
+	h.fail("POST", withdraw, operator, nil, api.CodeForbidden)
+	var draft api.Approval
+	h.call("POST", withdraw, agent, api.WithdrawRequest{Reason: "too early"}, &draft)
+	if draft.State != api.ApprovalDraft || len(draft.History) != 2 || draft.History[1].By != "agent" || draft.History[1].Reason != "too early" {
+		t.Fatalf("requester withdrawal: %+v", draft)
+	}
+	h.call("POST", request, agent, api.ApprovalRequest{Summary: "try again"}, &api.Approval{})
+	h.call("POST", withdraw, h.admin, nil, &draft)
+	if draft.State != api.ApprovalDraft || len(draft.History) != 4 || draft.History[3].By != "admin" || draft.Decision != nil {
+		t.Fatalf("admin withdrawal: %+v", draft)
+	}
+	gh.Do(func(f *vcstest.Fake) {
+		if len(f.Comments) != 0 {
+			t.Errorf("withdrawal posted a comment: %+v", f.Comments)
+		}
+	})
+}
+
+func TestPendingApprovalFilter(t *testing.T) {
+	h, _ := newApprovalHarness(t, nil)
+	agent := h.token("agent", "submit")
+	for _, sub := range []string{"branch:current", "branch:old"} {
+		h.call("POST", approvalPath(sub, "/request"), agent, api.ApprovalRequest{Summary: "review", HeadSHA: strings.Repeat("a", 40)}, &api.Approval{})
+	}
+	err := h.srv.store.PutWork(context.Background(), api.DefaultOrg, "demo", "example-org/app", store.WorkUpdate{PRs: []api.PullRequest{{Number: 7, State: api.PROpen, HeadRef: "old", HeadSHA: strings.Repeat("b", 40)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token, query string
+		want         []string
+	}{
+		{h.admin, "", []string{"branch:current"}},
+		{h.admin, "?state=pending&limit=1", []string{"branch:current"}},
+		{h.admin, "?state=stale", []string{"branch:old"}},
+		{h.admin, "?state=all", []string{"branch:current", "branch:old"}},
+		{agent, "?state=pending", []string{"branch:current", "branch:old"}},
+		{agent, "?state=stale", nil},
+	} {
+		var list []api.Approval
+		h.call("GET", "/v1/approvals"+tc.query, tc.token, nil, &list)
+		var got []string
+		for _, a := range list {
+			got = append(got, a.Subject)
+			if a.Stale != (tc.token == h.admin && a.Subject == "branch:old") {
+				t.Errorf("%s unexpected stale: %+v", tc.query, a)
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+}
