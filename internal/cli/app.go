@@ -152,7 +152,7 @@ func commands() []command {
 		{"images", "Images built from project repositories (images delete KEY to remove one)", (*App).cmdImages},
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
 		{"work", "Pull requests and branches by stage, synced with the VCS", (*App).cmdWork},
-		{"approvals", "Approvals waiting for a person, or one with --pr/--branch (--wait for the decision)", (*App).cmdApprovals},
+		{"approvals", "List approvals, inspect one with --pr/--branch, --wait for a decision, or withdraw a request", (*App).cmdApprovals},
 		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
 		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
 		{"attachment", "get ID [--decision SEQ] -o FILE: save an attachment, or a screenshot marked by a decision; delete ID: remove one", (*App).cmdAttachment},

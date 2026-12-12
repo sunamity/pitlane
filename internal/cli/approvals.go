@@ -312,10 +312,43 @@ func (a *App) cmdRequestApproval(ctx context.Context, args []string) int {
 	return 0
 }
 
-func (a *App) cmdApprovals(ctx context.Context, args []string) int {
-	cf := a.newFlags("approvals", "[--project P] [--pr N | --branch B] [--state pending|decided|draft|all] [--wait]")
+func (a *App) withdrawApproval(ctx context.Context, args []string) int {
+	cf := a.newFlags("approvals withdraw", "--project P (--pr N | --branch B) [--reason TEXT]")
 	sf := addSubjectFlags(cf)
-	state := cf.String("state", "", "pending (default), decided, draft or all")
+	reason := cf.String("reason", "", "why the request is being withdrawn")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	if *sf.pr <= 0 && *sf.branch == "" {
+		return a.usageErr(cf, "give --pr N or --branch B")
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	project, subject, err := a.resolveSubject(ctx, c, sf)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	ap, err := c.WithdrawApproval(ctx, project, subject, api.WithdrawRequest{Reason: *reason})
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(ap)
+	} else {
+		fmt.Fprintf(a.Stdout, "withdrawn: %s %s (round %d, draft)\n", project, subject, ap.Round)
+	}
+	return 0
+}
+
+func (a *App) cmdApprovals(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "withdraw" {
+		return a.withdrawApproval(ctx, args[1:])
+	}
+	cf := a.newFlags("approvals", "[--project P] [--pr N | --branch B] [--state pending|stale|decided|draft|all] [--wait] | withdraw --project P (--pr N | --branch B) [--reason TEXT]")
+	sf := addSubjectFlags(cf)
+	state := cf.String("state", "", "pending (default, current head), stale (pending at an older commit), decided, draft or all")
 	wait := cf.Bool("wait", false, "with --pr or --branch: wait for the decision; exit 0 approved, 3 changes requested, 1 approved at an older commit, 4 deleted (pitlane help exit-codes)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
@@ -336,12 +369,14 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 		}
 		tw := a.table()
 		fmt.Fprintln(tw, "STATE\tPROJECT\tSUBJECT\tTITLE\tFILES\tBY\tUPDATED")
+		canReview := false
 		for _, ap := range list {
+			canReview = canReview || readyForApproval(ap)
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", approvalState(ap), ap.Project, ap.Subject, truncate(dash(plainLine(ap.Title)), 48), len(ap.Attachments),
 				dash(cmp.Or(ap.RequestedBy, decidedBy(ap))), ago(ap.UpdatedAt))
 		}
 		tw.Flush()
-		if len(list) > 0 {
+		if canReview {
 			fmt.Fprintf(a.Stdout, "\ndecide in the web UI: %s\n", approvalsURL(c))
 		}
 		return 0
@@ -362,10 +397,14 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) int {
 		return 0
 	}
 	a.printApproval(ap)
-	if ap.State == api.ApprovalPending {
+	if readyForApproval(ap) {
 		fmt.Fprintf(a.Stdout, "\ndecide in the web UI: %s\n", approvalsURL(c))
 	}
 	return 0
+}
+
+func readyForApproval(ap api.Approval) bool {
+	return ap.State == api.ApprovalPending && !ap.Stale && ap.PRState != api.PRClosed && ap.PRState != api.PRMerged
 }
 
 // approvalsURL is the web UI's Approvals page on c's server.
@@ -450,6 +489,13 @@ func (a *App) printApproval(ap api.Approval) {
 	}
 	if ap.RequestedBy != "" {
 		fmt.Fprintf(w, "requested by %s %s ago at %s\n", ap.RequestedBy, ago(ap.RequestedAt), dash(short(ap.RequestSHA)))
+	}
+	if n := len(ap.History); n > 0 && ap.History[n-1].Kind == api.EntryWithdrawn {
+		e := ap.History[n-1]
+		fmt.Fprintf(w, "withdrawn by %s %s ago\n", e.By, ago(e.At))
+		if e.Reason != "" {
+			fmt.Fprintln(w, indent(e.Reason))
+		}
 	}
 	if ap.Summary != "" {
 		fmt.Fprintf(w, "\n%s\n", indent(ap.Summary))

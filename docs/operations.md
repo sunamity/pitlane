@@ -312,6 +312,12 @@ Limits: requests expire after 24 hours and are then deleted; at most 20 wait at 
 
 The UI is embedded in the binary (`web/dist`, built from `web/` and committed); there is nothing else to deploy, and it loads nothing from other sites. Its Content-Security-Policy allows scripts only from the server. To change the UI, edit `web/src`, then `make ui` and commit `web/dist`; `cd web && PITLANE_DEV_SERVER=http://127.0.0.1:7420 npm run dev` serves it with live reload against a running server.
 
+### Keeping the approvals queue current
+
+**Pending** skips requests whose evidence is from an older commit. Open **All** to find them and see drafts. Ask the agent to request approval again with current evidence. When sync sees a PR close or merge, it withdraws that PR’s pending request automatically.
+
+For an early request, an admin can select **Withdraw** on the card and optionally leave a reason. The requesting token or an admin can also run `pitlane approvals withdraw --project web-app --pr 42 --reason "Preview is incomplete"`. This keeps the attachments and history in the same round without recording a decision or posting a comment.
+
 ### GitHub for the Work view
 
 The **Work** page (`pitlane work`, `pitlane release next`, `work.list`, `releases.next`) shows each project's pull requests and branches by stage (building, testing, failed, ready, merged, released) and the next release. Pitlane's own jobs alone give it the branches it ran jobs for; for pull requests, checks, reviews and releases, connect the project to its repository and give the server a token.

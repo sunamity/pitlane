@@ -126,12 +126,14 @@ function LinkRow({ icon, children, state, to, href, title }: { icon: React.React
 function ApprovalLink({ project, l }: { project: string; l: IssueLink }) {
   const a = useQuery({ ...q.approval(project, l.ref), retry: false, meta: { showsForbidden: true, showsNotFound: true } })
   const state = a.data?.state
-  const label = state === "pending" ? "needs approval" : state === "approved" ? "approved" : state === "changes_requested" ? "changes requested" : state ?? ""
+  const stale = state === "pending" && a.data?.stale
+  const tab = stale || state === "draft" ? "all" : state === "approved" || state === "changes_requested" ? "decided" : undefined
+  const label = stale ? "pending (stale)" : state === "pending" ? "needs approval" : state === "approved" ? "approved" : state === "changes_requested" ? "changes requested" : state ?? ""
   const dot = state === "pending" ? "bg-st-lost" : state === "approved" ? "bg-st-passed" : state === "changes_requested" ? "bg-st-failed" : "bg-st-queued"
   return (
     <LinkRow
       icon={<CircleCheckBigIcon className="size-3.5" />}
-      to={{ to: "/approvals", search: { project, ...(state && state !== "pending" ? { tab: "decided" } : {}) }, hash: a.data ? `approval-${a.data.id}` : undefined }}
+      to={{ to: "/approvals", search: { project, ...(tab ? { tab } : {}) }, hash: a.data ? `approval-${a.data.id}` : undefined }}
       state={
         state && (
           <>

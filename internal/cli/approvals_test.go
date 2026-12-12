@@ -34,11 +34,15 @@ func nextRound(state string) api.Approval {
 // approved, 3 changes requested, 1 approved at an older commit, also when the next round opened
 // before it looked.
 func TestApprovalsWait(t *testing.T) {
+	withdrawn := approvalAt(api.ApprovalDraft, false)
+	withdrawn.Request = 0
+	withdrawn.History = append(withdrawn.History, api.ApprovalEntry{Seq: 2, Kind: api.EntryWithdrawn, By: "agent", Round: 1})
 	for _, c := range []struct {
 		final api.Approval
 		code  int
 	}{
 		{approvalAt(api.ApprovalApproved, false), ExitOK},
+		{withdrawn, ExitUsage},
 		{approvalAt(api.ApprovalChangesRequested, false), ExitDeclined},
 		{approvalAt(api.ApprovalApproved, true), ExitFailed},
 		{nextRound(api.ApprovalChangesRequested), ExitDeclined},
@@ -49,6 +53,9 @@ func TestApprovalsWait(t *testing.T) {
 		ta := newTestApp(t, f)
 		if code := ta.run("approvals", "--project", "app", "--pr", "7", "--wait"); code != c.code {
 			t.Errorf("%s stale=%v: exit %d, want %d: %s %s", c.final.State, c.final.Stale, code, c.code, ta.out.String(), ta.errb.String())
+		}
+		if c.final.State == api.ApprovalDraft && c.final.Round == 1 && !strings.Contains(ta.errb.String(), "withdrawn by agent") {
+			t.Errorf("no withdrawal reported: %s", ta.errb.String())
 		}
 		calls := f.CallsOf("approvals.get")
 		if len(calls) != 3 || calls[0].Path["subject"] != "pr:7" || calls[1].Query["wait_ms"][0] != "60000" || calls[1].Query["round"][0] != "1" {
@@ -144,5 +151,30 @@ func TestApprovalCommands(t *testing.T) {
 	if code := ta.run("approvals", "--project", "app"); code != 0 || !strings.Contains(ta.out.String(), "feat: dark mode") ||
 		!strings.Contains(ta.out.String(), "decide in the web UI: "+f.URL+"/approvals") {
 		t.Fatalf("list: %d %s", code, ta.out.String())
+	}
+}
+
+func TestApprovalWithdraw(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	f.Canned["approvals.withdraw"] = api.Approval{Project: "app", Subject: "pr:7", State: api.ApprovalDraft, Round: 1}
+	ta := newTestApp(t, f)
+	if code := ta.run("approvals", "withdraw", "--project", "app", "--pr", "7", "--reason", "too early", "--json"); code != 0 {
+		t.Fatalf("withdraw: %d %s", code, ta.errb.String())
+	}
+	var req api.WithdrawRequest
+	calls := f.CallsOf("approvals.withdraw")
+	if len(calls) != 1 || calls[0].Path["project"] != "app" || calls[0].Path["subject"] != "pr:7" || json.Unmarshal(calls[0].Body, &req) != nil || req.Reason != "too early" {
+		t.Fatalf("withdraw calls: %+v", calls)
+	}
+	var draft api.Approval
+	if err := json.Unmarshal([]byte(ta.out.String()), &draft); err != nil || draft.State != api.ApprovalDraft {
+		t.Fatalf("withdraw output: %s", ta.out.String())
+	}
+	f.Canned["approvals.list"] = []api.Approval{approvalAt(api.ApprovalPending, true)}
+	ta = newTestApp(t, f)
+	if code := ta.run("approvals", "--state", "stale"); code != 0 || !strings.Contains(ta.out.String(), "pending (stale)") || strings.Contains(ta.out.String(), "decide in") ||
+		f.CallsOf("approvals.list")[0].Query["state"][0] != "stale" {
+		t.Fatalf("stale: %d %s", code, ta.out.String())
 	}
 }

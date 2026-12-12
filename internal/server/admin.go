@@ -87,6 +87,7 @@ func (s *Server) handlers() map[string]handler {
 		"approvals.list":          s.approvalsList,
 		"approvals.get":           s.approvalsGet,
 		"approvals.request":       s.approvalsRequest,
+		"approvals.withdraw":      s.approvalsWithdraw,
 		"approvals.decide":        s.approvalsDecide,
 		"approvals.attach":        s.approvalsAttach,
 		"attachments.get":         s.attachmentsGet,

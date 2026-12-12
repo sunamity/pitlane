@@ -263,12 +263,12 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
     }
     const summary = join(work, "summary.md")
     writeFileSync(summary, `${BODY}\n\nCheck ${URL_LONG} on a phone.`)
-    for (const [i, b] of [branch, `${branch}-decided`].entries()) {
+    for (const b of [branch, `${branch}-decided`]) {
       const at = ["--project", project(), "--branch", b]
       asAgent(["attach", ...at, "--image", ev[0]!, "--variant", "light", "--role", "before", "--caption", `Before: ${WORD}`])
       asAgent(["attach", ...at, "--image", ev[1]!, "--variant", "dark", "--role", "after", "--caption", "After"])
       asAgent(["attach", ...at, "--preview-url", URL_LONG, "--caption", `Preview of ${WORD}`])
-      asAgent(["request-approval", ...at, "--head", head.replace(/1$/, String(i)), "--title", TITLE, "--summary-file", summary])
+      asAgent(["request-approval", ...at, "--head", head, "--title", TITLE, "--summary-file", summary])
     }
     const team = await accessTeam()
     ownerCtx = await browser.newContext({ baseURL: env("PITLANE_E2E_UI_URL"), viewport: { width: 390, height: 844 }, extraHTTPHeaders: { "Cf-Access-Jwt-Assertion": team.assertion("operator@example.com") } })

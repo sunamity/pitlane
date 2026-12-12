@@ -605,3 +605,88 @@ func testApprovalMarkedLimits(t *testing.T, e *env) {
 		t.Fatal(err)
 	}
 }
+
+func testApprovalWithdrawal(t *testing.T, e *env) {
+	e.vcsProject("")
+	const sub = "pr:7"
+	shot := e.attach(sub, api.AttachImage, "", "first", 10)
+	request := func(by string) api.Approval {
+		a, err := e.s.RequestApproval(e.ctx, org, store.ApprovalInput{Project: "demo", Subject: sub, Summary: "Summary", Actor: by})
+		e.must(err)
+		return a
+	}
+	withdraw := func(by string, admin bool, req api.WithdrawRequest) (api.Approval, error) {
+		return e.s.WithdrawApproval(e.ctx, org, "demo", sub, req, by, admin)
+	}
+	first := request("first")
+	current := request("second")
+	if _, err := withdraw("first", false, api.WithdrawRequest{}); !api.IsCode(err, api.CodeForbidden) {
+		t.Fatalf("earlier requester: %v", err)
+	}
+	if _, err := withdraw("owner", true, api.WithdrawRequest{Request: first.Request}); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("replaced request: %v", err)
+	}
+	if _, err := withdraw("second", false, api.WithdrawRequest{Reason: strings.Repeat("x", api.ApprovalCommentMax+1)}); !api.IsCode(err, api.CodeBadRequest) {
+		t.Fatalf("long reason: %v", err)
+	}
+	e.clock.Advance(time.Minute)
+	draft, err := withdraw("second", false, api.WithdrawRequest{Request: current.Request, Reason: "Too early"})
+	e.must(err)
+	if draft.State != api.ApprovalDraft || draft.Request != 0 || draft.RequestedBy != "" || draft.Summary != "" || draft.Decision != nil ||
+		draft.Round != current.Round || draft.Evidence != current.Evidence || len(draft.Attachments) != 1 || draft.Attachments[0].ID != shot.ID || len(draft.History) != 3 {
+		t.Fatalf("draft: %+v", draft)
+	}
+	if entry := draft.History[2]; entry.Kind != api.EntryWithdrawn || entry.By != "second" || !entry.At.Equal(e.clock.Now()) ||
+		entry.Reason != "Too early" || entry.Round != current.Round || !draft.UpdatedAt.Equal(entry.At) {
+		t.Fatalf("withdrawal: %+v", entry)
+	}
+	if _, err := withdraw("owner", true, api.WithdrawRequest{}); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("draft: %v", err)
+	}
+	if _, err := e.s.DecideApproval(e.ctx, org, "demo", sub, api.DecideRequest{Decision: "approve", Request: current.Request, Evidence: current.Evidence}, store.AttachLimits{}, "owner"); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("withdrawn request: %v", err)
+	}
+	next := request("second")
+	if next.Round != current.Round || next.Request != 4 || len(next.Attachments) != 1 || next.Attachments[0].ID != shot.ID {
+		t.Fatalf("requested again: %+v", next)
+	}
+	_, err = e.decide(sub, "approve", "", "owner")
+	e.must(err)
+	if _, err := withdraw("owner", true, api.WithdrawRequest{}); !api.IsCode(err, api.CodeConflict) {
+		t.Fatalf("decided: %v", err)
+	}
+	if evs := e.events(api.EvApprovalWithdrawn); len(evs) != 1 || evs[0].Actor != "second" || evs[0].Data["approval"] != draft.ID || evs[0].Data["reason"] != nil {
+		t.Fatalf("withdrawal events: %+v", evs)
+	}
+}
+
+func testApprovalSyncWithdrawal(t *testing.T, e *env) {
+	e.vcsProject("")
+	for i, state := range []string{api.PRClosed, api.PRMerged} {
+		pr := api.PullRequest{Number: i + 1, State: api.PROpen, HeadSHA: e.commit(), HeadRef: "topic", BaseRef: "main"}
+		e.putPRs("", pr)
+		sub := api.PRSubject(pr.Number)
+		in := store.ApprovalInput{Project: "demo", Subject: sub, Summary: "review", Actor: "agent"}
+		_, err := e.s.RequestApproval(e.ctx, org, in)
+		e.must(err)
+		closed := e.clock.Now()
+		pr.State, pr.ClosedAt = state, &closed
+		e.putPRs("", pr)
+		e.putPRs("", pr)
+		a := e.approval(sub)
+		reason := "pull request closed"
+		if state == api.PRMerged {
+			reason = "merged"
+		}
+		if a.State != api.ApprovalDraft || a.PRState != state || a.Request != 0 || a.Decision != nil || len(a.History) != 2 ||
+			a.History[1].Kind != api.EntryWithdrawn || a.History[1].By != "vcs:sync" || a.History[1].Reason != reason {
+			t.Fatalf("%s: %+v", state, a)
+		}
+		if _, err := e.s.RequestApproval(e.ctx, org, in); !api.IsCode(err, api.CodeConflict) {
+			t.Fatalf("request on %s: %v", state, err)
+		}
+	}
+	if evs := e.events(api.EvApprovalWithdrawn, api.EvApprovalDecided); len(evs) != 2 || evs[0].Type != api.EvApprovalWithdrawn || evs[1].Type != api.EvApprovalWithdrawn {
+		t.Fatalf("sync events: %+v", evs)
+	}
+}

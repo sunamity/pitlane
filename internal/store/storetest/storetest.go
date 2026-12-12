@@ -94,6 +94,8 @@ func Run(t *testing.T, open Factory) {
 		{"Work", testWork},
 		{"HostStats", testHostStats},
 		{"Approvals", testApprovals},
+		{"ApprovalWithdrawal", testApprovalWithdrawal},
+		{"ApprovalSyncWithdrawal", testApprovalSyncWithdrawal},
 		{"ApprovalBranch", testApprovalBranch},
 		{"ApprovalLabel", testApprovalLabel},
 		{"ApprovalLimits", testApprovalLimits},

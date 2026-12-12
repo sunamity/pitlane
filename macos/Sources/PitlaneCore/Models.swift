@@ -311,6 +311,7 @@ public enum EventType {
     public static let machineRemoved = "machine.removed"
     public static let machineBudget = "machine.budget"
     public static let approvalRequested = "approval.requested"
+    public static let approvalWithdrawn = "approval.withdrawn"
     public static let approvalDecided = "approval.decided"
     public static let attachmentAdded = "attachment.added"
     public static let attachmentDeleted = "attachment.deleted"
@@ -321,7 +322,7 @@ public enum EventType {
     public static let followed = [
         jobQueued, jobStarted, jobRequeued, jobFinished, jobCancelRequested, jobPreempted,
         machineJoined, machineState, machineRemoved, machineBudget,
-        approvalRequested, approvalDecided, attachmentAdded, attachmentDeleted,
+        approvalRequested, approvalWithdrawn, approvalDecided, attachmentAdded, attachmentDeleted,
         workUpdated, tokenRevoked,
     ]
 }

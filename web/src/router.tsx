@@ -50,7 +50,7 @@ const approvals = createRoute({
   getParentRoute: () => app,
   path: "/approvals",
   component: ApprovalsPage,
-  validateSearch: (s: Record<string, unknown>): ApprovalsSearch => ({ tab: s.tab === "decided" ? "decided" : undefined, project: str(s.project) }),
+  validateSearch: (s: Record<string, unknown>): ApprovalsSearch => ({ tab: s.tab === "decided" || s.tab === "all" ? s.tab : undefined, project: str(s.project) }),
 })
 const issues = createRoute({
   getParentRoute: () => app,

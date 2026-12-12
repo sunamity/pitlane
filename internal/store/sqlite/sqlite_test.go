@@ -285,3 +285,40 @@ func TestJoinRefusalsTakeNoWriteLock(t *testing.T) {
 		t.Fatalf("%d write transactions for refused or pending calls", n)
 	}
 }
+
+func TestReopenWithdrawnApproval(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	open := func() *Store {
+		t.Helper()
+		s, err := Open(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	const org = api.DefaultOrg
+	spec := api.ProjectSpec{Project: "demo", Image: "example.org/demo:1", Scopes: map[string]api.ScopeSpec{"test": {Command: "test", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}}}}
+	if _, err := s.ApplyProject(ctx, org, spec, false, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RequestApproval(ctx, org, store.ApprovalInput{Project: "demo", Subject: "pr:1", Actor: "agent", Summary: "Original"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "ALTER TABLE approval_entries DROP COLUMN reason"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open()
+	if _, err := s.WithdrawApproval(ctx, org, "demo", "pr:1", api.WithdrawRequest{Reason: "Incomplete"}, "admin", true); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open()
+	defer s.Close()
+	a, err := s.Approval(ctx, org, "demo", "pr:1")
+	if err != nil || a.State != api.ApprovalDraft || len(a.History) != 2 || a.History[0].Summary != "Original" || a.History[1].Reason != "Incomplete" || a.History[1].By != "admin" {
+		t.Fatalf("reopened: %+v %v", a, err)
+	}
+}

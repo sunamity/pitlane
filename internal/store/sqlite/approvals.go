@@ -8,13 +8,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-// Approvals (architecture, "Approvals"): one row per subject in approvals, every request and
-// decision in approval_entries, and attachments' rows in attachments (their files are the
+// Approvals (architecture, "Approvals"): one row per subject in approvals, each request,
+// withdrawal and decision in approval_entries, and attachments' rows in attachments (their files are the
 // server's). A subject's round groups the evidence of one request: attachments and requests
 // after a decision open the next round.
 
@@ -205,10 +206,18 @@ func (s *Store) RequestApproval(ctx context.Context, org string, in store.Approv
 // request records a request in r's current round: the new pending one, replacing a pending one.
 func (t *txn) request(ctx context.Context, h *heads, r *approvalRow, in store.ApprovalInput) error {
 	org := h.org
-	head := in.HeadSHA
-	if head == "" {
-		_, head, _ = h.of(ctx, *r)
+	pr, current, err := h.of(ctx, *r)
+	if err != nil {
+		return err
 	}
+	state := r.prState
+	if pr != nil {
+		state = pr.State
+	}
+	if state == api.PRClosed || state == api.PRMerged {
+		return api.E(api.CodeConflict, "approvals.get", "%s %s is %s", r.project, r.subject, state)
+	}
+	head := cmp.Or(in.HeadSHA, current)
 	seq, err := nextEntry(ctx, t, org, r.project, r.subject)
 	if err != nil {
 		return err
@@ -231,6 +240,61 @@ func (t *txn) request(ctx context.Context, h *heads, r *approvalRow, in store.Ap
 	}
 	return t.record(ctx, api.Event{Org: org, Type: api.EvApprovalRequested, Actor: in.Actor, Project: r.project,
 		Data: map[string]any{"approval": r.id, "request": seq, "round": r.round}})
+}
+
+func (s *Store) WithdrawApproval(ctx context.Context, org, project, subject string, req api.WithdrawRequest, actor string, admin bool) (api.Approval, error) {
+	if len(req.Reason) > api.ApprovalCommentMax || !utf8.ValidString(req.Reason) {
+		return api.Approval{}, api.E(api.CodeBadRequest, "", "reason must be UTF-8 and at most %d bytes", api.ApprovalCommentMax)
+	}
+	var out api.Approval
+	err := s.tx(ctx, func(t *txn) error {
+		r, ok, err := getApproval(ctx, t, org, project, subject)
+		switch {
+		case err != nil:
+			return err
+		case !ok:
+			return notFound("approval", project+" "+subject, "approvals.list")
+		case r.state != api.ApprovalPending:
+			return api.E(api.CodeConflict, "approvals.get", "%s %s has no pending request", project, subject)
+		}
+		if !admin {
+			var by string
+			if err := t.QueryRowContext(ctx, `SELECT by FROM approval_entries WHERE org = ? AND project = ? AND subject = ? AND seq = ?`, org, project, subject, r.request).Scan(&by); err != nil {
+				return err
+			}
+			if !api.SameSubmitter(by, actor) {
+				return api.E(api.CodeForbidden, "ask the requester or an admin to withdraw it", "%s did not request the pending approval of %s %s", actor, project, subject)
+			}
+		}
+		if req.Request != 0 && req.Request != r.request {
+			return api.E(api.CodeConflict, "approvals.get", "%s %s: request %d was replaced by request %d", project, subject, req.Request, r.request)
+		}
+		if err := t.withdrawApproval(ctx, org, &r, actor, req.Reason); err != nil {
+			return err
+		}
+		out, err = newHeads(t, org).view(ctx, r, true)
+		return err
+	})
+	return out, err
+}
+
+// withdrawApproval clears only the pending request, keeping the round's evidence intact.
+func (t *txn) withdrawApproval(ctx context.Context, org string, r *approvalRow, actor, reason string) error {
+	request := r.request
+	seq, err := nextEntry(ctx, t, org, r.project, r.subject)
+	if err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `INSERT INTO approval_entries (org, project, subject, seq, kind, round, at, by, by_fold, head_sha, summary, decision, comment, source, reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', ?)`, org, r.project, r.subject, seq, api.EntryWithdrawn, r.round, ms(t.now), actor, api.FoldName(actor), reason); err != nil {
+		return err
+	}
+	r.state, r.request, r.updated = api.ApprovalDraft, 0, ms(t.now)
+	if _, err := t.ExecContext(ctx, `UPDATE approvals SET state = ?, request = 0, updated_at = ? WHERE org = ? AND id = ?`, r.state, r.updated, org, r.id); err != nil {
+		return err
+	}
+	return t.record(ctx, api.Event{Org: org, Type: api.EvApprovalWithdrawn, Actor: actor, Project: r.project,
+		Data: map[string]any{"approval": r.id, "request": request, "round": r.round}})
 }
 
 // onlyParticipant refuses (forbidden) a write by only (a caller below the project's vcs.expose,
@@ -341,7 +405,7 @@ func (t *txn) decidable(ctx context.Context, org, project, subject string, d api
 	case !ok:
 		return r, nil, notFound("approval", project+" "+subject, "approvals.list")
 	case r.state != api.ApprovalPending:
-		what := "no request was made in its current round"
+		what := "there is no active request in its current round"
 		if api.Decided(r.state) {
 			what = "it was decided already"
 		}
@@ -501,35 +565,42 @@ func (s *Store) Approvals(ctx context.Context, org string, f store.ApprovalFilte
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	q += ` ORDER BY updated_at DESC, id LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	// Derive staleness before counting a row toward the limit. Use the same SQLite
+	// connection for the open cursor and its nested reads.
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var rs []approvalRow
-	for rows.Next() {
-		r, err := scanApprovalRow(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rs = append(rs, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	defer conn.Close()
+	rows, err := conn.QueryContext(ctx, q+` ORDER BY updated_at DESC, id`, args...)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]api.Approval, 0, len(rs))
-	h := newHeads(s.db, org)
-	for _, r := range rs {
+	defer rows.Close()
+	out := []api.Approval{}
+	h := newHeads(conn, org)
+	pending := len(f.States) == 1 && f.States[0] == api.ApprovalPending
+	for len(out) < limit && rows.Next() {
+		r, err := scanApprovalRow(rows)
+		if err != nil {
+			return nil, err
+		}
 		a, err := h.view(ctx, r, false)
 		if err != nil {
 			return nil, err
 		}
+		if pending {
+			// Filtering must not reveal a hidden pull request or its head.
+			visible := f.Participant == "" || slices.Contains(f.Visible, r.project)
+			closed := visible && (a.PRState == api.PRClosed || a.PRState == api.PRMerged)
+			stale := visible && a.Stale
+			if closed || stale != f.StaleOnly {
+				continue
+			}
+		}
 		out = append(out, a)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (s *Store) Participants(ctx context.Context, org, project, subject string) ([]string, error) {
@@ -786,7 +857,7 @@ func (h *heads) view(ctx context.Context, r approvalRow, full bool) (api.Approva
 	if !full {
 		where += ` AND (seq = ? OR (kind = 'decided' AND round = ?))`
 	}
-	rows, err := q.QueryContext(ctx, `SELECT seq, kind, round, at, by, head_sha, summary, decision, comment, source, marks FROM approval_entries `+where+` ORDER BY seq`,
+	rows, err := q.QueryContext(ctx, `SELECT seq, kind, round, at, by, head_sha, summary, decision, comment, source, marks, reason FROM approval_entries `+where+` ORDER BY seq`,
 		org, r.project, r.subject, r.request, r.round)
 	if err != nil {
 		return a, err
@@ -797,7 +868,7 @@ func (h *heads) view(ctx context.Context, r approvalRow, full bool) (api.Approva
 		var e api.ApprovalEntry
 		var at int64
 		var marks string
-		if err := rows.Scan(&e.Seq, &e.Kind, &e.Round, &at, &e.By, &e.HeadSHA, &e.Summary, &e.Decision, &e.Comment, &e.Source, &marks); err != nil {
+		if err := rows.Scan(&e.Seq, &e.Kind, &e.Round, &at, &e.By, &e.HeadSHA, &e.Summary, &e.Decision, &e.Comment, &e.Source, &marks, &e.Reason); err != nil {
 			rows.Close()
 			return a, err
 		}
@@ -875,9 +946,7 @@ func (h *heads) view(ctx context.Context, r approvalRow, full bool) (api.Approva
 }
 
 // syncApprovals keeps approvals in step with a VCS sync of a project's pull requests: it records
-// each pull request subject's state and closing time (retention outlives the pull request's
-// row), and when the project has an approval label, asks for an approval of each open pull
-// request that newly carries it, unless one is pending.
+// closures, withdraws pending requests on closed PRs and requests approval on a new label.
 func (t *txn) syncApprovals(ctx context.Context, org, project string, u store.WorkUpdate) error {
 	rows, err := t.QueryContext(ctx, `SELECT `+approvalCols+` FROM approvals WHERE org = ? AND project = ? AND pr > 0`, org, project)
 	if err != nil {
@@ -904,6 +973,15 @@ func (t *txn) syncApprovals(ctx context.Context, org, project string, u store.Wo
 				closed = ms(*pr.ClosedAt)
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE approvals SET pr_state = ?, closed_at = ? WHERE org = ? AND id = ?`, pr.State, closed, org, r.id); err != nil {
+				return err
+			}
+		}
+		if has && r.state == api.ApprovalPending && (pr.State == api.PRClosed || pr.State == api.PRMerged) {
+			reason := "pull request closed"
+			if pr.State == api.PRMerged {
+				reason = "merged"
+			}
+			if err := t.withdrawApproval(ctx, org, &r, api.HostActor+"sync", reason); err != nil {
 				return err
 			}
 		}

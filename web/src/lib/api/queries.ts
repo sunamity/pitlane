@@ -22,7 +22,7 @@ export const q = {
   history: (name: string) => queryOptions({ queryKey: ["projects", name, "history"], queryFn: () => api.projectsHistory(name) }),
   work: (project?: string) => queryOptions({ queryKey: ["work", project ?? ""], queryFn: () => api.workList(project), meta: { showsForbidden: true } }),
   // Under "approvals", so every approval.* and attachment.* event refreshes them.
-  approvals: (state: "pending" | "decided" = "pending") => queryOptions({ queryKey: ["approvals", state], queryFn: () => api.approvalsList(state) }),
+  approvals: (state: "pending" | "decided" | "all" = "pending") => queryOptions({ queryKey: ["approvals", state], queryFn: () => api.approvalsList(state) }),
   approval: (project: string, subject: string) => queryOptions({ queryKey: ["approvals", "one", project, subject], queryFn: () => api.approvalsGet(project, subject) }),
   // Under "issues", so every issue.* and attachment.* event refreshes them. Pages of ISSUE_PAGE,
   // read on as the viewer asks for more; the unfiltered open issues are shared by the sidebar's

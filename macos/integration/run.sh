@@ -99,9 +99,14 @@ if [[ ${IT_SKIP_SWIFT:-} == 1 ]]; then
   curl -fsS -H "Authorization: Bearer $APP_TOKEN" "$URL/v1/jobs?state=queued" |
     python3 -c 'import json, sys; print("queued:", [j["id"] for j in json.load(sys.stdin)])'
   curl -fsS -X POST -H "Authorization: Bearer $AGENT_TOKEN" -H "Content-Type: application/json" \
-    -d '{"summary":"curl check","title":"Login form","head_sha":"0123456789abcdef0123456789abcdef01234567","labels":{"agent":"coder"}}' \
+    -d '{"summary":"curl check","title":"Login form","labels":{"agent":"coder"}}' \
     "$URL/v1/projects/demo/approvals/branch:feature%2Flogin/request" |
     python3 -c 'import json, sys; d = json.load(sys.stdin); print("approval:", d["id"], d["state"], d["subject"])'
+  curl -fsS -H "Authorization: Bearer $APP_TOKEN" "$URL/v1/approvals?state=pending" |
+    python3 -c 'import json, sys
+a, = json.load(sys.stdin)
+assert a["subject"] == "branch:feature/login" and a["request_sha"] == a["head_sha"], a
+print("pending:", a["subject"], a["request_sha"])'
   exit 0
 fi
 

@@ -85,8 +85,10 @@ export const releasesNext = (project: string) => json<NextRelease>("GET", `/v1/p
 
 // ---- approvals ----
 const approvalPath = (project: string, subject: string) => `/v1/projects/${enc(project)}/approvals/${enc(subject)}`
-export const approvalsList = (state: "pending" | "decided") => json<Approval[]>("GET", "/v1/approvals", { query: { state } })
+export const approvalsList = (state: "pending" | "decided" | "all") => json<Approval[]>("GET", "/v1/approvals", { query: { state } })
 export const approvalsGet = (project: string, subject: string) => json<Approval>("GET", approvalPath(project, subject))
+export const approvalsWithdraw = (project: string, subject: string, request: number, reason: string) =>
+  json<Approval>("POST", `${approvalPath(project, subject)}/withdraw`, { body: { request, reason } })
 /** approvals.decide, naming the request, evidence and head commit the card showed: the server
  * refuses (conflict) when any changed, and only a person's web session may decide. */
 export const approvalsDecide = (

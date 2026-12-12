@@ -209,6 +209,8 @@ type Store interface {
 	Attach(ctx context.Context, org string, a api.Attachment, lim AttachLimits, only string) (api.Attachment, error)
 	// RequestApproval makes or replaces the pending request of a subject.
 	RequestApproval(ctx context.Context, org string, in ApprovalInput) (api.Approval, error)
+	// WithdrawApproval returns the current request to draft for its requester or an admin.
+	WithdrawApproval(ctx context.Context, org, project, subject string, req api.WithdrawRequest, actor string, admin bool) (api.Approval, error)
 	// DecideApproval decides the pending request: conflict when nothing is pending, or when
 	// d.Request, d.Evidence or d.HeadSHA name another request, evidence or head than now; forbidden when actor
 	// requested or attached to the round. The decision records the request's commit. Its marks
@@ -357,6 +359,7 @@ type ApprovalPosition struct {
 type ApprovalFilter struct {
 	Project     string
 	States      []string
+	StaleOnly   bool // pending alone: select stale requests instead of current ones
 	Subject     string
 	Limit       int
 	Participant string
