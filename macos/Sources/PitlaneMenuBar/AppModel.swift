@@ -56,7 +56,7 @@ final class AppModel: ObservableObject {
             hasToken = false
             monitor.stop()
             tokenProblem = "macOS did not let this version of Pitlane read its saved token (\(why)). "
-                + "That happens after an update, since the app is signed ad hoc. Sign in again with the token."
+                + "That happens after an update from or to an unsigned (development) build. Sign in again with the token."
         }
     }
 
