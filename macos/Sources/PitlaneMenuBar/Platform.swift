@@ -9,7 +9,8 @@ enum KeychainRead: Equatable {
     case token(String)
     case missing
     /// There is one, but macOS did not hand it over without asking (or refused): an update
-    /// changes the ad-hoc signature, and the login Keychain then no longer trusts the app.
+    /// from or to an ad hoc signed build changes the signature, and the login Keychain then no
+    /// longer trusts the app. Developer ID signed releases keep the same identity across updates.
     case unreadable(String)
 }
 
@@ -17,8 +18,9 @@ enum KeychainRead: Equatable {
 /// never in the settings file. uninstall.sh deletes it with
 /// `security delete-generic-password -s dev.pitlane.menubar`.
 ///
-/// The app is signed ad hoc, so each build is another app to the Keychain, which may ask
-/// whether the new one may read the old item. The app never lets it ask (that would block a
+/// Releases are signed with a Developer ID, so an update stays the same app to the Keychain. An
+/// ad hoc signed build (development, or a release built without the signing secrets) is another
+/// app each time, and the Keychain may ask whether the new one may read the old item. The app never lets it ask (that would block a
 /// launch at login with nobody at the screen): such an item reads as unreadable, and the menu
 /// says to sign in again, which replaces it.
 enum Keychain {

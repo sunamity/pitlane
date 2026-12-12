@@ -699,8 +699,9 @@ install_binary() {
 # when asked to (--app), verified against the signed SHA256SUMS exactly like the binary: a
 # mismatch stops the installer. The app is optional, so anything else that goes wrong with it (no
 # desktop session, a release from before the app, a failed download or unpack) is reported and
-# the installer carries on. A file curl fetched carries no quarantine attribute, so the ad-hoc
-# signed app opens without a Gatekeeper prompt. APP_NEW=1 when it was (re)installed: open_app
+# the installer carries on. Releases sign the app with a Developer ID and notarize it, so
+# Gatekeeper opens it either way; a file curl fetched carries no quarantine attribute anyway,
+# so an ad hoc signed build opens without a prompt too. APP_NEW=1 when it was (re)installed: open_app
 # then opens it once.
 install_app() {
 	APP_NEW=0 APP=''
