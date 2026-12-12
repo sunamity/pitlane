@@ -1,9 +1,9 @@
-// Marks: a person's comments on spots of an approval's screenshots. Drawn on a screenshot (a box,
-// or an arrow) with the mouse or a finger, numbered on it and listed beside it (below on a phone),
-// each with its comment; sent with the decision, which the server draws on a copy of the
+// Marks: a person's comments on spots of an approval's screenshots. Drawn on the screenshot itself
+// in the screenshot viewer (a box, or an arrow) with the mouse or a finger, numbered on it, each
+// with its comment beside it; sent with the decision, which the server draws on a copy of the
 // screenshot for the agent. Coordinates are fractions (0 to 1) of the screenshot's size.
 import * as React from "react"
-import { ArrowUpRightIcon, CheckIcon, ImageIcon, PencilIcon, SquareIcon, Trash2Icon } from "lucide-react"
+import { ArrowUpRightIcon, CheckIcon, ImageIcon, PencilIcon, SquareDashedMousePointerIcon, SquareIcon, Trash2Icon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import * as api from "@/lib/api/client"
@@ -115,13 +115,11 @@ function Labels({ marks }: { marks: Shape[] }) {
   })
 }
 
-/** A screenshot at its own aspect with marks drawn over it; children go over it too (the drawing
- * surface). With fit, a tall one is scaled down to at most 70% of the screen's height, centered:
- * the page stays scrollable beside and below it (the drawing surface takes every touch on it). */
-function Shot({ a, marks, active, draft, children, fit }: { a: Attachment; marks: Shape[]; active?: number; draft?: Shape | null; children?: React.ReactNode; fit?: boolean }) {
+/** A screenshot at its own aspect, as wide as its box, with marks drawn over it (read only). */
+function Shot({ a, marks }: { a: Attachment; marks: Shape[] }) {
   const ref = React.useRef<HTMLDivElement>(null)
   const { w, h } = useSize(ref)
-  const shot = (
+  return (
     <div
       ref={ref}
       data-shot
@@ -129,23 +127,19 @@ function Shot({ a, marks, active, draft, children, fit }: { a: Attachment; marks
         "relative overflow-hidden rounded-md border bg-subtle select-none",
         a.variant === "dark" && "bg-[oklch(0.17_0.004_286)]",
         a.variant === "light" && "bg-[oklch(0.985_0.001_286)]",
-        fit && "max-w-full",
       )}
     >
-      <img src={api.attachmentUrl(a.id)} alt={a.caption || "Screenshot"} draggable={false} className={cn("block h-auto", fit ? "max-h-[70svh] w-auto max-w-full" : "w-full")} />
+      <img src={api.attachmentUrl(a.id)} alt={a.caption || "Screenshot"} draggable={false} loading="lazy" decoding="async" className="block h-auto w-full" />
       {w > 0 && (
         <svg className="pointer-events-none absolute inset-0 size-full overflow-visible" viewBox={`0 0 ${w} ${h}`} aria-hidden>
           {marks.map((m) => (
-            <ShapeSvg key={m.n} m={m} w={w} h={h} active={active === m.n} />
+            <ShapeSvg key={m.n} m={m} w={w} h={h} />
           ))}
-          {draft && <ShapeSvg m={draft} w={w} h={h} active />}
         </svg>
       )}
       <Labels marks={marks} />
-      {children}
     </div>
   )
-  return fit ? <div className="flex min-w-0 justify-center">{shot}</div> : shot
 }
 
 /** One mark in a list: its number, its comment, and with onChange, editing and deleting. */
@@ -239,67 +233,154 @@ function MarkItem({
   )
 }
 
-/** Drawing marks on one screenshot: a box (default) or an arrow, by dragging or tapping; each new
- * mark opens its comment. The marks of the other screenshots keep their numbers. */
-export function Marker({
-  a,
-  marks,
-  onAdd,
-  onChange,
-  onDelete,
-  onClose,
-}: {
-  a: Attachment
-  /** Every draft mark of the decision, numbered. */
+/** The shape a new mark gets. */
+export type Tool = "rect" | "arrow"
+
+/** Marking a decision's screenshots: every draft mark (numbered across them), and changing them. */
+export interface Review {
   marks: (DraftMark & { n: number })[]
   onAdd: (m: Omit<DraftMark, "id">) => string
   onChange: (id: string, text: string) => void
   onDelete: (id: string) => void
-  onClose: () => void
+}
+
+/** The mark whose comment is open, with the comment as typed so far. A fresh one was just drawn:
+ * cancelling its comment takes it off again. */
+export interface Sel {
+  id: string
+  fresh: boolean
+  text: string
+}
+
+/** The mark at a tap on the screenshot (fractions of it), the last drawn first: inside a box, or
+ * near an arrow. */
+function markAt(marks: (Shape & { id: string })[], [x, y]: [number, number], w: number, h: number): string | undefined {
+  const near = 12
+  for (const m of [...marks].reverse()) {
+    if (m.shape === "arrow" && m.points?.length === 2) {
+      const [[x0, y0], [x1, y1]] = m.points.map(([px, py]) => [px * w, py * h]) as [[number, number], [number, number]]
+      const [px, py] = [x * w, y * h]
+      const len2 = (x1 - x0) ** 2 + (y1 - y0) ** 2
+      const t = len2 ? Math.max(0, Math.min(1, ((px - x0) * (x1 - x0) + (py - y0) * (y1 - y0)) / len2)) : 0
+      if (Math.hypot(px - (x0 + t * (x1 - x0)), py - (y0 + t * (y1 - y0))) <= near) return m.id
+    } else if (x * w >= m.x * w - near / 2 && x * w <= (m.x + m.w) * w + near / 2 && y * h >= m.y * h - near / 2 && y * h <= (m.y + m.h) * h + near / 2) {
+      return m.id
+    }
+  }
+  return undefined
+}
+
+/** A screenshot as large as fits its box (never larger than it is), with the marks drawn on it.
+ * With review, a drag draws a new mark (a tap, a small one) and a tap on a mark or its number
+ * opens its comment; card, the comment, floats beside the mark it belongs to. Two fingers zoom
+ * into it and move it about, to mark a small spot on a phone. */
+export function ScreenshotStage({
+  a,
+  review,
+  tool = "rect",
+  sel,
+  onSel,
+  card,
+  onBack,
+}: {
+  a: Attachment
+  review?: Review
+  tool?: Tool
+  sel?: Sel | null
+  onSel?: (s: Sel | null) => void
+  /** The open comment, shown beside its mark. */
+  card?: React.ReactNode
+  /** A tap beside the screenshot. */
+  onBack?: () => void
 }) {
-  const [tool, setTool] = React.useState<"rect" | "arrow">("rect")
+  const box = React.useRef<HTMLDivElement>(null)
+  const { w: W, h: H } = useSize(box)
+  const [natural, setNatural] = React.useState<{ w: number; h: number } | null>(null)
   const [drag, setDrag] = React.useState<{ p: [number, number]; q: [number, number]; id: number } | null>(null)
-  const [editing, setEditing] = React.useState<string | null>(null)
   const surface = React.useRef<HTMLDivElement>(null)
-  const here = marks.filter((m) => m.attachment === a.id)
+  // Two fingers zoom and pan (one draws): the screenshot scaled by s, moved by tx, ty.
+  const [zoom, setZoom] = React.useState({ s: 1, tx: 0, ty: 0 })
+  const fingers = React.useRef(new Map<number, [number, number]>())
+  const pinch = React.useRef<{ d: number; m: [number, number]; z: typeof zoom } | null>(null)
+  const pinched = React.useRef(false)
+  const cardRef = React.useRef<HTMLDivElement>(null)
+  const [cardH, setCardH] = React.useState(0)
+  React.useLayoutEffect(() => {
+    if (card && cardRef.current) setCardH(cardRef.current.offsetHeight)
+  })
+  const scale = natural && W > 0 && H > 0 ? Math.min(W / natural.w, H / natural.h, 1) : 0
+  const w = natural ? Math.round(natural.w * scale) : 0
+  const h = natural ? Math.round(natural.h * scale) : 0
+  const ox = (W - w) / 2
+  const oy = (H - h) / 2
+  const two = () => {
+    const [p, q] = [...fingers.current.values()] as [[number, number], [number, number]]
+    const r = box.current!.getBoundingClientRect()
+    return { d: Math.hypot(q[0] - p[0], q[1] - p[1]), m: [(p[0] + q[0]) / 2 - r.left, (p[1] + q[1]) / 2 - r.top] as [number, number] }
+  }
+  const here = review?.marks.filter((m) => m.attachment === a.id) ?? []
+  const active = here.find((m) => m.id === sel?.id)
   const at = (e: React.PointerEvent): [number, number] => {
     const r = surface.current!.getBoundingClientRect()
     return [clamp01((e.clientX - r.left) / r.width), clamp01((e.clientY - r.top) / r.height)]
   }
   const draft = drag ? { n: 0, ...shapeOf(tool, drag.p, drag.q) } : null
-  const editingN = here.find((m) => m.id === editing)?.n
+
+  // The comment beside its mark: below it, or above it when there is no room below, or over its
+  // bottom when there is room for neither; within the box left to right.
+  let cardStyle: React.CSSProperties | undefined
+  if (card && active && w > 0) {
+    const cw = Math.min(320, W - 16)
+    const left = Math.max(8, Math.min(W - cw - 8, ox + zoom.tx + zoom.s * active.x * w))
+    const below = oy + zoom.ty + zoom.s * (active.y + active.h) * h + 10
+    const above = oy + zoom.ty + zoom.s * active.y * h - 10
+    const top = below + cardH <= H - 8 ? below : above - cardH >= 8 ? above - cardH : Math.max(8, H - cardH - 8)
+    cardStyle = { left, top, width: cw }
+  }
+
   return (
-    <section className="space-y-2 rounded-lg border bg-background p-2.5 md:p-3" data-marker={a.id} aria-label={`Marking ${screenshotName(a)}`}>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={screenshotName(a)}>
-          {screenshotName(a)}
-        </span>
-        <span className="inline-flex overflow-hidden rounded-md border" role="group" aria-label="Shape" data-mark-tools>
-          {(
-            [
-              ["rect", "Box", SquareIcon],
-              ["arrow", "Arrow", ArrowUpRightIcon],
-            ] as const
-          ).map(([t, label, Icon]) => (
-            <button
-              key={t}
-              type="button"
-              aria-pressed={tool === t}
-              onClick={() => setTool(t)}
-              data-tool={t}
-              className={cn("inline-flex h-8 items-center gap-1 px-2.5 text-xs outline-none focus-visible:bg-hover md:h-7", tool === t ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground")}
-            >
-              <Icon className="size-3.5" />
-              {label}
-            </button>
-          ))}
-        </span>
-        <Button size="sm" variant="outline" className="h-8 md:h-7" onClick={onClose} data-marker-done>
-          Done
-        </Button>
-      </div>
-      <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_16rem]">
-        <Shot a={a} marks={here} active={editingN} draft={draft} fit>
+    <div
+      ref={box}
+      className="relative size-full min-h-0 min-w-0 overflow-hidden"
+      onClick={(e) => e.target === e.currentTarget && onBack?.()}
+      data-stage={a.id}
+    >
+      {!natural && <span className="absolute inset-0 m-auto size-10 animate-pulse rounded-md bg-white/10" />}
+      <div
+        className={cn(
+          "absolute overflow-hidden rounded-md shadow-2xl select-none",
+          a.variant === "dark" && "bg-[oklch(0.17_0.004_286)]",
+          a.variant === "light" && "bg-[oklch(0.985_0.001_286)]",
+          !natural && "invisible",
+        )}
+        style={{
+          left: ox,
+          top: oy,
+          width: w || undefined,
+          height: h || undefined,
+          transform: zoom.s !== 1 ? `translate(${zoom.tx}px, ${zoom.ty}px) scale(${zoom.s})` : undefined,
+          transformOrigin: "0 0",
+        }}
+        data-shot
+      >
+        <img
+          key={a.id}
+          src={api.attachmentUrl(a.id)}
+          alt={a.caption || "Screenshot"}
+          draggable={false}
+          decoding="async"
+          onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+          className={cn("block", natural ? "size-full" : "max-h-full max-w-full")}
+        />
+        {w > 0 && (here.length > 0 || draft) && (
+          <svg className="pointer-events-none absolute inset-0 size-full overflow-visible" viewBox={`0 0 ${w} ${h}`} aria-hidden>
+            {here.map((m) => (
+              <ShapeSvg key={m.id} m={m} w={w} h={h} active={active?.id === m.id} />
+            ))}
+            {draft && <ShapeSvg m={draft} w={w} h={h} active />}
+          </svg>
+        )}
+        {review && (
           <div
             ref={surface}
             data-mark-surface
@@ -308,55 +389,200 @@ export function Marker({
               if (e.pointerType === "mouse" && e.button !== 0) return
               e.preventDefault()
               e.currentTarget.setPointerCapture(e.pointerId)
+              if (e.pointerType === "touch") {
+                fingers.current.set(e.pointerId, [e.clientX, e.clientY])
+                if (fingers.current.size === 2) {
+                  // A second finger: a pinch, not a mark.
+                  setDrag(null)
+                  pinched.current = true
+                  pinch.current = { ...two(), z: zoom }
+                  return
+                }
+                if (fingers.current.size > 2 || pinched.current) return
+              }
               const p = at(e)
               setDrag({ p, q: p, id: e.pointerId })
             }}
             onPointerMove={(e) => {
+              if (fingers.current.has(e.pointerId)) fingers.current.set(e.pointerId, [e.clientX, e.clientY])
+              const pc = pinch.current
+              if (pc && fingers.current.size === 2) {
+                const { d, m } = two()
+                const s = Math.min(6, Math.max(1, pc.z.s * (d / (pc.d || 1))))
+                if (s === 1) return setZoom({ s: 1, tx: 0, ty: 0 })
+                // The point of the screenshot under the fingers stays under them.
+                const cx = (pc.m[0] - ox - pc.z.tx) / pc.z.s
+                const cy = (pc.m[1] - oy - pc.z.ty) / pc.z.s
+                return setZoom({ s, tx: m[0] - ox - s * cx, ty: m[1] - oy - s * cy })
+              }
               if (!drag || drag.id !== e.pointerId) return
               const q = at(e)
               setDrag((d) => (d ? { ...d, q } : d))
             }}
             onPointerUp={(e) => {
+              fingers.current.delete(e.pointerId)
+              if (fingers.current.size < 2) pinch.current = null
+              if (fingers.current.size === 0) pinched.current = false
               if (!drag || drag.id !== e.pointerId) return
               const q = at(e)
               setDrag(null)
-              const id = onAdd({ attachment: a.id, text: "", ...shapeOf(tool, drag.p, q) })
-              setEditing(id)
+              const tap = Math.hypot((q[0] - drag.p[0]) * w, (q[1] - drag.p[1]) * h) * zoom.s < 6
+              const hit = tap ? markAt(here, q, w, h) : undefined
+              if (hit) {
+                const m = here.find((x) => x.id === hit)!
+                onSel?.({ id: m.id, fresh: false, text: m.text ?? "" })
+                return
+              }
+              const id = review.onAdd({ attachment: a.id, text: "", ...shapeOf(tool, drag.p, q) })
+              onSel?.({ id, fresh: true, text: "" })
             }}
-            onPointerCancel={() => setDrag(null)}
+            onPointerCancel={(e) => {
+              fingers.current.delete(e.pointerId)
+              if (fingers.current.size < 2) pinch.current = null
+              if (fingers.current.size === 0) pinched.current = false
+              setDrag(null)
+            }}
           />
-        </Shot>
-        <div className="min-w-0">
-          {here.length === 0 ? (
-            <p className="text-xs leading-5 text-muted-foreground" data-marks-empty>
-              Drag on the screenshot to mark a spot{tool === "arrow" ? " with an arrow" : ""}, or tap it. Each mark gets a number and your comment.
-            </p>
-          ) : (
-            <ol className="divide-y divide-border/60" data-marks-list>
-              {here.map((m) => (
-                <MarkItem
-                  key={m.id}
-                  m={m}
-                  editing={editing === m.id}
-                  onEdit={() => setEditing(m.id)}
-                  onChange={(text) => onChange(m.id, text)}
-                  onDelete={() => {
-                    onDelete(m.id)
-                    if (editing === m.id) setEditing(null)
-                  }}
-                  onDone={() => setEditing(null)}
-                />
-              ))}
-            </ol>
-          )}
-        </div>
+        )}
+        {here.map((m) => {
+          const arrow = m.shape === "arrow" && m.points?.length === 2
+          const [x, y] = arrow ? m.points![0]! : [m.x, m.y]
+          const top = y < 0.08
+          return (
+            <button
+              key={m.id}
+              type="button"
+              data-mark-label={m.n}
+              onClick={() => onSel?.({ id: m.id, fresh: false, text: m.text ?? "" })}
+              aria-label={`Mark ${m.n}${m.text ? `: ${m.text}` : ""}`}
+              title={m.text || undefined}
+              className="absolute grid size-8 place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-white"
+              // The number above a box's top left corner (inside it at the top edge), at an arrow's tail.
+              style={{ left: `${x * 100}%`, top: `${y * 100}%`, transform: arrow ? "translate(-50%, -50%)" : top ? "translate(-4px, -4px)" : "translate(-8px, -29px)" }}
+            >
+              <MarkBadge n={m.n} className={cn("shadow-sm", active?.id === m.id && "ring-2 ring-white")} />
+            </button>
+          )
+        })}
       </div>
-    </section>
+      {zoom.s !== 1 && (
+        <button
+          type="button"
+          onClick={() => setZoom({ s: 1, tx: 0, ty: 0 })}
+          className="absolute top-2 left-2 z-10 rounded-full bg-black/70 px-3 py-1.5 text-xs text-white shadow outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+          data-zoom-reset
+        >
+          {Math.round(zoom.s * 100)}% · Fit
+        </button>
+      )}
+      {cardStyle && (
+        <div ref={cardRef} className="absolute z-10" style={cardStyle}>
+          {card}
+        </div>
+      )}
+    </div>
   )
 }
 
-/** The draft marks of screenshots not being marked now, in one list: their comments, editing,
- * deleting, and a way back to the screenshot. */
+/** A mark's comment, open on the screenshot: typed, saved (Enter), cancelled (Esc) or deleted. */
+export function MarkCard({
+  n,
+  sel,
+  onText,
+  onSave,
+  onCancel,
+  onDelete,
+  className,
+}: {
+  n: number
+  sel: Sel
+  onText: (text: string) => void
+  onSave: () => void
+  onCancel: () => void
+  onDelete: () => void
+  className?: string
+}) {
+  return (
+    <div
+      data-mark-editor
+      data-mark-card={n}
+      className={cn("space-y-2 rounded-lg border border-white/10 bg-zinc-900/95 p-2.5 text-white shadow-2xl backdrop-blur", className)}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center gap-2 text-xs text-white/70">
+        <MarkBadge n={n} />
+        <span>{sel.fresh ? "New mark" : `Mark ${n}`}</span>
+        <button
+          type="button"
+          onClick={onDelete}
+          aria-label={`Delete mark ${n}`}
+          data-mark-delete
+          className="ml-auto grid size-8 place-items-center rounded-md text-white/60 outline-none hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-white/60 md:size-7"
+        >
+          <Trash2Icon className="size-4" />
+        </button>
+      </div>
+      <Textarea
+        autoFocus
+        value={sel.text}
+        maxLength={MARK_TEXT_MAX}
+        rows={2}
+        onChange={(e) => onText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault()
+            onSave()
+          }
+        }}
+        placeholder="What about this spot? The agent reads this."
+        aria-label={`Comment for mark ${n}`}
+        className="min-h-16 border-white/15 bg-black/30 text-base text-white placeholder:text-white/40 md:text-sm"
+      />
+      <div className="flex justify-end gap-1.5">
+        <Button size="sm" variant="ghost" className="h-9 text-white/80 hover:bg-white/10 hover:text-white md:h-8" onClick={onCancel} data-mark-cancel>
+          Cancel
+        </Button>
+        <Button size="sm" className="h-9 md:h-8" onClick={onSave} data-mark-save>
+          <CheckIcon />
+          Save
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/** The Box and Arrow buttons, on a dark bar. */
+export function ToolPicker({ tool, onTool }: { tool: Tool; onTool: (t: Tool) => void }) {
+  return (
+    <span className="inline-flex overflow-hidden rounded-md border border-white/15" role="group" aria-label="Shape" data-mark-tools>
+      {(
+        [
+          ["rect", "Box", SquareIcon],
+          ["arrow", "Arrow", ArrowUpRightIcon],
+        ] as const
+      ).map(([t, label, Icon]) => (
+        <button
+          key={t}
+          type="button"
+          aria-pressed={tool === t}
+          aria-label={label}
+          onClick={() => onTool(t)}
+          data-tool={t}
+          className={cn(
+            "inline-flex h-9 items-center gap-1.5 px-2.5 text-xs outline-none focus-visible:bg-white/15 md:h-8",
+            tool === t ? "bg-white/15 text-white" : "text-white/60 hover:text-white",
+          )}
+        >
+          <Icon className="size-4" />
+          <span className="hidden sm:inline">{label}</span>
+        </button>
+      ))}
+    </span>
+  )
+}
+
+/** The draft marks of every screenshot, in one list: their comments, editing, deleting, and a way
+ * to the mark on its screenshot. Before the first, how to draw one. */
 export function DraftMarks({
   marks,
   images,
@@ -368,10 +594,17 @@ export function DraftMarks({
   images: Attachment[]
   onChange: (id: string, text: string) => void
   onDelete: (id: string) => void
-  onOpen: (attachment: string) => void
+  onOpen: (attachment: string, mark?: string) => void
 }) {
   const [editing, setEditing] = React.useState<string | null>(null)
-  if (marks.length === 0) return null
+  if (images.length === 0) return null
+  if (marks.length === 0)
+    return (
+      <p className="flex items-start gap-1.5 text-xs leading-5 text-muted-foreground" data-marks-hint>
+        <SquareDashedMousePointerIcon className="mt-0.5 size-3.5 shrink-0" />
+        <span>Open a screenshot and drag on it to mark a spot with your comment. The agent gets each one.</span>
+      </p>
+    )
   const byId = new Map(images.map((a) => [a.id, a]))
   return (
     <section className="rounded-lg border px-3 py-1.5" data-draft-marks aria-label="Your marks">
@@ -393,7 +626,7 @@ export function DraftMarks({
               onChange={(text) => onChange(m.id, text)}
               onDelete={() => onDelete(m.id)}
               onDone={() => setEditing(null)}
-              onOpen={() => onOpen(m.attachment)}
+              onOpen={() => onOpen(m.attachment, m.id)}
             />
           )
         })}

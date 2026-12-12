@@ -145,23 +145,21 @@ async function decideInSession(page: Page, subject: string, decision: "approved"
   return sessionPost(page, `${path}/decide`, { decision, comment, request: ap.request, evidence: ap.evidence, head_sha: ap.head_sha, marks })
 }
 
-/** Opens the first screenshot of subject's card for marking and draws a box on it with the mouse,
- * with a long comment. */
+/** Opens the first screenshot of subject's card in the viewer and draws a box on it with the
+ * mouse, with a long comment, left open. */
 async function drawMark(p: Page, subject: string) {
   const card = p.locator(`[data-approval="${subject}"]`)
-  await card.locator("[data-mark-open]").first().click()
-  const surface = card.locator("[data-marker] [data-mark-surface]")
+  await card.locator("[data-gallery] [data-attachment] button").first().click()
+  const surface = p.locator("[data-lightbox] [data-mark-surface]")
   await expect(surface).toBeVisible()
-  await surface.scrollIntoViewIfNeeded() // the mouse moves in the viewport
   const b = (await surface.boundingBox())!
   await p.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.2)
   await p.mouse.down()
   await p.mouse.move(b.x + b.width * 0.7, b.y + b.height * 0.5, { steps: 4 })
   await p.mouse.up()
-  await expect(card.locator("[data-mark-editor] textarea")).toBeFocused()
-  await card.locator("[data-mark-editor] textarea").fill(`${WORD} ${URL_LONG}`)
-  await card.locator("[data-mark-save]").click()
-  await expect(card.locator('[data-marker] [data-mark="1"] [data-mark-text]')).toContainText(WORD)
+  const editor = p.locator("[data-lightbox] [data-mark-editor] textarea")
+  await expect(editor).toBeFocused()
+  await editor.fill(`${WORD} ${URL_LONG}`)
 }
 
 interface Stop {
@@ -312,6 +310,8 @@ test("phone width: every page fits 360 and 390 wide with long content, light and
         ready: (p) => p.locator(`[data-approval="${subjects[0]}"] [data-gallery] img`).first(),
         owner: true,
         tall: true,
+        desktop: true,
+        widths: [360, 768],
         open: (p) => drawMark(p, subjects[0]!),
       },
       { name: "approvals-decided", path: "/approvals?tab=decided", ready: (p) => p.locator(`[data-approval="${subjects[1]}"] [data-marks-view] img`).first(), owner: true, tall: true },

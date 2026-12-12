@@ -14,8 +14,8 @@ import {
   TriangleAlertIcon,
 } from "lucide-react"
 import { toast } from "sonner"
-import { Evidence, orderedImages } from "@/components/attachments"
-import { DraftMarks, Marker, MarksView, marksCount, numbered, type DraftMark } from "@/components/marks"
+import { Evidence, orderedImages, type View } from "@/components/attachments"
+import { DraftMarks, MarksView, marksCount, numbered, type DraftMark } from "@/components/marks"
 import { Avatar, CommitChip, httpUrl, SubjectRef } from "@/components/bits"
 import { CollapsibleMarkdown, Markdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
@@ -294,15 +294,15 @@ function PreviousRound({ a }: { a: Approval }) {
   )
 }
 
-/** The marks a decider draws before deciding: the screenshot being marked, and the rest listed. */
+/** The marks a decider draws before deciding, and the screenshot open in the viewer. */
 function useDraftMarks() {
   const [marks, setMarks] = React.useState<DraftMark[]>([])
-  const [open, setOpen] = React.useState<string | undefined>()
+  const [view, setView] = React.useState<View | null>(null)
   const seq = React.useRef(0)
   return {
     marks,
-    open,
-    setOpen,
+    view,
+    setView,
     add: (m: Omit<DraftMark, "id">) => {
       const id = `m${++seq.current}`
       setMarks((ms) => [...ms, { ...m, id }])
@@ -321,9 +321,6 @@ export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; 
   const images = orderedImages(a.attachments)
   // Marks of screenshots no longer in the round (deleted meanwhile) are dropped: the server would refuse them.
   const marks = numbered(dm.marks.filter((m) => images.some((x) => x.id === m.attachment)))
-  const counts: Record<string, number> = {}
-  for (const m of marks) counts[m.attachment] = (counts[m.attachment] ?? 0) + 1
-  const openShot = images.find((x) => x.id === dm.open)
   return (
     <article
       id={`approval-${a.id}`}
@@ -384,10 +381,9 @@ export function ApprovalCard({ a, now, canDecide }: { a: Approval; now: number; 
         <Evidence
           attachments={a.attachments}
           empty="No screenshots, videos or links attached."
-          mark={marking ? { counts, open: dm.open, onMark: (x) => dm.setOpen(dm.open === x.id ? undefined : x.id) } : undefined}
+          mark={marking ? { marks, onAdd: dm.add, onChange: dm.change, onDelete: dm.remove, view: dm.view, onView: dm.setView } : undefined}
         >
-          {marking && openShot && <Marker key={openShot.id} a={openShot} marks={marks} onAdd={dm.add} onChange={dm.change} onDelete={dm.remove} onClose={() => dm.setOpen(undefined)} />}
-          {marking && <DraftMarks marks={marks.filter((m) => m.attachment !== dm.open)} images={images} onChange={dm.change} onDelete={dm.remove} onOpen={dm.setOpen} />}
+          {marking && <DraftMarks marks={marks} images={images} onChange={dm.change} onDelete={dm.remove} onOpen={(attachment, mark) => dm.setView({ attachment, mark })} />}
         </Evidence>
         {a.round > 1 && <PreviousRound a={a} />}
         <DecisionLine a={a} now={now} />
