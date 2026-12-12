@@ -16,7 +16,7 @@ import { ApiError } from "@/lib/api/http"
 import { q } from "@/lib/api/queries"
 import type { MachineRequest } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
-import { formatAgo, formatCpus, plural } from "@/lib/format"
+import { budgetText, formatAgo, formatCpus, plural } from "@/lib/format"
 
 function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenChange: (o: boolean) => void }) {
   const qc = useQueryClient()
@@ -24,15 +24,17 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
   const [name, setName] = React.useState("")
   const [cpus, setCpus] = React.useState("")
   const [memory, setMemory] = React.useState("")
+  const [jobs, setJobs] = React.useState("")
   const [labels, setLabels] = React.useState("")
   const word = r?.verify.split("-")[0] ?? ""
-  const ready = digits.length === 4
+  const validJobs = jobs === "" || (/^\d+$/.test(jobs) && Number.isSafeInteger(Number(jobs)))
+  const ready = digits.length === 4 && validJobs
   const approve = useMutation({
     // The code as the admin typed it, not the one on screen: a wrong code is refused by the server.
     mutationFn: () =>
       api.machinesApprove(`${word}-${digits}`, {
         name: name.trim() || undefined,
-        budget: { cpus: Number(cpus) || undefined, memory: memory.trim() || undefined },
+        budget: { cpus: Number(cpus) || undefined, memory: memory.trim() || undefined, jobs: jobs === "" ? undefined : Number(jobs) },
         labels: labels.trim() ? labelList(labels) : undefined,
       }),
     onSuccess: (res) => {
@@ -47,6 +49,7 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
       setName("")
       setCpus("")
       setMemory("")
+      setJobs("")
       setLabels("")
       approve.reset()
     }
@@ -98,6 +101,9 @@ function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenCh
               </Field>
               <Field label="Memory">
                 <Input value={memory} onChange={(e) => setMemory(e.target.value)} placeholder={r.budget.memory} className="h-8 text-sm" />
+              </Field>
+              <Field label="Maximum concurrent jobs" className="col-span-2 sm:col-span-3" hint={validJobs ? "Enter 0 for unlimited." : "Enter a whole number of 0 or more."}>
+                <Input value={jobs} onChange={(e) => setJobs(e.target.value)} inputMode="numeric" placeholder={r.budget.jobs ? String(r.budget.jobs) : "Unlimited"} className="h-8 text-sm tabular" aria-invalid={!validJobs} />
               </Field>
               {approve.error && (
                 <p role="alert" className="col-span-2 rounded-md border border-st-failed/30 bg-st-failed/8 px-2.5 py-1.5 text-xs text-pretty text-foreground/90 sm:col-span-3">
@@ -164,7 +170,7 @@ function RequestRow({ r, now, clash, fromSource, onApprove }: { r: MachineReques
             </span>
           )}
           <span className="text-xs text-muted-foreground tabular">
-            {formatCpus(r.budget.cpus)} CPU · {r.budget.memory}
+            {budgetText(r.budget)}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">

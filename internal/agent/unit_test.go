@@ -394,7 +394,7 @@ func keys[V any](m map[string]V) []string { return sortedKeys(m) }
 func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "agent.yaml")
 	c := &Config{Server: "http://pitlane.example:7070/", Token: "secret", Name: "m1",
-		Budget: api.Budget{CPUs: 6, Memory: "16GiB"}, Labels: []string{"gpu"}}
+		Budget: api.Budget{CPUs: 6, Memory: "16GiB", Jobs: 2}, Labels: []string{"gpu"}}
 	if err := c.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestConfigRoundTrip(t *testing.T) {
 		t.Fatalf("mode %v %v", fi.Mode(), err)
 	}
 	raw, _ := os.ReadFile(path)
-	for _, k := range []string{"server:", "token:", "budget:", "cpus: 6", "memory: 16GiB"} {
+	for _, k := range []string{"server:", "token:", "budget:", "cpus: 6", "memory: 16GiB", "jobs: 2"} {
 		if !strings.Contains(string(raw), k) {
 			t.Fatalf("yaml lacks %q:\n%s", k, raw)
 		}
@@ -413,11 +413,17 @@ func TestConfigRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Server != "http://pitlane.example:7070" || got.Budget.CPUs != 6 || got.HelperImage != DefaultHelperImage() ||
-		!strings.HasSuffix(got.WorkDir, filepath.Join(".pitlane", "agent")) || got.Labels[0] != "gpu" {
+		got.Budget.Jobs != 2 || !strings.HasSuffix(got.WorkDir, filepath.Join(".pitlane", "agent")) || got.Labels[0] != "gpu" {
 		t.Fatalf("loaded %+v", got)
 	}
+	if err := os.WriteFile(path, []byte("budget: {cpus: 2, memory: 4GiB, jobs: 0.5}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "budget.jobs") {
+		t.Fatalf("fractional jobs: %v", err)
+	}
 	// A partial config loads (doctor inspects it); Validate and New refuse it.
-	os.WriteFile(path, []byte("server: x\nbudget: {cpus: 0, memory: lots}\n"), 0o600)
+	os.WriteFile(path, []byte("server: x\nbudget: {cpus: 0, memory: lots, jobs: -1}\n"), 0o600)
 	partial, err := LoadConfig(path)
 	if err != nil {
 		t.Fatalf("partial config: %v", err)
@@ -426,7 +432,7 @@ func TestConfigRoundTrip(t *testing.T) {
 		t.Fatal("New accepted an invalid config")
 	}
 	err = partial.Validate()
-	if err == nil || !strings.Contains(err.Error(), "token is required") || !strings.Contains(err.Error(), "budget.memory") {
+	if err == nil || !strings.Contains(err.Error(), "token is required") || !strings.Contains(err.Error(), "budget.memory") || !strings.Contains(err.Error(), "budget.jobs") {
 		t.Fatalf("validation: %v", err)
 	}
 }

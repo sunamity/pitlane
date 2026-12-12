@@ -392,19 +392,22 @@ export interface CancelResult {
 export interface Budget {
   cpus: number
   memory: string
+  jobs?: number
 }
+
+export type BudgetOverride = Budget | { jobs: number; cpus?: never; memory?: never }
 
 export type MachineState = "active" | "draining" | "paused" | (string & {})
 
 export interface Machine {
   org: string
   name: string
-  /** The budget in force: budget_override when set (at most machine_budget without server_budget), else machine_budget. */
+  /** The budget in force: the machine's own with any server overrides applied. */
   budget: Budget
   /** The machine's own budget (its agent config), as it last reported it. */
   machine_budget?: Budget
   /** Set on the server (machines.set_budget): wins over the machine's own until reset. */
-  budget_override?: Budget
+  budget_override?: BudgetOverride
   /** Its agent applies a budget set on the server; without it (older agents) the budget in force is at most its own. */
   server_budget?: boolean
   labels: string[] | null
@@ -416,6 +419,7 @@ export interface Machine {
   jobs: string[] | null
   free_cpus: number
   free_memory: number // bytes
+  free_jobs?: number // absent without a job limit
   last_seen: string
   /** The whole host by the agent's latest sample (absent from older agents). */
   host?: HostStats
@@ -459,7 +463,7 @@ export interface MachineRequest {
 /** machines.approve overrides; empty fields keep what the machine asked for. */
 export interface ApproveRequest {
   name?: string
-  budget?: { cpus?: number; memory?: string }
+  budget?: Partial<Budget>
   labels?: string[]
 }
 

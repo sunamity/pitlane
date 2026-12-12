@@ -168,13 +168,13 @@ func TestMachineJoinLinuxUserAndLeave(t *testing.T) {
 	defer f.Close()
 	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box", Labels: []string{"linux", "big"}}, Token: "machine-secret"}
 	ta := newTestApp(t, nil)
-	code := ta.run("machine", "join", "--server", f.URL, "--code", "C0DE", "--cpus", "6", "--memory", "16GiB", "--label", "linux,big")
+	code := ta.run("machine", "join", "--server", f.URL, "--code", "C0DE", "--cpus", "6", "--memory", "16GiB", "--jobs", "2", "--label", "linux,big")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errb.String())
 	}
 	var jr api.JoinRequest
 	json.Unmarshal(f.CallsOf("machines.join")[0].Body, &jr)
-	if jr.Code != "C0DE" || jr.Name != "box" || jr.Budget.CPUs != 6 || jr.Budget.Memory != "16GiB" || len(jr.Labels) != 2 || f.CallsOf("machines.join")[0].Auth != "" {
+	if jr.Code != "C0DE" || jr.Name != "box" || jr.Budget.CPUs != 6 || jr.Budget.Memory != "16GiB" || jr.Budget.Jobs != 2 || len(jr.Labels) != 2 || f.CallsOf("machines.join")[0].Auth != "" {
 		t.Fatalf("join request %+v", jr)
 	}
 	cfgPath := filepath.Join(ta.home, ".config", "pitlane", "agent.yaml")
@@ -183,6 +183,9 @@ func TestMachineJoinLinuxUserAndLeave(t *testing.T) {
 		t.Fatalf("agent config: %v %v", err, st)
 	}
 	cfg, _ := agent.LoadConfig(cfgPath)
+	if cfg.Budget.Jobs != 2 {
+		t.Fatal("join did not save the requested job limit")
+	}
 	if cfg.Token != "machine-secret" || cfg.Server != f.URL || cfg.Name != "box" || cfg.Budget.Memory != "16GiB" {
 		t.Fatalf("config %+v", cfg)
 	}
@@ -360,14 +363,18 @@ func TestCommandsAgainstFake(t *testing.T) {
 	}
 	cpu, used := 63.4, int64(41<<30)
 	f.Canned["machines.list"] = []api.Machine{
-		{Name: "build-box", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "12GiB"}, FreeCPUs: 4, FreeMem: 12 << 30,
+		{Name: "build-box", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "12GiB", Jobs: 1}, FreeCPUs: 3, FreeMem: 8 << 30, FreeJobs: new(0),
 			Host: &api.HostStats{CPUPercent: &cpu, MemTotal: 57 << 30, MemUsed: &used}},
 		{Name: "mbp-alice", State: "active", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Host: &api.HostStats{Stale: true}},
 		{Name: "old-agent", State: "active", Budget: api.Budget{CPUs: 2, Memory: "4GiB"}},
 	}
 	if out := expect(0, "machines"); !strings.Contains(out, "HOST") || !strings.Contains(out, "63% cpu, 41GiB/57GiB") ||
+		!strings.Contains(out, "4 cpu / 12GiB / 1 job") || !strings.Contains(out, "3 cpu / 8GiB / 0 jobs") ||
 		!strings.Contains(out, "stale") || !regexp.MustCompile(`old-agent\s+active\s+no\s+-\s+2 cpu`).MatchString(out) {
 		t.Fatalf("machines:\n%s", out)
+	}
+	if out := expect(0, "machines", "--json"); !regexp.MustCompile(`"free_jobs":\s*0`).MatchString(out) || strings.Count(out, "free_jobs") != 1 {
+		t.Fatalf("only the capped machine has free_jobs: %s", out)
 	}
 	expect(0, "machine", "drain", "m1")
 	if f.CallsOf("machines.drain")[0].Path["name"] != "m1" {
@@ -391,6 +398,23 @@ func TestCommandsAgainstFake(t *testing.T) {
 	if c := f.CallsOf("machines.set_budget")[1]; string(c.Body) != `{"reset":true}` {
 		t.Fatalf("reset call: %s", c.Body)
 	}
+	f.Canned["machines.set_budget"] = api.Machine{Name: "m1", Budget: api.Budget{CPUs: 8, Memory: "16GiB", Jobs: 1}, BudgetOverride: &api.Budget{Jobs: 1}}
+	if out := expect(0, "machine", "budget", "m1", "--jobs", "1"); !strings.Contains(out, "1 job set on the server") || !strings.Contains(out, "in force: 8 cpu / 16GiB / 1 job") {
+		t.Fatalf("jobs only: %q", out)
+	}
+	expect(0, "machine", "budget", "m1", "--jobs", "2", "--cpus", "4", "--memory", "8GiB")
+	calls := f.CallsOf("machines.set_budget")
+	if string(calls[2].Body) != `{"jobs":1}` || string(calls[3].Body) != `{"cpus":4,"memory":"8GiB","jobs":2}` {
+		t.Fatalf("jobs requests: %s, %s", calls[2].Body, calls[3].Body)
+	}
+	expect(0, "machine", "budget", "m1", "--jobs", "0")
+	if c := f.CallsOf("machines.set_budget")[4]; string(c.Body) != `{"jobs":0}` {
+		t.Fatalf("clear job limit: %s", c.Body)
+	}
+	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "0", "--reset")
+	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "-1")
+	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "1", "--reset")
+	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "1", "--cpus", "2")
 	expect(ExitUsage, "machine", "budget", "m1", "--cpus", "2")
 	expect(ExitUsage, "machine", "budget", "m1", "--reset", "--cpus", "2")
 

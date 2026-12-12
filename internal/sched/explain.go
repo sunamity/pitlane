@@ -176,8 +176,13 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 
 // shortOf says what j lacks on the machine closest to fitting it.
 func (s *State) shortOf(j Job) string {
-	if m := s.closest(j); m != nil && j.Need.CPUs > s.free(m).CPUs+cpuEpsilon {
-		return fmt.Sprintf("needs %s CPU", fmtCPU(j.Need.CPUs))
+	if m := s.closest(j); m != nil {
+		if !m.hasSlot(len(m.Running)) {
+			return "waiting for a free job slot on " + m.Name
+		}
+		if j.Need.CPUs > s.free(m).CPUs+cpuEpsilon {
+			return fmt.Sprintf("needs %s CPU", fmtCPU(j.Need.CPUs))
+		}
 	}
 	return fmt.Sprintf("needs %s memory", api.FormatMem(j.Need.Mem))
 }

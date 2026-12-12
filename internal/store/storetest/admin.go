@@ -179,7 +179,7 @@ func testMachines(t *testing.T, e *env) {
 		t.Fatalf("duplicate name: %s", m2.Name)
 	}
 
-	e.must(e.s.TouchMachine(e.ctx, org, "builder", store.Touch{Budget: api.Budget{CPUs: 6, Memory: "12GiB"}, Version: "v1"}))
+	e.must(e.s.TouchMachine(e.ctx, org, "builder", store.Touch{Budget: api.BudgetUpdate{CPUs: 6, Memory: "12GiB"}, Version: "v1"}))
 	j := e.submit("unit")
 	l := e.claim("builder")
 	if l == nil || l.JobID != j.ID {
@@ -232,7 +232,7 @@ func testMachineBudget(t *testing.T, e *env) {
 	}
 	own, set := api.Budget{CPUs: 1, Memory: "8GiB"}, api.Budget{CPUs: 2, Memory: "6GiB"}
 	ch := e.s.SchedChanges()
-	got, err := e.s.SetMachineBudget(e.ctx, org, m, &set, "admin")
+	got, err := e.s.SetMachineBudget(e.ctx, org, m, new(set.Report()), "admin")
 	e.must(err)
 	if !fired(ch) {
 		t.Fatal("a budget set on the server is a scheduling change")
@@ -251,7 +251,7 @@ func testMachineBudget(t *testing.T, e *env) {
 	// budget): the budget set on the server is in force, whole.
 	reported := api.Budget{CPUs: 1, Memory: "4GiB"}
 	ch = e.s.SchedChanges()
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported, Version: "test", ServerBudget: true}))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported.Report(), Version: "test", ServerBudget: true}))
 	if !fired(ch) {
 		t.Fatal("an agent that applies the server's budget is a scheduling change")
 	}
@@ -267,7 +267,7 @@ func testMachineBudget(t *testing.T, e *env) {
 		t.Fatalf("override: %v %v", b, err)
 	}
 	// Back on an older agent (a downgrade): its own budget caps it again.
-	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported}))
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: reported.Report()}))
 	if list, _ = e.s.Machines(e.ctx, org); list[0].ServerBudget || list[0].Budget != (api.Budget{CPUs: 1, Memory: "4GiB"}) {
 		t.Fatalf("older agent again: %+v", list[0])
 	}
@@ -283,16 +283,69 @@ func testMachineBudget(t *testing.T, e *env) {
 	}
 
 	for _, b := range []api.Budget{{CPUs: 0, Memory: "8GiB"}, {CPUs: 2, Memory: "lots"}, {CPUs: 2}} {
-		_, err = e.s.SetMachineBudget(e.ctx, org, m, &b, "admin")
+		_, err = e.s.SetMachineBudget(e.ctx, org, m, new(b.Report()), "admin")
 		e.wantCode(err, api.CodeBadRequest)
 	}
-	_, err = e.s.SetMachineBudget(e.ctx, org, "ghost", &set, "admin")
+	_, err = e.s.SetMachineBudget(e.ctx, org, "ghost", new(set.Report()), "admin")
 	e.wantCode(err, api.CodeNotFound)
 	_, err = e.s.BudgetOverride(e.ctx, org, "ghost")
 	e.wantCode(err, api.CodeNotFound)
 	evs := e.events(api.EvMachineBudget)
 	if len(evs) != 2 || evs[0].Machine != m || evs[0].Actor != "admin" || evs[0].Data["budget"] == nil || evs[1].Data["reset"] != true {
 		t.Fatalf("events: %+v", evs)
+	}
+}
+
+func testMachineJobLimit(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 8, "16GiB")
+	e.submit("unit")
+	second := e.submit("unit")
+	// The server enforces a jobs-only override even on an older agent.
+	got, err := e.s.SetMachineBudget(e.ctx, org, m, &api.BudgetUpdate{Jobs: new(1)}, "admin")
+	e.must(err)
+	if got.Budget != (api.Budget{CPUs: 8, Memory: "16GiB", Jobs: 1}) || got.FreeJobs == nil || *got.FreeJobs != 1 {
+		t.Fatalf("jobs only: %+v", got)
+	}
+	if e.claim(m) == nil || e.claim(m) != nil || e.job(second.ID).State != api.StateQueued {
+		t.Fatal("only the first job should start")
+	}
+	e.setWaiting(m)
+	_, err = e.submitErr("unit", handoff, ifIdle)
+	e.wantCode(err, api.CodeNoIdleMachine)
+	list, err := e.s.Machines(e.ctx, org)
+	e.must(err)
+	if list[0].FreeJobs == nil || *list[0].FreeJobs != 0 || list[0].FreeCPUs != 6 {
+		t.Fatalf("full despite spare CPU: %+v", list[0])
+	}
+	if l := e.claim(e.join("m2", 8, "16GiB")); l == nil || l.JobID != second.ID {
+		t.Fatal("the second machine should take the waiting job")
+	}
+
+	own := api.Budget{CPUs: 6, Memory: "12GiB", Jobs: 2}
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: own.Report(), ServerBudget: true}))
+	e.submit("unit")
+	if e.claim(m) != nil {
+		t.Fatal("a new agent report must not displace the server limit")
+	}
+	got, err = e.s.SetMachineBudget(e.ctx, org, m, nil, "admin")
+	e.must(err)
+	if got.Budget != own || e.claim(m) == nil {
+		t.Fatalf("reset should free a slot: %+v", got)
+	}
+	e.submit("unit")
+	if e.claim(m) != nil {
+		t.Fatal("the agent limit applies after reset")
+	}
+	own.Jobs = 0
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: own.Report(), ServerBudget: true}))
+	if e.claim(m) == nil {
+		t.Fatal("without a limit a third job fits")
+	}
+	got, err = e.s.SetMachineBudget(e.ctx, org, m, &api.BudgetUpdate{Jobs: new(1)}, "admin")
+	e.must(err)
+	if len(got.Jobs) != 3 || got.FreeJobs == nil || *got.FreeJobs != 0 {
+		t.Fatalf("lowering the limit leaves running jobs alone: %+v", got)
 	}
 }
 

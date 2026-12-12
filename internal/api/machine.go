@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // HeaderAccepted carries LogReply.Accepted on a 409 conflict from machine.log (offset beyond what
@@ -134,15 +137,55 @@ type MachineRequest struct {
 	DecidedBy string    `json:"decided_by,omitempty"` // the admin token that approved or rejected it
 }
 
-// BudgetRequest sets a machine's budget on the server (machines.set_budget). It wins over the
-// budget the machine's own config gives until reset, online or not. CPUs and Memory are both
-// required (Memory in the plain form: 16GiB, 512MiB); Reset alone clears the override, and the
-// machine's own budget applies again. An agent older than this feature keeps asking for work at
-// its own budget, so for it a budget set here can only lower what it runs (Machine.ServerBudget).
-type BudgetRequest struct {
+// UnmarshalYAML keeps fractional job limits from being silently truncated to integers.
+func (b *Budget) UnmarshalYAML(n *yaml.Node) error {
+	var v struct {
+		CPUs   float64
+		Memory string
+		Jobs   any
+	}
+	if err := n.Decode(&v); err != nil {
+		return err
+	}
+	jobs, ok := v.Jobs.(int)
+	if v.Jobs != nil && !ok {
+		return fmt.Errorf("budget.jobs must be an integer")
+	}
+	*b = Budget{CPUs: v.CPUs, Memory: v.Memory, Jobs: jobs}
+	return nil
+}
+
+// BudgetUpdate distinguishes a missing job count (keep it) from zero (clear it).
+type BudgetUpdate struct {
 	CPUs   float64 `json:"cpus,omitempty"`
 	Memory string  `json:"memory,omitempty"`
-	Reset  bool    `json:"reset,omitempty"`
+	Jobs   *int    `json:"jobs,omitempty"`
+}
+
+// Report includes zero so an agent can remove its own limit.
+func (b Budget) Report() BudgetUpdate {
+	return BudgetUpdate{CPUs: b.CPUs, Memory: b.Memory, Jobs: new(b.Jobs)}
+}
+
+// Apply keeps the existing values for fields the caller left out.
+func (u BudgetUpdate) Apply(b Budget) Budget {
+	if u.CPUs != 0 {
+		b.CPUs = u.CPUs
+	}
+	if u.Memory != "" {
+		b.Memory = u.Memory
+	}
+	if u.Jobs != nil {
+		b.Jobs = *u.Jobs
+	}
+	return b
+}
+
+// BudgetRequest updates the CPU/memory pair, the concurrent job limit, or both.
+// Jobs set to zero clears just that override. Reset alone clears all overrides.
+type BudgetRequest struct {
+	BudgetUpdate
+	Reset bool `json:"reset,omitempty"`
 }
 
 // BudgetResult is machines.set_budget's answer: the machine, and warnings when the budget set is
@@ -162,12 +205,12 @@ type StatsReply struct {
 	Budget *Budget `json:"budget,omitempty"`
 }
 
-// ApproveRequest approves a join request. Zero fields keep what the machine asked for; labels,
+// ApproveRequest approves a join request. Omitted fields keep what the machine asked for. Labels,
 // when given, replace its labels.
 type ApproveRequest struct {
-	Name   string   `json:"name,omitempty"`
-	Budget Budget   `json:"budget,omitempty"`
-	Labels []string `json:"labels,omitempty"`
+	Name   string       `json:"name,omitempty"`
+	Budget BudgetUpdate `json:"budget,omitempty"`
+	Labels []string     `json:"labels,omitempty"`
 }
 
 // JoinRequestStatus is machines.request_status's answer: pending, or joined with the machine

@@ -343,14 +343,15 @@ func (s *Server) machinesSetBudget(c *call) (any, error) {
 	if err := decode(c, &req, maxJSON); err != nil {
 		return nil, err
 	}
-	var b *api.Budget
+	var b *api.BudgetUpdate
 	switch {
-	case req.Reset && (req.CPUs != 0 || req.Memory != ""):
-		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus or memory")
-	case !req.Reset && (req.CPUs == 0 || req.Memory == ""):
-		return nil, api.E(api.CodeBadRequest, "", "give both cpus and memory (e.g. 4 and 8GiB), or reset: true for the machine's own budget")
+	case req.Reset && req.BudgetUpdate != (api.BudgetUpdate{}):
+		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus, memory or jobs")
+	case !req.Reset && req.BudgetUpdate == (api.BudgetUpdate{}):
+		return nil, api.E(api.CodeBadRequest, "", "give jobs, both cpus and memory, or reset: true")
 	case !req.Reset:
-		b = &api.Budget{CPUs: req.CPUs, Memory: strings.TrimSpace(req.Memory)}
+		req.Memory = strings.TrimSpace(req.Memory)
+		b = &req.BudgetUpdate
 	}
 	m, err := s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name)
 	if err != nil {
@@ -358,7 +359,7 @@ func (s *Server) machinesSetBudget(c *call) (any, error) {
 	}
 	res := api.BudgetResult{Machine: m}
 	if b != nil {
-		res.Warnings = budgetWarnings(*b, m.Host)
+		res.Warnings = budgetWarnings(b.Apply(api.Budget{}), m.Host)
 	}
 	return res, nil
 }

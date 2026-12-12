@@ -667,8 +667,8 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		} else {
 			add(api.Check{Name: "machine token", OK: true, Detail: fmt.Sprintf("accepted; the server knows this machine as %q", m.Name)})
 			if b := m.BudgetOverride; b != nil {
-				add(api.Check{Name: "budget", OK: true, Detail: fmt.Sprintf("set on the server: %g cpu / %s, not this machine's own %g cpu / %s, until an admin runs `pitlane machine budget %s --reset`",
-					b.CPUs, b.Memory, acfg.Budget.CPUs, acfg.Budget.Memory, m.Name)})
+				add(api.Check{Name: "budget", OK: true, Detail: fmt.Sprintf("set on the server: %s (this machine's own: %s), until an admin runs `pitlane machine budget %s --reset`",
+					budgetText(*b), budgetText(acfg.Budget), m.Name)})
 			}
 		}
 	case err != nil:

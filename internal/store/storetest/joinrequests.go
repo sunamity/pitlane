@@ -76,9 +76,9 @@ func testJoinRequests(t *testing.T, e *env) {
 	_, err = e.s.ApproveJoin(e.ctx, org, r.ID, api.ApproveRequest{}, "admin")
 	e.wantCode(err, api.CodeBadRequest)
 	ch := e.s.Changes()
-	a, err := e.s.ApproveJoin(e.ctx, org, strings.ToLower(r.Verify), api.ApproveRequest{Name: "Studio", Budget: api.Budget{CPUs: 2}}, "admin")
+	a, err := e.s.ApproveJoin(e.ctx, org, strings.ToLower(r.Verify), api.ApproveRequest{Name: "Studio", Budget: api.BudgetUpdate{CPUs: 2, Jobs: new(1)}}, "admin")
 	e.must(err)
-	if a.State != api.RequestApproved || a.Name != "studio" || a.Budget != (api.Budget{CPUs: 2, Memory: "8GiB"}) || a.DecidedBy != "admin" {
+	if a.State != api.RequestApproved || a.Name != "studio" || a.Budget != (api.Budget{CPUs: 2, Memory: "8GiB", Jobs: 1}) || a.DecidedBy != "admin" {
 		t.Fatalf("approved: %+v", a)
 	}
 	select {
@@ -99,7 +99,7 @@ func testJoinRequests(t *testing.T, e *env) {
 	e.join("studio", 1, "1GiB") // the name is taken by then: the next free one, as for an invite
 	st, err = e.collect(r, secret)
 	e.must(err)
-	if st.State != api.RequestJoined || st.Machine == nil || st.Machine.Name != "studio-2" || st.Machine.Budget.CPUs != 2 ||
+	if st.State != api.RequestJoined || st.Machine == nil || st.Machine.Name != "studio-2" || st.Machine.Budget != a.Budget ||
 		strings.Join(st.Machine.Labels, ",") != "mac" || st.Machine.Platform != "darwin/arm64" {
 		t.Fatalf("joined: %+v %+v", st, st.Machine)
 	}
@@ -126,7 +126,7 @@ func testJoinRequests(t *testing.T, e *env) {
 	r2, token2 := e.request("box", "100.64.0.8")
 	_, err = e.s.ApproveJoin(e.ctx, org, r2.Verify, api.ApproveRequest{Name: "Bad Name"}, "admin")
 	e.wantCode(err, api.CodeBadRequest)
-	_, err = e.s.ApproveJoin(e.ctx, org, r2.Verify, api.ApproveRequest{Budget: api.Budget{Memory: "lots"}}, "admin")
+	_, err = e.s.ApproveJoin(e.ctx, org, r2.Verify, api.ApproveRequest{Budget: api.BudgetUpdate{Memory: "lots"}}, "admin")
 	e.wantCode(err, api.CodeBadRequest)
 	_, err = e.s.ApproveJoin(e.ctx, org, r2.Verify, api.ApproveRequest{Labels: []string{"Not A Label"}}, "admin")
 	e.wantCode(err, api.CodeBadRequest)

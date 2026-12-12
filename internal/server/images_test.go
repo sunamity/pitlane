@@ -58,7 +58,7 @@ func (h *harness) leasedBuildJob(commit, mtok string) api.Lease {
 	never := ""
 	h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "app", Scope: "unit", Commit: commit, DedupeKey: &never}, &api.SubmitResult{})
 	var l api.Lease
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 2000, Running: []string{}}, &l)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 2000, Running: []string{}}, &l)
 	if l.Spec.ImageBuild == nil {
 		h.t.Fatalf("lease without image_build: %+v", l.Spec)
 	}

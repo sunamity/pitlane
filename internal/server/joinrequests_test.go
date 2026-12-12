@@ -147,6 +147,30 @@ func TestJoinRequestApprove(t *testing.T) {
 	}
 }
 
+func TestApprovedLimitSurvivesOlderAgent(t *testing.T) {
+	h := newHarness(t)
+	r, token := h.askToken("m1")
+	h.call("POST", "/v1/machines/requests/"+r.Verify+"/approve", h.admin,
+		api.ApproveRequest{Budget: api.BudgetUpdate{Jobs: new(2)}}, &api.MachineRequest{})
+	if st := h.pollStatus(r.ID, r.Secret, 0); st.Machine == nil || st.Machine.Budget.Jobs != 2 {
+		t.Fatalf("approved: %+v", st.Machine)
+	}
+	report := api.BudgetUpdate{CPUs: 3, Memory: "6GiB"}
+	for _, jobs := range []*int{nil, new(0)} {
+		report.Jobs = jobs
+		h.call("POST", "/v1/machine/lease", token, api.LeaseRequest{Budget: report}, nil)
+		var m api.Machine
+		h.call("GET", "/v1/machine", token, nil, &m)
+		want := 2
+		if jobs != nil {
+			want = 0
+		}
+		if m.Budget != (api.Budget{CPUs: 3, Memory: "6GiB", Jobs: want}) || *m.MachineBudget != m.Budget {
+			t.Fatalf("report %+v: %+v", report, m)
+		}
+	}
+}
+
 func TestJoinRequestRejectAndReplace(t *testing.T) {
 	h := newHarness(t)
 	r := h.ask("box")

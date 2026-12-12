@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+// Room is the capacity left after placing a job, including whether another slot is open.
+type Room struct {
+	Resources
+	Slot bool
+}
+
 // Shadow is the reservation that keeps backfill from starving the head job.
 type Shadow struct {
 	Head    Job    // the first job in serving order that fits no machine right now
@@ -12,7 +18,7 @@ type Shadow struct {
 	// At is the shadow time: when Machine is predicted to have room for the head. Extra is the
 	// room left there at that time once the head runs.
 	At    time.Time
-	Extra Resources
+	Extra Room
 	// Fallback is the reserve_after rule, used when what the head waits on has no predicted end
 	// (no estimate and no timeout): Machine takes nothing queued behind the head.
 	Fallback bool
@@ -99,27 +105,30 @@ func (s *State) releases(m *Machine) []release {
 // freeing rel (in releaseOrder) over time, has room for need, and the room left over then. ok is
 // false if that depends on an end that is unknown, or it never has room. The host's memory
 // counts too (roomFor), in the room left over as well.
-func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources) (time.Time, Resources, bool) {
-	left := func(used Resources) Resources {
+func (s *State) roomAt(m *Machine, used Resources, rel []release, need Resources) (time.Time, Room, bool) {
+	// Each running or planned job has one release, even when its end is unknown.
+	running := len(rel)
+	left := func(used Resources) Room {
 		x := s.capacity(m).sub(used).sub(need)
 		if room, ok := s.hostRoom(m); ok {
 			x.Mem = min(x.Mem, room-(used.Mem-m.Used.Mem)-need.Mem)
 		}
-		return x
+		return Room{Resources: x, Slot: m.hasSlot(running + 1)}
 	}
-	if s.roomFor(m, used, need) {
+	if s.roomFor(m, running, used, need) {
 		return s.Now, left(used), true
 	}
 	for _, r := range rel {
 		if !r.ok {
 			break
 		}
+		running--
 		used = used.sub(r.holds)
-		if s.roomFor(m, used, need) {
+		if s.roomFor(m, running, used, need) {
 			return later(r.at, s.Now), left(used), true
 		}
 	}
-	return time.Time{}, Resources{}, false
+	return time.Time{}, Room{}, false
 }
 
 // current is what each machine (by index) holds now and frees over time.
@@ -135,7 +144,7 @@ func (s *State) current() ([]Resources, [][]release) {
 // soonest is the machine (index into Machines) predicted to have room for j first, given what
 // each holds (used) and frees over time (rel), when, and the room left there then; k is -1 when
 // no end it would wait on is known. able reports whether any machine could ever fit j.
-func (s *State) soonest(j Job, used []Resources, rel [][]release) (k int, at time.Time, extra Resources, able bool) {
+func (s *State) soonest(j Job, used []Resources, rel [][]release) (k int, at time.Time, extra Room, able bool) {
 	k = -1
 	for n := range s.Machines {
 		m := &s.Machines[n]
@@ -227,18 +236,20 @@ func (s *State) reservation() *Shadow {
 	return nil
 }
 
-// closest is the machine that could fit j once idle and is closest to fitting it now (smallest
-// relative shortfall; ties by name), nil if none could.
+// closest prefers a machine with a free slot, then the smallest CPU/memory shortfall.
+// Ties go by name. It returns nil when no machine could fit j even once idle.
 func (s *State) closest(j Job) *Machine {
 	var best *Machine
-	bestShort := 0.0
+	bestSlot, bestShort := false, 0.0
 	for i := range s.Machines {
 		m := &s.Machines[i]
 		if !s.everFits(m, j) {
 			continue
 		}
-		if short := shortfall(s.free(m), j.Need); best == nil || short < bestShort {
-			best, bestShort = m, short
+		slot := m.hasSlot(len(m.Running))
+		short := shortfall(s.free(m), j.Need)
+		if best == nil || (slot && !bestSlot) || (slot == bestSlot && short < bestShort) {
+			best, bestSlot, bestShort = m, slot, short
 		}
 	}
 	return best

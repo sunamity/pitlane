@@ -14,7 +14,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { AddMachineDialog } from "@/components/add-machine-dialog"
-import { budgetText, MachineBudgetDialog } from "@/components/machine-budget-dialog"
+import { MachineBudgetDialog } from "@/components/machine-budget-dialog"
 import { PendingRequests } from "@/components/pending-requests"
 import { EmptyState, LoadError } from "@/components/load-error"
 import { LabelChip, Labels, useCopy } from "@/components/bits"
@@ -28,7 +28,7 @@ import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
 import { jobTotal, parseSize, type HostStats, type Job, type Machine } from "@/lib/api/types"
-import { formatAgo, formatBytes, formatCpus, formatDuration, formatGiB } from "@/lib/format"
+import { budgetText, formatAgo, formatBytes, formatCpus, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
 import { jobLabel } from "@/components/job-name"
 import { toastError } from "@/lib/errors"
@@ -208,7 +208,7 @@ function MachineMenu({ m }: { m: Machine }) {
               <DropdownMenuItem onSelect={() => setEditing(true)}>
                 <SlidersHorizontalIcon />
                 <span className="grid">
-                  Edit budget…<span className="text-2xs text-muted-foreground">CPUs and memory Pitlane may use here</span>
+                  Edit budget…<span className="text-2xs text-muted-foreground">CPU, memory and concurrent jobs</span>
                 </span>
               </DropdownMenuItem>
               <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(true)}>
@@ -334,6 +334,11 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
           <Bar label="Memory" aria={`${m.name} memory reserved`} value={gib(usedMem)} total={gib(mem)} segments={segs((t) => gib(t.memory), "GiB")}>
             <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(mem)} GiB
           </Bar>
+          {m.budget.jobs != null && (
+            <Bar label="Jobs" aria={`${m.name} job slots reserved`} value={Math.min(m.jobs?.length ?? 0, m.budget.jobs)} total={m.budget.jobs}>
+              <span className="text-foreground">{m.jobs?.length ?? 0}</span> of {m.budget.jobs} · {m.free_jobs} free
+            </Bar>
+          )}
           {m.budget_override &&
             (budgetCapped(m) ? (
               <p className="text-2xs text-muted-foreground tabular" data-budget-set data-budget-capped title="This machine's agent does not apply a budget set on the server: it takes work up to its own budget until it is upgraded">
@@ -394,6 +399,9 @@ export function MachinesPage() {
   // Machines whose room the scheduler keeps for a waiting job (others are "held for #N").
   const held = new Map([...heldMachines(queued)].map(([m, j]) => [m, jobLabel(j)]))
   const online = ms.filter((m) => m.online)
+  const limited = online.filter((m) => m.budget.jobs != null)
+  const totalSlots = limited.reduce((a, m) => a + (m.budget.jobs ?? 0), 0)
+  const freeSlots = limited.reduce((a, m) => a + (m.free_jobs ?? 0), 0)
   const totalCpu = online.reduce((a, m) => a + m.budget.cpus, 0)
   const usedCpu = online.reduce((a, m) => a + m.budget.cpus - m.free_cpus, 0)
   const totalMem = online.reduce((a, m) => a + parseSize(m.budget.memory), 0)
@@ -442,6 +450,7 @@ export function MachinesPage() {
               )}
               <span data-summary-budget>
                 Pitlane reserved <span className="text-foreground">{formatCpus(usedCpu)}</span> of {totalCpu} CPU, <span className="text-foreground">{formatGiB(usedMem)}</span> of {formatGiB(totalMem)} GiB
+                {totalSlots > 0 && ` · ${freeSlots} of ${totalSlots} job slots free${limited.length < online.length ? " on capped machines" : ""}`}
               </span>
             </p>
           </div>
@@ -484,5 +493,5 @@ export function MachinesPage() {
 /** An older agent takes work only up to its own budget, so a server budget above it shows as held. */
 function budgetCapped(m: Machine): boolean {
   const o = m.budget_override
-  return !!o && !m.server_budget && (m.budget.cpus < o.cpus || parseSize(m.budget.memory) < parseSize(o.memory))
+  return o?.cpus !== undefined && !m.server_budget && (m.budget.cpus < o.cpus || parseSize(m.budget.memory) < parseSize(o.memory))
 }

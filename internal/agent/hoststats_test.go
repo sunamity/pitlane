@@ -320,7 +320,7 @@ func TestServerBudget(t *testing.T) {
 		t.Fatal("room under the budget set on the server")
 	}
 	mu.Lock()
-	if leases[0].Budget != own || !leases[0].ServerBudget {
+	if leases[0].Budget.Apply(api.Budget{Jobs: 1}) != own || !leases[0].ServerBudget {
 		t.Errorf("lease polls report the machine's own budget and that the agent applies the server's: %+v", leases[0])
 	}
 	srvBudget = nil // reset on the server
@@ -334,5 +334,26 @@ func TestServerBudget(t *testing.T) {
 	}
 	if a.cfg.Budget != own {
 		t.Fatalf("the config's budget changed: %+v", a.cfg.Budget)
+	}
+}
+
+func TestAgentJobSlots(t *testing.T) {
+	a := &Agent{cfg: &Config{Budget: api.Budget{CPUs: 4, Memory: "8GiB", Jobs: 1}}, budgetMem: 8 << 30,
+		logger: log.New(io.Discard, "", 0), wake: make(chan struct{}, 1),
+		running: map[string]*runningJob{"j1": {lease: &api.Lease{SchedCost: &api.Resources{CPUs: 1, Memory: 1 << 30}}}}}
+	if a.hasCapacity() {
+		t.Fatal("the config allows only one job")
+	}
+	a.learnBudget(&api.Budget{Jobs: 2})
+	if !a.hasCapacity() || len(a.wake) == 0 {
+		t.Fatal("raising just the job limit must wake the poller")
+	}
+	a.learnBudget(&api.Budget{CPUs: 8, Memory: "16GiB"})
+	if a.hasCapacity() {
+		t.Fatal("a CPU/memory override must preserve the configured limit")
+	}
+	a.learnBudget(nil)
+	if a.hasCapacity() {
+		t.Fatal("reset must respect the configured limit")
 	}
 }

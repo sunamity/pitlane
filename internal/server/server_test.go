@@ -113,7 +113,7 @@ func TestJobLifecycle(t *testing.T) {
 	leaseCh := make(chan api.Lease, 1)
 	go func() {
 		var l api.Lease
-		h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 20000, Running: []string{}}, &l)
+		h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 20000, Running: []string{}}, &l)
 		leaseCh <- l
 	}()
 	waitUntil(t, func() bool {

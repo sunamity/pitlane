@@ -10,13 +10,11 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import * as api from "@/lib/api/client"
-import { parseSize, type Budget, type Machine } from "@/lib/api/types"
-import { formatCpus, formatGiB } from "@/lib/format"
+import { parseSize, type Budget, type BudgetOverride, type Machine } from "@/lib/api/types"
+import { budgetText, formatGiB } from "@/lib/format"
 
 /** The memory form the server takes for a budget (store.CheckBudget). */
 const PLAIN_SIZE = /^[0-9]+(\.[0-9]+)?(KiB|MiB|GiB|TiB|K|M|G)$/
-
-export const budgetText = (b: Budget) => `${formatCpus(b.cpus)} CPU · ${b.memory}`
 
 /** A size exactly, in the form the server takes: as stored when it is in that form already, else in the largest unit that divides it (a decimal of GiB if none does). */
 function exactSize(s: string): string {
@@ -29,7 +27,7 @@ function exactSize(s: string): string {
 }
 
 /** The budget the dialog starts from and Save must differ from: the one set here, else the machine's own. */
-const startBudget = (m: Machine): Budget => m.budget_override ?? m.machine_budget ?? m.budget
+const startBudget = (m: Machine): Budget => ({ ...(m.machine_budget ?? m.budget), ...m.budget_override })
 
 /** What caps the machine's jobs: the container runtime's VM on macOS, else the host. Unknown before its first host sample. */
 function hostTotals(m: Machine): { what: string; cpus?: number; mem?: number } | undefined {
@@ -44,8 +42,9 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
   const qc = useQueryClient()
   const [cpus, setCpus] = React.useState("")
   const [memory, setMemory] = React.useState("")
+  const [jobs, setJobs] = React.useState("")
   const save = useMutation({
-    mutationFn: (r: { cpus: number; memory: string } | { reset: true }) => api.machinesSetBudget(m!.name, r),
+    mutationFn: (r: BudgetOverride | { reset: true }) => api.machinesSetBudget(m!.name, r),
     onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: ["machines"] })
       toast(res.budget_override ? `${res.name}: ${budgetText(res.budget_override)}` : `${res.name} uses its own budget`, {
@@ -60,6 +59,7 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
       const b = startBudget(m)
       setCpus(String(b.cpus))
       setMemory(exactSize(b.memory))
+      setJobs(String(m.budget_override?.jobs ?? ""))
       save.reset()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -69,12 +69,16 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
   const host = m ? hostTotals(m) : undefined
   const nCpus = Number(cpus)
   const mem = memory.trim()
-  const valid = cpus.trim() !== "" && nCpus > 0 && PLAIN_SIZE.test(mem)
+  const nJobs = Number(jobs)
+  const start = m ? startBudget(m) : undefined
+  const validJobs = jobs === "" || (/^\d+$/.test(jobs) && Number.isSafeInteger(nJobs) && nJobs > 0)
+  const valid = cpus.trim() !== "" && nCpus > 0 && PLAIN_SIZE.test(mem) && validJobs
   const memBytes = valid ? parseSize(mem) : 0
   const over = valid && !!host && ((!!host.cpus && nCpus > host.cpus) || (!!host.mem && memBytes > host.mem))
   // Saving the budget it starts from would change nothing, or freeze the machine's own as one set here.
-  const start = m ? startBudget(m) : undefined
-  const unchanged = valid && !!start && nCpus === start.cpus && memBytes === parseSize(start.memory)
+  const pairChanged = !!start && (nCpus !== start.cpus || memBytes !== parseSize(start.memory))
+  const jobsChanged = nJobs !== (m?.budget_override?.jobs ?? 0)
+  const unchanged = !pairChanged && !jobsChanged
   // Its agent asks for work up to its own budget: older than this feature, or not polled since its upgrade.
   const old = m && !m.server_budget
   const hostLine = host && [host.cpus && `${host.cpus} CPU`, host.mem && `${formatGiB(host.mem)} GiB`].filter(Boolean).join(" · ")
@@ -90,7 +94,8 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
             className="contents"
             onSubmit={(e) => {
               e.preventDefault()
-              if (valid) save.mutate({ cpus: nCpus, memory: mem })
+              if (!valid || unchanged || save.isPending) return
+              save.mutate(pairChanged ? { cpus: nCpus, memory: mem, jobs: jobsChanged ? nJobs : undefined } : { jobs: nJobs })
             }}
           >
             <div className="grid grid-cols-2 gap-3 px-5 py-4">
@@ -99,6 +104,9 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
               </Field>
               <Field label="Memory">
                 <Input value={memory} onChange={(e) => setMemory(e.target.value)} placeholder="8GiB" className="h-8 text-sm" aria-invalid={mem !== "" && !PLAIN_SIZE.test(mem)} />
+              </Field>
+              <Field label="Maximum concurrent jobs" className="col-span-2" hint={!validJobs ? "Enter a positive whole number or leave blank." : m.budget_override?.jobs ? "Clear to use the machine’s own limit." : undefined}>
+                <Input value={jobs} onChange={(e) => setJobs(e.target.value)} inputMode="numeric" placeholder={own?.jobs ? String(own.jobs) : "Unlimited"} className="h-8 text-sm tabular" aria-invalid={!validJobs} />
               </Field>
               <p className="col-span-2 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-muted-foreground tabular" data-budget-hint>
                 {hostLine && (
@@ -116,7 +124,7 @@ export function MachineBudgetDialog({ m, onOpenChange }: { m: Machine | null; on
               )}
               {old && (
                 <p data-budget-old className="col-span-2 text-2xs text-pretty text-muted-foreground">
-                  {m.name}'s agent asks for work only up to its own budget: until it is upgraded, a budget set here can only lower it.
+                  {m.name}'s agent asks for work only up to its own CPU and memory budget: until it is upgraded, a budget set here can only lower it. The job limit always applies.
                 </p>
               )}
               {save.error && (

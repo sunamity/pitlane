@@ -22,7 +22,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Your working tree:** runs the checkout as it is, uncommitted changes included. No push, no CI round trip.
 - **Services and caches:** Postgres or any container beside the job, with readiness checks, and cache volumes per project. A cache can sync a subdirectory between machines through the server, so a new machine starts warm.
 - **No registry:** machines build the image from your repository and share it through the server.
-- **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, per-machine class limits and each host's free memory.
+- **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, per-machine job and class limits and each host's free memory.
 - **Sharded suites:** one scope fans out into N shard jobs on different machines at once (`shards: N`, `PITLANE_SHARD` of `PITLANE_SHARDS`); the run passes when every shard does, and one exit code and one view cover them.
 - **Predictable queue:** every queued job says why it waits and when and where it should start.
 - **Live:** logs stream to the CLI and the web UI. Exit codes and output files come back.
@@ -67,6 +67,8 @@ curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=<co
 pitlane run --project web-app --scope unit
 pitlane run --project web-app -- npm test -- -t checkout
 ```
+
+To run at most one job at a time on a particular machine, use `pitlane machine budget NAME --jobs 1` or set `budget.jobs: 1` in its agent config. Use `pitlane machine budget NAME --jobs 0` to restore just the machine’s own job limit. Other machines keep their own capacity. By default only resource budgets and scheduling rules constrain concurrency.
 
 A project spec:
 

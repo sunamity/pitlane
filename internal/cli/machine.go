@@ -19,6 +19,25 @@ import (
 	"github.com/sunamity/pitlane/internal/client"
 )
 
+func jobCount(n int) string {
+	if n == 1 {
+		return "1 job"
+	}
+	return fmt.Sprintf("%d jobs", n)
+}
+
+// budgetText also formats partial server overrides.
+func budgetText(b api.Budget) string {
+	if b.CPUs == 0 && b.Jobs > 0 {
+		return jobCount(b.Jobs)
+	}
+	s := fmt.Sprintf("%g cpu / %s", b.CPUs, dash(b.Memory))
+	if b.Jobs > 0 {
+		s += " / " + jobCount(b.Jobs)
+	}
+	return s
+}
+
 func (a *App) cmdMachines(ctx context.Context, args []string) int {
 	cf := a.newFlags("machines", "")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
@@ -46,8 +65,12 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 				online = "polling"
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%g cpu / %s\t%g cpu / %s\t%s\t%d\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),
-			m.Budget.CPUs, dash(m.Budget.Memory), m.FreeCPUs, api.FormatSize(m.FreeMem), dash(strings.Join(m.Labels, ",")),
+		free := fmt.Sprintf("%g cpu / %s", m.FreeCPUs, api.FormatSize(m.FreeMem))
+		if m.FreeJobs != nil {
+			free += " / " + jobCount(*m.FreeJobs)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),
+			budgetText(m.Budget), free, dash(strings.Join(m.Labels, ",")),
 			len(m.Jobs), dash(m.Platform), ago(m.LastSeen))
 	}
 	tw.Flush()
@@ -76,7 +99,7 @@ func hostSummary(h *api.HostStats) string {
 	return dash(strings.Join(parts, ", "))
 }
 
-const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | budget NAME --cpus N --memory 8GiB|--reset | remove NAME"
+const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | budget NAME [--cpus N --memory 8GiB] [--jobs N]|--reset | remove NAME"
 
 func (a *App) cmdMachine(ctx context.Context, args []string) int {
 	if len(args) == 0 {
@@ -202,12 +225,13 @@ func (a *App) physicalMemory(ctx context.Context) int64 {
 }
 
 func (a *App) machineJoin(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine join", "--server URL [--code CODE | --code - | --wait 30m] [--name N] [--cpus C] [--memory 8GiB] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]\n\nWithout a join code it asks the server to join and waits for an admin to approve (`pitlane machine approve CODE`).")
+	cf := a.newFlags("machine join", "--server URL [--code CODE | --code - | --wait 30m] [--name N] [--cpus C] [--memory 8GiB] [--jobs N] [--label l]... [--docker-host unix:///path] [--helper-image REF] [--no-service] [--skip-if-joined]\n\nWithout a join code it asks the server to join and waits for an admin to approve (`pitlane machine approve CODE`).")
 	code := cf.String("code", "", "join code from `pitlane machine invite`; - reads it from stdin. Better kept off the command line: the PITLANE_JOIN_CODE environment variable")
 	wait := cf.Duration("wait", 30*time.Minute, "without a join code: how long to wait for an admin to approve the join request")
 	name := cf.String("name", "", "machine name (default: host name)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: all)")
 	memory := cf.String("memory", "", "memory jobs may use (default: half the RAM)")
+	jobs := cf.Int("jobs", 0, "maximum concurrent jobs (0: unlimited)")
 	var labels multi
 	labels.split = true
 	cf.Var(&labels, "label", "machine label (repeatable)")
@@ -230,6 +254,9 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	}
 	if cf.c.server == "" {
 		return a.usageErr(cf, "--server is required")
+	}
+	if *jobs < 0 {
+		return a.usageErr(cf, "--jobs must be non-negative")
 	}
 	if *code == "" && *wait <= 0 {
 		return a.usageErr(cf, "--wait must be positive")
@@ -266,6 +293,8 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 						old.Budget.CPUs = *cpus
 					case "memory":
 						old.Budget.Memory = *memory
+					case "jobs":
+						old.Budget.Jobs = *jobs
 					case "label":
 						old.Labels = labels.vals
 					case "docker-host":
@@ -283,9 +312,12 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 				if err := old.Save(path); err != nil {
 					return a.fail(cf.c, err)
 				}
-				if b := m.BudgetOverride; b != nil && (slices.Contains(updated, "cpus") || slices.Contains(updated, "memory")) {
+				if b := m.BudgetOverride; b != nil && b.CPUs > 0 && (slices.Contains(updated, "cpus") || slices.Contains(updated, "memory")) {
 					fmt.Fprintf(a.Stderr, "warning: the server sets this machine's budget (%g cpu / %s), which wins until an admin resets it "+
 						"(`pitlane machine budget %s --reset`); --cpus and --memory change only the machine's own\n", b.CPUs, b.Memory, m.Name)
+				}
+				if b := m.BudgetOverride; b != nil && b.Jobs > 0 && slices.Contains(updated, "jobs") {
+					fmt.Fprintf(a.Stderr, "warning: the server limits this machine to %s until an admin runs `pitlane machine budget %s --jobs 0`\n", jobCount(b.Jobs), m.Name)
 				}
 				result := map[string]any{"already_joined": true, "machine": m, "config": path, "updated": updated}
 				if !a.startAgent(ctx, cf.c, old, *noService, result) {
@@ -343,7 +375,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	}
 	cl := client.New(client.Config{Server: server})
 	cl.UserAgent = "pitlane-cli/" + Version
-	budget := api.Budget{CPUs: *cpus, Memory: *memory}
+	budget := api.Budget{CPUs: *cpus, Memory: *memory, Jobs: *jobs}
 	platform := a.GOOS + "/" + runtime.GOARCH
 	var res api.JoinResult
 	var err error
@@ -383,7 +415,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 		a.printJSON(result)
 		return 0
 	}
-	fmt.Fprintf(a.Stdout, "Joined as %q (%g cpus, %s). Agent config: %s\n", cfg.Name, budget.CPUs, budget.Memory, path)
+	fmt.Fprintf(a.Stdout, "Joined as %q (%s). Agent config: %s\n", cfg.Name, budgetText(budget), path)
 	if *noService {
 		fmt.Fprintln(a.Stdout, "Start the agent with: pitlane agent")
 	}
@@ -470,7 +502,7 @@ func (a *App) machineRequests(ctx context.Context, args []string) int {
 	tw := a.table()
 	fmt.Fprintln(tw, "VERIFY\tNAME\tPLATFORM\tBUDGET\tLABELS\tSOURCE\tAGE")
 	for _, r := range rs {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%g cpu / %s\t%s\t%s\t%s\n", r.Verify, r.Name, dash(r.Platform), r.Budget.CPUs, r.Budget.Memory,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Verify, r.Name, dash(r.Platform), budgetText(r.Budget),
 			dash(strings.Join(r.Labels, ",")), r.Source, ago(r.CreatedAt))
 	}
 	tw.Flush()
@@ -478,10 +510,11 @@ func (a *App) machineRequests(ctx context.Context, args []string) int {
 }
 
 func (a *App) machineApprove(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine approve", "CODE [--name N] [--cpus C] [--memory 8GiB] [--label l]...  (CODE: the verification code the machine shows, e.g. KITE-4821; labels replace the requested ones)")
+	cf := a.newFlags("machine approve", "CODE [--name N] [--cpus C] [--memory 8GiB] [--jobs N] [--label l]...  (CODE: the verification code the machine shows, e.g. KITE-4821; labels replace the requested ones)")
 	name := cf.String("name", "", "machine name (default: the requested one)")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use (default: the requested budget)")
 	memory := cf.String("memory", "", "memory jobs may use (default: the requested budget)")
+	jobs := cf.Int("jobs", 0, "maximum concurrent jobs (default: as requested, 0: unlimited)")
 	var labels multi
 	labels.split = true
 	cf.Var(&labels, "label", "machine label, replacing the requested labels (repeatable)")
@@ -494,12 +527,18 @@ func (a *App) machineApprove(ctx context.Context, args []string) int {
 			return a.usageErr(cf, "%v", err)
 		}
 	}
+	if *jobs < 0 {
+		return a.usageErr(cf, "--jobs must be non-negative")
+	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	var r api.MachineRequest
-	req := api.ApproveRequest{Name: *name, Budget: api.Budget{CPUs: *cpus, Memory: *memory}, Labels: labels.vals}
+	req := api.ApproveRequest{Name: *name, Budget: api.BudgetUpdate{CPUs: *cpus, Memory: *memory}, Labels: labels.vals}
+	if given(cf)["jobs"] {
+		req.Budget.Jobs = jobs
+	}
 	if err := c.Do(ctx, "machines.approve", map[string]string{"code": pos[0]}, nil, req, &r); err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -507,7 +546,7 @@ func (a *App) machineApprove(ctx context.Context, args []string) int {
 		a.printJSON(r)
 		return 0
 	}
-	fmt.Fprintf(a.Stdout, "Approved %s: %q (%g cpu / %s) joins at its next poll.\n", r.Verify, r.Name, r.Budget.CPUs, r.Budget.Memory)
+	fmt.Fprintf(a.Stdout, "Approved %s: %q (%s) joins at its next poll.\n", r.Verify, r.Name, budgetText(r.Budget))
 	return 0
 }
 
@@ -655,26 +694,36 @@ func (a *App) machineLeave(ctx context.Context, args []string) int {
 // machineBudget sets a machine's budget on the server (machines.set_budget), or resets it to the
 // machine's own.
 func (a *App) machineBudget(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine budget", "NAME --cpus N --memory 8GiB | NAME --reset\n\nA budget set on the server wins over the machine's own (its agent config) until --reset.")
+	cf := a.newFlags("machine budget", "NAME [--cpus N --memory 8GiB] [--jobs N] | NAME --reset\n\nA budget set on the server wins over the machine's own (its agent config) until --reset.")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use")
 	memory := cf.String("memory", "", "memory jobs may use (e.g. 8GiB)")
-	reset := cf.Bool("reset", false, "go back to the machine's own budget")
+	jobs := cf.Int("jobs", 0, "maximum concurrent jobs on this machine (0: clear only the job limit override)")
+	reset := cf.Bool("reset", false, "clear all overrides and use the machine's own budget")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
 	}
+	set := given(cf)
+	pair := set["cpus"] || set["memory"]
 	switch {
-	case *reset && (*cpus != 0 || *memory != ""):
-		return a.usageErr(cf, "--reset takes no --cpus or --memory")
-	case !*reset && (*cpus <= 0 || *memory == ""):
-		return a.usageErr(cf, "give both --cpus and --memory, or --reset")
+	case *reset && (pair || set["jobs"]):
+		return a.usageErr(cf, "--reset takes no --cpus, --memory or --jobs")
+	case set["jobs"] && *jobs < 0:
+		return a.usageErr(cf, "--jobs must be non-negative")
+	case pair && (*cpus <= 0 || *memory == ""):
+		return a.usageErr(cf, "give both --cpus and --memory")
+	case !*reset && !pair && !set["jobs"]:
+		return a.usageErr(cf, "give --jobs, both --cpus and --memory, or --reset")
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	var res api.BudgetResult
-	req := api.BudgetRequest{CPUs: *cpus, Memory: *memory, Reset: *reset}
+	req := api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: *cpus, Memory: *memory}, Reset: *reset}
+	if set["jobs"] {
+		req.Jobs = jobs
+	}
 	if err := c.Do(ctx, "machines.set_budget", map[string]string{"name": pos[0]}, nil, req, &res); err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -682,9 +731,9 @@ func (a *App) machineBudget(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.Stderr, "warning: %s\n", w)
 	}
 	m := res.Machine
-	if m.BudgetOverride != nil && !m.ServerBudget {
+	if m.BudgetOverride != nil && m.BudgetOverride.CPUs > 0 && !m.ServerBudget {
 		fmt.Fprintf(a.Stderr, "note: %s's agent does not apply budgets set on the server (older than this feature, or not polled since its upgrade): "+
-			"until it is upgraded it is counted at no more than its own, so this can only lower its budget\n", m.Name)
+			"until it is upgraded this can only lower its CPU and memory budgets\n", m.Name)
 	}
 	if cf.c.json {
 		a.printJSON(res)
@@ -692,15 +741,14 @@ func (a *App) machineBudget(ctx context.Context, args []string) int {
 	}
 	own := "unknown"
 	if m.MachineBudget != nil {
-		own = fmt.Sprintf("%g cpu / %s", m.MachineBudget.CPUs, m.MachineBudget.Memory)
+		own = budgetText(*m.MachineBudget)
 	}
 	if m.BudgetOverride == nil {
-		fmt.Fprintf(a.Stdout, "%s: %g cpu / %s, the machine's own.\n", m.Name, m.Budget.CPUs, m.Budget.Memory)
+		fmt.Fprintf(a.Stdout, "%s: %s, the machine's own.\n", m.Name, budgetText(m.Budget))
 		return 0
 	}
-	set := m.BudgetOverride
-	fmt.Fprintf(a.Stdout, "%s: %g cpu / %s set on the server until `pitlane machine budget %s --reset` (the machine's own: %s); in force: %g cpu / %s.\n",
-		m.Name, set.CPUs, set.Memory, m.Name, own, m.Budget.CPUs, m.Budget.Memory)
+	fmt.Fprintf(a.Stdout, "%s: %s set on the server until `pitlane machine budget %s --reset` (the machine's own: %s); in force: %s.\n",
+		m.Name, budgetText(*m.BudgetOverride), m.Name, own, budgetText(m.Budget))
 	return 0
 }
 

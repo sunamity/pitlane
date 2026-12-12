@@ -33,7 +33,7 @@ func shardedHarness(t *testing.T) (h *harness, commit string, machines [2]string
 func (h *harness) lease(machine string) api.Lease {
 	h.t.Helper()
 	var l api.Lease
-	resp, data := h.do("POST", "/v1/machine/lease", machine, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Running: []string{}})
+	resp, data := h.do("POST", "/v1/machine/lease", machine, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, Running: []string{}})
 	if resp.StatusCode == 200 {
 		if err := json.Unmarshal(data, &l); err != nil {
 			h.t.Fatal(err)

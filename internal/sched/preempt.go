@@ -64,14 +64,14 @@ func (s *State) Preempt() []Victim {
 			used := m.Used
 			p := plan{machine: m.Name}
 			for _, r := range cands {
-				if s.roomFor(m, used, h.Need) {
+				if s.roomFor(m, len(m.Running)-len(p.ids), used, h.Need) {
 					break
 				}
 				used = used.sub(r.holds())
 				p.ids = append(p.ids, r.ID)
 				p.lost += s.Now.Sub(r.Started).Seconds()
 			}
-			if len(p.ids) == 0 || !s.roomFor(m, used, h.Need) {
+			if len(p.ids) == 0 || !s.roomFor(m, len(m.Running)-len(p.ids), used, h.Need) {
 				continue
 			}
 			if best == nil || len(p.ids) < len(best.ids) || (len(p.ids) == len(best.ids) && p.lost < best.lost) {

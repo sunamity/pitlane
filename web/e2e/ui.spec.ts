@@ -349,7 +349,7 @@ test("a machine without a join code asks to join; the admin approves it under Pe
   const home = mkdtempSync(join(tmpdir(), "pitlane-req-"))
   const child = spawn(
     env("PITLANE_E2E_BIN"),
-    ["machine", "join", "--server", env("PITLANE_E2E_URL"), "--name", name, "--cpus", "1", "--memory", "1GiB", "--label", "asked", "--no-service", "--helper-image", env("PITLANE_E2E_IMAGE"), "--wait", "3m"],
+    ["machine", "join", "--server", env("PITLANE_E2E_URL"), "--name", name, "--cpus", "1", "--memory", "1GiB", "--jobs", "3", "--label", "asked", "--no-service", "--helper-image", env("PITLANE_E2E_IMAGE"), "--wait", "3m"],
     { env: { ...process.env, HOME: home, XDG_CONFIG_HOME: `${home}/.config`, PITLANE_SERVER: "", PITLANE_TOKEN: "", PITLANE_JOIN_CODE: "" } },
   )
   let out = ""
@@ -395,6 +395,11 @@ test("a machine without a join code asks to join; the admin approves it under Pe
     await approve.click()
     await expect(dialog.getByRole("alert")).toContainText("Check the code on the machine")
     await dialog.getByLabel(`Digits after ${word}-`).fill(digits)
+    const jobs = dialog.getByLabel("Maximum concurrent jobs")
+    await expect(jobs).toHaveAttribute("placeholder", "3")
+    await jobs.fill("-1")
+    await expect(approve).toBeDisabled()
+    await jobs.fill("2")
     await dialog.getByLabel("Labels").fill("approved")
     await approve.click()
 
@@ -402,7 +407,9 @@ test("a machine without a join code asks to join; the admin approves it under Pe
     expect(await Promise.race([exited, new Promise<number>((r) => setTimeout(() => r(-2), 90_000))]), out).toBe(0)
     await expect(row).toHaveCount(0)
     await expect(page.getByText(name, { exact: true })).toBeVisible()
-    expect(readFileSync(`${home}/.config/pitlane/agent.yaml`, "utf8")).toContain("- approved")
+    const saved = readFileSync(`${home}/.config/pitlane/agent.yaml`, "utf8")
+    expect(saved).toContain("- approved")
+    expect(saved).toContain("jobs: 2")
 
     // Reject all from the address: the undecided request goes; the joined machine stays.
     await clashRow.getByRole("button", { name: `More for ${masked(clashCode)}` }).click()

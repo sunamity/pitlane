@@ -22,7 +22,7 @@ func TestRetention(t *testing.T) {
 	var done api.SubmitResult
 	h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1}, &done)
 	var l api.Lease
-	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 1000, Running: []string{}}, &l)
 	h.call("POST", "/v1/jobs/"+done.Job.ID+"/attempt/report?lease="+l.LeaseID, mtok, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
 
 	c2 := src.Commit()
