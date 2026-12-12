@@ -135,68 +135,103 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     await owner.goto("/approvals")
     const card = owner.locator(`[data-approval="${SUBJECT}"]`)
     await expect(card.locator("[data-gallery] [data-attachment]")).toHaveCount(2)
-    await expect(card.locator(`[data-mark-open="${light}"]`)).toHaveText("Mark")
+    await expect(card.locator("[data-marks-hint]")).toBeVisible()
+    await expect(card.locator("[data-tile-marks]")).toHaveCount(0)
 
-    // Two marks on the light screenshot with the mouse: a box, then an arrow.
-    await card.locator(`[data-mark-open="${light}"]`).click()
-    const marker = card.locator(`[data-marker="${light}"]`)
-    const surface = marker.locator("[data-mark-surface]")
+    // The light screenshot opens in the viewer, where it is marked: a box, then an arrow, with the mouse.
+    await card.locator(`[data-attachment="${light}"] button`).first().click()
+    const box = owner.locator("[data-lightbox]")
+    const stage = box.locator(`[data-stage="${light}"]`)
+    const surface = stage.locator("[data-mark-surface]")
     await expect(surface).toBeVisible()
-    await imagesLoaded(owner, marker)
+    await imagesLoaded(owner, stage)
     await dragMouse(owner, surface, [0.05, 0.08], [0.45, 0.3])
-    const editor = marker.locator("[data-mark-editor] textarea")
+    const editor = box.locator("[data-mark-editor] textarea")
     await expect(editor).toBeFocused()
+    // On a wide screen the comment opens on the screenshot, beside its mark (below it).
+    await expect(stage.locator("[data-mark-editor]")).toBeVisible()
+    {
+      const s = (await surface.boundingBox())!
+      const c = (await stage.locator("[data-mark-editor]").boundingBox())!
+      expect(c.y, "the comment is below the mark").toBeGreaterThan(s.y + s.height * 0.3)
+      expect(c.x, "and starts at its left edge").toBeLessThan(s.x + s.width * 0.1)
+    }
     await editor.fill("The review link is weirdly hanging there")
-    await marker.locator("[data-mark-save]").click()
-    await marker.locator('[data-tool="arrow"]').click()
+    await box.locator("[data-mark-save]").click()
+    await expect(box.locator("[data-mark-editor]")).toHaveCount(0)
+    await box.locator('[data-tool="arrow"]').click()
     await dragMouse(owner, surface, [0.85, 0.85], [0.6, 0.55])
     await editor.fill("This box is a mess")
     await editor.press("Enter")
-    await expect(marker.locator("[data-marks-list] [data-mark]")).toHaveCount(2)
-    await expect(marker.locator("[data-mark-label]")).toHaveCount(2)
-    await expect(marker.locator('svg [data-shape="rect"]')).toHaveCount(1)
-    await expect(marker.locator('svg [data-shape="arrow"]')).toHaveCount(1)
-    await expect(card.locator(`[data-mark-open="${light}"]`)).toHaveText("2 marks")
-    // Edit the first one's comment.
-    await marker.locator('[data-mark="1"] [data-mark-edit]').click()
+    await expect(box.locator("[data-mark-editor]")).toHaveCount(0)
+    await expect(stage.locator("[data-mark-label]")).toHaveCount(2)
+    await expect(stage.locator('svg [data-shape="rect"]')).toHaveCount(1)
+    await expect(stage.locator('svg [data-shape="arrow"]')).toHaveCount(1)
+    await expect(box.locator("[data-filmstrip] button").first()).toHaveAccessibleName(/2 marks$/)
+    // A new mark whose comment is cancelled (Esc) goes again; the viewer stays.
+    await box.locator('[data-tool="rect"]').click()
+    await dragMouse(owner, surface, [0.5, 0.5], [0.7, 0.7])
+    await expect(editor).toBeFocused()
+    await owner.keyboard.press("Escape")
+    await expect(stage.locator("[data-mark-label]")).toHaveCount(2)
+    await expect(box).toBeVisible()
+    // Edit the first one's comment: a tap on its number, or inside the box, opens it.
+    await stage.locator('[data-mark-label="1"]').click()
     await expect(editor).toHaveValue("The review link is weirdly hanging there")
+    await box.locator("[data-mark-cancel]").click()
+    await dragMouse(owner, surface, [0.25, 0.2], [0.25, 0.2])
+    await expect(editor).toHaveValue("The review link is weirdly hanging there")
+    await expect(stage.locator("[data-mark-label]"), "a tap on a mark draws none").toHaveCount(2)
     if (shots) {
       for (const t of ["light", "dark"] as const) {
         await owner.emulateMedia({ colorScheme: t }) // the system theme, live: no reload, so the drafts stay
-        await marker.scrollIntoViewIfNeeded()
         await shot(owner, `marks-editor-${t}-1440`)
       }
     }
     await editor.fill("The review link hangs off the card")
-    await marker.locator("[data-mark-save]").click()
-    await expect(marker.locator('[data-mark="1"] [data-mark-text]')).toHaveText("The review link hangs off the card")
+    await box.locator("[data-mark-save]").click()
+    await expect(stage.locator('[data-mark-label="1"]')).toHaveAccessibleName("Mark 1: The review link hangs off the card")
     // Delete the second.
-    await marker.locator('[data-mark="2"] [data-mark-delete]').click()
-    await expect(marker.locator("[data-marks-list] [data-mark]")).toHaveCount(1)
-    await expect(marker.locator("[data-mark-label]")).toHaveCount(1)
+    await stage.locator('[data-mark-label="2"]').click()
+    await box.locator("[data-mark-delete]").click()
+    await expect(stage.locator("[data-mark-label]")).toHaveCount(1)
 
-    // Another on the dark screenshot: numbered 2; the light one's is listed under "Your marks".
-    await card.locator(`[data-mark-open="${dark}"]`).click()
-    const darkMarker = card.locator(`[data-marker="${dark}"]`)
-    await imagesLoaded(owner, darkMarker)
-    await dragMouse(owner, darkMarker.locator("[data-mark-surface]"), [0.3, 0.4], [0.7, 0.6])
-    await darkMarker.locator("[data-mark-editor] textarea").fill("Too little contrast in dark")
-    await darkMarker.locator("[data-mark-save]").click()
-    await expect(darkMarker.locator('[data-mark="2"]')).toContainText("Too little contrast in dark")
-    await expect(card.locator('[data-draft-marks] [data-mark="1"]')).toContainText("The review link hangs off the card")
-    await expect(card.locator("[data-marks-count]")).toHaveAttribute("data-marks-count", "2")
+    // On to the dark screenshot (the filmstrip): its mark is numbered 2.
+    await box.locator("[data-filmstrip] button").nth(1).click()
+    const darkStage = box.locator(`[data-stage="${dark}"]`)
+    await imagesLoaded(owner, darkStage)
+    await dragMouse(owner, darkStage.locator("[data-mark-surface]"), [0.3, 0.4], [0.7, 0.6])
+    await expect(box.locator('[data-mark-card="2"]')).toBeVisible()
+    await editor.fill("Too little contrast in dark")
     if (shots) {
       for (const t of ["light", "dark"] as const) {
         await owner.emulateMedia({ colorScheme: t })
-        await darkMarker.scrollIntoViewIfNeeded()
-        await owner.mouse.move(0, 0)
         await shot(owner, `marks-drawing-${t}-1440`)
       }
       await owner.emulateMedia({ colorScheme: "light" })
     }
-    await darkMarker.locator("[data-marker-done]").click()
-    await expect(card.locator("[data-marker]")).toHaveCount(0)
+    // Moving on keeps the comment as typed; Esc then closes the viewer.
+    await box.locator("[data-filmstrip] button").nth(0).click()
+    await expect(box.locator(`[data-stage="${light}"]`)).toBeVisible()
+    await owner.keyboard.press("Escape")
+    await expect(box).toHaveCount(0)
+    await expect(card.locator(`[data-attachment="${light}"] [data-tile-marks]`)).toHaveAttribute("data-tile-marks", "1")
+    await expect(card.locator(`[data-attachment="${dark}"] [data-tile-marks]`)).toHaveAttribute("data-tile-marks", "1")
     await expect(card.locator("[data-draft-marks] [data-mark]")).toHaveCount(2)
+    await expect(card.locator('[data-draft-marks] [data-mark="1"]')).toContainText("The review link hangs off the card")
+    await expect(card.locator('[data-draft-marks] [data-mark="2"]')).toContainText("Too little contrast in dark")
+    await expect(card.locator("[data-marks-count]")).toHaveAttribute("data-marks-count", "2")
+    // The list opens a mark on its screenshot, with its comment open.
+    await card.locator('[data-draft-marks] [data-mark="2"]').getByRole("button", { name: "Show mark 2 on its screenshot" }).click()
+    await expect(box.locator(`[data-stage="${dark}"]`)).toBeVisible()
+    await expect(editor).toHaveValue("Too little contrast in dark")
+    await owner.keyboard.press("Escape")
+    await owner.keyboard.press("Escape")
+    await expect(box).toHaveCount(0)
+    if (shots) {
+      await card.locator("[data-draft-marks]").scrollIntoViewIfNeeded()
+      await shot(owner, "marks-card-light-1440")
+    }
 
     // Request changes: the marks say it, so the comment may stay short.
     const waited = plAsync(["approvals", ...at, "--wait"], agentEnv)
@@ -310,65 +345,88 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     await owner.evaluate(() => localStorage.setItem("pitlane-theme", "dark"))
     await owner.reload()
     const phone = owner.locator(`[data-approval="${SUBJECT}"]`)
-    await phone.locator(`[data-mark-open="${fixed}"]`).tap()
-    const phoneMarker = phone.locator(`[data-marker="${fixed}"]`)
-    await imagesLoaded(owner, phoneMarker)
-    const phoneSurface = phoneMarker.locator("[data-mark-surface]")
-    await phoneSurface.scrollIntoViewIfNeeded()
+    await phone.locator(`[data-attachment="${fixed}"] button`).first().tap()
+    const phoneBox = owner.locator("[data-lightbox]")
+    const phoneStage = phoneBox.locator(`[data-stage="${fixed}"]`)
+    await imagesLoaded(owner, phoneStage)
+    const phoneSurface = phoneStage.locator("[data-mark-surface]")
     const scrolled = () => owner!.evaluate(() => Array.from(document.querySelectorAll("*")).reduce((s, el) => s + el.scrollTop, 0) + window.scrollY)
     const before = await scrolled()
-    // Measured while the finger is still down: once it lifts, the new mark's comment box takes the
-    // focus and is scrolled into view, as it should be.
+    // Measured while the finger is still down: once it lifts, the new mark's comment box takes the focus.
     await dragTouch(owner, phoneSurface, [0.15, 0.6], [0.55, 0.2], async () => {
       expect(await scrolled(), "drawing does not scroll the page").toBe(before)
-      await expect(phoneMarker.locator('svg [data-shape="rect"]'), "the box follows the finger").toHaveCount(1)
+      await expect(phoneStage.locator('svg [data-shape="rect"]'), "the box follows the finger").toHaveCount(1)
+      await expect(phoneBox.locator("[data-lightbox-count]"), "nor moves to another screenshot").toHaveText("1 / 2")
     })
-    await phoneMarker.locator("[data-mark-editor] textarea").fill("A little more space above the list")
+    // On a phone the comment is docked at the bottom, under the screenshot, which stays in view.
+    const phoneEditor = phoneBox.locator("[data-mark-editor]")
+    await expect(phoneEditor).toBeVisible()
+    await expect(phoneStage.locator("[data-mark-editor]")).toHaveCount(0)
+    {
+      const e = (await phoneEditor.boundingBox())!
+      const s = (await phoneSurface.boundingBox())!
+      expect(e.y, "below the screenshot").toBeGreaterThanOrEqual(s.y + s.height - 1)
+      expect(e.width, "the width of the screen").toBeGreaterThan(380)
+    }
+    await phoneEditor.locator("textarea").fill("A little more space above the list")
     // A person types the comment; Chromium takes a tap within a second of a drag dispatched over
     // CDP for part of that gesture and drops its click.
     await owner.waitForTimeout(2000)
-    await phoneMarker.locator("[data-mark-save]").tap()
-    await expect(phoneMarker.locator("[data-mark-editor]")).toHaveCount(0)
-    await expect(phoneMarker.locator('[data-mark="1"] [data-mark-text]')).toHaveText("A little more space above the list")
-    await expect(phoneMarker.locator("[data-mark-label]")).toHaveCount(1)
-    expect(await owner.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
-    await phoneMarker.scrollIntoViewIfNeeded()
-    await shot(owner, "marks-drawing-dark-390")
-    await phoneMarker.locator('[data-mark="1"] [data-mark-edit]').tap()
-    await expect(phoneMarker.locator("[data-mark-editor] textarea")).toHaveValue("A little more space above the list")
     await shot(owner, "marks-editor-dark-390")
-    await phoneMarker.locator("[data-mark-editor] textarea").press("Escape")
-    await phone.locator("[data-previous-round]").scrollIntoViewIfNeeded()
-    await shot(owner, "marks-next-round-dark-390")
-
-    // A tall screenshot is scaled down to fit while marking, so a finger beside it still scrolls
-    // the page (on it, the finger draws).
-    await phone.locator(`[data-mark-open="${tall}"]`).tap()
-    const tallMarker = phone.locator(`[data-marker="${tall}"]`)
-    await imagesLoaded(owner, tallMarker)
-    const tallSurface = tallMarker.locator("[data-mark-surface]")
-    await tallSurface.scrollIntoViewIfNeeded()
-    const sb = (await tallSurface.boundingBox())!
-    const mb = (await tallMarker.boundingBox())!
-    expect(sb.height, "the tall screenshot fits the screen").toBeLessThanOrEqual(844 * 0.7 + 1)
-    expect(sb.x - mb.x, "room beside it").toBeGreaterThan(40)
+    await phoneBox.locator("[data-mark-save]").tap()
+    await expect(phoneEditor).toHaveCount(0)
+    await expect(phoneStage.locator('[data-mark-label="1"]')).toHaveAccessibleName("Mark 1: A little more space above the list")
+    await expect(phoneStage.locator("[data-mark-label]")).toHaveCount(1)
     expect(await owner.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
-    await shot(owner, "marks-tall-dark-390")
-    // The marker sits low on the page, so swipe towards the top, where there is room to scroll.
-    const beside = await scrolled()
-    expect(beside, "the page is scrolled down to the marker").toBeGreaterThan(100)
+    await shot(owner, "marks-drawing-dark-390")
+
+    // A swipe beside the screenshot moves to the next one, the tall one, which fits the screen.
     {
-      // The finger moves down beside the screenshot, which scrolls the page up.
+      const s = (await phoneSurface.boundingBox())!
       const cdp = await owner.context().newCDPSession(owner)
-      const finger = (y: number) => [{ x: mb.x + 16, y, id: 1 }]
-      const y0 = sb.y + sb.height * 0.3
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: finger(y0) })
-      for (let i = 1; i <= 12; i++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: finger(y0 + 25 * i) })
+      const finger = (x: number) => [{ x, y: Math.min(s.y + s.height + 40, 600), id: 1 }]
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: finger(320) })
+      for (let i = 1; i <= 8; i++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: finger(320 - 25 * i) })
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
       await cdp.detach()
     }
-    await expect.poll(scrolled, { message: "a finger beside the screenshot scrolls the page" }).toBeLessThan(beside)
-    await tallMarker.locator("[data-marker-done]").tap()
+    await expect(phoneBox.locator("[data-lightbox-count]")).toHaveText("2 / 2")
+    const tallStage = phoneBox.locator(`[data-stage="${tall}"]`)
+    await imagesLoaded(owner, tallStage)
+    const sb = (await tallStage.locator("[data-mark-surface]").boundingBox())!
+    expect(sb.y, "the tall screenshot fits the screen").toBeGreaterThanOrEqual(0)
+    expect(sb.y + sb.height, "the tall screenshot fits the screen").toBeLessThanOrEqual(844)
+    expect(sb.x, "room beside it").toBeGreaterThan(40)
+    await shot(owner, "marks-tall-dark-390")
+    // Two fingers zoom into it (a pinch draws nothing); Fit zooms out again.
+    {
+      const cdp = await owner.context().newCDPSession(owner)
+      const cx = sb.x + sb.width / 2
+      const cy = sb.y + sb.height * 0.25
+      const pts = (d: number) => [
+        { x: cx - d, y: cy, id: 1 },
+        { x: cx + d, y: cy, id: 2 },
+      ]
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: pts(20) })
+      for (let i = 1; i <= 8; i++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: pts(20 + 5 * i) })
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+      await cdp.detach()
+    }
+    await expect(tallStage.locator("[data-zoom-reset]")).toHaveText("300% · Fit")
+    await expect(tallStage.locator("[data-mark-label]"), "a pinch draws no mark").toHaveCount(0)
+    await expect(phoneBox.locator("[data-mark-editor]")).toHaveCount(0)
+    const zoomed = (await tallStage.locator("[data-mark-surface]").boundingBox())!
+    expect(zoomed.width, "zoomed in three times").toBeCloseTo(sb.width * 3, -1)
+    await owner.waitForTimeout(2000)
+    await tallStage.locator("[data-zoom-reset]").tap()
+    await expect(tallStage.locator("[data-zoom-reset]")).toHaveCount(0)
+    await phoneBox.locator("[data-viewer-close]").tap()
+    await expect(phoneBox).toHaveCount(0)
+    await expect(phone.locator(`[data-attachment="${fixed}"] [data-tile-marks]`)).toHaveAttribute("data-tile-marks", "1")
+    await phone.locator("[data-draft-marks]").scrollIntoViewIfNeeded()
+    await shot(owner, "marks-card-dark-390")
+    await phone.locator("[data-previous-round]").scrollIntoViewIfNeeded()
+    await shot(owner, "marks-next-round-dark-390")
     const approved = plAsync(["approvals", ...at, "--wait"], agentEnv)
     await phone.locator("[data-approve]").tap()
     await expect(owner.getByText("Approved Tidy the inbox")).toBeVisible()
