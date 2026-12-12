@@ -336,3 +336,24 @@ func TestServerBudget(t *testing.T) {
 		t.Fatalf("the config's budget changed: %+v", a.cfg.Budget)
 	}
 }
+
+func TestAgentJobSlots(t *testing.T) {
+	a := &Agent{cfg: &Config{Budget: api.Budget{CPUs: 4, Memory: "8GiB", Jobs: 1}}, budgetMem: 8 << 30,
+		logger: log.New(io.Discard, "", 0), wake: make(chan struct{}, 1),
+		running: map[string]*runningJob{"j1": {lease: &api.Lease{SchedCost: &api.Resources{CPUs: 1, Memory: 1 << 30}}}}}
+	if a.hasCapacity() {
+		t.Fatal("the config allows only one job")
+	}
+	a.learnBudget(&api.Budget{Jobs: 2})
+	if !a.hasCapacity() || len(a.wake) == 0 {
+		t.Fatal("raising just the job limit must wake the poller")
+	}
+	a.learnBudget(&api.Budget{CPUs: 8, Memory: "16GiB"})
+	if a.hasCapacity() {
+		t.Fatal("a CPU/memory override must preserve the configured limit")
+	}
+	a.learnBudget(nil)
+	if a.hasCapacity() {
+		t.Fatal("reset must respect the configured limit")
+	}
+}

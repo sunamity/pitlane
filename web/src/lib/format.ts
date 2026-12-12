@@ -1,3 +1,5 @@
+import type { BudgetOverride } from "./api/types"
+
 /** 192000 → "3m 12s"; 41000 → "41s"; 7_380_000 → "2h 3m". */
 export function formatDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -52,6 +54,12 @@ export function formatCpus(n: number): string {
   if (Number.isInteger(n)) return String(n)
   if (n < 0.01) return "<0.01"
   return String(Number(n.toFixed(n < 1 ? 2 : 1)))
+}
+
+export function budgetText(b: BudgetOverride): string {
+  const parts = b.cpus === undefined ? [] : [`${formatCpus(b.cpus)} CPU`, b.memory]
+  if (b.jobs) parts.push(plural(b.jobs, "job"))
+  return parts.join(" · ")
 }
 
 /** Whether every word of the search `s` occurs in `hay` (case-insensitive): the text filters. */

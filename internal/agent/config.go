@@ -20,7 +20,7 @@ type Config struct {
 	Server string     `yaml:"server"`           // server base URL
 	Token  string     `yaml:"token"`            // machine token from machines.join
 	Name   string     `yaml:"name"`             // machine name (unique per server)
-	Budget api.Budget `yaml:"budget"`           // {cpus, memory} this machine lends to jobs
+	Budget api.Budget `yaml:"budget"`           // {cpus, memory, jobs?} this machine lends to jobs
 	Labels []string   `yaml:"labels,omitempty"` // extra labels; linux and the arch are added
 	// HelperImage fills mirror and workspace volumes, and is the base image builds get as
 	// PITLANE_BASE. Default DefaultHelperImage(), loaded from the server.
@@ -161,6 +161,9 @@ func (c *Config) Validate() error {
 	}
 	if m, err := api.ParseSize(c.Budget.Memory); err != nil || m <= 0 {
 		errs = append(errs, fmt.Errorf("budget.memory must be a size like 8GiB, got %q", c.Budget.Memory))
+	}
+	if c.Budget.Jobs < 0 {
+		errs = append(errs, errors.New("budget.jobs must be >= 0"))
 	}
 	if c.PidsLimit < 0 {
 		errs = append(errs, fmt.Errorf("pids_limit must be > 0, got %d", c.PidsLimit))

@@ -31,7 +31,7 @@ type runningRow struct {
 // their scheduling cost, frozen when they were leased (the declared cost for jobs leased before
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
-	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, cpus_override, memory_override, server_budget, labels, platform, version,
+	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
 		state, last_seen FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, err
@@ -40,24 +40,23 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 	for rows.Next() {
 		m := api.Machine{Org: org, Jobs: []string{}}
 		var own api.Budget
-		var overCPUs sql.NullFloat64
-		var overMem sql.NullString
+		var set api.Budget
 		var labels string
 		var seen int64
-		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &overCPUs, &overMem, &m.ServerBudget, &labels, &m.Platform, &m.Version,
+		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
 			&m.State, &seen); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		m.Budget, m.MachineBudget = own, &own
-		if overCPUs.Valid && overMem.Valid {
-			m.BudgetOverride = &api.Budget{CPUs: overCPUs.Float64, Memory: overMem.String}
-			m.Budget = inForce(*m.BudgetOverride, own, m.ServerBudget)
+		if set != (api.Budget{}) {
+			m.BudgetOverride = &set
+			m.Budget = inForce(set, own, m.ServerBudget)
 		}
 		m.Labels, m.LastSeen = emptyIfNil(fromJSON[[]string](labels)), fromMs(seen)
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, sched: sched.Machine{Name: m.Name, State: m.State,
-			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, Labels: m.Labels}}
+			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels}}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -105,10 +104,10 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 // agent applies it; else no more than the machine's own, per CPU and memory, since that agent
 // asks for work up to its own budget only.
 func inForce(set, own api.Budget, applied bool) api.Budget {
-	if applied {
-		return set
+	b := own.WithOverride(set)
+	if applied || set.CPUs == 0 {
+		return b
 	}
-	b := set
 	b.CPUs = min(set.CPUs, own.CPUs)
 	setMem, err1 := api.ParseSize(set.Memory)
 	ownMem, err2 := api.ParseSize(own.Memory)
@@ -136,6 +135,9 @@ func (s *Store) export(org string, v *machineView, now time.Time) api.Machine {
 	m := v.api
 	free := v.sched.Free()
 	m.FreeCPUs, m.FreeMem = free.CPUs, free.Mem
+	if m.Budget.Jobs > 0 {
+		m.FreeJobs = new(max(0, m.Budget.Jobs-len(m.Jobs)))
+	}
 	m.Online = now.Sub(m.LastSeen) < store.OnlineWindow
 	m.Host = s.hostStats(org, m.Name, now)
 	return m
@@ -204,8 +206,8 @@ func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, t
 		return api.Machine{}, err
 	}
 	labels := emptyIfNil(slices.Compact(slices.Sorted(slices.Values(req.Labels))))
-	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, labels, platform, version, state, last_seen, joined_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, toJSON(labels),
+	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, job_limit, labels, platform, version, state, last_seen, joined_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, req.Budget.Jobs, toJSON(labels),
 		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now)); err != nil {
 		return api.Machine{}, err
 	}
@@ -255,8 +257,8 @@ func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Tou
 			last         int64
 			applied      bool
 		}
-		err := t.QueryRowContext(ctx, `SELECT cpus, memory, labels, version, last_seen, server_budget FROM machines WHERE org = ? AND name = ?`, org, name).
-			Scan(&old.budget.CPUs, &old.budget.Memory, &old.labels, &old.vers, &old.last, &old.applied)
+		err := t.QueryRowContext(ctx, `SELECT cpus, memory, job_limit, labels, version, last_seen, server_budget FROM machines WHERE org = ? AND name = ?`, org, name).
+			Scan(&old.budget.CPUs, &old.budget.Memory, &old.budget.Jobs, &old.labels, &old.vers, &old.last, &old.applied)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("machine", name, "machines.list")
 		}
@@ -277,8 +279,8 @@ func (s *Store) TouchMachine(ctx context.Context, org, name string, tm store.Tou
 		// back online.
 		t.sched = budget != old.budget || labels != old.labels || version != old.vers || tm.ServerBudget != old.applied ||
 			t.now.Sub(fromMs(old.last)) >= store.OnlineWindow
-		_, err = t.ExecContext(ctx, `UPDATE machines SET last_seen = ?, cpus = ?, memory = ?, labels = ?, version = ?, server_budget = ?
-			WHERE org = ? AND name = ?`, ms(t.now), budget.CPUs, budget.Memory, labels, version, tm.ServerBudget, org, name)
+		_, err = t.ExecContext(ctx, `UPDATE machines SET last_seen = ?, cpus = ?, memory = ?, job_limit = ?, labels = ?, version = ?, server_budget = ?
+			WHERE org = ? AND name = ?`, ms(t.now), budget.CPUs, budget.Memory, budget.Jobs, labels, version, tm.ServerBudget, org, name)
 		return err
 	})
 }
@@ -310,18 +312,24 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 }
 
 func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.Budget, actor string) (api.Machine, error) {
-	var cpus, mem any // NULL: reset
-	data := map[string]any{"reset": true}
+	query := `UPDATE machines SET cpus_override = NULL, memory_override = NULL, job_limit_override = NULL WHERE org = ? AND name = ?`
+	args := []any{org, name}
 	if b != nil {
-		if err := store.CheckBudget(*b); err != nil {
-			return api.Machine{}, err
+		if b.CPUs != 0 || b.Memory != "" {
+			if err := store.CheckBudget(*b); err != nil {
+				return api.Machine{}, err
+			}
+		} else if b.Jobs <= 0 {
+			return api.Machine{}, api.E(api.CodeBadRequest, "", "jobs must be positive")
 		}
-		cpus, mem = b.CPUs, b.Memory
-		data = map[string]any{"budget": *b}
+		query = `UPDATE machines SET cpus_override = COALESCE(NULLIF(?, 0), cpus_override),
+			memory_override = COALESCE(NULLIF(?, ''), memory_override),
+			job_limit_override = COALESCE(NULLIF(?, 0), job_limit_override) WHERE org = ? AND name = ?`
+		args = []any{b.CPUs, b.Memory, b.Jobs, org, name}
 	}
 	var out api.Machine
 	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `UPDATE machines SET cpus_override = ?, memory_override = ? WHERE org = ? AND name = ?`, cpus, mem, org, name)
+		res, err := t.ExecContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -331,23 +339,30 @@ func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.B
 		if out, err = t.s.machine(ctx, t, org, name); err != nil {
 			return err
 		}
-		data["machine_budget"] = out.MachineBudget
+		data := map[string]any{"machine_budget": out.MachineBudget}
+		if out.BudgetOverride == nil {
+			data["reset"] = true
+		} else {
+			data["budget"] = *out.BudgetOverride
+		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineBudget, Actor: actor, Machine: name, Data: data})
 	})
 	return out, err
 }
 
+const overrideCols = `COALESCE(cpus_override, 0), COALESCE(memory_override, ''), COALESCE(job_limit_override, 0)`
+
 func (s *Store) BudgetOverride(ctx context.Context, org, name string) (*api.Budget, error) {
-	var cpus sql.NullFloat64
-	var mem sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT cpus_override, memory_override FROM machines WHERE org = ? AND name = ?`, org, name).Scan(&cpus, &mem)
+	var b api.Budget
+	err := s.db.QueryRowContext(ctx, `SELECT `+overrideCols+` FROM machines WHERE org = ? AND name = ?`, org, name).
+		Scan(&b.CPUs, &b.Memory, &b.Jobs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("machine", name, "machines.list")
 	}
-	if err != nil || !cpus.Valid || !mem.Valid {
+	if err != nil || b == (api.Budget{}) {
 		return nil, err
 	}
-	return &api.Budget{CPUs: cpus.Float64, Memory: mem.String}, nil
+	return &b, nil
 }
 
 func (s *Store) RemoveMachine(ctx context.Context, org, name, actor string) error {

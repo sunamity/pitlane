@@ -12,7 +12,7 @@
 //     longer) in order, then the rest by the requester with the least recent usage (fair share),
 //     then age.
 //  2. Fit: a job fits a machine if its scheduling cost fits the free budget (CPU may be
-//     overcommitted, memory never; a running job holds the larger of its scheduled and its
+//     overcommitted, memory and job slots never; a running job holds the larger of its scheduled and its
 //     measured memory), its memory fits what the machine's host has left (respect_host_memory:
 //     other work there counts too) and the machine has its labels; its class limit must be open.
 //  3. Backfill: the head job (the first in serving order that fits no machine right now) gets a
@@ -97,12 +97,13 @@ func (r Running) holds() Resources { return Resources{r.Need.CPUs, r.Mem} }
 
 // Machine is a machine's view at decision time.
 type Machine struct {
-	Name   string
-	State  string
-	Budget Resources
-	Used   Resources // what its running jobs hold: the sum of their Need.CPUs and Mem
-	Labels []string
-	Online bool // called in recently: only online machines hold reservations or are waited for
+	Name     string
+	State    string
+	Budget   Resources
+	JobLimit int       // maximum concurrent jobs on this machine, 0 for unlimited
+	Used     Resources // what its running jobs hold: the sum of their Need.CPUs and Mem
+	Labels   []string
+	Online   bool // called in recently: only online machines hold reservations or are waited for
 	// Waiting is set while the machine has an open lease poll.
 	Waiting bool
 	Warm    map[string]bool // projects it ran recently (cache warmth)
@@ -111,6 +112,11 @@ type Machine struct {
 	// running there counted (Pitlane's jobs and other work); nil: unknown, or jobs run in a VM
 	// the host's numbers do not describe. Used only with Policy.HostMemory.
 	HostMem *int64
+}
+
+// hasSlot reports whether another job can start alongside running jobs.
+func (m *Machine) hasSlot(running int) bool {
+	return m.JobLimit == 0 || running < m.JobLimit
 }
 
 // Free is the budget its running jobs leave, without overcommit (never negative). It is what
@@ -347,13 +353,14 @@ func (s *State) fits(m *Machine, j Job) bool {
 
 // fitsBudget is fits without the host: Pitlane's own accounting only.
 func (s *State) fitsBudget(m *Machine, j Job) bool {
-	return m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
+	return m.State == Active && hasLabels(m.Labels, j.Requires) && m.hasSlot(len(m.Running)) &&
+		fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
 }
 
 // roomFor is the scheduler's one capacity test: whether m, holding used, has room for need within
 // its capacity and, with the host's memory known, within what the host has left.
-func (s *State) roomFor(m *Machine, used, need Resources) bool {
-	return fitsIn(s.capacity(m).sub(used), need) && s.hostFits(m, used, need)
+func (s *State) roomFor(m *Machine, running int, used, need Resources) bool {
+	return m.hasSlot(running) && fitsIn(s.capacity(m).sub(used), need) && s.hostFits(m, used, need)
 }
 
 // hostFits reports whether need fits what m's host has left while m holds used: jobs held
@@ -491,7 +498,7 @@ func (s *State) allowed(m *Machine, j Job, i int) string {
 	if d := j.p90(); d > 0 && !s.Now.Add(d).After(sh.At) {
 		return "" // predicted to end before the head can start
 	}
-	if fitsIn(sh.Extra, j.Need) {
+	if sh.Extra.Slot && fitsIn(sh.Extra.Resources, j.Need) {
 		return "" // leaves room for the head at its shadow time
 	}
 	return sh.Head.ID
@@ -554,7 +561,7 @@ func (s *State) standing(m *Machine, j Job) standing {
 func (s *State) scarce(m *Machine, j Job) bool {
 	rest := s.free(m).sub(j.Need)
 	for _, b := range s.onlyOn[m.Name] {
-		if b.ID != j.ID && !fitsIn(rest, b.Need) {
+		if b.ID != j.ID && (!m.hasSlot(len(m.Running)+1) || !fitsIn(rest, b.Need)) {
 			return true
 		}
 	}

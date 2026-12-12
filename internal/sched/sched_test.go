@@ -895,3 +895,37 @@ func TestEligibleWithoutQueue(t *testing.T) {
 		t.Fatal("eligible")
 	}
 }
+
+func TestMachineJobSlots(t *testing.T) {
+	m := busy(mach("m", 8, 16), "running", res(1, 1), t0, 0)
+	m.JobLimit = 1
+	a, b := qj("a", 0, 1, res(1, 1)), qj("b", 0, 2, res(1, 1))
+	a.EstP90 = time.Minute
+	p := Policy{Backfill: true, CPUOvercommit: 2}
+	s := state(p, []Machine{m}, a, b)
+	if s.Eligible("m", a) || s.Pick("m").OK || s.Explain()["a"].Reason != "waiting for a free job slot" {
+		t.Fatal("no free slots despite spare CPU and memory")
+	}
+	m.Running[0].Est = time.Minute
+	s = state(p, []Machine{m}, a, b)
+	plan := s.Explain()
+	if !plan["a"].Start.Equal(t0.Add(time.Minute)) || !plan["b"].Start.Equal(t0.Add(2*time.Minute)) {
+		t.Fatalf("each planned job needs a slot: %+v", plan)
+	}
+	m.JobLimit = 0
+	if !state(p, []Machine{m}, a).Pick("m").OK {
+		t.Fatal("unset job limit should allow another job")
+	}
+}
+
+func TestPreemptForJobSlot(t *testing.T) {
+	m := busy(mach("m", 8, 16), "running", res(1, 1), t0, time.Hour)
+	m.JobLimit = 1
+	m.Running[0].Preemptible = true
+	j := qj("urgent", 1, 1, res(1, 1))
+	j.Queued = t0.Add(-2 * time.Minute)
+	s := state(Policy{PreemptAfter: time.Minute}, []Machine{m}, j)
+	if v := s.Preempt(); len(v) != 1 || v[0].JobID != "running" {
+		t.Fatalf("the urgent job needs a slot: %+v", v)
+	}
+}

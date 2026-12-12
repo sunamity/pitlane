@@ -551,8 +551,20 @@ type UploadResult struct {
 // ---- machines ----
 
 type Budget struct {
-	CPUs   float64 `json:"cpus"`
-	Memory string  `json:"memory"`
+	CPUs   float64 `json:"cpus,omitempty"`
+	Memory string  `json:"memory,omitempty"`
+	Jobs   int     `json:"jobs,omitempty" yaml:"jobs,omitempty"` // 0: no job limit
+}
+
+// WithOverride applies the CPU/memory pair and the job limit independently.
+func (b Budget) WithOverride(set Budget) Budget {
+	if set.CPUs > 0 {
+		b.CPUs, b.Memory = set.CPUs, set.Memory
+	}
+	if set.Jobs > 0 {
+		b.Jobs = set.Jobs
+	}
+	return b
 }
 
 type Invite struct {
@@ -591,8 +603,8 @@ type JoinResult struct {
 type Machine struct {
 	Org  string `json:"org"`
 	Name string `json:"name"`
-	// Budget is the budget in force, the one the scheduler uses: BudgetOverride when an admin set
-	// one, else MachineBudget. For a machine whose agent does not apply a budget set on the
+	// Budget is the budget in force, the one the scheduler uses: MachineBudget with any
+	// fields set in BudgetOverride. For a machine whose agent does not apply a budget set on the
 	// server (ServerBudget false), the smaller of BudgetOverride and MachineBudget, per CPU and
 	// memory: that agent still asks for work up to its own.
 	Budget Budget `json:"budget"`
@@ -615,7 +627,8 @@ type Machine struct {
 	Waiting  bool      `json:"waiting"` // has an open lease poll right now
 	Jobs     []string  `json:"jobs"`
 	FreeCPUs float64   `json:"free_cpus"`
-	FreeMem  int64     `json:"free_memory"` // bytes
+	FreeMem  int64     `json:"free_memory"`         // bytes
+	FreeJobs *int      `json:"free_jobs,omitempty"` // remaining slots, absent without a job limit
 	LastSeen time.Time `json:"last_seen"`
 	// Host is the whole machine as its agent last reported it (machine.stats): Pitlane's jobs and
 	// everything else running there. Absent until a sample arrives (older agents never send one;

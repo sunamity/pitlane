@@ -43,14 +43,14 @@ func newVerify() string {
 // askAgain is the next step for a machine whose request is gone.
 const askAgain = "ask to join again (re-run the installer or `pitlane machine join`)"
 
-const joinRequestCols = `id, verify, state, name, cpus, memory, labels, platform, version, install_id, source, created_at, expires_at, decided_by`
+const joinRequestCols = `id, verify, state, name, cpus, memory, job_limit, labels, platform, version, install_id, source, created_at, expires_at, decided_by`
 
 // scanJoinRequest scans joinRequestCols, then any extra columns into extra.
 func scanJoinRequest(row interface{ Scan(...any) error }, now time.Time, extra ...any) (api.MachineRequest, error) {
 	var r api.MachineRequest
 	var labels string
 	var created, expires int64
-	err := row.Scan(append([]any{&r.ID, &r.Verify, &r.State, &r.Name, &r.Budget.CPUs, &r.Budget.Memory, &labels, &r.Platform,
+	err := row.Scan(append([]any{&r.ID, &r.Verify, &r.State, &r.Name, &r.Budget.CPUs, &r.Budget.Memory, &r.Budget.Jobs, &labels, &r.Platform,
 		&r.Version, &r.InstallID, &r.Source, &created, &expires, &r.DecidedBy}, extra...)...)
 	if err != nil {
 		return r, err
@@ -137,8 +137,8 @@ func (s *Store) RequestJoin(ctx context.Context, org string, req api.JoinAsk, so
 			Labels: req.Labels, Platform: req.Platform, Version: req.Version, InstallID: req.InstallID, Source: source,
 			CreatedAt: fromMs(now), ExpiresAt: fromMs(ms(t.now.Add(store.JoinRequestTTL)))}
 		if _, err := t.ExecContext(ctx, `INSERT INTO join_requests (`+joinRequestCols+`, org, secret_hash, token_hash)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`, out.ID, out.Verify, out.State, out.Name, out.Budget.CPUs,
-			out.Budget.Memory, toJSON(out.Labels), out.Platform, out.Version, out.InstallID, out.Source, now, ms(out.ExpiresAt),
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`, out.ID, out.Verify, out.State, out.Name, out.Budget.CPUs,
+			out.Budget.Memory, out.Budget.Jobs, toJSON(out.Labels), out.Platform, out.Version, out.InstallID, out.Source, now, ms(out.ExpiresAt),
 			org, secretHash, req.TokenHash); err != nil {
 			return err
 		}
@@ -235,6 +235,9 @@ func (s *Store) ApproveJoin(ctx context.Context, org, code string, o api.Approve
 		if o.Budget.Memory != "" {
 			r.Budget.Memory = o.Budget.Memory
 		}
+		if o.Budget.Jobs != 0 {
+			r.Budget.Jobs = o.Budget.Jobs
+		}
 		if err := store.CheckBudget(r.Budget); err != nil {
 			return err
 		}
@@ -250,8 +253,8 @@ func (s *Store) ApproveJoin(ctx context.Context, org, code string, o api.Approve
 		if grace := t.now.Add(approvalGrace); grace.After(r.ExpiresAt) {
 			r.ExpiresAt = grace
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, name = ?, cpus = ?, memory = ?, labels = ?, decided_by = ?, expires_at = ?
-			WHERE id = ?`, r.State, r.Name, r.Budget.CPUs, r.Budget.Memory, toJSON(r.Labels), actor, ms(r.ExpiresAt), r.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE join_requests SET state = ?, name = ?, cpus = ?, memory = ?, job_limit = ?, labels = ?, decided_by = ?, expires_at = ?
+			WHERE id = ?`, r.State, r.Name, r.Budget.CPUs, r.Budget.Memory, r.Budget.Jobs, toJSON(r.Labels), actor, ms(r.ExpiresAt), r.ID); err != nil {
 			return err
 		}
 		out = r

@@ -214,8 +214,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.logf("WARNING: allow_unbounded_builds is set: image builds on this machine run without a pids limit, " +
 			"capability drop or no-new-privileges, and nothing caps them as a whole; set cgroup_parent to a slice with TasksMax= and MemoryMax= instead")
 	}
-	a.logf("%s ready: budget %g cpus / %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
-		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, a.labels, a.dk.Host(), info.OSType, info.Architecture)
+	a.logf("%s ready: budget %g cpus / %s, job limit %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
+		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, jobLimitText(a.cfg.Budget.Jobs), a.labels, a.dk.Host(), info.OSType, info.Architecture)
 	go a.reportHost(ctx, api.HostStatsInterval)
 
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
@@ -333,7 +333,14 @@ func (a *Agent) signal() {
 	}
 }
 
-// hasCapacity reports whether running jobs leave some CPU and memory unused, counted as the
+func jobLimitText(n int) string {
+	if n == 0 {
+		return "unlimited"
+	}
+	return fmt.Sprint(n)
+}
+
+// hasCapacity reports whether running jobs leave a slot, CPU and memory free, counted as the
 // server schedules them: the scheduling cost each lease carries (learned from measured runs,
 // often less than declared) against the budget, CPU times the server's overcommit. A lease from
 // an older server carries neither: the declared cost with its services, no overcommit.
@@ -354,11 +361,12 @@ func (a *Agent) hasCapacity() bool {
 		}
 		over = max(over, rj.lease.CPUOvercommit)
 	}
-	budgetCPUs, budgetMem := a.cfg.Budget.CPUs, a.budgetMem
+	budget := a.cfg.Budget.WithOverride(a.srvBudget)
+	budgetMem := a.budgetMem
 	if a.srvMem > 0 {
-		budgetCPUs, budgetMem = a.srvBudget.CPUs, a.srvMem
+		budgetMem = a.srvMem
 	}
-	return cpus < budgetCPUs*over && mem < budgetMem
+	return (budget.Jobs == 0 || len(a.running) < budget.Jobs) && cpus < budget.CPUs*over && mem < budgetMem
 }
 
 // learnBudget takes the budget set on the server from a machine.stats answer (nil: none, the
@@ -369,21 +377,23 @@ func (a *Agent) learnBudget(b *api.Budget) {
 	var mem int64
 	if b != nil {
 		if m, err := api.ParseSize(b.Memory); err == nil && m > 0 && b.CPUs > 0 {
-			nb, mem = *b, m
+			nb.CPUs, nb.Memory, mem = b.CPUs, b.Memory, m
 		}
+		nb.Jobs = max(0, b.Jobs)
 	}
 	a.mu.Lock()
-	changed := nb.CPUs != a.srvBudget.CPUs || mem != a.srvMem
+	changed := nb != a.srvBudget
 	a.srvBudget, a.srvMem = nb, mem
 	a.mu.Unlock()
 	if !changed {
 		return
 	}
 	own := a.cfg.Budget
-	if mem == 0 {
-		a.logf("budget: this machine's own again, %g cpus / %s", own.CPUs, own.Memory)
+	if nb == (api.Budget{}) {
+		a.logf("budget: this machine's own again, %g cpus / %s, job limit %s", own.CPUs, own.Memory, jobLimitText(own.Jobs))
 	} else {
-		a.logf("budget set on the server: %g cpus / %s (own: %g cpus / %s)", nb.CPUs, nb.Memory, own.CPUs, own.Memory)
+		b := own.WithOverride(nb)
+		a.logf("budget set on the server: %g cpus / %s (own: %g cpus / %s), job limit %s", b.CPUs, b.Memory, own.CPUs, own.Memory, jobLimitText(b.Jobs))
 	}
 	a.signal()
 }

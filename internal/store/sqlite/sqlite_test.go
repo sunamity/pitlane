@@ -77,6 +77,8 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	for _, c := range addedColumns {
 		exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
 	}
+	exec(`INSERT INTO machines (org, name, cpus, memory, labels, platform, version, state, last_seen, joined_at)
+		VALUES ('default', 'm1', 4, '8GiB', '[]', '', '', 'active', 0, 0)`)
 	exec(`ALTER TABLE jobs ADD COLUMN preempt_for TEXT NOT NULL DEFAULT ''`) // as a pre-release build had it
 	exec(`CREATE INDEX jobs_profile ON jobs (org, created_at)`)              // indexes this version replaced
 	exec(`CREATE INDEX jobs_profile_passed ON jobs (org, finished_at) WHERE state = 'passed'`)
@@ -111,6 +113,10 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if !has("jobs", "cancel_req") {
 		t.Fatal("v0.1's cancel_req stays")
 	}
+	ms, err := s.Machines(ctx, "default")
+	if err != nil || len(ms) != 1 || ms[0].Budget != (api.Budget{CPUs: 4, Memory: "8GiB"}) || ms[0].FreeJobs != nil || ms[0].BudgetOverride != nil {
+		t.Fatalf("migrated budget: %+v %v", ms, err)
+	}
 	j, err := s.Job(ctx, "default", "jrunning")
 	if err != nil || !j.CancelReq || j.PreemptReq {
 		t.Fatalf("the cancel carried over: %+v %v", j, err)
@@ -141,7 +147,7 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if !strings.Contains(strings.Join(plan, "\n"), "jobs_profile_runs") {
 		t.Fatalf("profile query plan: %v", plan)
 	}
-	if _, err := s.Machines(ctx, "default"); err != nil {
+	if _, err := s.SetMachineBudget(ctx, "default", "m1", &api.Budget{Jobs: 1}, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	// A row a pre-release build queued without queued_at is repaired at the next open.
@@ -154,6 +160,9 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT queued_at FROM jobs WHERE id = 'jqueued'`).Scan(&queuedAt); err != nil || queuedAt != 1001 {
 		t.Fatalf("queued_at repaired: %d %v", queuedAt, err)
+	}
+	if b, err := s.BudgetOverride(ctx, "default", "m1"); err != nil || b == nil || *b != (api.Budget{Jobs: 1}) {
+		t.Fatalf("job limit after reopen: %+v %v", b, err)
 	}
 }
 

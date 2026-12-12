@@ -49,6 +49,9 @@ func CheckLabels(labels []string) error {
 
 // ValidBudget checks a machine budget: cpus > 0 and a memory size above 0.
 func ValidBudget(b api.Budget) error {
+	if b.Jobs < 0 {
+		return api.E(api.CodeBadRequest, "", "budget.jobs must be >= 0")
+	}
 	if b.CPUs <= 0 {
 		return api.E(api.CodeBadRequest, "", "budget.cpus %v must be > 0", b.CPUs)
 	}

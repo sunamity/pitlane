@@ -296,6 +296,59 @@ func testMachineBudget(t *testing.T, e *env) {
 	}
 }
 
+func testMachineJobLimit(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 8, "16GiB")
+	e.submit("unit")
+	second := e.submit("unit")
+	// The server enforces a jobs-only override even on an older agent.
+	got, err := e.s.SetMachineBudget(e.ctx, org, m, &api.Budget{Jobs: 1}, "admin")
+	e.must(err)
+	if got.Budget != (api.Budget{CPUs: 8, Memory: "16GiB", Jobs: 1}) || got.FreeJobs == nil || *got.FreeJobs != 1 {
+		t.Fatalf("jobs only: %+v", got)
+	}
+	if e.claim(m) == nil || e.claim(m) != nil || e.job(second.ID).State != api.StateQueued {
+		t.Fatal("only the first job should start")
+	}
+	e.setWaiting(m)
+	_, err = e.submitErr("unit", handoff, ifIdle)
+	e.wantCode(err, api.CodeNoIdleMachine)
+	list, err := e.s.Machines(e.ctx, org)
+	e.must(err)
+	if list[0].FreeJobs == nil || *list[0].FreeJobs != 0 || list[0].FreeCPUs != 6 {
+		t.Fatalf("full despite spare CPU: %+v", list[0])
+	}
+	if l := e.claim(e.join("m2", 8, "16GiB")); l == nil || l.JobID != second.ID {
+		t.Fatal("the second machine should take the waiting job")
+	}
+
+	own := api.Budget{CPUs: 6, Memory: "12GiB", Jobs: 2}
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: own, ServerBudget: true}))
+	e.submit("unit")
+	if e.claim(m) != nil {
+		t.Fatal("a new agent report must not displace the server limit")
+	}
+	got, err = e.s.SetMachineBudget(e.ctx, org, m, nil, "admin")
+	e.must(err)
+	if got.Budget != own || e.claim(m) == nil {
+		t.Fatalf("reset should free a slot: %+v", got)
+	}
+	e.submit("unit")
+	if e.claim(m) != nil {
+		t.Fatal("the agent limit applies after reset")
+	}
+	own.Jobs = 0
+	e.must(e.s.TouchMachine(e.ctx, org, m, store.Touch{Budget: own, ServerBudget: true}))
+	if e.claim(m) == nil {
+		t.Fatal("without a limit a third job fits")
+	}
+	got, err = e.s.SetMachineBudget(e.ctx, org, m, &api.Budget{Jobs: 1}, "admin")
+	e.must(err)
+	if len(got.Jobs) != 3 || got.FreeJobs == nil || *got.FreeJobs != 0 {
+		t.Fatalf("lowering the limit leaves running jobs alone: %+v", got)
+	}
+}
+
 func testEventsAndChanges(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m1", 1, "1GiB")

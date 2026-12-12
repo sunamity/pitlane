@@ -396,6 +396,9 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec,
 	for _, name := range waiting {
 		if v, ok := views[name]; ok {
 			m := v.sched
+			for _, row := range v.running {
+				m.Running = append(m.Running, row.run)
+			}
 			host.apply(&m)
 			st.Machines = append(st.Machines, m)
 		}

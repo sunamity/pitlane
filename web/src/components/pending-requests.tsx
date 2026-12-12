@@ -16,7 +16,7 @@ import { ApiError } from "@/lib/api/http"
 import { q } from "@/lib/api/queries"
 import type { MachineRequest } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
-import { formatAgo, formatCpus, plural } from "@/lib/format"
+import { budgetText, formatAgo, formatCpus, plural } from "@/lib/format"
 
 function ApproveDialog({ r, onOpenChange }: { r: MachineRequest | null; onOpenChange: (o: boolean) => void }) {
   const qc = useQueryClient()
@@ -164,7 +164,7 @@ function RequestRow({ r, now, clash, fromSource, onApprove }: { r: MachineReques
             </span>
           )}
           <span className="text-xs text-muted-foreground tabular">
-            {formatCpus(r.budget.cpus)} CPU · {r.budget.memory}
+            {budgetText(r.budget)}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">

@@ -272,3 +272,39 @@ func TestMachineSetBudget(t *testing.T) {
 		t.Fatalf("machines: %+v", ms)
 	}
 }
+
+func TestMachineJobOverrides(t *testing.T) {
+	h := newHarness(t)
+	name, mtok := h.joinMachine("m1")
+	path := "/v1/machines/" + name + "/budget"
+	h.fail("POST", path, h.admin, api.BudgetRequest{Jobs: -1}, api.CodeBadRequest)
+	h.fail("POST", path, h.admin, api.BudgetRequest{Jobs: 1, Reset: true}, api.CodeBadRequest)
+	h.fail("POST", path, h.admin, api.BudgetRequest{Jobs: 1, CPUs: 2}, api.CodeBadRequest)
+	own := api.Budget{CPUs: 4, Memory: "8GiB", Jobs: 1}
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: own, ServerBudget: true}, nil)
+	for _, tc := range []struct {
+		req  api.BudgetRequest
+		want api.Budget
+	}{
+		{api.BudgetRequest{Jobs: 2}, api.Budget{Jobs: 2}},
+		{api.BudgetRequest{CPUs: 3, Memory: "6GiB"}, api.Budget{CPUs: 3, Memory: "6GiB", Jobs: 2}},
+		{api.BudgetRequest{Jobs: 3}, api.Budget{CPUs: 3, Memory: "6GiB", Jobs: 3}},
+		{api.BudgetRequest{CPUs: 2, Memory: "4GiB", Jobs: 4}, api.Budget{CPUs: 2, Memory: "4GiB", Jobs: 4}},
+	} {
+		var m api.Machine
+		h.call("POST", path, h.admin, tc.req, &m)
+		if m.BudgetOverride == nil || *m.BudgetOverride != tc.want || *m.MachineBudget != own || m.Budget != own.WithOverride(tc.want) {
+			t.Fatalf("set %+v: %+v", tc.req, m)
+		}
+		var reply api.StatsReply
+		h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, &reply)
+		if reply.Budget == nil || *reply.Budget != tc.want {
+			t.Fatalf("stats: %+v", reply.Budget)
+		}
+	}
+	var reset api.Machine
+	h.call("POST", path, h.admin, api.BudgetRequest{Reset: true}, &reset)
+	if reset.Budget != own || reset.BudgetOverride != nil {
+		t.Fatalf("reset: %+v", reset)
+	}
+}

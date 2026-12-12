@@ -155,7 +155,7 @@ type Store interface {
 	// without the memory for them. A sample that leaves more room is a scheduling change.
 	SetHostStats(ctx context.Context, org, name string, h api.HostStats) error
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
-	// SetMachineBudget sets a budget on the server for a machine (CheckBudget), which wins over the
+	// SetMachineBudget updates a machine's CPU/memory pair and/or job limit, which wins over the
 	// one it reports until cleared with nil, and emits machine.budget.
 	SetMachineBudget(ctx context.Context, org, name string, b *api.Budget, actor string) (api.Machine, error)
 	// BudgetOverride is the budget set on the server for a machine, nil when none (machine.stats).

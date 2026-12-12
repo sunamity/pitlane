@@ -345,12 +345,12 @@ func (s *Server) machinesSetBudget(c *call) (any, error) {
 	}
 	var b *api.Budget
 	switch {
-	case req.Reset && (req.CPUs != 0 || req.Memory != ""):
-		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus or memory")
-	case !req.Reset && (req.CPUs == 0 || req.Memory == ""):
-		return nil, api.E(api.CodeBadRequest, "", "give both cpus and memory (e.g. 4 and 8GiB), or reset: true for the machine's own budget")
+	case req.Reset && (req.CPUs != 0 || req.Memory != "" || req.Jobs != 0):
+		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus, memory or jobs")
+	case !req.Reset && req.CPUs == 0 && req.Memory == "" && req.Jobs == 0:
+		return nil, api.E(api.CodeBadRequest, "", "give jobs, both cpus and memory, or reset: true")
 	case !req.Reset:
-		b = &api.Budget{CPUs: req.CPUs, Memory: strings.TrimSpace(req.Memory)}
+		b = &api.Budget{CPUs: req.CPUs, Memory: strings.TrimSpace(req.Memory), Jobs: req.Jobs}
 	}
 	m, err := s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name)
 	if err != nil {

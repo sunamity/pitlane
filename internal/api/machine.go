@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // HeaderAccepted carries LogReply.Accepted on a 409 conflict from machine.log (offset beyond what
@@ -134,14 +137,30 @@ type MachineRequest struct {
 	DecidedBy string    `json:"decided_by,omitempty"` // the admin token that approved or rejected it
 }
 
-// BudgetRequest sets a machine's budget on the server (machines.set_budget). It wins over the
-// budget the machine's own config gives until reset, online or not. CPUs and Memory are both
-// required (Memory in the plain form: 16GiB, 512MiB); Reset alone clears the override, and the
-// machine's own budget applies again. An agent older than this feature keeps asking for work at
-// its own budget, so for it a budget set here can only lower what it runs (Machine.ServerBudget).
+// UnmarshalYAML keeps fractional job limits from being silently truncated to integers.
+func (b *Budget) UnmarshalYAML(n *yaml.Node) error {
+	var v struct {
+		CPUs   float64
+		Memory string
+		Jobs   any
+	}
+	if err := n.Decode(&v); err != nil {
+		return err
+	}
+	jobs, ok := v.Jobs.(int)
+	if v.Jobs != nil && !ok {
+		return fmt.Errorf("budget.jobs must be an integer")
+	}
+	*b = Budget{CPUs: v.CPUs, Memory: v.Memory, Jobs: jobs}
+	return nil
+}
+
+// BudgetRequest updates the CPU/memory pair, the concurrent job limit, or both.
+// Omitted settings keep their overrides. Reset alone clears all overrides.
 type BudgetRequest struct {
 	CPUs   float64 `json:"cpus,omitempty"`
 	Memory string  `json:"memory,omitempty"`
+	Jobs   int     `json:"jobs,omitempty"`
 	Reset  bool    `json:"reset,omitempty"`
 }
 

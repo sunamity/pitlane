@@ -10,8 +10,8 @@ import { StatusIcon } from "@/components/status-icon"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
-import type { PitlaneEvent } from "@/lib/api/types"
-import { formatAgo, formatDateTime } from "@/lib/format"
+import type { BudgetOverride, PitlaneEvent } from "@/lib/api/types"
+import { budgetText, formatAgo, formatDateTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 // Groups of event types for the filter; each is a `types` query.
@@ -54,11 +54,11 @@ function describe(e: PitlaneEvent) {
     case "machine.state":
       return <>set <b className="font-medium">{e.machine}</b> to {String(d.state)}</>
     case "machine.budget": {
-      const b = d.budget as { cpus?: number; memory?: string } | undefined
+      const b = d.budget as BudgetOverride | undefined
       return d.reset ? (
         <>reset the budget of <b className="font-medium">{e.machine}</b> to its own</>
       ) : (
-        <>set the budget of <b className="font-medium">{e.machine}</b> to {String(b?.cpus ?? "")} CPU · {String(b?.memory ?? "")}</>
+        <>set the budget of <b className="font-medium">{e.machine}</b> to {b && budgetText(b)}</>
       )
     }
     case "machine.joined":
