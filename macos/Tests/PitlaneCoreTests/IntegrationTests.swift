@@ -34,13 +34,13 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(m.state.active(.mine, m.identity).map(\.id), [jobID])
         XCTAssertEqual(m.state.jobs[jobID]?.ref, "feature/login")
 
-        // The agent asks for approval: the stream delivers it, the app notifies with its title.
+        // Ask at the queued job’s branch head so the request is current in the pending list.
         var req = URLRequest(url: URL(string: server + "/v1/projects/demo/approvals/branch:feature%2Flogin/request")!)
         req.httpMethod = "POST"
         req.setValue("Bearer " + agentToken, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = json(["summary": "The login form, light and dark.", "title": "Login form",
-                             "head_sha": "0123456789abcdef0123456789abcdef01234567", "labels": ["agent": "coder"]])
+                             "labels": ["agent": "coder"]])
         let (_, resp) = try await URLSession.shared.data(for: req)
         XCTAssertTrue((200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0))
         await eventually("the approval notified") { notes.contains { $0.kind == .approvalRequested } }
