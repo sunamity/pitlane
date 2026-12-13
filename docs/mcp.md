@@ -65,6 +65,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `images_list`, `images_delete` | Project images the machines built, per key and platform (built, building, missing); delete one (admin). |
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
 | `events_list`, `usage_report`, `doctor`, `schema` | Audit trail (`job` selects one job's events), usage, health checks, the full contract. |
+| `savings_report`, `savings_config_get`, `savings_config_put` | Hosted-runner equivalent cost of the runs, less what the machines cost; the prices, machine costs and currency rates behind it (admin). |
 | `session_me` | Who your token is: name, scopes and kind. |
 
 `tools/list` is authoritative: every tool carries a one-line summary and a JSON Schema for its arguments. A failed call returns `isError: true` with the error JSON `{"code","message","next"}`. Branch on `code`, and call the tool named in `next` when there is one. The error codes are listed in [adapters.md](adapters.md#errors).

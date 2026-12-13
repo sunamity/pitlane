@@ -569,6 +569,40 @@ export interface Usage {
   machines: number
 }
 
+export interface SavingsRunner {
+  name: string
+  cpus: number
+  memory: string
+  per_minute: number
+  jobs: number
+  minutes: number
+  cost: number
+}
+
+export interface SavingsProvider {
+  name: string
+  cost: number
+  saved: number
+  per_month: number
+  runners: SavingsRunner[]
+  machines: { machine: string; jobs: number; minutes: number; cost: number }[]
+}
+
+export interface Savings {
+  since: string
+  until: string
+  lifetime: boolean
+  currency: string
+  prices_checked?: string
+  jobs: number
+  minutes: number
+  own_cost: number
+  own_costs: { machine: string; monthly: number; currency: string; cost: number }[]
+  providers: SavingsProvider[]
+  days: { day: string; jobs: number; minutes: number; own_cost: number; costs: Record<string, number> }[]
+  warnings?: string[]
+}
+
 export interface Me {
   name: string
   scopes: Scope[] | null

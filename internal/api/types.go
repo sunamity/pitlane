@@ -796,6 +796,7 @@ const (
 	EvMachineBudget      = "machine.budget" // a budget was set on the server or reset (machines.set_budget)
 	EvProjectApplied     = "project.applied"
 	EvSettingsChanged    = "settings.changed"
+	EvSavingsChanged     = "savings.changed" // savings.config_put
 	EvTokenCreated       = "token.created"
 	EvTokenRevoked       = "token.revoked"
 )

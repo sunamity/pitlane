@@ -36,6 +36,13 @@ func (s *Store) Purge(ctx context.Context, org string, before time.Time) (int, e
 				return err
 			}
 			t.learned = true // a purged run may have fed a profile
+			// Its run outlives it as a daily total, so savings.report covers the whole history.
+			if _, err := t.ExecContext(ctx, `INSERT INTO run_days (org, day, machine, cpus, mem, jobs, minutes)
+				SELECT org, `+runDay+`, machine, cpus, mem, 1, `+runMinutes+` FROM jobs WHERE org = ? AND id = ? AND `+runCounted+`
+				ON CONFLICT (org, day, machine, cpus, mem) DO UPDATE SET jobs = jobs + excluded.jobs, minutes = minutes + excluded.minutes`,
+				org, id); err != nil {
+				return err
+			}
 			if _, err := t.ExecContext(ctx, `DELETE FROM jobs WHERE org = ? AND id = ?`, org, id); err != nil {
 				return err
 			}

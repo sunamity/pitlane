@@ -6,7 +6,7 @@ package api
 // EventTypes lists every event type, in declaration order.
 var EventTypes = []string{
 	EvJobQueued, EvJobStarted, EvJobRequeued, EvJobFinished, EvJobCancelRequested, EvJobPrioritized,
-	EvMachineJoined, EvMachineInvited, EvMachineState, EvMachineRemoved, EvProjectApplied, EvSettingsChanged,
+	EvMachineJoined, EvMachineInvited, EvMachineState, EvMachineRemoved, EvProjectApplied, EvSettingsChanged, EvSavingsChanged,
 	EvTokenCreated, EvTokenRevoked, EvJobPreempted, EvMachineRequested, EvMachineApproved, EvMachineRejected,
 	EvJobPhase, EvWorkUpdated, EvImageBuilt, EvImageLoaded, EvImageDeleted,
 	EvApprovalRequested, EvApprovalWithdrawn, EvApprovalDecided, EvAttachmentAdded, EvAttachmentDeleted, EvMachineBudget,

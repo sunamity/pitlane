@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query"
 import {
   ActivityIcon,
   BarChart3Icon,
+  CoinsIcon,
   BotIcon,
   CheckIcon,
   CircleCheckBigIcon,
@@ -176,6 +177,7 @@ export function AppSidebar({ live }: { live: LiveState }) {
               <NavItem to="/settings" icon={SettingsIcon} label="Settings" hint="G S" />
               {can("admin") && <NavItem to="/tokens" icon={KeyRoundIcon} label="Tokens" hint="G T" />}
               {can("admin") && <NavItem to="/usage" icon={BarChart3Icon} label="Usage" hint="G U" />}
+              {can("admin") && <NavItem to="/savings" icon={CoinsIcon} label="Savings" />}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
