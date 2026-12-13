@@ -112,4 +112,4 @@ go vet ./... && go test -race ./...    # Docker tests need PITLANE_TEST_DOCKER_H
 make ui                                # rebuild the embedded web UI
 ```
 
-[MIT](LICENSE)
+[FSL-1.1-MIT](LICENSE). Free to use, modify and self-host, but not to offer as a competing product; each version becomes MIT two years after release.
