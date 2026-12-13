@@ -197,6 +197,20 @@ func TestBuildWorkBranches(t *testing.T) {
 		t.Error("a merged branch with a new commit is not listed")
 	}
 
+	// A run on an earlier commit than the merged head, submitted before the merge, is not listed.
+	mergedAt := t0.Add(time.Hour)
+	squashed := pr(32, 95, api.PRMerged, func(p *api.PullRequest) { p.HeadRef = "feat/squashed"; p.MergedAt = &mergedAt })
+	before := BuildWork(vcs, []api.PullRequest{squashed}, []api.Job{job("s1", "unit", api.StatePassed, 94, onBranch("feat/squashed"))}, t0)
+	if st, _ := stageOf(t, before, "branch:feat/squashed"); st != "" {
+		t.Error("a run submitted before the merge is listed")
+	}
+	after := BuildWork(vcs, []api.PullRequest{squashed}, []api.Job{
+		job("s2", "unit", api.StatePassed, 96, onBranch("feat/squashed"), at(t0.Add(2*time.Hour))),
+	}, t0.Add(2*time.Hour))
+	if st, _ := stageOf(t, after, "branch:feat/squashed"); st != api.StageReady {
+		t.Error("a run submitted after the merge is not listed")
+	}
+
 	// Without vcs, every branch with jobs is listed except main and master.
 	plain := BuildWork(nil, nil, append(jobs, job("m1", "unit", api.StatePassed, 80, onBranch("main"))), t0)
 	if st, _ := stageOf(t, plain, "branch:trunk"); st != api.StageReady {

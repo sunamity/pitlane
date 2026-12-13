@@ -234,12 +234,16 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 		}
 	}
 	byStage := map[string][]api.WorkItem{}
-	prBranches := map[string]bool{} // open pull requests' branches
-	prHeads := map[string]string{}  // merged and closed pull requests' branches: their last head commit
+	prBranches := map[string]bool{}   // open pull requests' branches
+	prHeads := map[string]string{}    // merged and closed pull requests' branches: their last head commit
+	prEnded := map[string]time.Time{} // and when they were merged or closed
 	for _, pr := range prs {
 		var shaJobs []api.Job
 		if pr.State == api.PRClosed || pr.State == api.PRMerged {
 			prHeads[pr.HeadRef] = pr.HeadSHA
+			if end := cmp.Or(pr.MergedAt, pr.ClosedAt); end != nil && end.After(prEnded[pr.HeadRef]) {
+				prEnded[pr.HeadRef] = *end
+			}
 		} else {
 			prBranches[pr.HeadRef] = true
 			shaJobs = bySHA[pr.HeadSHA]
@@ -258,12 +262,14 @@ func BuildWork(vcs *api.VCSSpec, prs []api.PullRequest, jobs []api.Job, now time
 	}
 
 	// Branches with jobs and no open pull request: their newest commit's jobs. A merged or
-	// closed pull request's branch is its item already, unless it got new commits since.
+	// closed pull request's branch is its item already, unless it got new commits since: jobs
+	// submitted before the merge or close belong to the pull request, whatever commit they ran on.
 	cutoff := now.Add(-WorkWindow)
 	for _, b := range branches {
 		onBranch := byBranch[b]
 		head := onBranch[0]
-		if prBranches[b] || prHeads[b] == head.Commit || b == defaultBranch || vcs == nil && (b == "main" || b == "master") ||
+		ended, wasPR := prEnded[b]
+		if prBranches[b] || prHeads[b] == head.Commit || wasPR && !head.CreatedAt.After(ended) || b == defaultBranch || vcs == nil && (b == "main" || b == "master") ||
 			activity(head).Before(cutoff) && api.Final(head.State) {
 			continue
 		}
