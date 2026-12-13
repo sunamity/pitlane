@@ -95,6 +95,8 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `issue.created`, `issue.updated`, `issue.commented`, `issue.linked` | an issue was filed (or imported), changed, commented on, or got or lost a link (architecture §12); no text, so read `issues.get` for it | `key` (e.g. `WEB-12`), `number`, `fields` (updated: the activity kinds that changed), `seq` (commented), `kind` and `removed` (linked), `imported` |
 | `image.built`, `image.loaded`, `image.deleted` | a machine uploaded a project image it built, a machine downloaded one to load it, an admin or the retention deleted one (architecture §4, Images) | `key`, `platform`, `tag`, `size`, `built_by` |
 
+A job answered from the test-result cache (architecture §2) emits `job.queued` and then `job.finished` (`passed`, exit 0) in the same instant, and every event of it carries `cached_from`, the job that passed with the same inputs. It never emits `job.started`.
+
 Treat `data` keys as optional, and ignore unknown event types and unknown fields. New ones get added; existing ones never change meaning.
 
 ### Errors

@@ -42,11 +42,11 @@ func (s *Server) submit(c *call) (any, error) {
 	}
 	// Builds are keyed from the paths of this project version. Should a new version change them
 	// before the store resolves the job, it refuses the job (invalid_spec) and a resubmit works.
-	images, err := s.imageInputs(c.r.Context(), c.org(), p, req.Commit)
+	images, tree, err := s.submitInputs(c.r.Context(), c.org(), p, req.Scope, req.Commit)
 	if err != nil {
 		return nil, err
 	}
-	res, err := s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images})
+	res, err := s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images, Tree: tree})
 	if err != nil {
 		return nil, err
 	}

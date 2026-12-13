@@ -111,6 +111,13 @@ func Run(t *testing.T, open Factory) {
 		{"IssuePaging", testIssuePaging},
 		{"IssueApprovals", testIssueApprovals},
 		{"IssueMentions", testIssueMentions},
+		{"CacheHit", testCacheHit},
+		{"CacheMiss", testCacheMiss},
+		{"CacheFailures", testCacheFailures},
+		{"CacheOptOutAndBypass", testCacheOptOutAndBypass},
+		{"CacheTTL", testCacheTTL},
+		{"CacheShards", testCacheShards},
+		{"CacheRetry", testCacheRetry},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

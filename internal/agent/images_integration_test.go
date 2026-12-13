@@ -171,7 +171,7 @@ func (p *pitlaneServer) submit(scope, commit string) string {
 	p.t.Helper()
 	never := ""
 	var res api.SubmitResult
-	p.call("POST", "/v1/jobs", api.SubmitRequest{Project: "imgs", Scope: scope, Commit: commit, DedupeKey: &never}, &res)
+	p.call("POST", "/v1/jobs", api.SubmitRequest{Project: "imgs", Scope: scope, Commit: commit, DedupeKey: &never, NoCache: true}, &res)
 	return res.Job.ID
 }
 

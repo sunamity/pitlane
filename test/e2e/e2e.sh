@@ -309,7 +309,7 @@ expect 7 run-fail in_repo pl run --project "$PROJECT" --scope fail --label e2e-c
 expect 5 run-command in_repo pl run --project "$PROJECT" --label e2e-case=command -- sh -c 'exit 5'
 
 rm -rf "$TMP/handoff-out"
-expect 0 submit-handoff pl submit --project "$PROJECT" --scope light --snapshot --repo "$REPO" --handoff \
+expect 0 submit-handoff pl submit --project "$PROJECT" --scope light --snapshot --repo "$REPO" --handoff --no-cache \
   --label e2e-case=handoff --log "$TMP/handoff.log" --out-dir "$TMP/handoff-out" --result-file "$TMP/handoff.result"
 [[ $(cat "$TMP/handoff.result") == "exit 0" ]] || die "result file: '$(cat "$TMP/handoff.result")', want 'exit 0'"
 ok "result file says 'exit 0'"

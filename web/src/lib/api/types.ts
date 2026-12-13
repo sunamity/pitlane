@@ -91,6 +91,7 @@ export interface ScopeSpec {
   shards?: number
   /** What one shard asks for, in place of cost. */
   shard_cost?: Cost
+  cache?: boolean
 }
 
 export interface ProjectSpec {
@@ -186,6 +187,7 @@ export interface Settings {
   attachments_project_max: string
   attachments_total_max: string
   approval_retention: string
+  cache_ttl: string
 }
 
 /** images.list entry: one image of a project on one platform. */
@@ -318,6 +320,8 @@ export interface Job {
   usage?: JobUsage | null
   /** Where the last attempt's built image came from. */
   image?: JobImage | null
+  fingerprint?: string
+  cached_from?: string
 }
 
 /** agents.list entry: an agent session and its recent jobs. */
@@ -382,6 +386,7 @@ export interface Group {
   /** The latest job of each shard, in shard order. */
   jobs: Job[] | null
   counts: Record<string, number> | null
+  cached?: number
 }
 
 export interface CancelResult {

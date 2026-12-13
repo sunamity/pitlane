@@ -66,7 +66,8 @@ func buildTools() []tool {
 	ts = append(ts, tool{
 		Name: "jobs_run",
 		Description: "Snapshot a local git work tree (uncommitted changes included), upload it, submit a job and wait up to wait_seconds. " +
-			"Returns {job, log_tail (last 200 lines), done}. If not done, call jobs_wait or logs_tail with job.id; the job keeps running.",
+			"Returns {job, log_tail (last 200 lines), done}. If not done, call jobs_wait or logs_tail with job.id; the job keeps running. " +
+			"When a job with the same inputs (the files sent, project version, image, setup, command, env, services, shard) passed recently, the result comes at once from it: job.cached_from names it; no_cache forces a real run.",
 		InputSchema: jsonschema.Object(map[string]jsonschema.Schema{
 			"project":      {"type": "string", "description": "project name"},
 			"scope":        {"type": "string", "description": "scope (default \"run\" when command is given)"},
@@ -77,6 +78,7 @@ func buildTools() []tool {
 			"description":  {"type": "string", "description": "markdown: what the change does, why it is being tested, links to the PR or issue (at most 8 KiB)"},
 			"priority":     {"type": "integer"},
 			"shards":       {"type": "integer", "description": "run as this many shards at once (at most the scope's shards; 1: one plain job); a sharded scope returns {group, done, shards, summary} instead of {job, log_tail}"},
+			"no_cache":     {"type": "boolean", "description": "run even when a job with the same inputs passed recently; by default such a job is answered at once from that job (job.cached_from names it)"},
 			"wait_seconds": {"type": "integer", "description": "how long to wait for the result (default 300, max 3600; 0 returns at once)"},
 		}, []string{"project"}),
 		call: jobsRun,
@@ -400,6 +402,9 @@ func shardTails(ctx context.Context, c *client.Client, g api.Group, n int, faile
 		if j.Reason != "" {
 			e["reason"] = j.Reason
 		}
+		if j.CachedFrom != "" {
+			e["cached_from"] = j.CachedFrom
+		}
 		if !failedOnly || j.State != api.StatePassed {
 			_, b, err := fullLog(ctx, c, j.ID)
 			if err != nil {
@@ -430,11 +435,19 @@ func groupRun(ctx context.Context, c *client.Client, res api.SubmitResult, deadl
 		return nil, err
 	}
 	out := map[string]any{"group": g, "joined": res.Joined, "done": api.Final(g.State), "shards": shards,
-		"summary": fmt.Sprintf("%d of %d shards passed", g.Counts[api.StatePassed], g.Shards)}
+		"summary": groupSummary(g)}
 	if !api.Final(g.State) {
 		out["next"] = "groups_wait {\"id\":\"" + g.ID + "\"} or logs_tail with the group id"
 	}
 	return out, nil
+}
+
+func groupSummary(g api.Group) string {
+	s := fmt.Sprintf("%d of %d shards passed", g.Counts[api.StatePassed], g.Shards)
+	if g.Cached > 0 {
+		s += fmt.Sprintf(" (%d cached from earlier jobs with the same inputs)", g.Cached)
+	}
+	return s
 }
 
 func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
@@ -474,7 +487,7 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	}
 	branch, repoName := gitsnap.Where(ctx, repo)
 	req := api.SubmitRequest{Project: project, Scope: scope, Commit: commit, Command: command, Priority: int(intArg(args, "priority", 0)),
-		Title: str(args["title"]), Description: str(args["description"]), Branch: branch, Repo: repoName, Shards: int(intArg(args, "shards", 0))}
+		Title: str(args["title"]), Description: str(args["description"]), Branch: branch, Repo: repoName, Shards: int(intArg(args, "shards", 0)), NoCache: args["no_cache"] == true}
 	if labels = api.WithAgentLabels(labels, os.Getenv); len(labels) > 0 {
 		req.Labels = labels
 	}
@@ -505,6 +518,9 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 		return nil, err
 	}
 	out := map[string]any{"job": job, "joined": res.Joined, "done": api.Final(job.State), "log_tail": tail(b, 200)}
+	if job.CachedFrom != "" {
+		out["cached"] = job.Reason + "; pass no_cache to run it"
+	}
 	if !api.Final(job.State) {
 		out["next"] = "jobs_wait {\"id\":\"" + job.ID + "\"} or logs_tail"
 	}

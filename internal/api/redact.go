@@ -60,6 +60,9 @@ func RedactJob(j Job) Job {
 	if before, _, ok := strings.Cut(j.DedupeKey, "/env:"); ok {
 		j.DedupeKey = before + "/env:" + Redacted
 	}
+	if j.Fingerprint != "" {
+		j.Fingerprint = Redacted
+	}
 	return j
 }
 

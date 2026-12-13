@@ -125,7 +125,7 @@ func (jc jobContext) resolve(a *App) (title, description string, err error) {
 }
 
 func (a *App) cmdRun(ctx context.Context, args []string) int {
-	cf := a.newFlags("run", "[--project P] [--scope S] [--title T] [--description MD] [--label k=v]... [--issue KEY] [--priority N] [--detach] -- <command...>")
+	cf := a.newFlags("run", "[--project P] [--scope S] [--title T] [--description MD] [--label k=v]... [--issue KEY] [--priority N] [--no-cache] [--detach] -- <command...>")
 	project := cf.String("project", "", "project (default: `project:` in ./.pitlane.yml)")
 	scope := cf.String("scope", "", "scope (default \"run\" when a command is given)")
 	labels := kv{}
@@ -134,6 +134,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
+	noCache := cf.Bool("no-cache", false, "run even when a job with the same inputs passed recently (no cache hit)")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
 	jc := addJobContext(cf)
 	cmdArgs, _, err := cf.parse(args, true)
@@ -177,7 +178,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	branch, repo := gitsnap.Where(ctx, wd)
 	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repo,
-		Priority: *prio, Preemptible: *preemptible, Shards: *shards})
+		Priority: *prio, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache})
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -274,6 +275,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	prio := cf.Int("priority", 0, "priority (higher first)")
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
+	noCache := cf.Bool("no-cache", false, "run even when a job with the same inputs passed recently (no cache hit)")
 	detach := cf.Bool("detach", false, "print the job and return at once")
 	logFile := cf.String("log", "", "append log bytes to this file (default stdout)")
 	outDir := cf.String("out-dir", "", "write the job's output files here when it ends")
@@ -344,7 +346,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	branch, repoName := gitsnap.Where(ctx, *repo)
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repoName,
-		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible, Shards: *shards}
+		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache}
 	if len(env) == 0 {
 		req.Env = nil
 	}

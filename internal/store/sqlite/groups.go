@@ -64,6 +64,11 @@ func groupJobs(ctx context.Context, q querier, org, id string) ([]api.Job, error
 // fillGroup sets what a group derives from the latest job of each shard.
 func fillGroup(g *api.Group, latest []api.Job) {
 	g.Jobs, g.Counts = latest, api.GroupCounts(latest)
+	for _, j := range latest {
+		if j.CachedFrom != "" {
+			g.Cached++
+		}
+	}
 	g.State = api.GroupState(latest, g.Shards)
 	done := len(latest) == g.Shards
 	for _, j := range latest {
@@ -206,26 +211,27 @@ func (t *txn) submitGroup(ctx context.Context, org string, sub store.Submission,
 		text.Title, text.Description, text.Branch, text.Repo); err != nil {
 		return api.SubmitResult{}, err
 	}
-	if err := t.wantImages(ctx, org, spec); err != nil {
+	profile := store.ShardProfileKey(store.ProfileKey(req.Project, req.Scope, req.Command), n)
+	ttl, err := t.cacheTTL(ctx, org, req.NoCache)
+	if err != nil {
 		return api.SubmitResult{}, err
 	}
-	profile := store.ProfileKey(req.Project, req.Scope, req.Command)
+	queued := false
 	for shard := 1; shard <= n; shard++ {
 		sp := spec
 		store.ApplyShard(&sp, sc, shard, n)
-		cpus, mem := sp.Total()
-		id := newID("j")
-		if _, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-			dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible,
-			title, description, branch, repo, group_id, shard, shards)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(sp), toJSON(labels), req.Priority,
-			api.StateQueued, sub.Actor, ms(t.now), sp.Cost.Class, cpus, mem, toJSON(sp.Requires),
-			ms(t.now), store.ShardProfileKey(profile, n), store.FairKey(labels, sub.Actor), sp.Preemptible,
-			text.Title, text.Description, text.Branch, text.Repo, gid, shard, n); err != nil {
+		row := newJob{profile: profile, group: gid, shard: shard, shards: n, fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, sp, shard, n)}
+		src, err := t.cacheSource(ctx, org, row.fingerprint, ttl)
+		if err != nil {
 			return api.SubmitResult{}, err
 		}
-		if err := t.queued(ctx, org, id, sub.Actor); err != nil {
+		queued = queued || src.ID == ""
+		if _, err := t.addJob(ctx, org, sub, p, sp, text, row, src); err != nil {
+			return api.SubmitResult{}, err
+		}
+	}
+	if queued {
+		if err := t.wantImages(ctx, org, spec); err != nil {
 			return api.SubmitResult{}, err
 		}
 	}
@@ -243,14 +249,21 @@ func (t *txn) queued(ctx context.Context, org, id, actor string) error {
 	if err != nil {
 		return err
 	}
-	shard := ""
-	if j.Shards > 0 {
-		shard = " shard " + j.ShardLabel()
-	}
-	if err := t.marker(ctx, org, id, "queued %s/%s%s at %s (project v%d) by %s", j.Project, j.Scope, shard, short(j.Commit), j.ProjectVer, actor); err != nil {
+	if err := t.marker(ctx, org, id, "queued %s/%s%s at %s (project v%d) by %s", j.Project, j.Scope, shardNote(j), short(j.Commit), j.ProjectVer, actor); err != nil {
 		return err
 	}
+	return t.emitQueued(ctx, j, actor)
+}
+
+func (t *txn) emitQueued(ctx context.Context, j api.Job, actor string) error {
 	return t.emit(ctx, jobEvent(api.EvJobQueued, actor, j, map[string]any{"state": j.State, "scope": j.Scope, "commit": j.Commit}))
+}
+
+func shardNote(j api.Job) string {
+	if j.Shards == 0 {
+		return ""
+	}
+	return " shard " + j.ShardLabel()
 }
 
 // failGroup cancels the queued shards of a group a shard of which just failed: the run has failed
@@ -334,9 +347,9 @@ func (s *Store) RetryGroup(ctx context.Context, org, id string, shard int, actor
 			nid := newID("j")
 			if _, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
 				dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible,
-				title, description, branch, repo, group_id, shard, shards)
+				title, description, branch, repo, group_id, shard, shards, fingerprint)
 				SELECT ?, org, project, scope, commit_sha, project_ver, spec, labels, priority, '', 0, 'queued', ?, ?, class, cpus, mem,
-				requires, ?, profile_key, fair_key, preemptible, title, description, branch, repo, group_id, shard, shards
+				requires, ?, profile_key, fair_key, preemptible, title, description, branch, repo, group_id, shard, shards, fingerprint
 				FROM jobs WHERE id = ?`, nid, actor, ms(t.now), ms(t.now), old.ID); err != nil {
 				return err
 			}

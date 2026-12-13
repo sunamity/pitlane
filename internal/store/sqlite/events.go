@@ -45,6 +45,9 @@ func jobEvent(typ, actor string, j api.Job, data map[string]any) api.Event {
 	if j.Group != "" {
 		data["group"], data["shard"], data["shards"] = j.Group, j.Shard, j.Shards
 	}
+	if j.CachedFrom != "" {
+		data["cached_from"] = j.CachedFrom
+	}
 	return api.Event{Org: j.Org, Type: typ, Actor: actor, JobID: j.ID, Machine: j.Machine, Project: j.Project, Labels: j.Labels, Data: data}
 }
 

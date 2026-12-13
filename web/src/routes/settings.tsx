@@ -71,6 +71,12 @@ const GROUPS: { title: string; fields: Field[] }[] = [
     ],
   },
   {
+    title: "Test-result cache",
+    fields: [
+      { key: "cache_ttl", help: "A job that passed answers later jobs with the same inputs for this long; they finish at once as cache hits.", placeholder: "7d", off: "0: every job runs" },
+    ],
+  },
+  {
     title: "Approvals",
     fields: [
       { key: "attachment_max", help: "Largest screenshot or video an agent may attach for approval.", placeholder: "25MiB" },

@@ -15,7 +15,7 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description, branch, repo, phase, image, group_id, shard, shards`
+	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
@@ -25,7 +25,7 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom)
 	if err != nil {
 		return j, err
 	}
@@ -287,54 +287,46 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return t.submitGroup(ctx, org, sub, p, spec, key, text, n)
 	}
 
-	res, found, err := t.findActive(ctx, org, key)
-	if err != nil || found {
-		if err == nil {
-			err = t.remember(ctx, org, sub, res)
-		}
-		return res, err
+	row := newJob{key: key, handoff: req.Handoff, profile: store.ProfileKey(req.Project, req.Scope, req.Command),
+		fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, spec, 0, 0)}
+	ttl, err := t.cacheTTL(ctx, org, req.NoCache)
+	if err != nil {
+		return api.SubmitResult{}, err
 	}
-	if req.IfIdle {
-		idle, err := t.idleMachineFits(ctx, org, spec, req)
-		if err != nil {
+	src, err := t.cacheSource(ctx, org, row.fingerprint, ttl)
+	if err != nil {
+		return api.SubmitResult{}, err
+	}
+	if src.ID == "" {
+		res, found, err := t.findActive(ctx, org, key)
+		if err != nil || found {
+			if err == nil {
+				err = t.remember(ctx, org, sub, res)
+			}
 			return res, err
 		}
-		if !idle {
-			return res, api.E(api.CodeNoIdleMachine, "machines.list", "no waiting machine can take %s/%s now", req.Project, req.Scope)
+		if req.IfIdle {
+			idle, err := t.idleMachineFits(ctx, org, spec, req)
+			if err != nil {
+				return res, err
+			}
+			if !idle {
+				return res, api.E(api.CodeNoIdleMachine, "machines.list", "no waiting machine can take %s/%s now", req.Project, req.Scope)
+			}
+		}
+		if err := t.wantImages(ctx, org, spec); err != nil {
+			return res, err
 		}
 	}
-
-	cpus, mem := spec.Total() // the job plus its services: what the scheduler fits
-	labels := req.Labels
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	id := newID("j")
-	_, err = t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible, title, description,
-		branch, repo)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
-		key, req.Handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
-		ms(t.now), store.ProfileKey(req.Project, req.Scope, req.Command), store.FairKey(labels, sub.Actor), spec.Preemptible,
-		text.Title, text.Description, text.Branch, text.Repo)
+	id, err := t.addJob(ctx, org, sub, p, spec, text, row, src)
 	if err != nil {
-		return res, err
-	}
-	if err := t.wantImages(ctx, org, spec); err != nil {
-		return res, err
+		return api.SubmitResult{}, err
 	}
 	j, err := getJob(ctx, t, org, id)
 	if err != nil {
-		return res, err
+		return api.SubmitResult{}, err
 	}
-	res = api.SubmitResult{Job: j}
-	if err := t.marker(ctx, org, id, "queued %s/%s at %s (project v%d) by %s", j.Project, j.Scope, short(j.Commit), j.ProjectVer, sub.Actor); err != nil {
-		return res, err
-	}
-	if err := t.emit(ctx, jobEvent(api.EvJobQueued, sub.Actor, j, map[string]any{"state": j.State, "scope": j.Scope, "commit": j.Commit})); err != nil {
-		return res, err
-	}
+	res := api.SubmitResult{Job: j}
 	return res, t.remember(ctx, org, sub, res)
 }
 
