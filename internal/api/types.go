@@ -360,6 +360,11 @@ type Settings struct {
 	// (machines.request). Default "on"; "off" refuses such requests (join_requests_disabled).
 	JoinRequests string `json:"join_requests"`
 	CacheTTL     string `json:"cache_ttl"`
+	// AgentUpgrades rolls the server's release (pitlane release fetch) out to machines whose
+	// agents run an older one, UpgradeParallel machines at a time (default 1): each finishes its
+	// running jobs first and takes no new ones meanwhile. Default "on"; "off" stops new upgrades.
+	AgentUpgrades   string `json:"agent_upgrades"`
+	UpgradeParallel int    `json:"upgrade_parallel"`
 }
 
 // ---- jobs ----
@@ -636,6 +641,10 @@ type Machine struct {
 	FreeMem  int64     `json:"free_memory"`         // bytes
 	FreeJobs *int      `json:"free_jobs,omitempty"` // remaining slots, absent without a job limit
 	LastSeen time.Time `json:"last_seen"`
+	// Upgrade is where the machine is in the rollout of the server's release (agent_upgrades),
+	// absent when it is not upgrading. Kept in the server's memory: a restart forgets a waiting
+	// machine until its next report.
+	Upgrade *MachineUpgrade `json:"upgrade,omitempty"`
 	// Host is the whole machine as its agent last reported it (machine.stats): Pitlane's jobs and
 	// everything else running there. Absent until a sample arrives (older agents never send one;
 	// the server keeps samples in memory only, so they refill after a restart).
@@ -677,6 +686,10 @@ type HostStats struct {
 	// OrbStack or Docker Desktop VM on macOS): what jobs here are capped by.
 	RuntimeCPUs     int   `json:"runtime_cpus,omitempty"`
 	RuntimeMemTotal int64 `json:"runtime_mem_total,omitempty"`
+	// AgentVersion and Upgrade are the agent's, not the host's: the version it runs and the
+	// upgrade it was told about (machine.stats only; never in machines.list).
+	AgentVersion string         `json:"agent_version,omitempty"`
+	Upgrade      *UpgradeStatus `json:"upgrade,omitempty"`
 }
 
 // MemAvailable is the memory the host has left for new work, when the sample says so and jobs

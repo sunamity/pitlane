@@ -226,7 +226,7 @@ func (c *machineClient) Bundle(ctx context.Context, jobID, lease string, haves [
 
 // Stats reports the host (machine.stats). It returns the budget set on the server for this
 // machine, nil when none (a 204, also from older servers).
-func (c *machineClient) Stats(ctx context.Context, h api.HostStats) (*api.Budget, error) {
+func (c *machineClient) Stats(ctx context.Context, h api.HostStats) (*api.StatsReply, error) {
 	b, err := json.Marshal(h)
 	if err != nil {
 		return nil, err
@@ -240,12 +240,12 @@ func (c *machineClient) Stats(ctx context.Context, h api.HostStats) (*api.Budget
 	defer resp.Body.Close()
 	var r api.StatsReply
 	if resp.StatusCode == http.StatusNoContent {
-		return nil, nil
+		return &r, nil
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&r); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("decode stats reply: %w", err)
 	}
-	return r.Budget, nil
+	return &r, nil
 }
 
 // Report finishes the attempt.

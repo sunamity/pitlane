@@ -203,6 +203,8 @@ type BudgetResult struct {
 // after its config changed.
 type StatsReply struct {
 	Budget *Budget `json:"budget,omitempty"`
+	// Upgrade tells the agent to upgrade to the server's release now (agent_upgrades).
+	Upgrade *AgentUpgrade `json:"upgrade,omitempty"`
 }
 
 // ApproveRequest approves a join request. Omitted fields keep what the machine asked for. Labels,

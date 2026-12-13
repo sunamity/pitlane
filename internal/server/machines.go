@@ -29,6 +29,7 @@ func (s *Server) machinesList(c *call) (any, error) {
 	}
 	for i := range ms {
 		ms[i].Waiting = s.isWaiting(c.org(), ms[i].Name)
+		ms[i].Upgrade = s.machineUpgrade(c.org(), ms[i].Name)
 	}
 	return ms, nil
 }
@@ -440,18 +441,22 @@ func (s *Server) machineStats(c *call) (any, error) {
 	if err := checkHostStats(&h); err != nil {
 		return nil, err
 	}
-	if err := s.store.SetHostStats(c.r.Context(), c.org(), c.p.Machine, h); err != nil {
+	host := h
+	host.AgentVersion, host.Upgrade = "", nil // the agent's, not the host's: not in machines.list
+	if err := s.store.SetHostStats(c.r.Context(), c.org(), c.p.Machine, host); err != nil {
 		return nil, err
 	}
-	// The budget set on the server, for the agent to poll by (a 204 when none: its own applies).
+	// The budget set on the server, for the agent to poll by, and an upgrade to the server's
+	// release when it is this machine's turn (a 204 when neither).
+	up := s.upgradeFor(c.r.Context(), c.org(), c.p.Machine, h)
 	b, err := s.store.BudgetOverride(c.r.Context(), c.org(), c.p.Machine)
-	if err != nil || b == nil {
-		if api.IsCode(err, api.CodeNotFound) {
-			err = nil // removed meanwhile: a 404 would read as an older server
-		}
+	if api.IsCode(err, api.CodeNotFound) {
+		err = nil // removed meanwhile: a 404 would read as an older server
+	}
+	if err != nil || (b == nil && up == nil) {
 		return nil, err
 	}
-	return api.StatsReply{Budget: b}, nil
+	return api.StatsReply{Budget: b, Upgrade: up}, nil
 }
 
 // checkHostStats refuses negative numbers and brings the rest within bounds: CPU to 0-100 %,

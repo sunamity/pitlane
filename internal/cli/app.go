@@ -161,6 +161,7 @@ func commands() []command {
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},
+		{"upgrade", "On the server host: fetch a release, install it, restart the server; machines then upgrade one at a time", (*App).cmdUpgrade},
 		{"release", "fetch: put release binaries into the server's downloads dir (for the installer)", (*App).cmdRelease},
 		{"schema", "Print operations, event types and error codes as JSON (no server needed)", (*App).cmdSchema},
 		{"serve", "Run the server", func(a *App, ctx context.Context, args []string) int { return a.entry(ctx, a.ServerMain, args) }},

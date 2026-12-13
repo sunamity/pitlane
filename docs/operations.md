@@ -431,13 +431,24 @@ To retire a machine: drain it, wait until `pitlane machines` shows no jobs on it
 
 ## 8. Upgrade
 
-- **Server:** install the new binary and `sudo systemctl restart pitlane`, then `sudo GH_TOKEN="$(gh auth token)" pitlane release fetch` so the installer hands out the same version. Run `release fetch` with the new binary: each binary fetches the files its own release ships, so an older one asked for `--version` of a newer release leaves out files that release added (v0.3.0 added the base image tars). Agents retry with backoff. A restart shorter than the lease TTL goes unnoticed by running jobs; a longer one requeues them.
-- **Machines:** drain, re-run the install command, resume. On a machine that already joined, the installer replaces the binary and `machine join` restarts the agent; the join code is not used, so an expired one works. By hand: replace the binary, restart the agent, resume:
+Upgrades do not stop the queue.
+
+- **Server:** on the server host, `sudo GH_TOKEN="$(gh auth token)" pitlane upgrade [--version vX.Y.Z]`. It fetches and verifies the release (`release fetch`), installs its binary in place of the running one, and restarts the `pitlane` service. The restart takes a second or two, well inside the lease TTL, so running jobs carry on and agents and `pitlane wait` retry. `--no-restart` installs the binary without restarting the server. By hand: `release fetch`, replace the binary, `sudo systemctl restart pitlane`.
+- **Machines** upgrade by themselves to the release the server holds. `release fetch` records its version in `VERSION` in the downloads dir. At most `upgrade_parallel` machines upgrade at a time (setting, default 1); the others keep taking jobs. An upgrading machine:
+  1. takes no new jobs;
+  2. lets its running jobs finish;
+  3. downloads its platform's binary from the server and checks it against the signed `SHA256SUMS`;
+  4. checks that the binary reports the release's version;
+  5. puts it in place of its own binary and starts it in the same process (same pid, so systemd and launchd see no restart).
+
+  `pitlane machines` (VERSION) and the Machines page show each step: waiting, draining, installing. If an upgrade fails (for example, the agent cannot write its own binary because it was installed with sudo into `/usr/local/bin` while the agent runs as you), the machine takes jobs again, shows the error, and tries again an hour later. Re-run the install command to fix it. `agent_upgrades off` stops new upgrades. Agents older than this feature are not upgraded: re-run the install command on them once. A development build (`v1.2.3+<commit>`) upgrades only to a newer release than the one it is built from; `dev` never does.
+- **By hand**, for a machine: drain it, re-run the install command, then resume it. On a machine that already joined, the installer replaces the binary and `machine join` restarts the agent; the join code is not used, so an expired one works. Or replace the binary, restart the agent, and resume:
   - macOS: `launchctl kickstart -k gui/$(id -u)/dev.pitlane.agent`
   - Linux: `sudo systemctl restart pitlane-agent` (or `systemctl --user restart pitlane-agent`)
 
-  On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. It loads the new release's `pitlane-base` from the server for its first job, so fetch the release files on the server first. Project images built with `build:` are keyed by the base image too: the first job of each project after an upgrade builds its image again.
-- Check with `pitlane version` and `pitlane machines` (each machine's `version`).
+  On start the agent removes containers, networks and workspace volumes left over from jobs it no longer holds. It loads the new release's `pitlane-base` from the server for its first job. Project images built with `build:` are keyed by the base image too, so the first job of each project after an upgrade builds its image again.
+- Check with `pitlane version` and `pitlane machines`.
+- **The macOS menu bar app** is not upgraded with the agent: re-run the installer with `--app`.
 
 ## 9. Backup and restore
 

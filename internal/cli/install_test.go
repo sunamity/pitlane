@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -548,6 +549,9 @@ func fakeRelease(t *testing.T, ta *testApp, files map[string]string) {
 		if name != "gh" {
 			return nil, errors.New("unexpected " + name)
 		}
+		if len(args) > 1 && args[0] == "release" && args[1] == "view" {
+			return []byte("v9.9.9\n"), nil // the latest release
+		}
 		dir := ""
 		for i, a := range args {
 			if a == "--dir" {
@@ -640,8 +644,11 @@ func TestReleaseFetch(t *testing.T) {
 	}
 	dl := server.DefaultDownloadsDir(dir)
 	ents, _ := os.ReadDir(dl)
-	if len(ents) != len(api.DownloadFiles) {
+	if len(ents) != len(api.DownloadFiles)+1 {
 		t.Fatalf("downloads dir: %v", ents)
+	}
+	if v, _ := os.ReadFile(filepath.Join(dl, api.VersionFile)); string(v) != "v1.2.3\n" {
+		t.Fatalf("VERSION: %q", v)
 	}
 	for _, n := range api.DownloadFiles {
 		st, err := os.Stat(filepath.Join(dl, n))
@@ -664,8 +671,21 @@ func TestReleaseFetch(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dl, api.MacAppFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a stale %s stayed: %v", api.MacAppFile, err)
 	}
-	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles)-1 {
+	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles) {
 		t.Fatalf("downloads dir: %v", ents)
+	}
+	// Without --version: the latest release, by its tag.
+	latest := newTestApp(t, nil)
+	latest.ReleaseKey = k.pub
+	fakeRelease(t, latest, releaseFiles(k, ""))
+	if code := latest.run("release", "fetch", "--config", cfgPath); code != 0 {
+		t.Fatalf("fetch of the latest release: %s", latest.errb.String())
+	}
+	if cmds := latest.commands(); len(cmds) != 2 || !strings.HasPrefix(cmds[1], "gh release download v9.9.9 ") {
+		t.Fatalf("gh calls %q", cmds)
+	}
+	if v, _ := os.ReadFile(filepath.Join(dl, api.VersionFile)); string(v) != "v9.9.9\n" {
+		t.Fatalf("VERSION: %q", v)
 	}
 	// Not optional: a release without a binary is refused.
 	noBin := newTestApp(t, nil)
@@ -713,5 +733,64 @@ func TestReleaseFetch(t *testing.T) {
 	os.WriteFile(plain, []byte("data_dir: "+dir+"\n"), 0o644)
 	if code := none.run("release", "fetch", "--config", plain); code != ExitUsage || !strings.Contains(none.errb.String(), "--repo") {
 		t.Fatalf("no repo: %d %s", code, none.errb.String())
+	}
+}
+
+func TestUpgrade(t *testing.T) {
+	ta := newTestApp(t, nil)
+	dir := filepath.Join(t.TempDir(), "data")
+	cfgPath := filepath.Join(t.TempDir(), "serve.yaml")
+	os.WriteFile(cfgPath, []byte("data_dir: "+dir+"\nrelease_repo: example-org/pitlane\n"), 0o644)
+	k := newReleaseKey(t)
+	ta.ReleaseKey = k.pub
+	fakeRelease(t, ta, releaseFiles(k, ""))
+	gh := ta.System
+	restarted := false
+	ta.System = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "systemctl" && args[0] == "is-active":
+			return nil, nil
+		case name == "systemctl" && args[0] == "restart":
+			restarted = true
+			return nil, nil
+		case len(args) == 1 && args[0] == "version": // the new binary, before it is put in place
+			b, _ := os.ReadFile(name)
+			return []byte("pitlane v1.2.3 " + string(b)), nil
+		}
+		return gh(ctx, name, args...)
+	}
+	bin := filepath.Join(t.TempDir(), "pitlane")
+	os.WriteFile(bin, []byte("old"), 0o755)
+	if code := ta.run("upgrade", "--config", cfgPath, "--version", "v1.2.3", "--install-to", bin); code != 0 {
+		t.Fatalf("upgrade: %d %s", code, ta.errb.String())
+	}
+	want := "binary " + api.BinaryFile(runtime.GOOS, runtime.GOARCH)
+	if b, _ := os.ReadFile(bin); string(b) != want || !restarted {
+		t.Fatalf("binary %q, restarted %v", b, restarted)
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(bin)); len(ents) != 1 {
+		t.Fatalf("left behind: %v", ents)
+	}
+	if !strings.Contains(ta.out.String(), "one at a time") {
+		t.Fatalf("output: %s", ta.out.String())
+	}
+
+	// A binary that is not the release's version is not installed.
+	wrong := newTestApp(t, nil)
+	wrong.ReleaseKey = k.pub
+	fakeRelease(t, wrong, releaseFiles(k, ""))
+	wgh := wrong.System
+	wrong.System = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) == 1 && args[0] == "version" {
+			return []byte("pitlane v1.0.0 linux/amd64"), nil
+		}
+		return wgh(ctx, name, args...)
+	}
+	os.WriteFile(bin, []byte("old"), 0o755)
+	if code := wrong.run("upgrade", "--config", cfgPath, "--version", "v1.2.3", "--install-to", bin); code == 0 || !strings.Contains(wrong.errb.String(), "not v1.2.3") {
+		t.Fatalf("wrong version: %d %s", code, wrong.errb.String())
+	}
+	if b, _ := os.ReadFile(bin); string(b) != "old" {
+		t.Fatalf("binary replaced: %q", b)
 	}
 }
