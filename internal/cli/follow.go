@@ -129,6 +129,9 @@ func (a *App) follow(ctx context.Context, c *client.Client, job api.Job, o follo
 	if job.Shards > 0 {
 		tag += " (shard " + job.ShardLabel() + ")"
 	}
+	if job.CachedFrom != "" {
+		a.status(o, "job %s cached from job %s: it passed with the same inputs, so it was not run again (--no-cache runs it)", tag, job.CachedFrom)
+	}
 
 	startHook := func(machine string) {
 		if started || o.OnStart == "" {

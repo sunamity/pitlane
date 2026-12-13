@@ -271,13 +271,14 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	attachmentsProjectMax := cf.String("attachments-project-max", "", "cap on one project's attachments, e.g. 2GiB (0 = no cap)")
 	attachmentsTotalMax := cf.String("attachments-total-max", "", "cap on all attachments together, e.g. 10GiB (0 = no cap)")
 	approvalRetention := cf.String("approval-retention", "", "delete approvals decided (or whose PR closed) this long ago, e.g. 14d (0 = keep)")
+	cacheTTL := cf.String("cache-ttl", "", "how long a passed job answers later jobs with the same inputs, e.g. 7d (0 = no cache hits)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
 	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
 		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" || *respectHost != "" ||
 		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *cacheSyncMax != "" || *cacheEntryMax != "" || *buildLabels != "" ||
-		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != ""
+		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != "" || *cacheTTL != ""
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "" || *joinRequests != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
@@ -317,7 +318,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill},
 			{buildTimeout, &s.BuildTimeout}, {imageMax, &s.ImageMax}, {imageRetention, &s.ImageRetention}, {joinRequests, &s.JoinRequests},
 			{imagesTotalMax, &s.ImagesTotalMax}, {cacheSyncMax, &s.CacheSyncMax}, {cacheEntryMax, &s.CacheEntryMax}, {respectHost, &s.RespectHostMemory}, {attachmentMax, &s.AttachmentMax}, {attachmentsProjectMax, &s.AttachmentsProjectMax},
-			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}} {
+			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}, {cacheTTL, &s.CacheTTL}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
 			}
@@ -378,7 +379,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill), dash(s.RespectHostMemory), dash(s.JoinRequests))
 	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
 		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
-	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax))
+	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\ncache_ttl:     %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax), dash(s.CacheTTL))
 	fmt.Fprintf(a.Stdout, "attachment_max: %s\nattachments_project_max: %s\nattachments_total_max: %s\napproval_retention: %s\n",
 		dash(s.AttachmentMax), dash(s.AttachmentsProjectMax), dash(s.AttachmentsTotalMax), dash(s.ApprovalRetention))
 	return 0

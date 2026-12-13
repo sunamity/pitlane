@@ -16,14 +16,43 @@ func (s *Store) logPath(org, id string) string { return filepath.Join(s.logDir, 
 // to it before writing, so bytes left by a transaction that rolled back after its write are
 // overwritten instead of duplicated. Callers fence first.
 func (t *txn) appendLog(ctx context.Context, org, id string, b []byte) error {
-	if len(b) == 0 {
+	return t.writeLog(ctx, org, id, int64(len(b)), func(f *os.File, at int64) error {
+		_, err := f.WriteAt(b, at)
+		return err
+	})
+}
+
+func (t *txn) copyLog(ctx context.Context, org, id, from string) error {
+	var n int64
+	if err := t.QueryRowContext(ctx, `SELECT log_size FROM jobs WHERE id = ?`, from).Scan(&n); err != nil {
+		return err
+	}
+	src, err := os.Open(t.s.logPath(org, from))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	return t.writeLog(ctx, org, id, n, func(f *os.File, at int64) error {
+		if _, err := f.Seek(at, io.SeekStart); err != nil {
+			return err
+		}
+		_, err := io.CopyN(f, src, n)
+		return err
+	})
+}
+
+func (t *txn) writeLog(ctx context.Context, org, id string, n int64, write func(f *os.File, at int64) error) error {
+	if n == 0 {
 		return nil
 	}
 	var size int64
 	if err := t.QueryRowContext(ctx, `SELECT log_size FROM jobs WHERE id = ?`, id).Scan(&size); err != nil {
 		return err
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET log_size = log_size + ? WHERE id = ?`, len(b), id); err != nil {
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET log_size = log_size + ? WHERE id = ?`, n, id); err != nil {
 		return err
 	}
 	path := t.s.logPath(org, id)
@@ -38,7 +67,7 @@ func (t *txn) appendLog(ctx context.Context, org, id string, b []byte) error {
 		f.Close()
 		return err
 	}
-	if _, err := f.WriteAt(b, size); err != nil {
+	if err := write(f, size); err != nil {
 		f.Close()
 		return err
 	}

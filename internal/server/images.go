@@ -54,23 +54,31 @@ const (
 	headerImageMax    = "X-Pitlane-Image-Max"
 )
 
-// imageInputs looks up what the project's builds name at the commit, and the base image the
+// submitInputs looks up what the project's builds name at the commit, and the base image the
 // server serves per platform, for store.Resolve to key the builds with.
-func (s *Server) imageInputs(ctx context.Context, org string, p api.Project, commit string) (store.ImageInputs, error) {
+func (s *Server) submitInputs(ctx context.Context, org string, p api.Project, scope, commit string) (store.ImageInputs, string, error) {
 	in := store.ImageInputs{Objects: map[string]store.GitObject{}}
 	paths := store.BuildPaths(p.Spec)
-	if len(paths) == 0 {
-		return in, nil
+	if len(paths) > 0 {
+		in.Bases = s.baseImages()
 	}
-	in.Bases = s.baseImages()
-	objs, err := s.relay.Objects(ctx, org, p.Name, commit, paths)
+	lookup := slices.Clone(paths)
+	if store.CacheEnabled(p, scope) {
+		lookup = append(lookup, ".")
+	}
+	if len(lookup) == 0 {
+		return in, "", nil
+	}
+	objs, err := s.relay.Objects(ctx, org, p.Name, commit, lookup)
 	if err != nil {
-		return in, err
+		return in, "", err
 	}
-	for path, o := range objs {
-		in.Objects[path] = store.GitObject{Type: o.Type, Hash: o.Hash}
+	for _, path := range paths {
+		if o, ok := objs[path]; ok {
+			in.Objects[path] = store.GitObject{Type: o.Type, Hash: o.Hash}
+		}
 	}
-	return in, nil
+	return in, objs["."].Hash, nil
 }
 
 // baseImages identifies the base image of each platform: the sha256 of the release's base image

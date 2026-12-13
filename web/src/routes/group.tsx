@@ -106,6 +106,7 @@ export function GroupPage() {
                   <td className="py-2 text-muted-foreground">
                     {stateLabel(j.state)}
                     {j.state === "queued" && j.wait_reason ? ` · ${j.wait_reason}` : ""}
+                    {j.cached_from ? " · cached" : ""}
                     {isFinal(j.state) && j.exit_code != null && j.exit_code !== 0 ? ` · exit ${j.exit_code}` : ""}
                   </td>
                   <td className="hidden py-2 text-muted-foreground sm:table-cell">{j.machine ?? ""}</td>

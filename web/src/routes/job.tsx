@@ -135,12 +135,21 @@ function Summary({ job: j, now }: { job: Job; now: number }) {
     case "passed":
     case "failed":
       parts.push(
-        <>
-          {stateLabel(j.state)} with exit code{" "}
-          <span className={cn("rounded-[4px] px-1 font-mono text-xs", j.exit_code ? "bg-st-failed/12 text-st-failed" : "bg-st-passed/12 text-st-passed")}>{j.exit_code}</span>
-          {dur !== undefined && <> after <b className="font-medium text-foreground tabular">{formatDuration(dur)}</b></>}
-          {j.machine && <> on <b className="font-medium text-foreground">{j.machine}</b></>}
-        </>,
+        j.cached_from ? (
+          <span data-cached-from={j.cached_from}>
+            Passed from the cache of job{" "}
+            <Link to="/jobs/$id" params={{ id: j.cached_from }} className="font-mono text-xs font-medium text-foreground hover:underline">
+              {j.cached_from.slice(0, 8)}
+            </Link>
+          </span>
+        ) : (
+          <>
+            {stateLabel(j.state)} with exit code{" "}
+            <span className={cn("rounded-[4px] px-1 font-mono text-xs", j.exit_code ? "bg-st-failed/12 text-st-failed" : "bg-st-passed/12 text-st-passed")}>{j.exit_code}</span>
+            {dur !== undefined && <> after <b className="font-medium text-foreground tabular">{formatDuration(dur)}</b></>}
+            {j.machine && <> on <b className="font-medium text-foreground">{j.machine}</b></>}
+          </>
+        ),
       )
       break
     default:
@@ -259,7 +268,20 @@ function Header({ job: j, now }: { job: Job; now: number }) {
         ))}
       </div>
       {j.description && <CollapsibleMarkdown source={j.description} className="mt-3 max-w-[76ch]" data-description />}
-      {j.reason && (
+      {j.cached_from && (
+        <div data-cached className="mt-3 flex items-start gap-2 rounded-md border bg-subtle px-3 py-2 text-sm">
+          <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <span className="text-foreground/90">
+            Cached: job{" "}
+            <Link to="/jobs/$id" params={{ id: j.cached_from }} className="font-mono text-xs font-medium hover:underline">
+              {j.cached_from}
+            </Link>{" "}
+            passed with the same inputs, so this job was not run again. Its log and outputs are shown here.
+            Run with <code className="font-mono text-xs">--no-cache</code> to force a real run.
+          </span>
+        </div>
+      )}
+      {j.reason && !j.cached_from && (
         <div
           className={cn(
             "mt-3 flex items-start gap-2 rounded-md border px-3 py-2 text-sm",

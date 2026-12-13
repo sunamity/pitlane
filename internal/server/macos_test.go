@@ -49,7 +49,7 @@ func TestMacOSFixtures(t *testing.T) {
 	submit := func(title string) api.Job {
 		var sub api.SubmitResult
 		h.call("POST", "/v1/jobs", dev, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1, Branch: "feature/login",
-			Repo: "github.com/example-org/app", Title: title, Labels: agent, DedupeKey: &never}, &sub)
+			Repo: "github.com/example-org/app", Title: title, Labels: agent, DedupeKey: &never, NoCache: true}, &sub)
 		return sub.Job
 	}
 	lease := func(want string) api.Lease {

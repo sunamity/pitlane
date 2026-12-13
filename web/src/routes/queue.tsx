@@ -282,6 +282,11 @@ function Row({ job: j, selected, now, position }: { job: Job; selected: boolean;
       <span role="cell" className="hidden min-w-0 md:flex">
         {j.state === "queued" ? (
           <ReasonCell job={j} now={now} />
+        ) : j.cached_from ? (
+          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground" data-cached>
+            <span className="rounded-[4px] bg-muted px-1 text-2xs">cached</span>
+            <span className="truncate font-mono text-faint">{j.cached_from.slice(0, 8)}</span>
+          </span>
         ) : j.machine ? (
           <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
             <ServerIcon className="size-3 shrink-0 text-faint" />

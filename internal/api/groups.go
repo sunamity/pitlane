@@ -48,6 +48,7 @@ type Group struct {
 	Jobs []Job `json:"jobs"`
 	// Counts are the shards per state.
 	Counts map[string]int `json:"counts"`
+	Cached int            `json:"cached,omitempty"`
 }
 
 // RetryRequest is what groups.retry takes: one shard, or (0) every shard that did not pass.

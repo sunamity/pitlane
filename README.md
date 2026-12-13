@@ -24,6 +24,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **No registry:** machines build the image from your repository and share it through the server.
 - **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, per-machine job and class limits and each host's free memory.
 - **Sharded suites:** one scope fans out into N shard jobs on different machines at once (`shards: N`, `PITLANE_SHARD` of `PITLANE_SHARDS`); the run passes when every shard does, and one exit code and one view cover them.
+- **Test-result cache:** a job whose inputs (the files sent, uncommitted changes included, the project version, image, command, env, shard and more) match a job that passed in the last 7 days passes at once, marked "cached from job X", with that job's log and outputs. Failures always run again. `cache: false` on a scope or `pitlane run --no-cache` forces a real run.
 - **Predictable queue:** every queued job says why it waits and when and where it should start.
 - **Live:** logs stream to the CLI and the web UI. Exit codes and output files come back.
 - **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint. Jobs show which agent session asked for them.

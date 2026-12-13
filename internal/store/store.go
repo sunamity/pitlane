@@ -31,6 +31,7 @@ type Submission struct {
 	Actor   string // token name; owner of the job and the scope of request_id idempotency
 	// Images keys the builds the project declares (Resolve); the server fills it.
 	Images ImageInputs
+	Tree   string
 }
 
 // WaitingFunc names the machines of an org with an open lease poll right now. A store is given

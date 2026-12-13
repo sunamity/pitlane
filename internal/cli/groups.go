@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -89,6 +90,9 @@ func groupOutcome(g api.Group, outs []outcome) outcome {
 		res.Kind, res.Exit, res.Code, res.Reason = worst.Kind, worst.Exit, worst.Code, worst.Reason
 	}
 	res.Summary = fmt.Sprintf("group %s %s: %d of %d shards passed", g.ID, g.State, passed, g.Shards)
+	if g.Cached > 0 {
+		res.Summary += fmt.Sprintf(" (%d cached)", g.Cached)
+	}
 	if worst != nil {
 		res.Summary += "; " + describeShard(*worst)
 	}
@@ -251,7 +255,7 @@ func (a *App) shardTable(jobs []api.Job) {
 		if j.ExitCode != nil {
 			exit = fmt.Sprint(*j.ExitCode)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", j.ShardLabel(), j.ID, j.State, dash(j.Machine), exit, dash(jobReason(j)))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", j.ShardLabel(), j.ID, j.State, dash(j.Machine), exit, dash(cmp.Or(jobReason(j), j.Reason)))
 	}
 	tw.Flush()
 }

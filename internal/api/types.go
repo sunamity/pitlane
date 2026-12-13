@@ -197,6 +197,7 @@ type ScopeSpec struct {
 	// ShardCost is what one shard takes (cpus and memory; the class stays the scope's), when
 	// that is less than the whole scope's cost. Default: Cost.
 	ShardCost *Cost `json:"shard_cost,omitempty" yaml:"shard_cost,omitempty"`
+	Cache     *bool `json:"cache,omitempty" yaml:"cache,omitempty"`
 }
 
 // ProjectSpec is what `projects.apply` takes, as JSON or YAML (also the .pitlane.yml overlay).
@@ -358,6 +359,7 @@ type Settings struct {
 	// JoinRequests lets a machine without a join code ask to join, for an admin to approve
 	// (machines.request). Default "on"; "off" refuses such requests (join_requests_disabled).
 	JoinRequests string `json:"join_requests"`
+	CacheTTL     string `json:"cache_ttl"`
 }
 
 // ---- jobs ----
@@ -389,7 +391,8 @@ type SubmitRequest struct {
 	RequestID   string `json:"request_id,omitempty"` // idempotency key
 	// Shards runs the scope as this many shards: at most the scope's shards, or MaxShards for a
 	// scope that declares none; 1 runs one plain job. 0: the scope's own.
-	Shards int `json:"shards,omitempty"`
+	Shards  int  `json:"shards,omitempty"`
+	NoCache bool `json:"no_cache,omitempty"`
 }
 
 // SubmitResult is the job submitted, or, for a sharded run, its group (Job is then empty: a
@@ -492,6 +495,9 @@ type Job struct {
 	Usage     *JobUsage  `json:"usage,omitempty"`    // what the last attempt measured
 	// Image says where the last attempt's built image came from (jobs whose image is built).
 	Image *JobImage `json:"image,omitempty"`
+
+	Fingerprint string `json:"fingerprint,omitempty"`
+	CachedFrom  string `json:"cached_from,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.

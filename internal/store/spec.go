@@ -572,6 +572,7 @@ func settingDurations(s *api.Settings) []struct {
 		{"build_timeout", "30m", &s.BuildTimeout, time.Minute, false, "a duration of at least 1m, like 30m"},
 		{"image_retention", "14d", &s.ImageRetention, time.Hour, true, "0 (keep every image) or a duration of at least 1h, like 14d"},
 		{"approval_retention", "14d", &s.ApprovalRetention, time.Hour, true, "0 (keep every approval) or a duration of at least 1h, like 14d"},
+		{"cache_ttl", "7d", &s.CacheTTL, time.Minute, true, "0 (no cache hits) or a duration of at least 1m, like 7d"},
 	}
 }
 
@@ -618,6 +619,8 @@ func AttachmentLimits(s api.Settings) (one, project, total int64) {
 
 // ApprovalRetention is the approval_retention setting (0 keeps every approval).
 func ApprovalRetention(s api.Settings) time.Duration { return duration(valid(s).ApprovalRetention) }
+
+func CacheTTL(s api.Settings) time.Duration { return duration(valid(s).CacheTTL) }
 
 // settingNumbers is every numeric setting: its default and its valid range. A zero value takes
 // the default.

@@ -482,3 +482,30 @@ func TestSubmitTitleAndDescription(t *testing.T) {
 		t.Fatalf("both description flags: code %d", code)
 	}
 }
+
+func TestSubmitCacheHitAndBypass(t *testing.T) {
+	s := newSubmit(t)
+	var noCache []bool
+	s.f.OnSubmit = func(r api.SubmitRequest, j *api.Job) *api.Error {
+		noCache = append(noCache, r.NoCache)
+		if !r.NoCache {
+			j.State, j.ExitCode, j.CachedFrom = api.StatePassed, clienttest.Exit(0), "j0"
+			now := time.Now()
+			j.FinishedAt = &now
+		}
+		return nil
+	}
+	if code := s.submit(); code != 0 || s.result(t) != "exit 0" {
+		t.Fatalf("hit: code %d result %q", code, s.result(t))
+	}
+	if !strings.Contains(s.ta.errb.String(), "cached from job j0") {
+		t.Fatalf("stderr: %s", s.ta.errb.String())
+	}
+	go func() {
+		waitFor(t, "submit", hasJob(s.f, "j2"))
+		s.f.StartAndFinish("j2", "m1", api.StatePassed, nil)
+	}()
+	if code := s.submit("--no-cache"); code != 0 || len(noCache) != 2 || noCache[0] || !noCache[1] {
+		t.Fatalf("bypass: code %d, no_cache %v", code, noCache)
+	}
+}

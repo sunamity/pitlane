@@ -282,6 +282,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// screenshots rendered with them are rows of approval_marked, a table of its own.
 	{"approval_entries", "marks", "TEXT NOT NULL DEFAULT ''", ""},
 	{"approval_entries", "reason", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "fingerprint", "TEXT NOT NULL DEFAULT ''", ""},
+	{"jobs", "cached_from", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
@@ -303,6 +305,7 @@ CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
 CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE branch != '';
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 CREATE INDEX IF NOT EXISTS issues_list ON issues (org, status_rank, priority_rank, updated_at);
+CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs (org, fingerprint, finished_at) WHERE fingerprint != '' AND state = 'passed' AND cached_from = '';
 `
 
 func (s *Store) migrate(ctx context.Context) error {
