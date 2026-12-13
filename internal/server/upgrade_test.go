@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
@@ -42,10 +43,11 @@ func (h *harness) upgradeOf(name string) *api.MachineUpgrade {
 }
 
 func TestRollingUpgrade(t *testing.T) {
-	h := newHarness(t)
+	clock := &fakeClock{now: time.Now()}
+	h := newHarnessAt(t, clock.Now)
 	m1, t1 := h.joinMachine("m1")
 	m2, t2 := h.joinMachine("m2")
-	_, t3 := h.joinMachine("m3")
+	m3, t3 := h.joinMachine("m3")
 
 	// No release version known: nothing to upgrade to.
 	if u := h.stats(t1, "v1.0.0", nil); u != nil {
@@ -54,6 +56,13 @@ func TestRollingUpgrade(t *testing.T) {
 	dir := h.srv.opts.DownloadsDir
 	os.MkdirAll(dir, 0o755)
 	os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.2.0\n"), 0o644)
+
+	// Not before the server itself runs the release.
+	h.srv.opts.Version = "v1.1.0"
+	if u := h.stats(t1, "v1.0.0", nil); u != nil {
+		t.Fatalf("ahead of the server: %+v", u)
+	}
+	h.srv.opts.Version = "v1.2.0+abc"
 
 	// One machine at a time: m1 drains; m2 waits and keeps taking jobs.
 	if u := h.stats(t1, "v1.0.0", nil); u == nil || u.Version != "v1.2.0" {
@@ -71,6 +80,9 @@ func TestRollingUpgrade(t *testing.T) {
 			t.Fatalf("m3 on %s: %+v", v, u)
 		}
 	}
+	if u := h.upgradeOf(m1); u == nil || u.State != api.UpgradeDownloading {
+		t.Fatalf("m1 state: %+v", u)
+	}
 	// m1 keeps its slot while it reports progress; once it runs v1.2.0, m2 goes.
 	if u := h.stats(t1, "v1.0.0", &api.UpgradeStatus{Version: "v1.2.0", State: api.UpgradeInstalling}); u == nil {
 		t.Fatal("m1 lost its slot while installing")
@@ -80,6 +92,12 @@ func TestRollingUpgrade(t *testing.T) {
 	}
 	if u := h.stats(t2, "v1.1.0", nil); u != nil {
 		t.Fatalf("m2 while m1 installs: %+v", u)
+	}
+	// A machine that installed holds its turn even when it stops reporting: a release that
+	// does not start halts the rollout at the first machine.
+	clock.Add(upgradeStale * 2)
+	if u := h.stats(t2, "v1.1.0", nil); u != nil {
+		t.Fatalf("m2 while m1 is silent after installing: %+v", u)
 	}
 	if u := h.stats(t1, "v1.2.0", nil); u != nil || h.upgradeOf(m1) != nil {
 		t.Fatalf("m1 after its upgrade: %+v", u)
@@ -102,9 +120,20 @@ func TestRollingUpgrade(t *testing.T) {
 	if set.AgentUpgrades != "on" || set.UpgradeParallel != 1 {
 		t.Fatalf("defaults: %q %d", set.AgentUpgrades, set.UpgradeParallel)
 	}
+	clock.Add(api.UpgradeRetry)
+	if u := h.stats(t3, "v1.0.0", nil); u == nil {
+		t.Fatal("m3 not upgraded")
+	}
 	set.AgentUpgrades = "off"
 	h.call("PUT", "/v1/settings", h.admin, set, &set)
-	if u := h.stats(t3, "v1.0.0", nil); u != nil {
+	// Turning it off cancels an upgrade still downloading or draining, and starts none.
+	if u := h.stats(t3, "v1.0.0", &api.UpgradeStatus{Version: "v1.2.0", State: api.UpgradeDraining}); u != nil {
+		t.Fatalf("m3 draining with agent_upgrades off: %+v", u)
+	}
+	if u := h.upgradeOf(m3); u == nil || u.State != api.UpgradeWaiting {
+		t.Fatalf("m3 state: %+v", u)
+	}
+	if u := h.stats(t2, "v1.1.0", nil); u != nil {
 		t.Fatalf("with agent_upgrades off: %+v", u)
 	}
 	h.fail("PUT", "/v1/settings", h.admin, api.Settings{AgentUpgrades: "sometimes"}, api.CodeBadRequest)

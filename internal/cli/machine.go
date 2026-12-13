@@ -795,5 +795,8 @@ func upgradeText(u *api.MachineUpgrade) string {
 	if u.State == api.UpgradeFailed {
 		return fmt.Sprintf(" -> %s (failed: %s)", u.Version, u.Error)
 	}
+	if u.State == api.UpgradeInstalling && time.Since(u.Since) > 2*time.Minute {
+		return fmt.Sprintf(" -> %s (installed, not back since %s: check the agent's log; the rollout waits)", u.Version, u.Since.Local().Format("15:04"))
+	}
 	return fmt.Sprintf(" -> %s (%s)", u.Version, u.State)
 }

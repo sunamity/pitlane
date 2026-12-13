@@ -27,10 +27,11 @@ func BinaryFile(goos, goarch string) string { return "pitlane-" + goos + "-" + g
 
 // Upgrade states, as an agent reports them (HostStats.Upgrade) and machines.list shows them.
 const (
-	UpgradeWaiting    = "waiting"    // another machine is upgrading; this one keeps taking jobs
-	UpgradeDraining   = "draining"   // takes no new jobs; waits for its running ones
-	UpgradeInstalling = "installing" // downloads and checks the new binary
-	UpgradeFailed     = "failed"     // gave up on this version; takes jobs again
+	UpgradeWaiting     = "waiting"     // another machine is upgrading; this one keeps taking jobs
+	UpgradeDownloading = "downloading" // fetches and checks the new binary; still takes jobs
+	UpgradeDraining    = "draining"    // the binary is ready; takes no new jobs, waits for its running ones
+	UpgradeInstalling  = "installing"  // swapped its binary and restarts; the rollout waits until it reports the new version
+	UpgradeFailed      = "failed"      // gave up on this version; takes jobs again
 )
 
 // AgentUpgrade tells an agent to upgrade to Version (StatsReply.Upgrade).
@@ -41,14 +42,14 @@ type AgentUpgrade struct {
 // UpgradeStatus is an agent's report on an upgrade it was told about (HostStats.Upgrade).
 type UpgradeStatus struct {
 	Version string `json:"version"`
-	State   string `json:"state"` // draining | installing | failed
+	State   string `json:"state"` // downloading | draining | installing | failed
 	Error   string `json:"error,omitempty"`
 }
 
 // MachineUpgrade is where a machine is in the rollout of the server's release (machines.list).
 type MachineUpgrade struct {
 	Version string    `json:"version"` // the release it upgrades to
-	State   string    `json:"state"`   // waiting | draining | installing | failed
+	State   string    `json:"state"`   // waiting | downloading | draining | installing | failed
 	Error   string    `json:"error,omitempty"`
 	Since   time.Time `json:"since"`
 }
@@ -57,8 +58,8 @@ var versionCore = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z
 
 // CompareVersions compares two versions by their release number: -1 when a is older than b, 0
 // when the same, 1 when newer; ok is false when either is not of the form v1.2.3. A pre-release
-// (v1.2.3-rc.1) is older than its release; build metadata (v1.2.3+abc, a development build of
-// v1.2.3) does not count, and any two pre-releases of one number compare by their text.
+// (v1.2.3-rc.1) is older than its release, and pre-releases compare as semver orders them
+// (rc.9 before rc.10); build metadata (v1.2.3+abc, a development build of v1.2.3) does not count.
 func CompareVersions(a, b string) (cmp int, ok bool) {
 	ma, mb := versionCore.FindStringSubmatch(a), versionCore.FindStringSubmatch(b)
 	if ma == nil || mb == nil {
@@ -82,8 +83,35 @@ func CompareVersions(a, b string) (cmp int, ok bool) {
 		return 1, true
 	case pb == "":
 		return -1, true
-	case pa < pb:
-		return -1, true
 	}
-	return 1, true
+	return comparePre(strings.Split(pa, "."), strings.Split(pb, ".")), true
+}
+
+// comparePre orders pre-release identifiers as semver does: numeric ones by value and below
+// alphanumeric ones, others by text, a shorter list first when it is a prefix.
+func comparePre(a, b []string) int {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		x, xerr := strconv.Atoi(a[i])
+		y, yerr := strconv.Atoi(b[i])
+		switch {
+		case xerr == nil && yerr == nil && x != y:
+			if x < y {
+				return -1
+			}
+			return 1
+		case xerr == nil && yerr != nil:
+			return -1
+		case xerr != nil && yerr == nil:
+			return 1
+		case xerr != nil && a[i] != b[i]:
+			return strings.Compare(a[i], b[i])
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	}
+	return 0
 }

@@ -499,18 +499,24 @@ function budgetCapped(m: Machine): boolean {
 
 const UPGRADE_TEXT: Record<string, string> = {
   waiting: "waits for another machine to finish upgrading",
+  downloading: "downloading; still takes jobs",
   draining: "takes no new jobs; upgrades once its running jobs finish",
   installing: "installing; restarts in a moment",
 }
+
+/** An agent that swapped its binary but has not come back on the new version after this long. */
+const STUCK_MS = 2 * 60 * 1000
 
 /** The machine's place in the rollout of the server's release (Settings: agent_upgrades). */
 function UpgradeLine({ u, jobs }: { u: MachineUpgrade; jobs: number }) {
   const failed = u.state === "failed"
   let text = failed ? `failed: ${u.error ?? "unknown error"}; tries again within the hour` : (UPGRADE_TEXT[u.state] ?? u.state)
   if (u.state === "draining" && jobs > 0) text = `takes no new jobs; upgrades once its ${jobs === 1 ? "running job finishes" : `${jobs} running jobs finish`}`
+  const stuck = u.state === "installing" && Date.now() - Date.parse(u.since) > STUCK_MS
+  if (stuck) text = "installed but has not come back on the new version; the rollout waits. Check the agent's log on the machine"
   return (
     <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-upgrade={u.state}>
-      <span className={cn("size-1.5 shrink-0 rounded-full", failed ? "bg-st-failed" : "bg-st-running")} />
+      <span className={cn("size-1.5 shrink-0 rounded-full", failed || stuck ? "bg-st-failed" : "bg-st-running")} />
       <span>
         Upgrade to <span className="tabular text-foreground">{u.version}</span>: {text}
       </span>

@@ -362,7 +362,8 @@ type Settings struct {
 	CacheTTL     string `json:"cache_ttl"`
 	// AgentUpgrades rolls the server's release (pitlane release fetch) out to machines whose
 	// agents run an older one, UpgradeParallel machines at a time (default 1): each finishes its
-	// running jobs first and takes no new ones meanwhile. Default "on"; "off" stops new upgrades.
+	// running jobs first and takes no new ones meanwhile. Default "on"; "off" cancels upgrades not
+	// yet installing and starts none.
 	AgentUpgrades   string `json:"agent_upgrades"`
 	UpgradeParallel int    `json:"upgrade_parallel"`
 }

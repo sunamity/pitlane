@@ -142,12 +142,14 @@ type Agent struct {
 	// Rolling upgrades (upgrade.go), guarded by mu: the upgrade under way or the last one that
 	// failed, versions that failed, and the binary to start once Run returns. exe is this
 	// agent's binary (Run resolves it; tests set it); stopRun ends Run (Main sets it).
-	upgrade      *api.UpgradeStatus
-	upgradeStart time.Time
-	failedUp     map[string]time.Time
-	reexec       string
-	exe          string
-	stopRun      func()
+	upgrade  *api.UpgradeStatus
+	upCancel context.CancelFunc // cancels the upgrade under way
+	upDone   sync.WaitGroup     // the upgrade goroutine
+	leasing  bool               // a lease poll is open (beginLease)
+	failedUp map[string]time.Time
+	reexec   string
+	exe      string
+	stopRun  func()
 }
 
 // runningJob is one attempt this agent holds.
@@ -323,7 +325,15 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			// It polls by a budget set on the server (learnBudget, hasCapacity).
 			ServerBudget: true,
 		}
+		if !a.beginLease() {
+			continue // draining for an upgrade: hasCapacity now waits
+		}
 		l, err := a.mc.Lease(ctx, req)
+		if err == nil && l != nil {
+			a.logf("job %s (%s/%s @ %.12s, attempt %d) leased", l.JobID, l.Project, l.Scope, l.Commit, l.Attempt)
+			start(l)
+		}
+		a.endLease()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -340,11 +350,6 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			continue
 		}
 		bo.Reset()
-		if l == nil {
-			continue
-		}
-		a.logf("job %s (%s/%s @ %.12s, attempt %d) leased", l.JobID, l.Project, l.Scope, l.Commit, l.Attempt)
-		start(l)
 	}
 	return nil
 }
@@ -370,8 +375,8 @@ func jobLimitText(n int) string {
 func (a *Agent) hasCapacity() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.upgrade != nil && a.upgrade.State != api.UpgradeFailed {
-		return false // draining for an upgrade
+	if a.draining() {
+		return false // for an upgrade
 	}
 	var cpus float64
 	var mem int64

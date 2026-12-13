@@ -409,7 +409,7 @@ export type MachineState = "active" | "draining" | "paused" | (string & {})
 
 export interface MachineUpgrade {
   version: string
-  /** waiting | draining | installing | failed */
+  /** waiting | downloading | draining | installing | failed */
   state: string
   error?: string
   since: string

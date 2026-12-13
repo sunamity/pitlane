@@ -26,7 +26,8 @@ type rolloutEntry struct {
 	seen time.Time
 }
 
-// releaseVersion is the version of the release files in downloads_dir, "" when unknown.
+// releaseVersion is the version of the release files in downloads_dir, "" when unknown or newer
+// than the server's own.
 func (s *Server) releaseVersion() string {
 	if s.opts.DownloadsDir == "" {
 		return ""
@@ -39,12 +40,18 @@ func (s *Server) releaseVersion() string {
 	if !api.IsReleaseVersion(v) {
 		return ""
 	}
+	// Machines never run ahead of the server: files fetched before the server itself was
+	// upgraded (pitlane upgrade restarts it last) wait until it runs them.
+	if cmp, ok := api.CompareVersions(v, s.opts.Version); ok && cmp > 0 {
+		return ""
+	}
 	return v
 }
 
 // upgradeFor decides whether the reporting machine upgrades now, given its report, and records
-// where it is. At most upgrade_parallel machines drain or install at once; a machine that failed
-// is not asked again for the same version.
+// where it is. At most upgrade_parallel machines download, drain or install at once; a machine
+// that failed is not asked again for the same version within api.UpgradeRetry, and one that
+// installed but never reported the new version holds its turn, halting the rollout.
 func (s *Server) upgradeFor(ctx context.Context, org, machine string, h api.HostStats) *api.AgentUpgrade {
 	key := org + "/" + machine
 	now := s.now()
@@ -79,7 +86,13 @@ func (s *Server) upgradeFor(ctx context.Context, org, machine string, h api.Host
 		if now.Sub(e.Since) < api.UpgradeRetry {
 			return nil
 		}
-	case api.UpgradeDraining, api.UpgradeInstalling:
+	case api.UpgradeInstalling:
+		return &api.AgentUpgrade{Version: target} // past the point of no return
+	case api.UpgradeDownloading, api.UpgradeDraining:
+		if err == nil && set.AgentUpgrades != "on" {
+			e.State, e.Since, e.Error = api.UpgradeWaiting, now, "" // the agent cancels and takes jobs again
+			return nil
+		}
 		return &api.AgentUpgrade{Version: target}
 	}
 	if err != nil || set.AgentUpgrades != "on" {
@@ -87,15 +100,22 @@ func (s *Server) upgradeFor(ctx context.Context, org, machine string, h api.Host
 	}
 	busy := 0
 	for k, o := range r.m {
-		if k != key && strings.HasPrefix(k, org+"/") && o.Version == target && now.Sub(o.seen) < upgradeStale &&
-			(o.State == api.UpgradeDraining || o.State == api.UpgradeInstalling) {
+		if k == key || !strings.HasPrefix(k, org+"/") || o.Version != target {
+			continue
+		}
+		switch {
+		case o.State == api.UpgradeInstalling:
+			// It swapped its binary and has not come back on the new version: the release may not
+			// start, so the rollout waits here (also when it no longer reports at all).
+			busy++
+		case (o.State == api.UpgradeDownloading || o.State == api.UpgradeDraining) && now.Sub(o.seen) < upgradeStale:
 			busy++
 		}
 	}
 	if busy >= max(set.UpgradeParallel, 1) {
 		return nil
 	}
-	e.State, e.Since, e.Error = api.UpgradeDraining, now, ""
+	e.State, e.Since, e.Error = api.UpgradeDownloading, now, ""
 	return &api.AgentUpgrade{Version: target}
 }
 

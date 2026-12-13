@@ -16,7 +16,8 @@ import (
 
 // cmdUpgrade upgrades the server host: it fetches and verifies a release (release fetch), puts
 // the release's binary for this host in place of this one and restarts the server's service.
-// The machines then upgrade one by one (agent_upgrades) without stopping the queue.
+// The machines then upgrade one by one (agent_upgrades) without stopping the queue; the server
+// offers them no release newer than its own, so none starts before the server runs it.
 func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 	cf := a.newFlags("upgrade", "[--version vX.Y.Z] [--config serve.yaml] [--no-restart] [--install-to PATH]   (on the server host, as root)")
 	version := cf.String("version", "", "release tag (default: the latest release)")

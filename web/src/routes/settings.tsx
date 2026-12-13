@@ -27,7 +27,7 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "log_max", help: "Largest stored log per job, all attempts.", placeholder: "32MiB" },
       { key: "retention", help: "Finished jobs, logs and outputs are deleted after this.", placeholder: "30d", off: "0 keeps them" },
       { key: "join_requests", help: "Machines without a join code may ask to join; an admin approves them on the Machines page.", placeholder: "on", off: "off: invites only" },
-      { key: "agent_upgrades", help: "Machines upgrade to the server's release (pitlane upgrade) one by one: each takes no new jobs, finishes its running ones, then restarts on the new binary.", placeholder: "on", off: "off: no new upgrades" },
+      { key: "agent_upgrades", help: "Machines upgrade to the server's release (pitlane upgrade) one by one: each downloads the new binary while it still takes jobs, then finishes its running ones and restarts on it.", placeholder: "on", off: "off: cancels upgrades not yet installing; starts none" },
       { key: "upgrade_parallel", help: "Machines that may upgrade at the same time.", placeholder: "1", number: true },
     ],
   },
