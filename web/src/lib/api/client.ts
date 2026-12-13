@@ -34,6 +34,7 @@ import type {
   SessionInfo,
   Settings,
   Token,
+  Savings,
   Usage,
   Work,
 } from "./types"
@@ -159,3 +160,4 @@ export const imagesList = (project?: string) => json<ProjectImage[] | null>("GET
 export const imagesDelete = (key: string, platform?: string) =>
   json<ProjectImage[] | null>("DELETE", `/v1/images/${enc(key)}`, { query: { platform: platform?.replace("/", "-") } }).then((i) => i ?? [])
 export const usageReport = (from?: string) => json<Usage>("GET", "/v1/usage", { query: { from } })
+export const savingsReport = (from?: string) => json<Savings>("GET", "/v1/savings", { query: { from } })

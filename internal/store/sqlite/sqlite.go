@@ -163,6 +163,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS issue_activity_external ON issue_activity (org
 CREATE TABLE IF NOT EXISTS issue_links (
 	org TEXT NOT NULL, project TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
 	source TEXT NOT NULL, by TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (org, project, number, kind, ref));
+CREATE TABLE IF NOT EXISTS run_days (
+	org TEXT NOT NULL, day TEXT NOT NULL, machine TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
+	jobs INTEGER NOT NULL, minutes INTEGER NOT NULL, PRIMARY KEY (org, day, machine, cpus, mem));
+CREATE TABLE IF NOT EXISTS savings_config (org TEXT PRIMARY KEY, body TEXT NOT NULL);
 `
 
 // Open opens (creating if needed) the database in WAL mode.

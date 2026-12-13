@@ -55,4 +55,5 @@ export const q = {
   events: (o: { types?: string[]; job?: string; limit?: number } = {}) =>
     queryOptions({ queryKey: ["events", o], queryFn: () => api.eventsList({ ...o, newest: true }) }),
   usage: (from: string) => queryOptions({ queryKey: ["usage", from], queryFn: () => api.usageReport(from) }),
+  savings: (from?: string) => queryOptions({ queryKey: ["savings", from ?? "all"], queryFn: () => api.savingsReport(from) }),
 }

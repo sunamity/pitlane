@@ -18,6 +18,7 @@ import { QueuePage, type QueueSearch } from "@/routes/queue"
 import { SettingsPage } from "@/routes/settings"
 import { TokensPage } from "@/routes/tokens"
 import { UsagePage } from "@/routes/usage"
+import { SavingsPage } from "@/routes/savings"
 import { WorkPage, type WorkSearch } from "@/routes/work"
 
 const str = (v: unknown) => (typeof v === "string" && v ? v : undefined)
@@ -109,8 +110,9 @@ const images = createRoute({
 const settings = createRoute({ getParentRoute: () => app, path: "/settings", component: SettingsPage })
 const tokens = createRoute({ getParentRoute: () => app, path: "/tokens", component: TokensPage })
 const usage = createRoute({ getParentRoute: () => app, path: "/usage", component: UsagePage })
+const savings = createRoute({ getParentRoute: () => app, path: "/savings", component: SavingsPage })
 
-const routeTree = root.addChildren([login, app.addChildren([queue, approvals, work, issues, issue, job, group, agents, machines, projects, project, images, profiles, events, settings, tokens, usage])])
+const routeTree = root.addChildren([login, app.addChildren([queue, approvals, work, issues, issue, job, group, agents, machines, projects, project, images, profiles, events, settings, tokens, usage, savings])])
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true })
 

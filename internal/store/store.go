@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/savings"
 )
 
 // Principal is the caller behind a token.
@@ -289,6 +290,15 @@ type Store interface {
 	Events(ctx context.Context, org string, q EventQuery) ([]api.Event, error)
 	LatestEvents(ctx context.Context, org string, q EventQuery) ([]api.Event, error)
 	Usage(ctx context.Context, org string, from, until time.Time) (api.Usage, error)
+	// Runs totals the counted runs that ended in [from, until) by day, machine and declared size,
+	// purged jobs included (zero from: the whole history).
+	Runs(ctx context.Context, org string, from, until time.Time) ([]savings.Run, error)
+	// FirstRun is the start of the UTC day of the first counted run, zero when there is none.
+	FirstRun(ctx context.Context, org string) (time.Time, error)
+	// SavingsConfig is the stored config as put, zero when none was; PutSavingsConfig stores a
+	// normalized one.
+	SavingsConfig(ctx context.Context, org string) (api.SavingsConfig, error)
+	PutSavingsConfig(ctx context.Context, org string, c api.SavingsConfig, actor string) error
 
 	// Web UI sessions. Only hashes of session ids are stored. A session is bound to the hash of
 	// the token it was opened with: revoking the token deletes its sessions. Session reads and

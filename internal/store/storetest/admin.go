@@ -406,3 +406,58 @@ func testUsage(t *testing.T, e *env) {
 		t.Fatalf("window: %+v", u)
 	}
 }
+
+func testRuns(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m1", 8, "16GiB")
+	if first, err := e.s.FirstRun(e.ctx, org); err != nil || !first.IsZero() {
+		t.Fatalf("first run of none: %v %v", first, err)
+	}
+	start := e.clock.Now()
+	exit := 0
+	finish := func(d time.Duration) {
+		e.submit("unit")
+		l := e.claim(m)
+		e.clock.Advance(d)
+		e.must(e.s.Report(e.ctx, org, m, l.JobID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: &exit}))
+	}
+	finish(90 * time.Second) // 2 minutes, rounded up
+	e.clock.Advance(40 * 24 * time.Hour)
+	finish(30 * time.Second) // 1 minute
+	total := func(from time.Time) (jobs int, minutes int64) {
+		runs, err := e.s.Runs(e.ctx, org, from, e.clock.Now().Add(time.Second))
+		e.must(err)
+		for _, r := range runs {
+			if r.Machine != m || r.CPUs != 2 || r.Mem != 4<<30 {
+				t.Fatalf("run: %+v", r)
+			}
+			jobs, minutes = jobs+r.Jobs, minutes+r.Minutes
+		}
+		return
+	}
+	if j, min := total(time.Time{}); j != 2 || min != 3 {
+		t.Fatalf("whole history: %d runs, %d minutes", j, min)
+	}
+	// The first job is purged; its run stays, as a daily total.
+	if n, err := e.s.Purge(e.ctx, org, e.clock.Now().Add(-30*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	if j, min := total(time.Time{}); j != 2 || min != 3 {
+		t.Fatalf("after purge: %d runs, %d minutes", j, min)
+	}
+	if first, err := e.s.FirstRun(e.ctx, org); err != nil || !first.Equal(start.UTC().Truncate(24*time.Hour)) {
+		t.Fatalf("first run: %v %v, want the day of %v", first, err, start)
+	}
+	if j, min := total(e.clock.Now().Add(-24 * time.Hour)); j != 1 || min != 1 {
+		t.Fatalf("last day: %d runs, %d minutes", j, min)
+	}
+
+	if c, err := e.s.SavingsConfig(e.ctx, org); err != nil || c.Currency != "" || c.Providers != nil {
+		t.Fatalf("no config: %+v %v", c, err)
+	}
+	in := api.SavingsConfig{Currency: "USD", Machines: map[string]api.MachineCost{"m1": {Monthly: 1900, Currency: "CZK"}}, Rates: map[string]float64{"CZK": 21}}
+	e.must(e.s.PutSavingsConfig(e.ctx, org, in, "admin"))
+	if c, err := e.s.SavingsConfig(e.ctx, org); err != nil || c.Machines["m1"].Monthly != 1900 || c.Rates["CZK"] != 21 || c.Providers != nil {
+		t.Fatalf("config: %+v %v", c, err)
+	}
+}
