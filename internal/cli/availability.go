@@ -16,9 +16,10 @@ import (
 // weekly schedule in availability.yaml next to the agent's config. It needs no server token; the
 // agent reads the file within 15 seconds and tells the server.
 func (a *App) cmdAvailability(ctx context.Context, args []string) int {
-	cf := a.newFlags("availability", "[status | pause [--finish] | resume | schedule \"Sun-Fri 18:00-08:00, Sat-Sun\" [--on-stop requeue|finish] | schedule --clear]   (on the machine)")
+	cf := a.newFlags("availability", "[status | pause [--finish] [--for 2h] | resume | schedule \"Sun-Fri 18:00-08:00, Sat-Sun\" [--on-stop requeue|finish] | schedule --clear]   (on the machine)")
 	cfgPath := cf.String("config", agent.DefaultConfigPath(), "the agent's config (availability.yaml sits next to it)")
 	finish := cf.Bool("finish", false, "pause: let running jobs finish (default: they go back to the queue now)")
+	pauseFor := cf.Duration("for", 0, "pause: end the pause by itself after this long, e.g. 2h (default: until resume)")
 	onStop := cf.String("on-stop", "", "schedule: when a window ends, requeue running jobs (default) or let them finish")
 	clear := cf.Bool("clear", false, "schedule: remove the schedule (take jobs at any time)")
 	rest, code, ok := a.parseExact(cf, args, -1)
@@ -51,8 +52,10 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 		return a.usageErr(cf, "%s: wrong number of arguments", verb)
 	}
 	switch {
-	case *finish && verb != "pause":
-		return a.usageErr(cf, "--finish goes with pause")
+	case (*finish || *pauseFor != 0) && verb != "pause":
+		return a.usageErr(cf, "--finish and --for go with pause")
+	case *pauseFor < 0:
+		return a.usageErr(cf, "--for must be positive")
 	case (*onStop != "" || *clear) && verb != "schedule":
 		return a.usageErr(cf, "--on-stop and --clear go with schedule")
 	case *onStop != "" && *clear:
@@ -70,12 +73,15 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	}
 	switch verb {
 	case "pause":
-		f.Paused = availability.PauseNow
+		f.Paused, f.PausedUntil = availability.PauseNow, ""
 		if *finish {
 			f.Paused = availability.PauseFinish
 		}
+		if *pauseFor > 0 {
+			f.PausedUntil = time.Now().Add(*pauseFor).Truncate(time.Second).Format(time.RFC3339)
+		}
 	case "resume":
-		f.Paused = ""
+		f.Paused, f.PausedUntil = "", ""
 	case "schedule":
 		if *clear {
 			f.Schedule, f.OnStop = "", ""
@@ -93,7 +99,7 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	}
 	st := f.At(time.Now())
 	if cf.c.json {
-		a.printJSON(map[string]any{"file": path, "paused": f.Paused, "schedule": f.Schedule, "on_stop": f.OnStop,
+		a.printJSON(map[string]any{"file": path, "paused": f.Paused, "paused_until": f.PausedUntil, "schedule": f.Schedule, "on_stop": f.OnStop,
 			"available": st.Available, "reason": st.Reason, "until": st.Until})
 		return 0
 	}

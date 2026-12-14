@@ -458,13 +458,14 @@ Whoever sits at a machine can keep it from taking jobs, without any server token
 pitlane availability                                     # what it does now
 pitlane availability pause                               # no new jobs; running ones go back to the queue now
 pitlane availability pause --finish                      # no new jobs; running ones finish
+pitlane availability pause --for 2h                      # ends by itself (paused_until in the file)
 pitlane availability resume
 pitlane availability schedule "Sun-Fri 18:00-08:00, Sat-Sun"   # takes jobs only then, in local time
 pitlane availability schedule "..." --on-stop finish     # when a window ends, let running jobs finish
 pitlane availability schedule --clear
 ```
 
-On Windows (the join link's installer) the same works as `pitlane pause`, `pitlane resume`, `pitlane schedule "…"` and `pitlane status` in any PowerShell or cmd window of the computer's owner, without administrator rights: they write `C:\ProgramData\Pitlane\control\availability.yaml`, which the Linux system reads through a read-only mount; it uses the Windows time zone.
+On Windows (the join link's installer) the owner gets a Pitlane icon next to the clock: green while it takes jobs, grey when paused, blue outside its working hours, orange when something needs attention. Its menu pauses (now, after the running jobs, for an hour, until 08:00), resumes, and sets working hours in a weekly grid (hours with minutes stay as text). It starts at the owner's sign-in (the task "Pitlane tray") and runs as the owner, not elevated; hiding it changes nothing. The same works as `pitlane pause`, `pitlane resume`, `pitlane schedule "…"` and `pitlane status` in any PowerShell or cmd window of the computer's owner, without administrator rights: both write `C:\ProgramData\Pitlane\control\availability.yaml`, which the Linux system reads through a read-only mount; it uses the Windows time zone.
 
 The settings live in `availability.yaml` next to the agent's config (`availability_file` in `agent.yaml` moves it). The agent reads it every 15 seconds. A schedule is comma-separated entries of days (`Mon`, `Mon-Fri`, `Sat-Sun`, `daily`) and an optional `HH:MM-HH:MM`; a range that ends before it starts runs past midnight (`Sun-Fri 18:00-08:00` is every evening from Sunday to Friday until 08:00 the next morning, so with `Sat-Sun` it covers all nights and the weekend). When a window ends, running jobs go back to the queue by default, so the computer is free on time; a job stopped for the owner goes back to the queue at once and the attempt does not count against `max_attempts` (a server older than the agent requeues it when its lease expires, as a counted attempt). While the owner keeps it from working, the scheduler counts the machine offline: nothing waits for it. If `availability.yaml` does not read, the agent keeps its last setting (and takes no jobs if it never read it). `pitlane machines` and the Machines page show "paused by its owner" or "off schedule until …". An admin's drain, pause and budget (§7) still apply on top.
 

@@ -98,3 +98,26 @@ func TestFileState(t *testing.T) {
 		t.Fatal("bad paused saved")
 	}
 }
+
+// A pause with an end ends by itself; then the schedule decides.
+func TestPausedUntil(t *testing.T) {
+	now := at("Mon 2026-12-14 12:00")
+	f := File{Paused: PauseNow, PausedUntil: now.Add(time.Hour).Format(time.RFC3339), Schedule: "Mon 00:00-13:30"}
+	if err := f.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.At(now); st.Available || st.Reason != "paused" || !st.Requeue || !st.Until.Equal(now.Add(time.Hour)) {
+		t.Fatalf("during: %+v", st)
+	}
+	if st := f.At(now.Add(time.Hour)); !st.Available || !st.Until.Equal(at("Mon 2026-12-14 13:30")) {
+		t.Fatalf("after: %+v", st)
+	}
+	if st := f.At(now.Add(2 * time.Hour)); st.Available || st.Reason != "off_schedule" {
+		t.Fatalf("after, off schedule: %+v", st)
+	}
+	for _, bad := range []File{{PausedUntil: now.Format(time.RFC3339)}, {Paused: PauseNow, PausedUntil: "tomorrow"}} {
+		if bad.Validate() == nil {
+			t.Errorf("%+v valid", bad)
+		}
+	}
+}

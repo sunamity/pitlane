@@ -55,6 +55,7 @@ $PitlaneState = Join-Path $PitlaneRoot 'state'
 $PitlaneLog = Join-Path $PitlaneState 'install.log'
 $PitlaneControl = Join-Path $PitlaneRoot 'control'
 $PitlaneBin = Join-Path $PitlaneRoot 'bin'
+$PitlaneTrayTask = 'Pitlane tray'
 $PitlaneWsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $SidSystem = 'S-1-5-18'
 $SidAdministrators = 'S-1-5-32-544'
@@ -548,12 +549,13 @@ $RunnerCmd = @(
 $OwnerScript = @'
 # pitlane-owner.ps1: written by the Pitlane installer (install.ps1); rewritten on every install.
 # Run by pitlane.cmd: when this PC takes Pitlane jobs, set by its owner.
-#   pitlane [availability] status | pause [--finish] | resume
+#   pitlane [availability] status | pause [--finish] [--for 2h] | resume
 #   pitlane [availability] schedule "Sun-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]
 #   pitlane [availability] schedule --clear
 # It writes ..\control\availability.yaml. The Pitlane agent in the WSL distro reads that file
 # (mounted read-only at /etc/pitlane-owner) every 15 seconds. The file's format and the schedule
 # grammar are the agent's (Go: internal/availability); keep this in step with it.
+# pitlane-tray.ps1 dot-sources this file for its functions: then the command does not run.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -727,7 +729,7 @@ function ConvertFrom-YamlScalar([string]$Text) {
 # Read-Availability: the file's settings (a missing file: none, always available), checked as
 # the agent checks them.
 function Read-Availability {
-    $f = @{ paused = ''; schedule = ''; on_stop = '' }
+    $f = New-AvailabilitySetting
     if (-not (Test-Path -LiteralPath $AvailFile)) { return $f }
     foreach ($raw in [IO.File]::ReadAllLines($AvailFile)) {
         $l = $raw.TrimEnd()
@@ -742,8 +744,53 @@ function Read-Availability {
     }
     if (@('', 'now', 'finish') -cnotcontains $f.paused) { throw ($AvailFile + ': paused "' + $f.paused + '": want now or finish (or nothing)') }
     if (@('', 'requeue', 'finish') -cnotcontains $f.on_stop) { throw ($AvailFile + ': on_stop "' + $f.on_stop + '": want requeue or finish') }
+    if ($f.paused_until) {
+        if (-not $f.paused) { throw ($AvailFile + ': paused_until without paused') }
+        try { $null = ConvertFrom-Rfc3339 $f.paused_until } catch { throw ($AvailFile + ': ' + $_.Exception.Message) }
+    }
     try { $null = ConvertFrom-Schedule $f.schedule } catch { throw ($AvailFile + ': ' + $_.Exception.Message) }
     return $f
+}
+
+function New-AvailabilitySetting { return @{ paused = ''; paused_until = ''; schedule = ''; on_stop = '' } }
+
+# ConvertFrom-Rfc3339 "2026-12-15T08:00:00+01:00" (or ...Z, with fractions of a second): the
+# local time it names.
+function ConvertFrom-Rfc3339([string]$Text) {
+    $t = $Text
+    if ($t.EndsWith('Z') -or $t.EndsWith('z')) { $t = $t.Substring(0, $t.Length - 1) + '+00:00' }
+    $dto = [DateTimeOffset]::MinValue
+    $formats = [string[]]@("yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFFFzzz")
+    if (-not [DateTimeOffset]::TryParseExact($t, $formats, $Inv, [Globalization.DateTimeStyles]::None, [ref]$dto)) {
+        throw ('paused_until "' + $Text + '": want a time like 2026-12-15T08:00:00+01:00')
+    }
+    return $dto.LocalDateTime
+}
+
+function ConvertTo-Rfc3339([datetime]$At) {
+    return ([DateTimeOffset]$At.ToLocalTime()).ToString("yyyy-MM-dd'T'HH:mm:sszzz", $Inv)
+}
+
+# Get-AvailabilityState: what the agent makes of the settings F at AT (the Go File.At):
+# available, reason (paused, off_schedule or empty), until (when that changes by itself, or
+# $null) and requeue (running jobs go back to the queue).
+function Get-AvailabilityState($f, [datetime]$At) {
+    if ($f.paused) {
+        $until = $null
+        if ($f.paused_until) { $until = ConvertFrom-Rfc3339 $f.paused_until }
+        if ($null -eq $until -or $At -lt $until) {
+            return @{ available = $false; reason = 'paused'; until = $until; requeue = ($f.paused -ceq 'now') }
+        }
+    }
+    $w = ConvertFrom-Schedule $f.schedule
+    if ($w.Count -eq 0) { return @{ available = $true; reason = ''; until = $null; requeue = $false } }
+    $in = Test-InSchedule $w $At
+    $st = @{ available = $in; reason = ''; until = (Get-NextChange $w $At); requeue = $false }
+    if (-not $in) {
+        $st.reason = 'off_schedule'
+        $st.requeue = ($f.on_stop -cne 'finish')
+    }
+    return $st
 }
 
 # Write-Availability: through a temporary file in control\, swapped in with one rename, so the
@@ -751,6 +798,7 @@ function Read-Availability {
 function Write-Availability($f) {
     $lines = @('# When this machine takes Pitlane jobs: pitlane help')
     if ($f.paused) { $lines += ('paused: ' + $f.paused) }
+    if ($f.paused -and $f.paused_until) { $lines += ('paused_until: "' + $f.paused_until + '"') }
     if ($f.schedule) { $lines += ('schedule: "' + $f.schedule.Replace('\', '\\').Replace('"', '\"') + '"') }
     if ($f.on_stop) { $lines += ('on_stop: ' + $f.on_stop) }
     $text = ($lines -join "`n") + "`n"
@@ -791,6 +839,7 @@ function Write-Usage {
     Write-Line 'Usage: when this PC takes Pitlane jobs (times are local).'
     Write-Line '  pitlane status                 show the settings and whether it takes jobs now'
     Write-Line '  pitlane pause [--finish]       take no jobs; running jobs go back to the queue (--finish: they finish)'
+    Write-Line '  pitlane pause --for 2h         the same, ending by itself (2h, 30m, 1h30m)'
     Write-Line '  pitlane resume                 take jobs again'
     Write-Line '  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]'
     Write-Line '                                 take jobs only then; at the end of a window running jobs'
@@ -802,21 +851,18 @@ function Write-Usage {
 function Format-When([datetime]$At) { return $At.ToString('ddd HH:mm', $Inv) }
 
 function Write-AvailabilityStatus($f, [string]$Verb) {
-    $now = Get-Date
-    $w = ConvertFrom-Schedule $f.schedule
-    if ($f.paused -ceq 'now') {
-        Write-Line 'This machine is paused: it takes no jobs.'
+    $st = Get-AvailabilityState $f (Get-Date)
+    $until = ''
+    if ($null -ne $st.until) { $until = ' until ' + (Format-When $st.until) }
+    if ($st.reason -ceq 'paused' -and $st.requeue) {
+        Write-Line ('This machine is paused' + $until + ': it takes no jobs.')
         if ($Verb -ceq 'pause') { Write-Line 'Running jobs go back to the queue within 15 seconds.' }
-    } elseif ($f.paused -ceq 'finish') {
-        Write-Line 'This machine is paused: it takes no new jobs; running jobs finish.'
-    } elseif ($w.Count -eq 0) {
-        Write-Line 'This machine takes jobs.'
+    } elseif ($st.reason -ceq 'paused') {
+        Write-Line ('This machine is paused' + $until + ': it takes no new jobs; running jobs finish.')
+    } elseif ($st.available) {
+        Write-Line ('This machine takes jobs' + $until + '.')
     } else {
-        $in = Test-InSchedule $w $now
-        $next = Get-NextChange $w $now
-        $until = ''
-        if ($null -ne $next) { $until = ' until ' + (Format-When $next) }
-        if ($in) { Write-Line ('This machine takes jobs' + $until + '.') } else { Write-Line ('This machine is off schedule' + $until + ': it takes no jobs.') }
+        Write-Line ('This machine is off schedule' + $until + ': it takes no jobs.')
     }
     if ($f.schedule) {
         $stop = 'go back to the queue'
@@ -832,6 +878,18 @@ function Write-AvailabilityStatus($f, [string]$Verb) {
     Write-Line ('(' + $AvailFile + ')')
 }
 
+# ConvertFrom-PauseLength "1h30m": a TimeSpan (hours and minutes; more than zero).
+function ConvertFrom-PauseLength([string]$Text) {
+    if ($Text -cnotmatch '^(?:([0-9]{1,4})h)?(?:([0-9]{1,5})m)?$' -or $Text -eq '') { throw ('--for "' + $Text + '": want hours and minutes, e.g. 2h, 30m or 1h30m') }
+    $h = 0
+    $m = 0
+    if ($Matches[1]) { $h = [int]$Matches[1] }
+    if ($Matches.ContainsKey(2) -and $Matches[2]) { $m = [int]$Matches[2] }
+    $span = New-Object TimeSpan $h, $m, 0
+    if ($span -le [TimeSpan]::Zero) { throw '--for must be more than zero' }
+    return $span
+}
+
 function Invoke-Owner([string[]]$Argv) {
     $words = @($Argv)
     if ($words.Count -gt 0 -and $words[0] -eq 'availability') { $words = @($words | Select-Object -Skip 1) }
@@ -839,6 +897,7 @@ function Invoke-Owner([string[]]$Argv) {
     $finish = $false
     $clear = $false
     $onStop = $null
+    $for = $null
     for ($i = 0; $i -lt $words.Count; $i++) {
         $w = [string]$words[$i]
         if (@('help', '-h', '--help', '-help', '/?') -contains $w) { Write-Usage; return 0 }
@@ -851,6 +910,13 @@ function Invoke-Owner([string[]]$Argv) {
             continue
         }
         if ($w -cmatch '^--?on-stop=(.*)$') { $onStop = $Matches[1]; continue }
+        if ($w -ceq '--for' -or $w -ceq '-for') {
+            if ($i + 1 -ge $words.Count) { throw '--for needs a time, e.g. 2h or 30m' }
+            $i++
+            $for = ConvertFrom-PauseLength ([string]$words[$i])
+            continue
+        }
+        if ($w -cmatch '^--?for=(.*)$') { $for = ConvertFrom-PauseLength $Matches[1]; continue }
         if ($w.StartsWith('-')) { throw ('unknown option ' + $w + ' (pitlane help)') }
         $pos.Add($w)
     }
@@ -861,7 +927,7 @@ function Invoke-Owner([string[]]$Argv) {
     $n = $want[$verb]
     if ($verb -ceq 'schedule' -and $clear) { $n = 1 }
     if ($pos.Count -gt $n -or ($pos.Count -lt $n -and $verb -cne 'status')) { throw ($verb + ': wrong number of arguments (pitlane help)') }
-    if ($finish -and $verb -cne 'pause') { throw '--finish goes with pause' }
+    if (($finish -or $null -ne $for) -and $verb -cne 'pause') { throw '--finish and --for go with pause' }
     if (($clear -or $null -ne $onStop) -and $verb -cne 'schedule') { throw '--clear and --on-stop go with schedule' }
     if ($null -ne $onStop -and @('requeue', 'finish') -cnotcontains $onStop) { throw ('--on-stop "' + $onStop + '": want requeue or finish') }
 
@@ -874,11 +940,18 @@ function Invoke-Owner([string[]]$Argv) {
         $e = $_.Exception
         if ($verb -ceq 'status' -or $e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e.InnerException -is [IO.IOException] -or $e.InnerException -is [UnauthorizedAccessException]) { throw }
         [Console]::Error.WriteLine('warning: ' + $_.Exception.Message + '; writing it afresh')
-        $f = @{ paused = ''; schedule = ''; on_stop = '' }
+        $f = New-AvailabilitySetting
     }
     switch ($verb) {
-        'pause' { if ($finish) { $f.paused = 'finish' } else { $f.paused = 'now' } }
-        'resume' { $f.paused = '' }
+        'pause' {
+            if ($finish) { $f.paused = 'finish' } else { $f.paused = 'now' }
+            $f.paused_until = ''
+            if ($null -ne $for) { $f.paused_until = ConvertTo-Rfc3339 ((Get-Date).Add($for)) }
+        }
+        'resume' {
+            $f.paused = ''
+            $f.paused_until = ''
+        }
         'schedule' {
             if ($clear) {
                 $f.schedule = ''
@@ -895,14 +968,16 @@ function Invoke-Owner([string[]]$Argv) {
     return 0
 }
 
-# --- main ---
-try {
-    $code = Invoke-Owner $args
-} catch {
-    [Console]::Error.WriteLine('error: ' + $_.Exception.Message)
-    $code = 1
+# --- main (not when dot-sourced by pitlane-tray.ps1) ---
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        $code = Invoke-Owner $args
+    } catch {
+        [Console]::Error.WriteLine('error: ' + $_.Exception.Message)
+        $code = 1
+    }
+    exit $code
 }
-exit $code
 '@
 
 $OwnerCmd = @(
@@ -911,6 +986,474 @@ $OwnerCmd = @(
     '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0pitlane-owner.ps1" %*',
     'exit /b %ERRORLEVEL%'
 ) -join "`r`n"
+
+# ---------------------------------------------------------------------------------------------
+# The owner's tray icon: C:\ProgramData\Pitlane\bin\pitlane-tray.ps1, started at the owner's
+# sign-in by the task "Pitlane tray" through bin\pitlane-tray.exe, a launcher compiled here (by
+# Add-Type, from the C# below) that runs it without a console window. Like $OwnerScript, it must
+# not contain a line starting with '@.
+# ---------------------------------------------------------------------------------------------
+$TrayScript = @'
+# pitlane-tray.ps1: written by the Pitlane installer (install.ps1); rewritten on every install.
+# The Pitlane icon next to the clock, for the PC's owner: whether this PC takes Pitlane jobs now,
+# and a menu to pause, resume and set working hours. It writes the same availability.yaml as the
+# pitlane command (whose functions it loads from pitlane-owner.ps1). Started at sign-in by the
+# task "Pitlane tray" (pitlane-tray.exe, which runs this without a console window). Closing it
+# changes nothing: Pitlane keeps working by the settings.
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'pitlane-owner.ps1')
+
+$NightsAndWeekends = 'Sun-Fri 18:00-08:00, Sat-Sun'
+$GridDays = @('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun') # rows; row r is DayOfWeek (r + 1) % 7
+
+# --- Working hours as a grid: 7 days x 24 hours -----------------------------------------------
+
+# ConvertTo-HourGrid: the schedule as bool[7,24] (rows Mon..Sun), or $null when it has times
+# that are not whole hours (the dialog then shows it as text, never rounded). Empty: all hours.
+function ConvertTo-HourGrid([string]$Schedule) {
+    $g = New-Object 'bool[,]' 7, 24
+    $w = ConvertFrom-Schedule $Schedule
+    if ($w.Count -eq 0) {
+        for ($r = 0; $r -lt 7; $r++) { for ($h = 0; $h -lt 24; $h++) { $g[$r, $h] = $true } }
+        return , $g
+    }
+    foreach ($x in $w) {
+        if (($x[1] % 60) -ne 0 -or ($x[2] % 60) -ne 0) { return $null }
+    }
+    foreach ($x in $w) {
+        $row = ([int]$x[0] + 6) % 7
+        $a = [int]($x[1] / 60)
+        $b = [int]($x[2] / 60)
+        if ($b -gt $a) {
+            for ($h = $a; $h -lt $b; $h++) { $g[$row, $h] = $true }
+        } else {
+            for ($h = $a; $h -lt 24; $h++) { $g[$row, $h] = $true }
+            for ($h = 0; $h -lt $b; $h++) { $g[(($row + 1) % 7), $h] = $true }
+        }
+    }
+    return , $g
+}
+
+# ConvertFrom-HourGrid: the schedule text for a grid: '' for all hours; each run of hours on
+# the days that share it, e.g. "Mon-Fri 00:00-08:00, Mon-Fri 18:00-24:00, Sat-Sun".
+function ConvertFrom-HourGrid($Grid) {
+    $all = $true
+    $none = $true
+    for ($r = 0; $r -lt 7; $r++) {
+        for ($h = 0; $h -lt 24; $h++) { if ($Grid[$r, $h]) { $none = $false } else { $all = $false } }
+    }
+    if ($all) { return '' }
+    if ($none) { throw 'no hours chosen: to take no jobs at all, use Pause' }
+    # run "a-b" -> rows that have it
+    $runs = New-Object 'System.Collections.Generic.SortedDictionary[int,System.Collections.Generic.List[int]]'
+    for ($r = 0; $r -lt 7; $r++) {
+        $h = 0
+        while ($h -lt 24) {
+            if (-not $Grid[$r, $h]) { $h++; continue }
+            $a = $h
+            while ($h -lt 24 -and $Grid[$r, $h]) { $h++ }
+            $key = $a * 100 + $h
+            if (-not $runs.ContainsKey($key)) { $runs[$key] = New-Object 'System.Collections.Generic.List[int]' }
+            $runs[$key].Add($r)
+        }
+    }
+    $parts = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($key in $runs.Keys) {
+        $a = [int][Math]::Floor($key / 100)
+        $b = $key % 100
+        $rows = $runs[$key]
+        $time = ''
+        if (-not ($a -eq 0 -and $b -eq 24)) { $time = ' ' + ('{0:00}:00-{1:00}:00' -f $a, $b) }
+        $i = 0
+        while ($i -lt $rows.Count) {
+            $j = $i
+            while ($j + 1 -lt $rows.Count -and $rows[$j + 1] -eq $rows[$j] + 1) { $j++ }
+            $days = $GridDays[$rows[$i]]
+            if ($j -gt $i) { $days += '-' + $GridDays[$rows[$j]] }
+            $parts.Add($days + $time)
+            $i = $j + 1
+        }
+    }
+    return ($parts -join ', ')
+}
+
+# --- What the icon shows ----------------------------------------------------------------------
+
+# Get-TrayStatus: kind (working, paused, off, problem), a short line and a detail line.
+function Get-TrayStatus {
+    $f = $null
+    try { $f = Read-Availability } catch {
+        return @{ kind = 'problem'; text = 'Settings file cannot be read'; detail = $_.Exception.Message; settings = $null; paused = $false }
+    }
+    $task = $null
+    try { $task = [string](Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop).State } catch { $task = $null }
+    $st = Get-AvailabilityState $f (Get-Date)
+    $until = ''
+    if ($null -ne $st.until) { $until = ' until ' + (Format-When $st.until) }
+    $out = @{ settings = $f; detail = ''; paused = ($st.reason -ceq 'paused') }
+    if ($out.paused) {
+        $out.kind = 'paused'
+        $out.text = 'Paused' + $until
+        if (-not $st.requeue) { $out.detail = 'Running jobs finish; no new ones start.' }
+    } elseif (-not $st.available) {
+        $out.kind = 'off'
+        $out.text = 'Outside working hours' + $until
+    } else {
+        $out.kind = 'working'
+        $out.text = 'Takes jobs' + $until
+    }
+    if ($null -ne $task -and $task -cne 'Running') {
+        $out.kind = 'problem'
+        $out.detail = 'Pitlane is not running (task ' + $TaskName + ': ' + $task + '). It starts with Windows; restart the PC, or run the installer again.'
+    }
+    return $out
+}
+
+# Get-NextMorning: the next 08:00 after AT.
+function Get-NextMorning([datetime]$At) {
+    $m = $At.Date.AddHours(8)
+    if ($m -le $At) { $m = $m.AddDays(1) }
+    return $m
+}
+
+function Get-HoursText($f) {
+    if (-not $f -or -not $f.schedule) { return 'Working hours: any time' }
+    if ($f.schedule -ceq $NightsAndWeekends) { return 'Working hours: nights and weekends' }
+    return ('Working hours: ' + $f.schedule)
+}
+
+# --- The window: working hours ----------------------------------------------------------------
+
+function Show-HoursDialog {
+    $f = Read-Availability
+    $form = New-Object Windows.Forms.Form
+    $form.Text = 'Pitlane: working hours'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.StartPosition = 'CenterScreen'
+    $form.Font = New-Object Drawing.Font 'Segoe UI', 9
+    $form.ClientSize = New-Object Drawing.Size 560, 420
+    $form.TopMost = $true
+
+    $intro = New-Object Windows.Forms.Label
+    $intro.Text = 'When may Pitlane use this PC? Times are this PC''s local time.'
+    $intro.SetBounds(16, 14, 520, 20)
+    $form.Controls.Add($intro)
+
+    $any = New-Object Windows.Forms.RadioButton
+    $any.Text = 'Any time'
+    $any.SetBounds(16, 40, 520, 22)
+    $nights = New-Object Windows.Forms.RadioButton
+    $nights.Text = 'Nights and weekends (weekdays 18:00 to 08:00, all of Saturday and Sunday)'
+    $nights.SetBounds(16, 64, 520, 22)
+    $custom = New-Object Windows.Forms.RadioButton
+    $custom.Text = 'Only the hours marked below (click or drag to mark)'
+    $custom.SetBounds(16, 88, 520, 22)
+    $form.Controls.AddRange(@($any, $nights, $custom))
+
+    # The grid, or a text box for a schedule with minutes.
+    $grid = ConvertTo-HourGrid $f.schedule
+    $text = $null
+    $box = $null
+    $cellW = 19
+    $cellH = 22
+    $left = 50
+    $top = 22
+    if ($null -ne $grid) {
+        $script:HoursGrid = $grid
+        $box = New-Object Windows.Forms.PictureBox
+        $box.SetBounds(16, 118, ($left + 24 * $cellW + 2), ($top + 7 * $cellH + 2))
+        $box.add_Paint({
+                param($sender, $e)
+                $g = $e.Graphics
+                $on = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(46, 158, 91))
+                $off = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(236, 238, 241))
+                if (-not $custom.Checked) {
+                    $on.Color = [Drawing.Color]::FromArgb(170, 205, 184)
+                }
+                $pen = New-Object Drawing.Pen ([Drawing.Color]::White)
+                $font = $sender.Parent.Font
+                $grey = [Drawing.Brushes]::DimGray
+                for ($h = 0; $h -lt 24; $h += 3) { $g.DrawString(('{0:00}' -f $h), $font, $grey, ($left + $h * $cellW - 2), 2) }
+                for ($r = 0; $r -lt 7; $r++) {
+                    $g.DrawString($GridDays[$r], $font, $grey, 4, ($top + $r * $cellH + 3))
+                    for ($h = 0; $h -lt 24; $h++) {
+                        $rect = New-Object Drawing.Rectangle ($left + $h * $cellW), ($top + $r * $cellH), $cellW, $cellH
+                        if ($script:HoursGrid[$r, $h]) { $g.FillRectangle($on, $rect) } else { $g.FillRectangle($off, $rect) }
+                        $g.DrawRectangle($pen, $rect)
+                    }
+                }
+                $on.Dispose(); $off.Dispose(); $pen.Dispose()
+            })
+        $script:HoursPaint = $null
+        $hit = {
+            param($x, $y)
+            $h = [int][Math]::Floor(($x - $left) / $cellW)
+            $r = [int][Math]::Floor(($y - $top) / $cellH)
+            if ($h -lt 0 -or $h -ge 24 -or $r -lt 0 -or $r -ge 7) { return $null }
+            return @($r, $h)
+        }
+        $box.add_MouseDown({
+                param($sender, $e)
+                $c = & $hit $e.X $e.Y
+                if ($null -eq $c) { return }
+                $custom.Checked = $true
+                $script:HoursPaint = -not $script:HoursGrid[$c[0], $c[1]]
+                $script:HoursGrid[$c[0], $c[1]] = $script:HoursPaint
+                $sender.Invalidate()
+            })
+        $box.add_MouseMove({
+                param($sender, $e)
+                if ($null -eq $script:HoursPaint -or $e.Button -ne [Windows.Forms.MouseButtons]::Left) { return }
+                $c = & $hit $e.X $e.Y
+                if ($null -eq $c -or $script:HoursGrid[$c[0], $c[1]] -eq $script:HoursPaint) { return }
+                $script:HoursGrid[$c[0], $c[1]] = $script:HoursPaint
+                $sender.Invalidate()
+            })
+        $box.add_MouseUp({ $script:HoursPaint = $null })
+        $form.Controls.Add($box)
+    } else {
+        $note = New-Object Windows.Forms.Label
+        $note.Text = 'These hours have minutes, so they are shown as text (as for the pitlane schedule command):'
+        $note.SetBounds(16, 122, 520, 20)
+        $text = New-Object Windows.Forms.TextBox
+        $text.Text = $f.schedule
+        $text.SetBounds(16, 146, 520, 24)
+        $text.add_TextChanged({ $custom.Checked = $true })
+        $form.Controls.AddRange(@($note, $text))
+    }
+
+    $stopLabel = New-Object Windows.Forms.Label
+    $stopLabel.Text = 'When working hours end, jobs still running:'
+    $stopLabel.SetBounds(16, 306, 260, 22)
+    $stop = New-Object Windows.Forms.ComboBox
+    $stop.DropDownStyle = 'DropDownList'
+    [void]$stop.Items.Add('go back to the queue (the PC is free on time)')
+    [void]$stop.Items.Add('finish first')
+    $stop.SelectedIndex = 0
+    if ($f.on_stop -ceq 'finish') { $stop.SelectedIndex = 1 }
+    $stop.SetBounds(280, 302, 256, 24)
+    $form.Controls.AddRange(@($stopLabel, $stop))
+
+    $hint = New-Object Windows.Forms.Label
+    $hint.ForeColor = [Drawing.Color]::DimGray
+    $hint.Text = 'A pause (from the icon''s menu) always comes first. Changes reach Pitlane within 15 seconds.'
+    $hint.SetBounds(16, 338, 520, 20)
+    $form.Controls.Add($hint)
+
+    $ok = New-Object Windows.Forms.Button
+    $ok.Text = 'Save'
+    $ok.SetBounds(360, 374, 84, 30)
+    $cancel = New-Object Windows.Forms.Button
+    $cancel.Text = 'Cancel'
+    $cancel.DialogResult = 'Cancel'
+    $cancel.SetBounds(452, 374, 84, 30)
+    $form.AcceptButton = $ok
+    $form.CancelButton = $cancel
+    $form.Controls.AddRange(@($ok, $cancel))
+
+    if (-not $f.schedule) { $any.Checked = $true } elseif ($f.schedule -ceq $NightsAndWeekends) { $nights.Checked = $true } else { $custom.Checked = $true }
+    if ($null -ne $box) {
+        $repaint = { $box.Invalidate() }
+        $any.add_CheckedChanged($repaint)
+        $nights.add_CheckedChanged($repaint)
+        $custom.add_CheckedChanged($repaint)
+        # Picking a preset shows its hours in the grid, to start a custom one from.
+        $nights.add_Click({ $script:HoursGrid = ConvertTo-HourGrid $NightsAndWeekends; $box.Invalidate() })
+        $any.add_Click({ $script:HoursGrid = ConvertTo-HourGrid ''; $box.Invalidate() })
+    }
+
+    $ok.add_Click({
+            try {
+                $g = Read-Availability
+                if ($any.Checked) {
+                    $g.schedule = ''
+                } elseif ($nights.Checked) {
+                    $g.schedule = $NightsAndWeekends
+                } elseif ($null -ne $text) {
+                    $null = ConvertFrom-Schedule $text.Text
+                    $g.schedule = $text.Text.Trim()
+                } else {
+                    $g.schedule = ConvertFrom-HourGrid $script:HoursGrid
+                }
+                $g.on_stop = ''
+                if ($g.schedule -and $stop.SelectedIndex -eq 1) { $g.on_stop = 'finish' }
+                Write-Availability $g
+                $form.DialogResult = 'OK'
+                $form.Close()
+            } catch {
+                [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Pitlane', 'OK', 'Warning')
+            }
+        })
+    [void]$form.ShowDialog()
+    $form.Dispose()
+}
+
+# --- The icon ---------------------------------------------------------------------------------
+
+function New-StatusIcon([Drawing.Color]$Color, [bool]$Hollow) {
+    $bmp = New-Object Drawing.Bitmap 32, 32
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'
+    $g.TextRenderingHint = 'AntiAliasGridFit'
+    $brush = New-Object Drawing.SolidBrush $Color
+    $g.FillEllipse($brush, 1, 1, 30, 30)
+    if ($Hollow) {
+        $inner = New-Object Drawing.SolidBrush ([Drawing.Color]::White)
+        $g.FillEllipse($inner, 7, 7, 18, 18)
+        $inner.Dispose()
+    } else {
+        $font = New-Object Drawing.Font 'Segoe UI', 15, ([Drawing.FontStyle]::Bold), ([Drawing.GraphicsUnit]::Pixel)
+        $fmt = New-Object Drawing.StringFormat
+        $fmt.Alignment = 'Center'
+        $fmt.LineAlignment = 'Center'
+        $g.DrawString('P', $font, [Drawing.Brushes]::White, (New-Object Drawing.RectangleF 0, 1, 32, 32), $fmt)
+        $font.Dispose()
+    }
+    $brush.Dispose()
+    $g.Dispose()
+    $icon = [Drawing.Icon]::FromHandle($bmp.GetHicon()) # four, made once: the handles live as long as the icon
+    return $icon
+}
+
+function Start-Tray {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [Windows.Forms.Application]::EnableVisualStyles()
+
+    $created = $false
+    $script:TrayMutex = New-Object Threading.Mutex $true, 'Local\PitlaneTray', ([ref]$created)
+    if (-not $created) { return } # already running in this session
+
+    $icons = @{
+        working = New-StatusIcon ([Drawing.Color]::FromArgb(46, 158, 91)) $false
+        paused  = New-StatusIcon ([Drawing.Color]::FromArgb(128, 134, 144)) $true
+        off     = New-StatusIcon ([Drawing.Color]::FromArgb(91, 125, 177)) $true
+        problem = New-StatusIcon ([Drawing.Color]::FromArgb(217, 130, 43)) $false
+    }
+    $tray = New-Object Windows.Forms.NotifyIcon
+    $menu = New-Object Windows.Forms.ContextMenuStrip
+    $bold = New-Object Drawing.Font $menu.Font, ([Drawing.FontStyle]::Bold)
+    $tray.ContextMenuStrip = $menu
+
+    $head = New-Object Windows.Forms.ToolStripMenuItem
+    $head.Enabled = $false
+    $detail = New-Object Windows.Forms.ToolStripMenuItem
+    $detail.Enabled = $false
+    $hours = New-Object Windows.Forms.ToolStripMenuItem
+    $hours.Enabled = $false
+    $pauseNow = New-Object Windows.Forms.ToolStripMenuItem 'Pause now (running jobs go back to the queue)'
+    $pauseFinish = New-Object Windows.Forms.ToolStripMenuItem 'Pause after the running jobs finish'
+    $pauseHour = New-Object Windows.Forms.ToolStripMenuItem 'Pause for 1 hour'
+    $pauseMorning = New-Object Windows.Forms.ToolStripMenuItem 'Pause until 08:00'
+    $resume = New-Object Windows.Forms.ToolStripMenuItem 'Resume'
+    $setHours = New-Object Windows.Forms.ToolStripMenuItem 'Working hours...'
+    $hide = New-Object Windows.Forms.ToolStripMenuItem 'Hide this icon (Pitlane keeps working)'
+    [void]$menu.Items.AddRange(@($head, $detail, $hours, (New-Object Windows.Forms.ToolStripSeparator),
+            $pauseNow, $pauseFinish, $pauseHour, $pauseMorning, $resume, (New-Object Windows.Forms.ToolStripSeparator),
+            $setHours, (New-Object Windows.Forms.ToolStripSeparator), $hide))
+
+    $refresh = {
+        $s = Get-TrayStatus
+        $tray.Icon = $icons[$s.kind]
+        $tip = 'Pitlane: ' + $s.text
+        if ($s.kind -ceq 'problem') { $tip = 'Pitlane: needs attention' }
+        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+        $tray.Text = $tip
+        $head.Text = 'Pitlane: ' + $s.text
+        $detail.Text = $s.detail
+        $detail.Visible = [bool]$s.detail
+        $hours.Text = Get-HoursText $s.settings
+        $resume.Enabled = $s.paused
+        if ($s.paused) { $resume.Font = $bold } else { $resume.Font = $menu.Font }
+    }
+    # change: a scriptblock that edits the settings; written, then shown.
+    $apply = {
+        param([scriptblock]$Change)
+        try {
+            $f = $null
+            try { $f = Read-Availability } catch { $f = New-AvailabilitySetting } # a change writes it afresh
+            & $Change $f
+            Write-Availability $f
+        } catch {
+            [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Pitlane', 'OK', 'Warning')
+        }
+        & $refresh
+    }
+    $pauseNow.add_Click({ & $apply { param($f) $f.paused = 'now'; $f.paused_until = '' } })
+    $pauseFinish.add_Click({ & $apply { param($f) $f.paused = 'finish'; $f.paused_until = '' } })
+    $pauseHour.add_Click({ & $apply { param($f) $f.paused = 'now'; $f.paused_until = ConvertTo-Rfc3339 ((Get-Date).AddHours(1)) } })
+    $pauseMorning.add_Click({ & $apply { param($f) $f.paused = 'now'; $f.paused_until = ConvertTo-Rfc3339 (Get-NextMorning (Get-Date)) } })
+    $resume.add_Click({ & $apply { param($f) $f.paused = ''; $f.paused_until = '' } })
+    $setHours.add_Click({
+            try { Show-HoursDialog } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Pitlane', 'OK', 'Warning') }
+            & $refresh
+        })
+    $hide.add_Click({ $tray.Visible = $false; [Windows.Forms.Application]::Exit() })
+    $menu.add_Opening({ & $refresh })
+    # A left click opens the same menu.
+    $tray.add_MouseUp({
+            param($sender, $e)
+            if ($e.Button -eq [Windows.Forms.MouseButtons]::Left) {
+                $m = [Windows.Forms.NotifyIcon].GetMethod('ShowContextMenu', [Reflection.BindingFlags]'Instance,NonPublic')
+                if ($m) { [void]$m.Invoke($tray, $null) }
+            }
+        })
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 10000
+    $timer.add_Tick({ try { & $refresh } catch { $null = $_ } })
+
+    & $refresh
+    $tray.Visible = $true
+    $timer.Start()
+    try {
+        [Windows.Forms.Application]::Run()
+    } finally {
+        $timer.Stop()
+        $tray.Visible = $false
+        $tray.Dispose()
+        $script:TrayMutex.ReleaseMutex()
+    }
+}
+
+# --- main (not when dot-sourced, as the tests do) ---
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        Start-Tray
+    } catch {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [void][Windows.Forms.MessageBox]::Show('The Pitlane icon stopped: ' + $_.Exception.Message, 'Pitlane')
+        } catch { $null = $_ }
+        exit 1
+    }
+}
+'@
+
+$TrayLauncherSource = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+
+public static class PitlaneTrayLauncher {
+    [STAThread]
+    public static int Main() {
+        string ps1 = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "pitlane-tray.ps1");
+        string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+        ProcessStartInfo psi = new ProcessStartInfo(ps, "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + ps1 + "\"");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        using (Process p = Process.Start(psi)) {
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+}
+'@
 
 # ---------------------------------------------------------------------------------------------
 # Helpers
@@ -1415,6 +1958,58 @@ function Install-OwnerCommand {
     }
 }
 
+# Stop-Tray: ends the owner's tray icon (its launcher and its PowerShell), in every session.
+function Stop-Tray {
+    Stop-ScheduledTask -TaskName $PitlaneTrayTask -ErrorAction SilentlyContinue
+    $exe = Join-Path $PitlaneBin 'pitlane-tray.exe'
+    $ps1 = Join-Path $PitlaneBin 'pitlane-tray.ps1'
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pitlane-tray.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
+        $line = [string]$p.CommandLine
+        if ($p.ExecutablePath -eq $exe -or $line.IndexOf($ps1, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Install-Tray: bin\pitlane-tray.ps1 and its launcher, the task "Pitlane tray" that starts it
+# when the owner signs in (as the owner, not elevated), and starts it now. Without a known owner
+# there is no icon: the pitlane command still works for administrators.
+function Install-Tray {
+    Stop-Tray
+    $ps1 = Join-Path $PitlaneBin 'pitlane-tray.ps1'
+    $exe = Join-Path $PitlaneBin 'pitlane-tray.exe'
+    Write-Utf8File $ps1 ($TrayScript -replace "`r`n", "`n")
+    Protect-File $ps1 -UsersRead
+    $launch = $null
+    try {
+        if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
+        Add-Type -TypeDefinition $TrayLauncherSource -OutputAssembly $exe -OutputType WindowsApplication
+        Protect-File $exe -UsersRead
+        $launch = New-ScheduledTaskAction -Execute $exe
+    } catch {
+        # Without the launcher the icon still works; a console window flashes at sign-in.
+        Write-Warn ('could not build the tray launcher (' + $_.Exception.Message + '); starting the icon with PowerShell directly')
+        $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $launch = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $ps1 + '"')
+    }
+    if (-not $script:OwnerSid) {
+        Unregister-ScheduledTask -TaskName $PitlaneTrayTask -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Warn 'could not tell which user ran this installer: no Pitlane icon next to the clock (pitlane pause and pitlane schedule work as administrator)'
+        return
+    }
+    try {
+        $user = $script:OwnerSid.Translate([Security.Principal.NTAccount]).Value
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 7
+        $null = Register-ScheduledTask -TaskName $PitlaneTrayTask -Action $launch -Trigger $trigger -Principal $principal -Settings $settings -Description 'The Pitlane icon next to the clock: when this PC takes Pitlane jobs.' -Force
+        Start-ScheduledTask -TaskName $PitlaneTrayTask
+        Write-Step ('Added the Pitlane icon next to the clock for ' + $user + ' (it starts at sign-in)')
+    } catch {
+        Write-Warn ('could not set up the Pitlane icon next to the clock: ' + $_.Exception.Message + ' (pitlane pause and pitlane schedule still work)')
+    }
+}
+
 # Grant-TaskRead: lets Users read the task (not change or run it), so that `pitlane status` in the
 # owner's normal window can show its state.
 function Grant-TaskRead {
@@ -1634,7 +2229,8 @@ function Write-ManageHelp {
     Write-Say ('  status:     powershell -NoProfile -ExecutionPolicy Bypass -File "' + $copy + '" -Status')
     Write-Say ('  uninstall:  powershell -NoProfile -ExecutionPolicy Bypass -File "' + $copy + '" -Uninstall')
     Write-Say ('  log:        ' + $PitlaneLog)
-    Write-Say 'When this PC takes jobs, set by you in a new (normal) PowerShell or cmd window:'
+    Write-Say 'When this PC takes jobs: the Pitlane icon next to the clock (click it; it may sit under the ^ arrow),'
+    Write-Say 'or in a new (normal) PowerShell or cmd window:'
     Write-Say '  pitlane pause           (pitlane resume; pitlane status)'
     Write-Say '  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"   (local time; pitlane schedule --clear)'
 }
@@ -1685,6 +2281,7 @@ function Invoke-Install {
         Write-Step ('Registering the scheduled task ' + $PitlaneTask + ' (runs as ' + $PitlaneAccount + ' at startup, whether anyone is logged on or not)')
         Register-PitlaneTask $pw
         Grant-TaskRead
+        Install-Tray
     } finally {
         $pw = $null
     }
@@ -1825,6 +2422,11 @@ function Stop-AccountProcess($Sid) {
 
 function Invoke-Uninstall {
     Write-Step 'Removing Pitlane from this PC'
+    Stop-Tray
+    if (Get-ScheduledTask -TaskName $PitlaneTrayTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $PitlaneTrayTask -Confirm:$false
+        Write-Step ('Removed the scheduled task ' + $PitlaneTrayTask + ' (the icon next to the clock)')
+    }
     if (Get-ScheduledTask -TaskName $PitlaneTask -ErrorAction SilentlyContinue) {
         Stop-PitlaneTask
         Unregister-ScheduledTask -TaskName $PitlaneTask -Confirm:$false

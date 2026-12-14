@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sunamity/pitlane/internal/availability"
 )
@@ -31,7 +32,16 @@ func TestAvailabilityCommand(t *testing.T) {
 	if f, _ := availability.Load(file); f.Paused != availability.PauseFinish {
 		t.Fatalf("file: %+v", f)
 	}
+	run("pause", "--for", "90m")
+	if f, _ := availability.Load(file); f.Paused != availability.PauseNow || f.PausedUntil == "" {
+		t.Fatalf("pause --for: %+v", f)
+	} else if until, _ := time.Parse(time.RFC3339, f.PausedUntil); until.Sub(time.Now()) < 89*time.Minute || until.Sub(time.Now()) > 91*time.Minute {
+		t.Fatalf("pause --for 90m: until %s", f.PausedUntil)
+	}
 	run("resume")
+	if f, _ := availability.Load(file); f.Paused != "" || f.PausedUntil != "" {
+		t.Fatalf("resume: %+v", f)
+	}
 	run("schedule", "Sun-Fri 18:00-08:00, Sat-Sun", "--on-stop", "finish")
 	if f, _ := availability.Load(file); f.Paused != "" || f.Schedule != "Sun-Fri 18:00-08:00, Sat-Sun" || f.OnStop != "finish" {
 		t.Fatalf("file: %+v", f)
@@ -44,7 +54,7 @@ func TestAvailabilityCommand(t *testing.T) {
 	if code := ta.run("availability", "--config", cfg, "schedule", "Funday"); code == 0 {
 		t.Fatal("bad schedule accepted")
 	}
-	for _, args := range [][]string{{"resume", "--finish"}, {"pause", "--clear"}, {"pause", "--on-stop", "finish"}, {"schedule", "--clear", "--on-stop", "finish"}} {
+	for _, args := range [][]string{{"resume", "--finish"}, {"resume", "--for", "1h"}, {"pause", "--for", "-1h"}, {"pause", "--clear"}, {"pause", "--on-stop", "finish"}, {"schedule", "--clear", "--on-stop", "finish"}} {
 		ta := newTestApp(t, nil)
 		if code := ta.run(append([]string{"availability", "--config", cfg}, args...)...); code == 0 {
 			t.Errorf("%v accepted", args)
