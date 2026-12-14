@@ -38,18 +38,20 @@ func (a *Agent) checkAvailability() {
 	}
 	f, err := availability.Load(a.availFile)
 	if err != nil {
-		// Keep the last choice: a broken file must not undo a pause. Before any read worked, the
-		// owner's choice is unknown: take no jobs until it reads.
+		// Keep the last setting, its schedule still followed: a broken file must not undo a
+		// pause. Before any read worked, the owner's choice is unknown: take no jobs until it reads.
 		if msg := err.Error(); msg != a.availErr {
 			a.logf("availability: %v; keeping the last setting until it reads", err)
 			a.availErr = msg
 		}
-		if !a.availRead {
+		if a.availLast == nil {
 			a.applyAvailability(availability.State{Reason: "paused"})
+		} else {
+			a.applyAvailability(a.availLast.At(time.Now()))
 		}
 		return
 	}
-	a.availErr, a.availRead = "", true
+	a.availErr, a.availLast = "", &f
 	a.applyAvailability(f.At(time.Now()))
 }
 
@@ -77,6 +79,10 @@ func (a *Agent) applyAvailability(st availability.State) {
 	}
 	if changed {
 		a.signal()
+		select { // the server learns it now, not at the next host report
+		case a.statsWake <- struct{}{}:
+		default:
+		}
 	}
 }
 

@@ -869,8 +869,10 @@ function Invoke-Owner([string[]]$Argv) {
     try {
         $f = Read-Availability
     } catch {
-        # A change rewrites it: a broken file is no reason to keep the owner from pausing.
-        if ($verb -ceq 'status') { throw }
+        # A change rewrites it: a broken file is no reason to keep the owner from pausing. One
+        # that does not read at all is kept: rewriting it would lose it.
+        $e = $_.Exception
+        if ($verb -ceq 'status' -or $e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e.InnerException -is [IO.IOException] -or $e.InnerException -is [UnauthorizedAccessException]) { throw }
         [Console]::Error.WriteLine('warning: ' + $_.Exception.Message + '; writing it afresh')
         $f = @{ paused = ''; schedule = ''; on_stop = '' }
     }

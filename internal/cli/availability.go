@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"time"
 
@@ -58,7 +60,8 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	}
 	f, err := availability.Load(path)
 	if err != nil {
-		if verb == "status" {
+		var pe *fs.PathError
+		if verb == "status" || errors.As(err, &pe) { // it did not read: rewriting it would lose it
 			return a.fail(cf.c, err)
 		}
 		// A change rewrites it: a broken file is no reason to keep the owner from pausing.

@@ -386,7 +386,7 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec,
 		host.avail, _ = t.s.hostMem(org, t.now)
 	}
 	for _, name := range waiting {
-		if v, ok := views[name]; ok {
+		if v, ok := views[name]; ok && !host.away[name] {
 			m := v.sched
 			for _, row := range v.running {
 				m.Running = append(m.Running, row.run)

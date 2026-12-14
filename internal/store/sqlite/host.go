@@ -28,8 +28,11 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	}
 	prev, had := hosts[name]
 	hosts[name] = h
-	back := had && prev.Availability != nil && h.Availability == nil // its owner lets it work again
-	wake := had && (back || moreRoom(prev, h, now) && s.queuedMayUse(org, h))
+	owner := had && (prev.Availability == nil) != (h.Availability == nil) // the owner paused or resumed it
+	wake := had && (owner || moreRoom(prev, h, now) && s.queuedMayUse(org, h))
+	if c := s.cache[org]; owner && c != nil {
+		c.preemptIdle = false // a preemption plan may have counted on it, or may now
+	}
 	s.mu.Unlock()
 	if wake {
 		s.schedNotify.Broadcast()

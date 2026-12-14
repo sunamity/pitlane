@@ -28,6 +28,9 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if m.state != sched.Active {
 			return nil // drained or paused: it waits for a change of state
 		}
+		if t.s.ownerAway(org, t.now)[machine] {
+			return nil // its owner keeps it from working: it waits for the owner (SetHostStats)
+		}
 		st, b, hostStale, err := t.schedState(ctx, org, seen)
 		if err != nil {
 			return err

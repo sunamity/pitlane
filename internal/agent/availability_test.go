@@ -74,6 +74,14 @@ func TestOwnerAvailabilityUnreadable(t *testing.T) {
 	if st := a.availabilityStatus(); st == nil || st.State != "paused" {
 		t.Fatalf("broken after a pause: %+v", st)
 	}
+	// The last good file's schedule is still followed against the clock.
+	a.availLast = &availability.File{Schedule: "daily"}
+	a.checkAvailability()
+	if st := a.availabilityStatus(); st != nil {
+		t.Fatalf("broken, last schedule says available: %+v", st)
+	}
+	a.availLast = &availability.File{Paused: availability.PauseFinish}
+	a.checkAvailability()
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	a.track(&runningJob{lease: &api.Lease{JobID: "j2"}, cancel: cancel})

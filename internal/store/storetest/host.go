@@ -158,6 +158,9 @@ func testOwnerAvailability(t *testing.T, e *env) {
 	if got := e.shown(j.ID); got.WaitReason != "no machine online" {
 		t.Fatalf("away: %q", got.WaitReason)
 	}
+	if l := e.claim(m); l != nil { // a lease poll that was open when the owner paused it
+		t.Fatalf("claimed %s on a machine its owner paused", l.JobID)
+	}
 	ch := e.s.SchedChanges()
 	e.must(e.s.SetHostStats(e.ctx, org, m, hostSample(16, 4)))
 	if !fired(ch) {

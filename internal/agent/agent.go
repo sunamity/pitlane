@@ -126,13 +126,14 @@ type Agent struct {
 	arch             string            // the container runtime's architecture (Go name), set by Run
 	platform         string            // linux/<arch>: the platform of the images this machine runs
 
-	mu       sync.Mutex
-	running  map[string]*runningJob
-	wake     chan struct{}
-	projLock map[string]*sync.Mutex
-	imgLock  map[string]*sync.Mutex
-	killJobs context.CancelCauseFunc
-	done     chan struct{}
+	mu        sync.Mutex
+	running   map[string]*runningJob
+	wake      chan struct{}
+	statsWake chan struct{} // reports the host now (the owner's availability changed)
+	projLock  map[string]*sync.Mutex
+	imgLock   map[string]*sync.Mutex
+	killJobs  context.CancelCauseFunc
+	done      chan struct{}
 
 	lastPrune time.Time // last volume prune (guarded by mu)
 	// srvBudget is the budget set on the server for this machine (machine.stats), which
@@ -152,7 +153,7 @@ type Agent struct {
 	availFile string              // availability.yaml: the owner's pause and schedule
 	availErr  string              // the last error reading it (logged once); watchAvailability's
 	unavail   *availability.State // set while the owner keeps the machine from taking jobs
-	availRead bool                // availability.yaml has read once
+	availLast *availability.File  // availability.yaml as it last read
 	upCancel  context.CancelFunc  // cancels the upgrade under way
 	upDone    sync.WaitGroup      // the upgrade goroutine
 	leasing   bool                // a lease poll is open (beginLease)
@@ -196,6 +197,7 @@ func New(cfg *Config) (*Agent, error) {
 		logger:    log.New(os.Stderr, "pitlane agent: ", log.LstdFlags),
 		running:   map[string]*runningJob{},
 		wake:      make(chan struct{}, 1),
+		statsWake: make(chan struct{}, 1),
 		projLock:  map[string]*sync.Mutex{},
 		imgLock:   map[string]*sync.Mutex{},
 		done:      make(chan struct{}),
@@ -251,8 +253,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.logf("%s ready: budget %g cpus / %s, job limit %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, jobLimitText(a.cfg.Budget.Jobs), a.labels, a.dk.Host(), info.OSType, info.Architecture)
+	a.checkAvailability() // before the first host report and lease poll
 	go a.reportHost(ctx, api.HostStatsInterval)
-	a.checkAvailability()
 	go a.watchAvailability(ctx)
 
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.

@@ -363,6 +363,7 @@ func (a *Agent) reportHost(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
+		case <-a.statsWake:
 		}
 	}
 }
