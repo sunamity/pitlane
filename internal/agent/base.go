@@ -110,27 +110,34 @@ func (b BaseLoader) get(ctx context.Context, ref string, dryRun bool) (string, e
 // release reads the server's SHA256SUMS, checks its signature with the release key and
 // returns this platform's base image file and its checksum.
 func (b BaseLoader) release(ctx context.Context) (file, sum string, err error) {
+	file = api.BaseImageFile(b.platform())
+	sum, err = b.verifiedSum(ctx, file)
+	if err == nil && sum == "" {
+		err = fmt.Errorf("the server's release has no %s (it predates base image downloads); upgrade the server's release files: pitlane release fetch", file)
+	}
+	return file, sum, err
+}
+
+// verifiedSum reads the server's SHA256SUMS, checks its signature with the release key and
+// returns file's checksum ("" when the release has no line for it).
+func (b BaseLoader) verifiedSum(ctx context.Context, file string) (string, error) {
 	key := b.ReleaseKey
 	if key == "" {
 		key = build.ReleaseSigningKey
 	}
-	file = api.BaseImageFile(b.platform())
 	sums, err := b.read(ctx, "SHA256SUMS")
 	if err != nil {
-		return file, "", err
+		return "", err
 	}
 	sig, err := b.read(ctx, "SHA256SUMS.sig")
 	if err != nil {
-		return file, "", err
+		return "", err
 	}
 	verified, err := build.VerifiedSums(key, sums, sig)
 	if err != nil {
-		return file, "", fmt.Errorf("the server's SHA256SUMS: %w; not loading %s", err, file)
+		return "", fmt.Errorf("the server's SHA256SUMS: %w; not using %s", err, file)
 	}
-	if sum = verified[file]; sum == "" {
-		return file, "", fmt.Errorf("the server's release has no %s (it predates base image downloads); upgrade the server's release files: pitlane release fetch", file)
-	}
-	return file, sum, nil
+	return verified[file], nil
 }
 
 // load downloads the release's base image tar for this runtime's platform from the server,

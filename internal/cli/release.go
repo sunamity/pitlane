@@ -82,20 +82,24 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	}
 	defer os.RemoveAll(tmp)
 
-	gh := []string{"release", "download"}
-	if *version != "" {
-		gh = append(gh, *version)
+	if *version == "" {
+		// The latest release, by its tag: the version is recorded with the files (VERSION).
+		out, err := a.System(ctx, "gh", "release", "view", "--repo", *repo, "--json", "tagName", "--jq", ".tagName")
+		if err != nil {
+			return a.fail(cf.c, &api.Error{Code: "gh_failed", Message: fmt.Sprintf("gh release view: %v: %s", err, strings.TrimSpace(string(out))),
+				Next: "check `gh auth status` and that the repository has a release: gh release list --repo " + *repo})
+		}
+		*version = strings.TrimSpace(string(out))
 	}
-	gh = append(gh, "--repo", *repo, "--dir", tmp)
+	if !api.IsReleaseVersion(*version) {
+		return a.usageErr(cf, "--version %q: want a release tag such as v1.2.3", *version)
+	}
+	gh := []string{"release", "download", *version, "--repo", *repo, "--dir", tmp}
 	for _, name := range api.DownloadFiles {
 		gh = append(gh, "--pattern", name)
 	}
 	if !cf.c.json {
-		what := *version
-		if what == "" {
-			what = "the latest release"
-		}
-		fmt.Fprintf(a.Stdout, "Downloading %s of %s with gh ...\n", what, *repo)
+		fmt.Fprintf(a.Stdout, "Downloading %s of %s with gh ...\n", *version, *repo)
 	}
 	if out, err := a.System(ctx, "gh", gh...); err != nil {
 		return a.fail(cf.c, &api.Error{Code: "gh_failed", Message: fmt.Sprintf("gh %s: %v: %s", strings.Join(gh, " "), err, strings.TrimSpace(string(out))),
@@ -128,6 +132,13 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 			return a.fail(cf.c, err)
 		}
 		files = append(files, name)
+	}
+	// The version goes last of all: machines upgrade to it (agent_upgrades) once it is there.
+	if err := os.WriteFile(filepath.Join(tmp, api.VersionFile), []byte(*version+"\n"), 0o644); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if err := os.Rename(filepath.Join(tmp, api.VersionFile), filepath.Join(*dir, api.VersionFile)); err != nil {
+		return a.fail(cf.c, err)
 	}
 	if cf.c.json {
 		out := map[string]any{"dir": *dir, "repo": *repo, "version": *version, "files": files}

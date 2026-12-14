@@ -658,6 +658,12 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	if s.JoinRequests == "" {
 		s.JoinRequests = "on"
 	}
+	if s.AgentUpgrades == "" {
+		s.AgentUpgrades = "on"
+	}
+	if s.UpgradeParallel == 0 {
+		s.UpgradeParallel = 1
+	}
 	if s.RespectHostMemory == "" {
 		s.RespectHostMemory = "on"
 	}
@@ -704,6 +710,12 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 	}
 	if s.JoinRequests != "on" && s.JoinRequests != "off" {
 		errs = append(errs, fmt.Sprintf("join_requests %q must be on or off", s.JoinRequests))
+	}
+	if s.AgentUpgrades != "on" && s.AgentUpgrades != "off" {
+		errs = append(errs, fmt.Sprintf("agent_upgrades %q must be on or off", s.AgentUpgrades))
+	}
+	if s.UpgradeParallel < 1 {
+		errs = append(errs, fmt.Sprintf("upgrade_parallel %d must be at least 1", s.UpgradeParallel))
 	}
 	if s.RespectHostMemory != "on" && s.RespectHostMemory != "off" {
 		errs = append(errs, fmt.Sprintf("respect_host_memory %q must be on or off", s.RespectHostMemory))

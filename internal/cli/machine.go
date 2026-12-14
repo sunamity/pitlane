@@ -56,7 +56,7 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		return 0
 	}
 	tw := a.table()
-	fmt.Fprintln(tw, "NAME\tSTATE\tONLINE\tHOST\tBUDGET\tFREE\tLABELS\tJOBS\tPLATFORM\tSEEN")
+	fmt.Fprintln(tw, "NAME\tSTATE\tONLINE\tHOST\tBUDGET\tFREE\tLABELS\tJOBS\tPLATFORM\tVERSION\tSEEN")
 	for _, m := range ms {
 		online := "no"
 		if m.Online {
@@ -69,9 +69,9 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		if m.FreeJobs != nil {
 			free += " / " + jobCount(*m.FreeJobs)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),
 			budgetText(m.Budget), free, dash(strings.Join(m.Labels, ",")),
-			len(m.Jobs), dash(m.Platform), ago(m.LastSeen))
+			len(m.Jobs), dash(m.Platform), dash(m.Version+upgradeText(m.Upgrade)), ago(m.LastSeen))
 	}
 	tw.Flush()
 	return 0
@@ -784,4 +784,19 @@ func (a *App) machineState(ctx context.Context, verb string, args []string) int 
 		fmt.Fprintf(a.Stdout, "%s %s\n", m.Name, m.State)
 	}
 	return 0
+}
+
+// upgradeText is a machine's place in the rollout of the server's release, e.g. " -> v1.2.0
+// (draining)"; "" when it is not upgrading.
+func upgradeText(u *api.MachineUpgrade) string {
+	if u == nil {
+		return ""
+	}
+	if u.State == api.UpgradeFailed {
+		return fmt.Sprintf(" -> %s (failed: %s)", u.Version, u.Error)
+	}
+	if u.State == api.UpgradeInstalling && time.Since(u.Since) > 2*time.Minute {
+		return fmt.Sprintf(" -> %s (installed, not back since %s: check the agent's log; the rollout waits)", u.Version, u.Since.Local().Format("15:04"))
+	}
+	return fmt.Sprintf(" -> %s (%s)", u.Version, u.State)
 }

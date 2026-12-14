@@ -69,6 +69,7 @@ func Main(ctx context.Context, args []string) error {
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
+	a.stopRun = stop
 	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigs)
@@ -89,7 +90,16 @@ func Main(ctx context.Context, args []string) error {
 			}
 		}
 	}()
-	return a.Run(runCtx)
+	if err := a.Run(runCtx); err != nil {
+		return err
+	}
+	if exe := a.Reexec(); exe != "" && ctx.Err() == nil {
+		// Upgraded: the new binary takes over this process (same pid, args and environment),
+		// so the service manager sees no exit.
+		a.logf("starting %s", exe)
+		return syscall.Exec(exe, append([]string{exe}, os.Args[1:]...), os.Environ())
+	}
+	return nil
 }
 
 // Agent is one machine's job runner.
@@ -128,6 +138,18 @@ type Agent struct {
 	volMu     sync.Mutex // serialises the volume state file
 
 	helperChecked sync.Once // checkHelperImage ran
+
+	// Rolling upgrades (upgrade.go), guarded by mu: the upgrade under way or the last one that
+	// failed, versions that failed, and the binary to start once Run returns. exe is this
+	// agent's binary (Run resolves it; tests set it); stopRun ends Run (Main sets it).
+	upgrade  *api.UpgradeStatus
+	upCancel context.CancelFunc // cancels the upgrade under way
+	upDone   sync.WaitGroup     // the upgrade goroutine
+	leasing  bool               // a lease poll is open (beginLease)
+	failedUp map[string]time.Time
+	reexec   string
+	exe      string
+	stopRun  func()
 }
 
 // runningJob is one attempt this agent holds.
@@ -204,6 +226,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.labels = machineLabels(a.cfg.Labels, a.arch)
 	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
 		return err
+	}
+	if a.exe == "" {
+		a.exe = executable()
 	}
 	a.sweep(ctx)
 	a.pruneVolumes(ctx, time.Now()) // no job runs yet
@@ -300,7 +325,15 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			// It polls by a budget set on the server (learnBudget, hasCapacity).
 			ServerBudget: true,
 		}
+		if !a.beginLease() {
+			continue // draining for an upgrade: hasCapacity now waits
+		}
 		l, err := a.mc.Lease(ctx, req)
+		if err == nil && l != nil {
+			a.logf("job %s (%s/%s @ %.12s, attempt %d) leased", l.JobID, l.Project, l.Scope, l.Commit, l.Attempt)
+			start(l)
+		}
+		a.endLease()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -317,11 +350,6 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 			continue
 		}
 		bo.Reset()
-		if l == nil {
-			continue
-		}
-		a.logf("job %s (%s/%s @ %.12s, attempt %d) leased", l.JobID, l.Project, l.Scope, l.Commit, l.Attempt)
-		start(l)
 	}
 	return nil
 }
@@ -347,6 +375,9 @@ func jobLimitText(n int) string {
 func (a *Agent) hasCapacity() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.draining() {
+		return false // for an upgrade
+	}
 	var cpus float64
 	var mem int64
 	over := 1.0

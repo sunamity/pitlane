@@ -171,6 +171,9 @@ export interface Settings {
   respect_host_memory: string
   /** on: machines without a join code may ask to join, for an admin to approve. */
   join_requests: string
+  /** on: machines upgrade to the server's release one at a time, after their running jobs. */
+  agent_upgrades: string
+  upgrade_parallel: number
   // Images built from project repositories.
   build_timeout: string
   image_max: string
@@ -404,9 +407,19 @@ export type BudgetOverride = Budget | { jobs: number; cpus?: never; memory?: nev
 
 export type MachineState = "active" | "draining" | "paused" | (string & {})
 
+export interface MachineUpgrade {
+  version: string
+  /** waiting | downloading | draining | installing | failed */
+  state: string
+  error?: string
+  since: string
+}
+
 export interface Machine {
   org: string
   name: string
+  /** Where the machine is in the rollout of the server's release; absent when not upgrading. */
+  upgrade?: MachineUpgrade
   /** The budget in force: the machine's own with any server overrides applied. */
   budget: Budget
   /** The machine's own budget (its agent config), as it last reported it. */

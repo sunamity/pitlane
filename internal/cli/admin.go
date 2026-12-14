@@ -271,6 +271,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	attachmentsProjectMax := cf.String("attachments-project-max", "", "cap on one project's attachments, e.g. 2GiB (0 = no cap)")
 	attachmentsTotalMax := cf.String("attachments-total-max", "", "cap on all attachments together, e.g. 10GiB (0 = no cap)")
 	approvalRetention := cf.String("approval-retention", "", "delete approvals decided (or whose PR closed) this long ago, e.g. 14d (0 = keep)")
+	agentUpgrades := cf.String("agent-upgrades", "", "upgrade machines to the server's release one by one, each after its running jobs: on or off")
+	upgradeParallel := cf.Int("upgrade-parallel", 0, "machines that may upgrade at once (at least 1)")
 	cacheTTL := cf.String("cache-ttl", "", "how long a passed job answers later jobs with the same inputs, e.g. 7d (0 = no cache hits)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
@@ -318,13 +320,16 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill},
 			{buildTimeout, &s.BuildTimeout}, {imageMax, &s.ImageMax}, {imageRetention, &s.ImageRetention}, {joinRequests, &s.JoinRequests},
 			{imagesTotalMax, &s.ImagesTotalMax}, {cacheSyncMax, &s.CacheSyncMax}, {cacheEntryMax, &s.CacheEntryMax}, {respectHost, &s.RespectHostMemory}, {attachmentMax, &s.AttachmentMax}, {attachmentsProjectMax, &s.AttachmentsProjectMax},
-			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}, {cacheTTL, &s.CacheTTL}} {
+			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}, {cacheTTL, &s.CacheTTL}, {agentUpgrades, &s.AgentUpgrades}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
 			}
 		}
 		if *profileWindow != 0 {
 			s.ProfileWindow = *profileWindow
+		}
+		if *upgradeParallel != 0 {
+			s.UpgradeParallel = *upgradeParallel
 		}
 		if *packWindow != 0 {
 			s.PackWindow = *packWindow
@@ -375,8 +380,8 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	if f := s.MemoryLimitFactor; f != nil {
 		limit = strconv.FormatFloat(*f, 'g', -1, 64)
 	}
-	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\nmemory_limit_factor: %s\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\nrespect_host_memory: %s\njoin_requests: %s\n",
-		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill), dash(s.RespectHostMemory), dash(s.JoinRequests))
+	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\nmemory_limit_factor: %s\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\nrespect_host_memory: %s\njoin_requests: %s\nagent_upgrades: %s\nupgrade_parallel: %d\n",
+		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill), dash(s.RespectHostMemory), dash(s.JoinRequests), dash(s.AgentUpgrades), s.UpgradeParallel)
 	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
 		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
 	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\ncache_ttl:     %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax), dash(s.CacheTTL))
