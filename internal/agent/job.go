@@ -220,6 +220,10 @@ func (j *job) fail(ctx context.Context, err error) *api.Report {
 		j.logf("preempted before the command ran")
 		return &api.Report{State: api.StatePreempted, Reason: "preempted"}
 	}
+	if errors.Is(context.Cause(ctx), errOwner) {
+		j.logf("stopped before the command ran: this machine's owner paused it or its schedule ended; the server requeues it")
+		return &api.Report{State: api.StateYielded, Reason: "owner"}
+	}
 	if ctx.Err() != nil { // stale lease or shutdown: no report is sent
 		return &api.Report{State: api.StateError, Reason: context.Cause(ctx).Error()}
 	}
@@ -484,7 +488,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 
 	rep := &api.Report{}
 	switch {
-	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled) && !errors.Is(context.Cause(ctx), errPreempted):
+	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errCancelled) && !errors.Is(context.Cause(ctx), errPreempted) && !errors.Is(context.Cause(ctx), errOwner):
 		return j.fail(ctx, context.Cause(ctx)) // stale or shutdown: not reported
 	case errors.Is(context.Cause(ctx), errCancelled):
 		j.logf("cancelled after %s (exit code %d)", dur, code)
@@ -492,6 +496,9 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	case errors.Is(context.Cause(ctx), errPreempted):
 		j.logf("preempted after %s for a higher-priority job; the server requeues it", dur)
 		rep.State, rep.Reason = api.StatePreempted, "preempted"
+	case errors.Is(context.Cause(ctx), errOwner):
+		j.logf("stopped after %s: this machine's owner paused it or its schedule ended; the server requeues it", dur)
+		rep.State, rep.Reason = api.StateYielded, "owner"
 	case timedOut:
 		code = timeoutExit
 		j.logf("timeout after %s; stopped", time.Duration(spec.TimeoutSec)*time.Second)
@@ -522,7 +529,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	if u := rep.Usage; u != nil {
 		j.logf("measured: peak memory %s, %.2f cpus on average (p95 %.2f), %d samples", api.FormatMem(u.PeakMemory), u.AvgCPUs, u.P95CPUs, u.Samples)
 	}
-	if rep.State == api.StatePreempted || rep.State == api.StateOOM {
+	if rep.State == api.StatePreempted || rep.State == api.StateOOM || rep.State == api.StateYielded {
 		rep.ExitCode = nil
 		return rep // no outputs: the job runs again
 	}

@@ -94,6 +94,7 @@ func Run(t *testing.T, open Factory) {
 		{"JoinCollectRace", testJoinCollectRace},
 		{"Work", testWork},
 		{"HostStats", testHostStats},
+		{"OwnerAvailability", testOwnerAvailability},
 		{"Approvals", testApprovals},
 		{"ApprovalWithdrawal", testApprovalWithdrawal},
 		{"ApprovalSyncWithdrawal", testApprovalSyncWithdrawal},

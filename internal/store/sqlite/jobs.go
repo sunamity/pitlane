@@ -381,12 +381,12 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec,
 	cpus, mem := spec.Total()
 	j := sched.Job{Need: sched.SchedCost(sched.Resources{CPUs: cpus, Mem: mem}, est[key]), Class: spec.Cost.Class, Requires: spec.Requires}
 	st := &sched.State{Policy: set.Policy}
-	var host hostInput // the views are fresh: their jobs' current memory too
+	host := hostInput{away: t.s.ownerAway(org, t.now)} // the views are fresh: their jobs' current memory too
 	if set.HostMemory {
 		host.avail, _ = t.s.hostMem(org, t.now)
 	}
 	for _, name := range waiting {
-		if v, ok := views[name]; ok {
+		if v, ok := views[name]; ok && !host.away[name] {
 			m := v.sched
 			for _, row := range v.running {
 				m.Running = append(m.Running, row.run)

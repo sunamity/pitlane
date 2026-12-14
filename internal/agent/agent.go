@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/availability"
 	"github.com/sunamity/pitlane/internal/docker"
 )
 
@@ -66,6 +67,10 @@ func Main(ctx context.Context, args []string) error {
 		return err
 	}
 	a.Grace = *grace
+	a.availFile = cfg.AvailabilityFile
+	if a.availFile == "" {
+		a.availFile = filepath.Join(filepath.Dir(*cfgPath), "availability.yaml")
+	}
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -121,13 +126,14 @@ type Agent struct {
 	arch             string            // the container runtime's architecture (Go name), set by Run
 	platform         string            // linux/<arch>: the platform of the images this machine runs
 
-	mu       sync.Mutex
-	running  map[string]*runningJob
-	wake     chan struct{}
-	projLock map[string]*sync.Mutex
-	imgLock  map[string]*sync.Mutex
-	killJobs context.CancelCauseFunc
-	done     chan struct{}
+	mu        sync.Mutex
+	running   map[string]*runningJob
+	wake      chan struct{}
+	statsWake chan struct{} // reports the host now (the owner's availability changed)
+	projLock  map[string]*sync.Mutex
+	imgLock   map[string]*sync.Mutex
+	killJobs  context.CancelCauseFunc
+	done      chan struct{}
 
 	lastPrune time.Time // last volume prune (guarded by mu)
 	// srvBudget is the budget set on the server for this machine (machine.stats), which
@@ -142,14 +148,19 @@ type Agent struct {
 	// Rolling upgrades (upgrade.go), guarded by mu: the upgrade under way or the last one that
 	// failed, versions that failed, and the binary to start once Run returns. exe is this
 	// agent's binary (Run resolves it; tests set it); stopRun ends Run (Main sets it).
-	upgrade  *api.UpgradeStatus
-	upCancel context.CancelFunc // cancels the upgrade under way
-	upDone   sync.WaitGroup     // the upgrade goroutine
-	leasing  bool               // a lease poll is open (beginLease)
-	failedUp map[string]time.Time
-	reexec   string
-	exe      string
-	stopRun  func()
+	upgrade *api.UpgradeStatus
+
+	availFile string              // availability.yaml: the owner's pause and schedule
+	availErr  string              // the last error reading it (logged once); watchAvailability's
+	unavail   *availability.State // set while the owner keeps the machine from taking jobs
+	availLast *availability.File  // availability.yaml as it last read
+	upCancel  context.CancelFunc  // cancels the upgrade under way
+	upDone    sync.WaitGroup      // the upgrade goroutine
+	leasing   bool                // a lease poll is open (beginLease)
+	failedUp  map[string]time.Time
+	reexec    string
+	exe       string
+	stopRun   func()
 }
 
 // runningJob is one attempt this agent holds.
@@ -186,6 +197,7 @@ func New(cfg *Config) (*Agent, error) {
 		logger:    log.New(os.Stderr, "pitlane agent: ", log.LstdFlags),
 		running:   map[string]*runningJob{},
 		wake:      make(chan struct{}, 1),
+		statsWake: make(chan struct{}, 1),
 		projLock:  map[string]*sync.Mutex{},
 		imgLock:   map[string]*sync.Mutex{},
 		done:      make(chan struct{}),
@@ -241,7 +253,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.logf("%s ready: budget %g cpus / %s, job limit %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, jobLimitText(a.cfg.Budget.Jobs), a.labels, a.dk.Host(), info.OSType, info.Architecture)
+	a.checkAvailability() // before the first host report and lease poll
 	go a.reportHost(ctx, api.HostStatsInterval)
+	go a.watchAvailability(ctx)
 
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
 	jobsCtx, killJobs := context.WithCancelCause(context.WithoutCancel(ctx))
@@ -254,10 +268,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	fatal := a.poll(ctx, func(l *api.Lease) {
 		jctx, jcancel := context.WithCancelCause(jobsCtx)
 		rj := &runningJob{lease: l, cancel: jcancel, done: make(chan struct{})}
-		a.mu.Lock()
-		prev := a.running[l.JobID]
-		a.running[l.JobID] = rj
-		a.mu.Unlock()
+		prev := a.track(rj)
 		if prev != nil {
 			// The server requeued the job (e.g. heartbeats were lost) and handed it back: the attempt
 			// still running here is stale. Stop it, then run the new attempt.
@@ -354,6 +365,21 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 	return nil
 }
 
+// track records rj as running and returns the attempt of the same job it replaces, if any. A
+// lease that arrives while the owner keeps the machine from working (the pause came while the
+// poll was open) is handed back at once: rj starts cancelled for its owner, and reports yielded.
+func (a *Agent) track(rj *runningJob) (prev *runningJob) {
+	a.mu.Lock()
+	prev = a.running[rj.lease.JobID]
+	a.running[rj.lease.JobID] = rj
+	away := a.unavail != nil
+	a.mu.Unlock()
+	if away {
+		rj.cancel(errOwner)
+	}
+	return prev
+}
+
 func (a *Agent) signal() {
 	select {
 	case a.wake <- struct{}{}:
@@ -377,6 +403,9 @@ func (a *Agent) hasCapacity() bool {
 	defer a.mu.Unlock()
 	if a.draining() {
 		return false // for an upgrade
+	}
+	if a.unavail != nil {
+		return false // its owner's pause or schedule
 	}
 	var cpus float64
 	var mem int64

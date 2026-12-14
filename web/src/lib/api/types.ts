@@ -446,6 +446,8 @@ export interface Machine {
 /** One sample of a machine's whole host, Pitlane's jobs and everything else. Fields the agent could not read are absent. */
 export interface HostStats {
   sampled_at: string // when the server received it
+  /** Set while the machine's owner keeps it from taking jobs (availability.yaml on the machine). */
+  availability?: { state: "paused" | "off_schedule" | (string & {}); until?: string }
   stale?: boolean // older than a minute
   cpu_percent?: number // 0-100 of all logical CPUs
   cpus?: number

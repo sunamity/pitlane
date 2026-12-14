@@ -47,6 +47,9 @@ type Config struct {
 	// drop or no-new-privileges; cgroup_parent (a slice with TasksMax= and MemoryMax=) is what
 	// bounds them. Without either, the machine loads images others build. Logged at start.
 	AllowUnboundedBuilds bool `yaml:"allow_unbounded_builds,omitempty"`
+	// AvailabilityFile is the owner's pause and schedule (availability.yaml, written by
+	// `pitlane availability`). Default: availability.yaml next to this config.
+	AvailabilityFile string `yaml:"availability_file,omitempty"`
 }
 
 // Defaults for the optional config fields.

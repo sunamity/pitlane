@@ -69,7 +69,11 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		if m.FreeJobs != nil {
 			free += " / " + jobCount(*m.FreeJobs)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, m.State, online, hostSummary(m.Host),
+		state := m.State
+		if av := m.Host; av != nil && av.Availability != nil {
+			state += " (owner: " + strings.ReplaceAll(av.Availability.State, "_", " ") + ")"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, state, online, hostSummary(m.Host),
 			budgetText(m.Budget), free, dash(strings.Join(m.Labels, ",")),
 			len(m.Jobs), dash(m.Platform), dash(m.Version+upgradeText(m.Upgrade)), ago(m.LastSeen))
 	}

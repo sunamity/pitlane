@@ -138,3 +138,18 @@ func TestRollingUpgrade(t *testing.T) {
 	}
 	h.fail("PUT", "/v1/settings", h.admin, api.Settings{AgentUpgrades: "sometimes"}, api.CodeBadRequest)
 }
+
+// The owner's pause or schedule the agent reports shows on the machine's host.
+func TestOwnerAvailabilityShown(t *testing.T) {
+	h := newHarness(t)
+	name, tok := h.joinMachine("pc")
+	until := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	h.do("POST", "/v1/machine/stats", tok, api.HostStats{CPUs: 4, Availability: &api.Availability{State: "off_schedule", Until: &until}})
+	var ms []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	for _, m := range ms {
+		if m.Name == name && (m.Host == nil || m.Host.Availability == nil || m.Host.Availability.State != "off_schedule" || !m.Host.Availability.Until.Equal(until)) {
+			t.Fatalf("host: %+v", m.Host)
+		}
+	}
+}

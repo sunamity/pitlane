@@ -28,6 +28,9 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if m.state != sched.Active {
 			return nil // drained or paused: it waits for a change of state
 		}
+		if t.s.ownerAway(org, t.now)[machine] {
+			return nil // its owner keeps it from working: it waits for the owner (SetHostStats)
+		}
 		st, b, hostStale, err := t.schedState(ctx, org, seen)
 		if err != nil {
 			return err
@@ -172,9 +175,9 @@ func (s *Store) LeasedJob(ctx context.Context, org, machine, id, lease string) (
 
 func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r api.Report) error {
 	switch r.State {
-	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError, api.StatePreempted, api.StateOOM:
+	case api.StatePassed, api.StateFailed, api.StateCancelled, api.StateError, api.StatePreempted, api.StateOOM, api.StateYielded:
 	default:
-		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled, error, preempted or oom (got %q)", r.State)
+		return api.E(api.CodeBadRequest, "", "report state must be passed, failed, cancelled, error, preempted, oom or yielded (got %q)", r.State)
 	}
 	return s.tx(ctx, func(t *txn) error {
 		l, err := t.fence(ctx, org, machine, id, lease)
@@ -185,6 +188,12 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			if _, err := t.ExecContext(ctx, `UPDATE jobs SET image = ? WHERE id = ?`, toJSON(r.Image), id); err != nil {
 				return err
 			}
+		}
+		if r.State == api.StateYielded {
+			if l.job.CancelReq { // a cancel wins
+				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
+			}
+			return t.yielded(ctx, l.job, machine)
 		}
 		if r.State == api.StatePreempted {
 			switch {
@@ -375,6 +384,21 @@ func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error
 		return err
 	}
 	return t.emit(ctx, jobEvent(api.EvJobPreempted, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
+}
+
+// yielded requeues a job its machine stopped for the machine's owner (a pause or the end of a
+// schedule window). Like a preemption, the attempt does not count against max_attempts.
+func (t *txn) yielded(ctx context.Context, j api.Job, machine string) error {
+	if err := t.toQueue(ctx, j.ID); err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET preemptions = preemptions + 1 WHERE id = ?`, j.ID); err != nil {
+		return err
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count", machine); err != nil {
+		return err
+	}
+	return t.emit(ctx, jobEvent(api.EvJobRequeued, store.MachineTokenPrefix+machine, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": "its machine's owner"}))
 }
 
 // minUsageSamples is how many stats samples a run needs to feed its profile.

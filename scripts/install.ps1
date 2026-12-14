@@ -15,6 +15,10 @@
 #   - writes C:\ProgramData\Pitlane: the runner script and a copy of this installer, which only
 #     SYSTEM and Administrators may change, and state\ (join.env, install.log, the distro's
 #     disk), the only place the account pitlane may write;
+#   - gives the PC's owner (the user who ran this) the command `pitlane` (bin\pitlane.cmd, on the
+#     machine PATH): pitlane status | pause [--finish] | resume | schedule "Sun-Fri 18:00-08:00,
+#     Sat-Sun" [--on-stop requeue|finish] | schedule --clear. It writes control\availability.yaml,
+#     which only that user and administrators may change; the distro sees control\ read-only;
 #   - registers the scheduled task "Pitlane" that runs pitlane-wsl.ps1 as that account at
 #     startup, whether anyone is logged on or not. The runner imports Ubuntu 24.04 as the distro
 #     "pitlane" (once), runs install.sh in it while join.env exists, and keeps the distro running.
@@ -49,6 +53,8 @@ $PitlaneAccount = 'pitlane'
 $PitlaneDistro = 'pitlane'
 $PitlaneState = Join-Path $PitlaneRoot 'state'
 $PitlaneLog = Join-Path $PitlaneState 'install.log'
+$PitlaneControl = Join-Path $PitlaneRoot 'control'
+$PitlaneBin = Join-Path $PitlaneRoot 'bin'
 $PitlaneWsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $SidSystem = 'S-1-5-18'
 $SidAdministrators = 'S-1-5-32-544'
@@ -68,7 +74,9 @@ $RunnerScript = @'
 #   1. writes %USERPROFILE%\.wslconfig so WSL never stops the VM for idleness;
 #   2. imports Ubuntu 24.04 as the WSL distro "pitlane" unless this account has it;
 #   3. keeps /etc/wsl.conf in the distro: systemd on, root the default user, Windows drives not
-#      mounted (nothing here needs /mnt/c);
+#      mounted (nothing here needs /mnt/c), the time zone Windows'; and one line in /etc/fstab
+#      that mounts only control\ (the owner's availability.yaml) read-only at /etc/pitlane-owner,
+#      linked as the agent's /root/.config/pitlane/availability.yaml;
 #   4. while join.env exists: runs the Linux installer (install.sh --yes) in the distro with the
 #      join values in its environment; logs PITLANE-JOINED and deletes join.env on success.
 #      After 3 failures with the same join.env it renames it join.env.failed and stops trying;
@@ -87,6 +95,9 @@ $JoinEnv = Join-Path $State 'join.env'
 $Attempts = Join-Path $State 'join.attempts'
 $Distro = 'pitlane'
 $DistroDir = Join-Path $State 'distro'
+# The owner's folder: read (mounted read-only in the distro), never written, by the runner.
+$ControlDir = Join-Path $Root 'control'
+$OwnerMount = '/etc/pitlane-owner'
 $Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 $MaxJoinAttempts = 3
@@ -281,35 +292,109 @@ function Set-WslConf {
         'default=root',
         '',
         '# No C:\ (or any Windows drive) under /mnt: nothing in the distro needs Windows files.',
+        '# /etc/fstab is read: its Pitlane line mounts only the owner''s control folder, read-only.',
         '# Interop stays on (WSLENV carries the join values in); Windows paths stay off $PATH.',
         '[automount]',
         'enabled=false',
+        'mountFsTab=true',
         '',
         '[interop]',
-        'appendWindowsPath=false'
+        'appendWindowsPath=false',
+        '',
+        '# The schedule in availability.yaml is in local time: the same as Windows''.',
+        '[time]',
+        'useWindowsTimezone=true'
     )
     $env:PITLANE_WSLCONF = [Convert]::ToBase64String($Utf8.GetBytes(($conf -join "`n") + "`n"))
+    $fstab = Get-OwnerFstabLine
+    $env:PITLANE_FSTAB = ''
+    if ($fstab) { $env:PITLANE_FSTAB = [Convert]::ToBase64String($Utf8.GetBytes("# Pitlane: the machine owner's availability.yaml (pitlane-wsl.ps1 keeps this line)`n" + $fstab + "`n")) }
     $lines = @(
         'set -eu',
+        'changed=',
         'printf %s "$PITLANE_WSLCONF" | base64 -d >/etc/wsl.conf.pitlane',
         'if cmp -s /etc/wsl.conf.pitlane /etc/wsl.conf; then',
         '  rm -f /etc/wsl.conf.pitlane',
-        '  echo "wsl.conf: unchanged"',
         'else',
         '  mv -f /etc/wsl.conf.pitlane /etc/wsl.conf',
         '  echo "wsl.conf: changed"',
-        'fi'
+        '  changed=1',
+        'fi',
+        '# /etc/fstab: its other lines as they are, then Pitlane''s own.',
+        ('mkdir -p ' + $OwnerMount),
+        'touch /etc/fstab',
+        ('sed -e ''/^# Pitlane: /d'' -e ''\#[[:space:]]' + $OwnerMount + '[[:space:]]#d'' /etc/fstab >/etc/fstab.pitlane'),
+        'if [ -s /etc/fstab.pitlane ]; then if [ -n "$(tail -c 1 /etc/fstab.pitlane)" ]; then echo >>/etc/fstab.pitlane; fi; fi',
+        'printf %s "${PITLANE_FSTAB:-}" | base64 -d >>/etc/fstab.pitlane',
+        'if cmp -s /etc/fstab.pitlane /etc/fstab; then',
+        '  rm -f /etc/fstab.pitlane',
+        'else',
+        '  mv -f /etc/fstab.pitlane /etc/fstab',
+        '  echo "fstab: changed"',
+        '  changed=1',
+        'fi',
+        'if [ -n "$changed" ]; then echo "distro config: changed"; else echo "distro config: unchanged"; fi'
     )
     try {
-        $code = Invoke-InDistro 'wslconf' $lines @() @('PITLANE_WSLCONF')
+        $code = Invoke-InDistro 'wslconf' $lines @() @('PITLANE_WSLCONF', 'PITLANE_FSTAB')
     } finally {
-        Remove-Item Env:\PITLANE_WSLCONF -ErrorAction SilentlyContinue
+        Remove-Item Env:\PITLANE_WSLCONF, Env:\PITLANE_FSTAB -ErrorAction SilentlyContinue
     }
-    if ($code -ne 0) { throw ('could not write /etc/wsl.conf in the distro (exit code ' + $code + ')') }
-    if ($script:Captured -contains 'wsl.conf: changed') {
-        Add-LogLine 'Restarting the distro for the new /etc/wsl.conf'
+    if ($code -ne 0) { throw ('could not write /etc/wsl.conf and /etc/fstab in the distro (exit code ' + $code + ')') }
+    if ($script:Captured -contains 'distro config: changed') {
+        Add-LogLine 'Restarting the distro for the new /etc/wsl.conf and /etc/fstab'
         $null = Invoke-Logged $Wsl @('--terminate', $Distro)
     }
+}
+
+# Get-OwnerFstabLine: the /etc/fstab line that mounts control\ (and nothing else of Windows)
+# read-only. fstab(5) escapes: a backslash is \134 and a space \040 (the mount helper gets
+# C:\ProgramData\Pitlane\control back). The path also travels inside the 9p mount options, where
+# , and ; would split it: such a path is not mounted ($null).
+function Get-OwnerFstabLine {
+    if ($ControlDir -cnotmatch '^[A-Za-z]:\\[A-Za-z0-9 ._()\\-]+$') {
+        Add-LogLine ('warning: not mounting ' + $ControlDir + ' in the distro (characters /etc/fstab cannot carry): pitlane pause and schedule have no effect')
+        return $null
+    }
+    $sb = New-Object Text.StringBuilder
+    foreach ($ch in $ControlDir.ToCharArray()) {
+        if ($ch -eq [char]'\') { $null = $sb.Append('\134') } elseif ($ch -eq [char]' ') { $null = $sb.Append('\040') } else { $null = $sb.Append($ch) }
+    }
+    # nofail: a failed mount must not fail the boot; Set-OwnerLink reports it.
+    return ($sb.ToString() + ' ' + $OwnerMount + ' drvfs ro,noexec,nosuid,nodev,nofail 0 0')
+}
+
+# Set-OwnerLink: after boot, checks that control\ is mounted read-only (as systemd, and so the
+# agent, sees it), and links the agent's availability.yaml to the owner's. Without the mount the
+# link dangles, which the agent reads as no file: always available. So that is logged loudly.
+function Set-OwnerLink {
+    $lines = @(
+        'set -u',
+        ('m=' + $OwnerMount),
+        'l=/root/.config/pitlane/availability.yaml',
+        '# In the mount namespace of systemd (pid 1), where the agent runs.',
+        'if nsenter -t 1 -m -- true 2>/dev/null; then in1() { nsenter -t 1 -m -- "$@"; }; else in1() { "$@"; }; fi',
+        'if ! in1 mountpoint -q $m; then in1 mount $m 2>&1; fi',
+        'if in1 mountpoint -q $m; then',
+        '  if in1 findmnt -n -o OPTIONS --mountpoint $m | tr , "\n" | grep -qx ro; then',
+        '    echo "owner control folder: mounted read-only at $m"',
+        '  else',
+        '    in1 mount -o remount,ro $m',
+        '    echo "owner control folder: remounted read-only at $m"',
+        '  fi',
+        'else',
+        '  echo "warning: the owner control folder is not mounted at $m: pitlane pause and schedule on Windows have no effect"',
+        'fi',
+        'mkdir -p /root/.config/pitlane',
+        'if [ "$(readlink $l)" != "$m/availability.yaml" ]; then',
+        '  if [ -L $l ]; then rm -f $l; elif [ -e $l ]; then mv -f $l $l.replaced-$(date +%Y%m%d%H%M%S); echo "moved the old $l aside"; fi',
+        '  ln -s $m/availability.yaml $l',
+        '  echo "linked $l to $m/availability.yaml"',
+        'fi',
+        'echo "time zone: $(readlink /etc/localtime) ($(date +%Z%z))"'
+    )
+    $code = Invoke-InDistro 'owner' $lines
+    if ($code -ne 0) { Add-LogLine ('warning: linking the owner''s availability.yaml failed (exit code ' + $code + ')') }
 }
 
 function Wait-Systemd {
@@ -433,6 +518,7 @@ try {
     if (-not (Test-Distro)) { Install-Distro }
     Set-WslConf
     Wait-Systemd
+    Set-OwnerLink
     if (Test-Path -LiteralPath $JoinEnv) { Invoke-Join }
     Add-LogLine 'Keeping the distro running'
     $code = Invoke-Logged $Wsl @('-d', $Distro, '-u', 'root', '--cd', '/', '--exec', '/bin/sleep', 'infinity')
@@ -450,6 +536,379 @@ $RunnerCmd = @(
     '@echo off',
     'rem Written by the Pitlane installer (install.ps1). Run by the scheduled task "Pitlane".',
     '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0pitlane-wsl.ps1"',
+    'exit /b %ERRORLEVEL%'
+) -join "`r`n"
+
+# ---------------------------------------------------------------------------------------------
+# The owner's command: C:\ProgramData\Pitlane\bin\pitlane-owner.ps1, run by bin\pitlane.cmd (bin\
+# is on the machine PATH) from the PC owner's normal, non-elevated PowerShell or cmd. (Not named
+# pitlane.ps1: PowerShell would pick a pitlane.ps1 on PATH before pitlane.cmd, and the default
+# execution policy refuses it.) It must not contain a line starting with '@.
+# ---------------------------------------------------------------------------------------------
+$OwnerScript = @'
+# pitlane-owner.ps1: written by the Pitlane installer (install.ps1); rewritten on every install.
+# Run by pitlane.cmd: when this PC takes Pitlane jobs, set by its owner.
+#   pitlane [availability] status | pause [--finish] | resume
+#   pitlane [availability] schedule "Sun-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]
+#   pitlane [availability] schedule --clear
+# It writes ..\control\availability.yaml. The Pitlane agent in the WSL distro reads that file
+# (mounted read-only at /etc/pitlane-owner) every 15 seconds. The file's format and the schedule
+# grammar are the agent's (Go: internal/availability); keep this in step with it.
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$Control = Join-Path $Root 'control'
+$AvailFile = Join-Path $Control 'availability.yaml'
+$TaskName = 'Pitlane'
+$Inv = [Globalization.CultureInfo]::InvariantCulture
+$DayNumbers = @{ 'sun' = 0; 'mon' = 1; 'tue' = 2; 'wed' = 3; 'thu' = 4; 'fri' = 5; 'sat' = 6 }
+
+# --- The schedule: a port of the agent's ParseSchedule, In and Next. -------------------------
+
+# ConvertFrom-Clock "HH:MM": minutes from midnight, 00:00 to 24:00. Like Go's strconv.Atoi,
+# each part may have a sign and any number of digits ("8:00" and "+8:5" are accepted).
+function ConvertFrom-Clock([string]$Text) {
+    $hh = -1
+    $mm = -1
+    $i = $Text.IndexOf(':')
+    if ($i -ge 0) {
+        $h = $Text.Substring(0, $i)
+        $m = $Text.Substring($i + 1)
+        $hv = 0
+        $mv = 0
+        $sign = [Globalization.NumberStyles]::AllowLeadingSign
+        if ($h -cmatch '^[+-]{0,1}[0-9]+$' -and $m -cmatch '^[+-]{0,1}[0-9]+$' -and [int]::TryParse($h, $sign, $Inv, [ref]$hv) -and [int]::TryParse($m, $sign, $Inv, [ref]$mv)) {
+            $hh = $hv
+            $mm = $mv
+        }
+    }
+    if ($hh -lt 0 -or $hh -gt 24 -or $mm -lt 0 -or $mm -gt 59 -or ($hh -eq 24 -and $mm -ne 0)) {
+        throw ('schedule time "' + $Text + '": want HH:MM, 00:00 to 24:00')
+    }
+    return ($hh * 60 + $mm)
+}
+
+# Get-DayNumber: Sunday 0 to Saturday 6, from the first three letters (as the agent: "monday"
+# is Monday); -1 if none.
+function Get-DayNumber([string]$Text) {
+    if ($Text.Length -gt 3) { $Text = $Text.Substring(0, 3) }
+    if ($DayNumbers.ContainsKey($Text)) { return [int]$DayNumbers[$Text] }
+    return -1
+}
+
+# Get-ScheduleDay "Mon-Fri": the day numbers; a range may wrap (Fri-Mon).
+function Get-ScheduleDay([string]$Text) {
+    $l = $Text.ToLowerInvariant()
+    if ($l -ceq 'daily' -or $l -ceq 'everyday' -or $l -ceq 'mon-sun') { return @(0, 1, 2, 3, 4, 5, 6) }
+    $i = $l.IndexOf('-')
+    if ($i -ge 0) {
+        $from = Get-DayNumber $l.Substring(0, $i)
+        $to = Get-DayNumber $l.Substring($i + 1)
+    } else {
+        $from = Get-DayNumber $l
+        $to = $from
+    }
+    if ($from -lt 0 -or $to -lt 0) { throw ('schedule days "' + $Text + '": want Mon, Mon-Fri, Sat-Sun or daily') }
+    $out = @()
+    $d = $from
+    while ($true) {
+        $out += $d
+        if ($d -eq $to) { return $out }
+        $d = ($d + 1) % 7
+    }
+}
+
+# ConvertFrom-Schedule "Sun-Fri 18:00-08:00, Sat-Sun": the windows, each @(day, start, end) in
+# minutes; an end at or before the start runs past midnight. Empty: none (always available).
+# Stricter than the agent in one way: printable ASCII only, so the file needs no other escapes.
+function ConvertFrom-Schedule([string]$Spec) {
+    $list = New-Object System.Collections.Generic.List[object]
+    if ($Spec -cnotmatch '^[\x20-\x7e]*$') { throw 'schedule: use only letters, digits, spaces and , - : (e.g. "Sun-Fri 18:00-08:00, Sat-Sun")' }
+    $Spec = $Spec.Trim()
+    if ($Spec -eq '') { return , $list }
+    foreach ($entry in $Spec.Split(',')) {
+        $f = @($entry.Split([char[]]@(' '), [StringSplitOptions]::RemoveEmptyEntries))
+        if ($f.Count -eq 0 -or $f.Count -gt 2) { throw ('schedule entry "' + $entry.Trim() + '": want days and an optional time range, e.g. Mon-Fri 18:00-08:00') }
+        $days = @(Get-ScheduleDay $f[0])
+        $start = 0
+        $end = 24 * 60
+        if ($f.Count -eq 2) {
+            $i = $f[1].IndexOf('-')
+            if ($i -lt 0) { throw ('schedule time "' + $f[1] + '": want HH:MM-HH:MM') }
+            $start = ConvertFrom-Clock $f[1].Substring(0, $i)
+            $end = ConvertFrom-Clock $f[1].Substring($i + 1)
+            if ($start -eq $end) { throw ('schedule time "' + $f[1] + '" is empty; leave the time out for the whole day') }
+        }
+        foreach ($d in $days) { $list.Add(@($d, $start, $end)) }
+    }
+    return , $list
+}
+
+function Test-InSchedule($Windows, [datetime]$At) {
+    $mins = $At.Hour * 60 + $At.Minute
+    $today = [int]$At.DayOfWeek
+    $yesterday = ($today + 6) % 7
+    foreach ($w in $Windows) {
+        if ($w[2] -gt $w[1]) {
+            if ($w[0] -eq $today -and $mins -ge $w[1] -and $mins -lt $w[2]) { return $true }
+        } elseif (($w[0] -eq $today -and $mins -ge $w[1]) -or ($w[0] -eq $yesterday -and $mins -lt $w[2])) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Get-NextChange: the first minute after AT, within a week, at which Test-InSchedule changes
+# ($null: never). It only changes where a window starts or ends, so only those are tried.
+function Get-NextChange($Windows, [datetime]$At) {
+    $now = Test-InSchedule $Windows $At
+    $m = $At.Date.AddHours($At.Hour).AddMinutes($At.Minute)
+    $last = $m.AddDays(7)
+    $cands = New-Object System.Collections.Generic.List[datetime]
+    for ($k = -1; $k -le 8; $k++) {
+        $day = $m.Date.AddDays($k)
+        foreach ($w in $Windows) {
+            if ([int]$day.DayOfWeek -ne $w[0]) { continue }
+            $cands.Add($day.AddMinutes($w[1]))
+            if ($w[2] -gt $w[1]) { $cands.Add($day.AddMinutes($w[2])) } else { $cands.Add($day.AddDays(1).AddMinutes($w[2])) }
+        }
+    }
+    foreach ($c in @($cands | Sort-Object)) {
+        if ($c -le $m -or $c -gt $last) { continue }
+        if ((Test-InSchedule $Windows $c) -ne $now) { return $c }
+    }
+    return $null
+}
+
+# --- availability.yaml ------------------------------------------------------------------------
+
+function ConvertFrom-YamlScalar([string]$Text) {
+    $t = $Text.Trim()
+    if ($t.StartsWith('"')) {
+        $sb = New-Object Text.StringBuilder
+        for ($i = 1; $i -lt $t.Length; $i++) {
+            $c = $t[$i]
+            if ($c -eq [char]'"') {
+                $after = $t.Substring($i + 1).Trim()
+                if ($after -ne '' -and -not $after.StartsWith('#')) { throw ('unexpected text after a quoted value: ' + $Text) }
+                return $sb.ToString()
+            }
+            if ($c -eq [char]'\') {
+                $i++
+                if ($i -ge $t.Length) { break }
+                switch -CaseSensitive ([string]$t[$i]) {
+                    '\' { $null = $sb.Append('\') }
+                    '"' { $null = $sb.Append('"') }
+                    '/' { $null = $sb.Append('/') }
+                    't' { $null = $sb.Append("`t") }
+                    default { throw ('unsupported escape \' + $t[$i] + ' in ' + $Text) }
+                }
+                continue
+            }
+            $null = $sb.Append($c)
+        }
+        throw ('unterminated quoted value: ' + $Text)
+    }
+    if ($t.StartsWith("'")) {
+        $j = $t.LastIndexOf("'")
+        if ($j -lt 1) { throw ('unterminated quoted value: ' + $Text) }
+        $after = $t.Substring($j + 1).Trim()
+        if ($after -ne '' -and -not $after.StartsWith('#')) { throw ('unexpected text after a quoted value: ' + $Text) }
+        return $t.Substring(1, $j - 1).Replace("''", "'")
+    }
+    $hash = $t.IndexOf(' #')
+    if ($hash -ge 0) { $t = $t.Substring(0, $hash).Trim() }
+    if ($t -ceq '~' -or $t -ceq 'null') { return '' }
+    return $t
+}
+
+# Read-Availability: the file's settings (a missing file: none, always available), checked as
+# the agent checks them.
+function Read-Availability {
+    $f = @{ paused = ''; schedule = ''; on_stop = '' }
+    if (-not (Test-Path -LiteralPath $AvailFile)) { return $f }
+    foreach ($raw in [IO.File]::ReadAllLines($AvailFile)) {
+        $l = $raw.TrimEnd()
+        if ($l -cmatch '^\s*(#|$)' -or $l -ceq '---' -or $l -ceq '{}') { continue }
+        if ($l -cnotmatch '^([A-Za-z_]+):(\s+(.*))?$') { throw ($AvailFile + ': cannot read the line "' + $l + '". Delete the file to start again') }
+        $key = $Matches[1]
+        $value = ''
+        if ($Matches.ContainsKey(3)) { $value = $Matches[3] }
+        if ($f.ContainsKey($key)) {
+            try { $f[$key] = ConvertFrom-YamlScalar $value } catch { throw ($AvailFile + ': ' + $_.Exception.Message) }
+        }
+    }
+    if (@('', 'now', 'finish') -cnotcontains $f.paused) { throw ($AvailFile + ': paused "' + $f.paused + '": want now or finish (or nothing)') }
+    if (@('', 'requeue', 'finish') -cnotcontains $f.on_stop) { throw ($AvailFile + ': on_stop "' + $f.on_stop + '": want requeue or finish') }
+    try { $null = ConvertFrom-Schedule $f.schedule } catch { throw ($AvailFile + ': ' + $_.Exception.Message) }
+    return $f
+}
+
+# Write-Availability: through a temporary file in control\, swapped in with one rename, so the
+# agent never sees half a file (or none).
+function Write-Availability($f) {
+    $lines = @('# When this machine takes Pitlane jobs: pitlane help')
+    if ($f.paused) { $lines += ('paused: ' + $f.paused) }
+    if ($f.schedule) { $lines += ('schedule: "' + $f.schedule.Replace('\', '\\').Replace('"', '\"') + '"') }
+    if ($f.on_stop) { $lines += ('on_stop: ' + $f.on_stop) }
+    $text = ($lines -join "`n") + "`n"
+    $a = $null
+    try { $a = [IO.File]::GetAttributes($Control) } catch { $a = $null }
+    if ($null -eq $a -or -not ($a -band [IO.FileAttributes]::Directory) -or ($a -band [IO.FileAttributes]::ReparsePoint)) {
+        throw ($Control + ' is missing or not a plain folder; run the Pitlane installer again')
+    }
+    $tmp = Join-Path $Control ('.availability-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding $false))
+        for ($try = 1; ; $try++) {
+            try {
+                if ([IO.File]::Exists($AvailFile)) { [IO.File]::Replace($tmp, $AvailFile, [NullString]::Value) } else { [IO.File]::Move($tmp, $AvailFile) }
+                return
+            } catch {
+                # The agent may be reading it this moment.
+                if ($try -ge 10) { throw }
+                Start-Sleep -Milliseconds 300
+            }
+        }
+    } catch {
+        $e = $_.Exception
+        while ($null -ne $e.InnerException) { $e = $e.InnerException }
+        if ($e -is [UnauthorizedAccessException]) { throw ('not allowed to change ' + $AvailFile + ': only the user who installed Pitlane and administrators may') }
+        throw ('could not write ' + $AvailFile + ': ' + $e.Message)
+    } finally {
+        if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { $null = $_ } }
+    }
+}
+
+# --- The command ------------------------------------------------------------------------------
+
+# Write-Line: to the console, not the pipeline (Invoke-Owner's output is its exit code).
+function Write-Line([string]$Text) { [Console]::Out.WriteLine($Text) }
+
+function Write-Usage {
+    Write-Line 'Usage: when this PC takes Pitlane jobs (times are local).'
+    Write-Line '  pitlane status                 show the settings and whether it takes jobs now'
+    Write-Line '  pitlane pause [--finish]       take no jobs; running jobs go back to the queue (--finish: they finish)'
+    Write-Line '  pitlane resume                 take jobs again'
+    Write-Line '  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]'
+    Write-Line '                                 take jobs only then; at the end of a window running jobs'
+    Write-Line '                                 go back to the queue (requeue, the default) or finish'
+    Write-Line '  pitlane schedule --clear       take jobs at any time'
+    Write-Line 'Days: Mon, Mon-Fri, Sat-Sun, daily; times HH:MM-HH:MM (an end before the start runs past midnight).'
+}
+
+function Format-When([datetime]$At) { return $At.ToString('ddd HH:mm', $Inv) }
+
+function Write-AvailabilityStatus($f, [string]$Verb) {
+    $now = Get-Date
+    $w = ConvertFrom-Schedule $f.schedule
+    if ($f.paused -ceq 'now') {
+        Write-Line 'This machine is paused: it takes no jobs.'
+        if ($Verb -ceq 'pause') { Write-Line 'Running jobs go back to the queue within 15 seconds.' }
+    } elseif ($f.paused -ceq 'finish') {
+        Write-Line 'This machine is paused: it takes no new jobs; running jobs finish.'
+    } elseif ($w.Count -eq 0) {
+        Write-Line 'This machine takes jobs.'
+    } else {
+        $in = Test-InSchedule $w $now
+        $next = Get-NextChange $w $now
+        $until = ''
+        if ($null -ne $next) { $until = ' until ' + (Format-When $next) }
+        if ($in) { Write-Line ('This machine takes jobs' + $until + '.') } else { Write-Line ('This machine is off schedule' + $until + ': it takes no jobs.') }
+    }
+    if ($f.schedule) {
+        $stop = 'go back to the queue'
+        if ($f.on_stop -ceq 'finish') { $stop = 'finish' }
+        Write-Line ('Schedule (local time): ' + $f.schedule + '; when a window ends, running jobs ' + $stop + '.')
+    }
+    $state = 'not visible from this account (run "pitlane status" as administrator)'
+    try {
+        $t = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
+        $state = [string]$t.State
+    } catch { $null = $_ }
+    Write-Line ('Task ' + $TaskName + ' (runs the machine): ' + $state)
+    Write-Line ('(' + $AvailFile + ')')
+}
+
+function Invoke-Owner([string[]]$Argv) {
+    $words = @($Argv)
+    if ($words.Count -gt 0 -and $words[0] -eq 'availability') { $words = @($words | Select-Object -Skip 1) }
+    $pos = New-Object System.Collections.Generic.List[string]
+    $finish = $false
+    $clear = $false
+    $onStop = $null
+    for ($i = 0; $i -lt $words.Count; $i++) {
+        $w = [string]$words[$i]
+        if (@('help', '-h', '--help', '-help', '/?') -contains $w) { Write-Usage; return 0 }
+        if ($w -ceq '--finish' -or $w -ceq '-finish') { $finish = $true; continue }
+        if ($w -ceq '--clear' -or $w -ceq '-clear') { $clear = $true; continue }
+        if ($w -ceq '--on-stop' -or $w -ceq '-on-stop') {
+            if ($i + 1 -ge $words.Count) { throw '--on-stop needs requeue or finish' }
+            $i++
+            $onStop = [string]$words[$i]
+            continue
+        }
+        if ($w -cmatch '^--?on-stop=(.*)$') { $onStop = $Matches[1]; continue }
+        if ($w.StartsWith('-')) { throw ('unknown option ' + $w + ' (pitlane help)') }
+        $pos.Add($w)
+    }
+    $verb = 'status'
+    if ($pos.Count -gt 0) { $verb = $pos[0].ToLowerInvariant() }
+    $want = @{ 'status' = 1; 'pause' = 1; 'resume' = 1; 'schedule' = 2 }
+    if (-not $want.ContainsKey($verb)) { throw ('unknown command "' + $pos[0] + '": want status, pause, resume or schedule (pitlane help)') }
+    $n = $want[$verb]
+    if ($verb -ceq 'schedule' -and $clear) { $n = 1 }
+    if ($pos.Count -gt $n -or ($pos.Count -lt $n -and $verb -cne 'status')) { throw ($verb + ': wrong number of arguments (pitlane help)') }
+    if ($finish -and $verb -cne 'pause') { throw '--finish goes with pause' }
+    if (($clear -or $null -ne $onStop) -and $verb -cne 'schedule') { throw '--clear and --on-stop go with schedule' }
+    if ($null -ne $onStop -and @('requeue', 'finish') -cnotcontains $onStop) { throw ('--on-stop "' + $onStop + '": want requeue or finish') }
+
+    if ($clear -and $null -ne $onStop) { throw 'schedule --clear takes no --on-stop' }
+    try {
+        $f = Read-Availability
+    } catch {
+        # A change rewrites it: a broken file is no reason to keep the owner from pausing. One
+        # that does not read at all is kept: rewriting it would lose it.
+        $e = $_.Exception
+        if ($verb -ceq 'status' -or $e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e.InnerException -is [IO.IOException] -or $e.InnerException -is [UnauthorizedAccessException]) { throw }
+        [Console]::Error.WriteLine('warning: ' + $_.Exception.Message + '; writing it afresh')
+        $f = @{ paused = ''; schedule = ''; on_stop = '' }
+    }
+    switch ($verb) {
+        'pause' { if ($finish) { $f.paused = 'finish' } else { $f.paused = 'now' } }
+        'resume' { $f.paused = '' }
+        'schedule' {
+            if ($clear) {
+                $f.schedule = ''
+                $f.on_stop = ''
+            } else {
+                $null = ConvertFrom-Schedule $pos[1]
+                $f.schedule = $pos[1].Trim()
+            }
+            if ($null -ne $onStop) { $f.on_stop = $onStop }
+        }
+    }
+    if ($verb -cne 'status') { Write-Availability $f }
+    Write-AvailabilityStatus $f $verb
+    return 0
+}
+
+# --- main ---
+try {
+    $code = Invoke-Owner $args
+} catch {
+    [Console]::Error.WriteLine('error: ' + $_.Exception.Message)
+    $code = 1
+}
+exit $code
+'@
+
+$OwnerCmd = @(
+    '@echo off',
+    'rem Written by the Pitlane installer (install.ps1): when this PC takes Pitlane jobs. Try: pitlane help',
+    '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0pitlane-owner.ps1" %*',
     'exit /b %ERRORLEVEL%'
 ) -join "`r`n"
 
@@ -797,7 +1256,10 @@ function Assert-TrustedDir([string]$Path) {
     }
 }
 
-function Get-DirSecurity([switch]$State) {
+#   control\  SYSTEM, Administrators: full control; the owner (the user who ran the installer):
+#             write (not delete) on the folder itself, modify inside it; pitlane and Users: read
+#   bin\      SYSTEM, Administrators: full control; Users (pitlane too): read and execute
+function Get-DirSecurity([switch]$State, [switch]$Control, [switch]$Bin) {
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetOwner((Get-Sid $SidAdministrators))
     $acl.SetAccessRuleProtection($true, $false)
@@ -807,7 +1269,18 @@ function Get-DirSecurity([switch]$State) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $sid), 'FullControl', $all, $none, 'Allow')))
     }
     $account = Get-AccountSid
-    if (-not $State) {
+    if ($Bin) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $SidUsers), 'ReadAndExecute', $all, $none, 'Allow')))
+    } elseif ($Control) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $SidUsers), 'ReadAndExecute', $all, $none, 'Allow')))
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account, 'ReadAndExecute', $all, $none, 'Allow')))
+        $owner = $script:OwnerSid
+        if ($owner) {
+            # As the account in state\: the folder itself without DELETE, modify inside it.
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($owner, 'ReadAndExecute, Write', [Security.AccessControl.InheritanceFlags]::None, $none, 'Allow')))
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($owner, 'Modify', $all, [Security.AccessControl.PropagationFlags]::InheritOnly, 'Allow')))
+        }
+    } elseif (-not $State) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account, 'ReadAndExecute', $all, $none, 'Allow')))
     } else {
         # The folder itself: list, create files and folders; no DELETE (no renaming state\).
@@ -837,6 +1310,131 @@ function Initialize-PitlaneDir {
     }
     Assert-TrustedDir $PitlaneState
     Set-Acl -LiteralPath $PitlaneState -AclObject (Get-DirSecurity -State)
+    Initialize-SubDir $PitlaneControl (Get-DirSecurity -Control)
+    Initialize-SubDir $PitlaneBin (Get-DirSecurity -Bin)
+}
+
+# Initialize-SubDir PATH ACL: control\ and bin\, checked and made as state\ is.
+function Initialize-SubDir([string]$Path, $Acl) {
+    if (Test-ReparsePoint $Path) {
+        Write-Warn ($Path + ' was a link; removing the link and making the folder again')
+        [IO.Directory]::Delete($Path, $false)
+    }
+    if ($null -eq (Get-PathAttribute $Path)) { $null = [IO.Directory]::CreateDirectory($Path, $Acl) }
+    Assert-TrustedDir $Path
+    Set-Acl -LiteralPath $Path -AclObject $Acl
+}
+
+# Get-OwnerSid: the PC's owner, who gets the pitlane command's control\ folder: the user who ran
+# this installer. This PowerShell is elevated, so its token may be another account's (an
+# administrator who typed their password for a standard user). Taken in order: the owner of
+# explorer.exe in this session (the interactive user, also over Remote Desktop), the console user
+# (Win32_ComputerSystem.UserName), this token's user. Never SYSTEM, a service or pitlane ($null).
+function Get-OwnerSid {
+    $sid = $null
+    try {
+        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop)) {
+            if ($p.SessionId -ne $session) { continue }
+            $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop
+            if ($o -and $o.ReturnValue -eq 0 -and $o.Sid) { $sid = Get-Sid $o.Sid; break }
+        }
+    } catch { $null = $_ }
+    if (-not $sid) {
+        try {
+            $name = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+            if ($name) { $sid = (New-Object Security.Principal.NTAccount $name).Translate([Security.Principal.SecurityIdentifier]) }
+        } catch { $null = $_ }
+    }
+    if (-not $sid) { $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User }
+    $account = Get-AccountSid
+    if ($sid.Value -in @($SidSystem, 'S-1-5-19', 'S-1-5-20') -or ($account -and $sid.Value -eq $account.Value)) { return $null }
+    return $sid
+}
+
+# The machine PATH, read and written unexpanded (it holds %SystemRoot% and the like).
+function Set-MachinePathEntry([string]$Dir, [bool]$Present) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $old = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($null -ne $key.GetValue('Path')) { $kind = $key.GetValueKind('Path') }
+        $parts = @($old.Split(';') | Where-Object { $_ -ne '' })
+        $rest = @($parts | Where-Object { $_.TrimEnd('\') -ne $Dir.TrimEnd('\') })
+        $new = $rest
+        if ($Present) { $new = $rest + $Dir }
+        if (($new -join ';') -eq ($parts -join ';')) { return $false }
+        $key.SetValue('Path', ($new -join ';'), $kind)
+    } finally {
+        $key.Close()
+    }
+    Send-EnvironmentChange
+    return $true
+}
+
+# Send-EnvironmentChange: tells Explorer (and so new windows) that the environment changed.
+function Send-EnvironmentChange {
+    try {
+        if (-not ('PitlaneSetup.Env' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace PitlaneSetup {
+    public static class Env {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+
+        public static void Broadcast() {
+            UIntPtr result;
+            // HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG, 5 seconds.
+            SendMessageTimeout((IntPtr)0xffff, 0x1A, UIntPtr.Zero, "Environment", 2, 5000, out result);
+        }
+    }
+}
+'@
+        }
+        [PitlaneSetup.Env]::Broadcast()
+    } catch {
+        Write-Warn ('could not announce the new PATH: ' + $_.Exception.Message + ' (it applies after signing out and in)')
+    }
+}
+
+# Install-OwnerCommand: bin\pitlane.cmd and bin\pitlane-owner.ps1, bin\ on the machine PATH.
+function Install-OwnerCommand {
+    $ps1 = Join-Path $PitlaneBin 'pitlane-owner.ps1'
+    $cmd = Join-Path $PitlaneBin 'pitlane.cmd'
+    Write-Utf8File $ps1 ($OwnerScript -replace "`r`n", "`n")
+    Write-Utf8File $cmd $OwnerCmd
+    Protect-File $ps1 -UsersRead
+    Protect-File $cmd -UsersRead
+    if (Set-MachinePathEntry $PitlaneBin $true) { Write-Step ('Added ' + $PitlaneBin + ' to the PATH (for the command pitlane)') }
+    if (@($env:Path.Split(';') | Where-Object { $_.TrimEnd('\') -eq $PitlaneBin }).Count -eq 0) { $env:Path = $env:Path.TrimEnd(';') + ';' + $PitlaneBin }
+    if (-not $script:OwnerSid) {
+        Write-Warn 'could not tell which user ran this installer: only administrators may change when this PC takes jobs (pitlane pause, pitlane schedule)'
+    }
+}
+
+# Grant-TaskRead: lets Users read the task (not change or run it), so that `pitlane status` in the
+# owner's normal window can show its state.
+function Grant-TaskRead {
+    try {
+        $svc = New-Object -ComObject Schedule.Service
+        $svc.Connect()
+        $task = $svc.GetFolder('\').GetTask($PitlaneTask)
+        # 4: DACL_SECURITY_INFORMATION.
+        $sd = New-Object Security.AccessControl.RawSecurityDescriptor ([string]$task.GetSecurityDescriptor(4))
+        $users = Get-Sid $SidUsers
+        foreach ($ace in @($sd.DiscretionaryAcl)) {
+            if ($ace -is [Security.AccessControl.CommonAce] -and $ace.SecurityIdentifier -eq $users -and $ace.AceQualifier -eq 'AccessAllowed') { return }
+        }
+        # 0x120089: FILE_GENERIC_READ ("FR").
+        $ace = New-Object Security.AccessControl.CommonAce ([Security.AccessControl.AceFlags]::None), ([Security.AccessControl.AceQualifier]::AccessAllowed), 0x120089, $users, $false, $null
+        $sd.DiscretionaryAcl.InsertAce($sd.DiscretionaryAcl.Count, $ace)
+        $task.SetSecurityDescriptor($sd.GetSddlForm([Security.AccessControl.AccessControlSections]::Access), 0)
+    } catch {
+        Write-Warn ('could not let users see the task ' + $PitlaneTask + ' (pitlane status shows its state to administrators only): ' + $_.Exception.Message)
+    }
 }
 
 # Test-StateDir: may an administrator read and write in state\? (A real folder, not a link.)
@@ -874,7 +1472,7 @@ function ConvertTo-SafeText([string]$Text) {
 # Protect-File: owned by Administrators; SYSTEM and Administrators only, plus read for pitlane if
 # asked: the scripts the task runs, and the copy of this installer that administrators run, are
 # not the account's to change.
-function Protect-File([string]$Path, [switch]$AccountReads) {
+function Protect-File([string]$Path, [switch]$AccountReads, [switch]$UsersRead) {
     $acl = New-Object Security.AccessControl.FileSecurity
     $acl.SetOwner((Get-Sid $SidAdministrators))
     $acl.SetAccessRuleProtection($true, $false)
@@ -883,6 +1481,9 @@ function Protect-File([string]$Path, [switch]$AccountReads) {
     }
     if ($AccountReads) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-AccountSid), 'ReadAndExecute', 'Allow')))
+    }
+    if ($UsersRead) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $SidUsers), 'ReadAndExecute', 'Allow')))
     }
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
@@ -1033,6 +1634,9 @@ function Write-ManageHelp {
     Write-Say ('  status:     powershell -NoProfile -ExecutionPolicy Bypass -File "' + $copy + '" -Status')
     Write-Say ('  uninstall:  powershell -NoProfile -ExecutionPolicy Bypass -File "' + $copy + '" -Uninstall')
     Write-Say ('  log:        ' + $PitlaneLog)
+    Write-Say 'When this PC takes jobs, set by you in a new (normal) PowerShell or cmd window:'
+    Write-Say '  pitlane pause           (pitlane resume; pitlane status)'
+    Write-Say '  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"   (local time; pitlane schedule --clear)'
 }
 
 function Invoke-Install {
@@ -1050,9 +1654,11 @@ function Invoke-Install {
     # Checked before anything else is done (Initialize-PitlaneDir checks again).
     if ($null -ne (Get-PathAttribute $PitlaneRoot)) { Assert-TrustedDir $PitlaneRoot }
     $pw = Set-Account
+    $script:OwnerSid = Get-OwnerSid
     try {
         Write-Step ('Writing ' + $PitlaneRoot)
         Initialize-PitlaneDir
+        Install-OwnerCommand
         $runner = Join-Path $PitlaneRoot 'pitlane-wsl.ps1'
         $cmd = Join-Path $PitlaneRoot 'pitlane-wsl.cmd'
         Write-Utf8File $runner ($RunnerScript -replace "`r`n", "`n")
@@ -1078,6 +1684,7 @@ function Invoke-Install {
         Stop-PitlaneTask
         Write-Step ('Registering the scheduled task ' + $PitlaneTask + ' (runs as ' + $PitlaneAccount + ' at startup, whether anyone is logged on or not)')
         Register-PitlaneTask $pw
+        Grant-TaskRead
     } finally {
         $pw = $null
     }
@@ -1244,6 +1851,7 @@ function Invoke-Uninstall {
         Write-Step ('Removed the account ' + $PitlaneAccount)
     }
     Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name $PitlaneAccount -ErrorAction SilentlyContinue
+    if (Set-MachinePathEntry $PitlaneBin $false) { Write-Step ('Removed ' + $PitlaneBin + ' from the PATH') }
     if ($null -ne (Get-PathAttribute $PitlaneRoot)) {
         Set-Location -LiteralPath $env:SystemRoot
         # The join values first, whatever else cannot be deleted yet (e.g. a disk still in use).

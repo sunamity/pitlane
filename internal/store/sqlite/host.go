@@ -28,7 +28,12 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	}
 	prev, had := hosts[name]
 	hosts[name] = h
-	wake := had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	// The owner paused or resumed it (no sample yet counts as available).
+	owner := (had && prev.Availability != nil) != (h.Availability != nil)
+	wake := owner || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	if owner {
+		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
+	}
 	s.mu.Unlock()
 	if wake {
 		s.schedNotify.Broadcast()
@@ -91,6 +96,23 @@ func (s *Store) hostMem(org string, now time.Time) (map[string]int64, time.Time)
 		}
 	}
 	return out, stale
+}
+
+// ownerAway is the machines whose owner does not let them take jobs now, as their fresh samples
+// say: the scheduler counts them offline, so they hold no reservation and nothing waits for them.
+func (s *Store) ownerAway(org string, now time.Time) map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out map[string]bool
+	for name, h := range s.host[org] {
+		if h.Availability != nil && now.Sub(h.SampledAt) < api.HostStatsStale {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[name] = true
+		}
+	}
+	return out
 }
 
 // forgetHost drops a removed machine's sample.

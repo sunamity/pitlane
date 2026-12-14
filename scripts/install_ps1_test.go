@@ -29,16 +29,33 @@ func ps1(t *testing.T) string {
 // runnerScript is the here-string the installer writes as pitlane-wsl.ps1.
 func runnerScript(t *testing.T, s string) string {
 	t.Helper()
-	start := strings.Index(s, "$RunnerScript = @'\n")
+	return hereString(t, s, "$RunnerScript")
+}
+
+// ownerScript is the here-string the installer writes as bin\pitlane-owner.ps1.
+func ownerScript(t *testing.T, s string) string {
+	t.Helper()
+	return hereString(t, s, "$OwnerScript")
+}
+
+func hereString(t *testing.T, s, name string) string {
+	t.Helper()
+	start := strings.Index(s, name+" = @'\n")
 	if start < 0 {
-		t.Fatal("no $RunnerScript = @' here-string")
+		t.Fatalf("no %s = @' here-string", name)
 	}
-	body := s[start+len("$RunnerScript = @'\n"):]
+	body := s[start+len(name+" = @'\n"):]
 	end := strings.Index(body, "\n'@\n")
 	if end < 0 {
-		t.Fatal("the $RunnerScript here-string is not closed")
+		t.Fatalf("the %s here-string is not closed", name)
 	}
 	return body[:end]
+}
+
+// lineRange is the 0-based first and last line of sub (a here-string's body) in s.
+func lineRange(s, sub string) (int, int) {
+	first := strings.Count(s[:strings.Index(s, sub)], "\n")
+	return first, first + strings.Count(sub, "\n")
 }
 
 func TestInstallPS1ASCIIAndLF(t *testing.T) {
@@ -169,13 +186,13 @@ func TestInstallPS1TaskAndDistro(t *testing.T) {
 func TestInstallPS1NoExitUnderIex(t *testing.T) {
 	s := ps1(t)
 	// Under `irm | iex` the script runs in the user's session: `exit` would close the window.
-	// The runner (its own process) may exit; the installer only at its very end, as a file.
-	r := runnerScript(t, s)
-	runnerFirst := strings.Count(s[:strings.Index(s, r)], "\n") // 0-based line index
-	runnerLast := runnerFirst + strings.Count(r, "\n")
+	// The runner and the owner's command (their own processes) may exit; the installer only at
+	// its very end, as a file.
+	runnerFirst, runnerLast := lineRange(s, runnerScript(t, s))
+	ownerFirst, ownerLast := lineRange(s, ownerScript(t, s))
 	exit := regexp.MustCompile(`(^|[;{}\s])exit(\s|$)`)
 	for i, line := range strings.Split(s, "\n") {
-		if i >= runnerFirst && i <= runnerLast {
+		if (i >= runnerFirst && i <= runnerLast) || (i >= ownerFirst && i <= ownerLast) {
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
@@ -193,24 +210,44 @@ func TestInstallPS1NoExitUnderIex(t *testing.T) {
 
 func TestInstallPS1FolderOwnership(t *testing.T) {
 	s := ps1(t)
-	// The account must never get Modify (which includes DELETE) on the root or on state\ itself:
-	// only inherit-only Modify, on what is inside state\.
+	// Neither the account nor the owner may ever get Modify (which includes DELETE) on a folder
+	// itself: only inherit-only Modify, on what is inside state\ (the account) and control\ (the
+	// owner).
 	rule := regexp.MustCompile(`FileSystemAccessRule\(([^,]+), '([^']+)'(.*)`)
-	modify := 0
+	modify := map[string]int{}
 	for i, line := range strings.Split(s, "\n") {
 		m := rule.FindStringSubmatch(line)
 		if m == nil || strings.Contains(m[1], "Get-Sid") {
 			continue
 		}
 		if strings.Contains(m[2], "Modify") || strings.Contains(m[2], "FullControl") || strings.Contains(m[2], "Delete") {
-			modify++
+			modify[m[1]]++
 			if !strings.Contains(m[3], "PropagationFlags]::InheritOnly") {
-				t.Errorf("line %d gives the account %s beyond inherit-only: %s", i+1, m[2], strings.TrimSpace(line))
+				t.Errorf("line %d gives %s %s beyond inherit-only: %s", i+1, m[1], m[2], strings.TrimSpace(line))
 			}
 		}
 	}
-	if modify != 1 {
-		t.Errorf("want exactly one (inherit-only) Modify rule for the account, found %d", modify)
+	if modify["$account"] != 1 || modify["$owner"] != 1 || len(modify) != 2 {
+		t.Errorf("want one inherit-only Modify rule for $account (state\\) and one for $owner (control\\), found %v", modify)
+	}
+	// control\ is the owner's: the account pitlane (whose distro runs untrusted jobs) and Users
+	// only read it, and bin\ (the owner's command) is the administrators'.
+	ctl := s[strings.Index(s, "} elseif ($Control) {"):]
+	ctl = ctl[:strings.Index(ctl, "} elseif (-not $State) {")]
+	bin := s[strings.Index(s, "if ($Bin) {"):strings.Index(s, "} elseif ($Control) {")]
+	for name, block := range map[string]string{"control": ctl, "bin": bin} {
+		for _, line := range strings.Split(block, "\n") {
+			m := rule.FindStringSubmatch(line)
+			if m == nil || m[1] == "$owner" {
+				continue
+			}
+			if m[2] != "ReadAndExecute" {
+				t.Errorf("%s\\ gives %s %s; only the owner may write there: %s", name, m[1], m[2], strings.TrimSpace(line))
+			}
+		}
+	}
+	if strings.Count(ctl, "FileSystemAccessRule($account, ") != 1 || strings.Contains(bin, "$owner") {
+		t.Error("control\\ must give the account exactly one (read) rule; bin\\ nothing to the owner")
 	}
 	for _, want := range []string{
 		// A pre-made root is refused unless it is a real folder owned by SYSTEM/Administrators.
@@ -218,6 +255,10 @@ func TestInstallPS1FolderOwnership(t *testing.T) {
 		".GetOwner([Security.Principal.SecurityIdentifier])",
 		"Assert-TrustedDir $PitlaneRoot",
 		"Assert-TrustedDir $PitlaneState",
+		"Initialize-SubDir $PitlaneControl (Get-DirSecurity -Control)",
+		"Initialize-SubDir $PitlaneBin (Get-DirSecurity -Bin)",
+		"$PitlaneControl = Join-Path $PitlaneRoot 'control'",
+		"$PitlaneBin = Join-Path $PitlaneRoot 'bin'",
 		// Created with its ACL in one step, owned by Administrators.
 		"[IO.Directory]::CreateDirectory($PitlaneRoot, (Get-DirSecurity))",
 		"$acl.SetOwner((Get-Sid $SidAdministrators))",
@@ -237,10 +278,10 @@ func TestInstallPS1FolderOwnership(t *testing.T) {
 	if strings.Contains(s, "New-Item -ItemType Directory -Force -Path $PitlaneRoot") {
 		t.Error("the root must not be created with New-Item -Force (accepts someone else's folder)")
 	}
-	// The runner writes only in state\.
+	// The runner writes only in state\ (control\ it only names, in /etc/fstab).
 	r := runnerScript(t, s)
 	for i, line := range strings.Split(r, "\n") {
-		if strings.Contains(line, "Join-Path $Root ") && !strings.Contains(line, "Join-Path $Root 'state'") {
+		if strings.Contains(line, "Join-Path $Root ") && !strings.Contains(line, "Join-Path $Root 'state'") && !strings.Contains(line, "$ControlDir = Join-Path $Root 'control'") {
 			t.Errorf("runner line %d uses a path in the root, not in state\\: %s", i+1, strings.TrimSpace(line))
 		}
 	}
@@ -257,8 +298,29 @@ func TestInstallPS1FolderOwnership(t *testing.T) {
 
 func TestInstallPS1DistroDoesNotMountWindows(t *testing.T) {
 	r := runnerScript(t, ps1(t))
-	if !strings.Contains(r, "'[automount]',\n        'enabled=false',") {
-		t.Error("the runner's wsl.conf does not turn automount off")
+	if !strings.Contains(r, "'[automount]',\n        'enabled=false',\n        'mountFsTab=true',") {
+		t.Error("the runner's wsl.conf does not turn automount off (with /etc/fstab read)")
+	}
+	// /etc/fstab mounts only control\, read-only, nothing executable, and a failed mount does not
+	// stop the distro.
+	for _, want := range []string{
+		"$ControlDir = Join-Path $Root 'control'",
+		"$OwnerMount = '/etc/pitlane-owner'",
+		"' ' + $OwnerMount + ' drvfs ro,noexec,nosuid,nodev,nofail 0 0'",
+		"$null = $sb.Append('\\134')",
+		"$null = $sb.Append('\\040')",
+		// The agent's availability.yaml is the owner's file.
+		"'  ln -s $m/availability.yaml $l'",
+		"'l=/root/.config/pitlane/availability.yaml'",
+		"'[time]',\n        'useWindowsTimezone=true'",
+		"Set-OwnerLink\n",
+	} {
+		if !strings.Contains(r, want) {
+			t.Errorf("the runner lacks %q", want)
+		}
+	}
+	if n := strings.Count(r, "drvfs"); n != 1 {
+		t.Errorf("the runner mentions drvfs %d times; want only the control\\ line", n)
 	}
 	// Without /mnt/c the Windows working directory cannot be translated: start in /.
 	if strings.Count(r, "'-u', 'root', '--cd', '/', '--exec'") != 2 {
@@ -284,5 +346,62 @@ func TestInstallPS1LogPrintedWithoutControlCharacters(t *testing.T) {
 		if strings.Contains(line, "Write-Say") && (strings.Contains(line, "$_)") || strings.Contains(line, ".Line")) && !strings.Contains(line, "ConvertTo-SafeText") {
 			t.Errorf("line %d prints log text unfiltered: %s", i+1, strings.TrimSpace(line))
 		}
+	}
+}
+
+func TestInstallPS1OwnerCommand(t *testing.T) {
+	s := ps1(t)
+	for _, want := range []string{
+		// pitlane.cmd runs the owner's script, whatever the execution policy, with all arguments.
+		`'"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0pitlane-owner.ps1" %*'`,
+		"$cmd = Join-Path $PitlaneBin 'pitlane.cmd'",
+		"$ps1 = Join-Path $PitlaneBin 'pitlane-owner.ps1'",
+		"Protect-File $ps1 -UsersRead",
+		"Protect-File $cmd -UsersRead",
+		// On the machine PATH, kept unexpanded; and off it again on uninstall.
+		"Set-MachinePathEntry $PitlaneBin $true",
+		"Set-MachinePathEntry $PitlaneBin $false",
+		"[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames",
+		"Install-OwnerCommand\n",
+		"$script:OwnerSid = Get-OwnerSid",
+		// The install summary tells the owner about it.
+		"'  pitlane pause ",
+		`'  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("install.ps1 lacks %q", want)
+		}
+	}
+	if strings.Contains(s, "'pitlane.ps1'") {
+		t.Error("a pitlane.ps1 on PATH would shadow pitlane.cmd in PowerShell (and be refused by the execution policy)")
+	}
+	o := ownerScript(t, s)
+	for _, want := range []string{
+		"$Control = Join-Path $Root 'control'",
+		"$AvailFile = Join-Path $Control 'availability.yaml'",
+		// The agent's format: these keys and values, the schedule double-quoted.
+		"('paused: ' + $f.paused)",
+		`('schedule: "' + $f.schedule.Replace('\', '\\').Replace('"', '\"') + '"')`,
+		"('on_stop: ' + $f.on_stop)",
+		"@('', 'now', 'finish') -cnotcontains $f.paused",
+		"@('', 'requeue', 'finish') -cnotcontains $f.on_stop",
+		// Atomic: a temporary file in control\, then one rename.
+		"[IO.File]::Replace($tmp, $AvailFile, [NullString]::Value)",
+		"[IO.File]::Move($tmp, $AvailFile)",
+		"Join-Path $Control ('.availability-'",
+		// The schedule is checked before it is written.
+		"$null = ConvertFrom-Schedule $pos[1]",
+		"'status' = 1; 'pause' = 1; 'resume' = 1; 'schedule' = 2",
+		"$words[0] -eq 'availability'",
+		"Get-ScheduledTask -TaskName $TaskName",
+		"exit $code",
+	} {
+		if !strings.Contains(o, want) {
+			t.Errorf("the owner's command (pitlane-owner.ps1) lacks %q", want)
+		}
+	}
+	// $args, not param(): --finish and --on-stop must reach it as they are.
+	if strings.Contains(o, "param(") {
+		t.Error("the owner's command must take $args, not param()")
 	}
 }
