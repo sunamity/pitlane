@@ -183,6 +183,13 @@ func (a *App) machineInvite(ctx context.Context, args []string) int {
 	}
 	w := a.Stdout
 	fmt.Fprintf(w, "One-time join code, valid until %s.\n\n", inv.ExpiresAt.Format("2006-01-02 15:04 MST"))
+	if inv.JoinLink != "" {
+		how := "they sign in to Tailscale once"
+		if inv.TailnetKeys {
+			how = "the computer joins the tailnet by itself"
+		}
+		fmt.Fprintf(w, "Send this link to the computer's owner (it shows the one command for Windows, macOS or Linux; %s):\n\n  %s\n\n", how, inv.JoinLink)
+	}
 	if inv.InstallCommand != "" {
 		fmt.Fprintf(w, "On the new machine (it installs missing prerequisites with your consent, pitlane, and the agent service):\n\n  %s\n\n", inv.InstallCommand)
 	}

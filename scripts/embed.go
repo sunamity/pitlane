@@ -8,3 +8,8 @@ import _ "embed"
 //
 //go:embed install.sh
 var Install []byte
+
+// InstallPS1 is scripts/install.ps1, the Windows installer (GET /join/install.ps1).
+//
+//go:embed install.ps1
+var InstallPS1 []byte

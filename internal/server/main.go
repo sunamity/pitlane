@@ -13,9 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,9 @@ import (
 	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/vcs"
 )
+
+// joinHost is a host name with an optional port: join_url goes into commands people paste.
+var joinHost = regexp.MustCompile(`^[A-Za-z0-9.-]+(:[0-9]{1,5})?$`)
 
 // DefaultConfigPath is where Main looks for serve.yaml.
 const DefaultConfigPath = "/etc/pitlane/serve.yaml"
@@ -49,6 +54,13 @@ type Config struct {
 	// GitHubWriteTokenFile is a file holding a token that may comment on pull requests: a
 	// decision on an approval is posted to its pull request. Unset (the default): no writes.
 	GitHubWriteTokenFile string `yaml:"github_write_token_file"`
+	// JoinURL is the server's public base URL (https), e.g. the tunnel's host name: invites
+	// then carry a join link (GET /join) for computers not on the tailnet yet. Its /join paths
+	// must be reachable without a login (operations.md). Empty: no join page.
+	JoinURL string `yaml:"join_url"`
+	// Tailscale lets the server give joining machines a one-time Tailscale auth key, so they
+	// join the tailnet with no sign-in. Needs join_url.
+	Tailscale *TailscaleConfig `yaml:"tailscale"`
 }
 
 // AuthConfig is serve.yaml auth: logging people in through an authenticating proxy.
@@ -142,6 +154,23 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	if cfg.GitHubAPIURL != "" {
 		if err := vcs.ValidAPIURL(cfg.GitHubAPIURL); err != nil {
 			return cfg, fmt.Errorf("%s: github_api_url %q: %w", path, cfg.GitHubAPIURL, err)
+		}
+	}
+	if cfg.JoinURL != "" {
+		u, err := url.Parse(cfg.JoinURL)
+		if err != nil || u.Scheme != "https" || !joinHost.MatchString(u.Host) || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return cfg, fmt.Errorf("%s: join_url %q: want the server's public https base URL, such as https://pitlane.example.com", path, cfg.JoinURL)
+		}
+		if cfg.PublicURL == "" {
+			return cfg, fmt.Errorf("%s: join_url needs public_url: the join page tells machines the server's tailnet URL", path)
+		}
+	}
+	if t := cfg.Tailscale; t != nil {
+		if cfg.JoinURL == "" {
+			return cfg, fmt.Errorf("%s: tailscale needs join_url: machines ask for their key on the public address", path)
+		}
+		if err := t.validate(); err != nil {
+			return cfg, fmt.Errorf("%s: %w", path, err)
 		}
 	}
 	return cfg, nil
@@ -247,7 +276,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 	opts := Options{DataDir: cfg.DataDir, PublicURL: cfg.PublicURL, Logger: log,
 		DownloadsDir: cfg.Downloads(), Version: build.Version, ReleaseRepo: cfg.ReleaseRepoOr("", build.ReleaseRepo),
 		Login: login, GitHubTokenFile: cfg.GitHubTokenFile, GitHubAPIURL: cfg.GitHubAPIURL,
-		GitHubWriteTokenFile: cfg.GitHubWriteTokenFile}
+		GitHubWriteTokenFile: cfg.GitHubWriteTokenFile, JoinURL: strings.TrimRight(cfg.JoinURL, "/"), Tailscale: cfg.Tailscale}
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr
 	}

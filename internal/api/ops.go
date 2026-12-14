@@ -6,11 +6,15 @@ import "slices"
 // table (server routing and scope checks, `pitlane mcp` tool list and schemas, `pitlane schema`,
 // the OpenAPI document), so they cannot drift apart.
 type Op struct {
-	Name    string // dotted, e.g. "jobs.submit"; MCP tool name is Name with "." -> "_"
-	Method  string
-	Path    string // Go 1.22 ServeMux pattern, path params in {braces}
-	Scope   string // minimum token scope
-	Login   bool   // a public operation of logging in to the web UI (served on ui_listen too)
+	Name   string // dotted, e.g. "jobs.submit"; MCP tool name is Name with "." -> "_"
+	Method string
+	Path   string // Go 1.22 ServeMux pattern, path params in {braces}
+	Scope  string // minimum token scope
+	Login  bool   // a public operation of logging in to the web UI (served on ui_listen too)
+	// Join: a public operation of joining a machine from outside the tailnet (the join page, its
+	// installers, a Tailscale key for a join code), served on ui_listen too, where a tunnel makes
+	// it reachable. Each answers not_found unless serve.yaml sets join_url.
+	Join    bool
 	Summary string // one line, written for agents
 	In      any    // zero value of the JSON body type (POST/PUT), or nil
 	Query   []Param
@@ -68,6 +72,9 @@ var Ops = []Op{
 	{Name: "health", Method: "GET", Path: "/healthz", Scope: ScopeNone, Summary: "Liveness probe; returns ok.", Body: "raw"},
 	{Name: "schema", Method: "GET", Path: "/v1/schema", Scope: ScopeNone, Summary: "The operation table, event types and error codes as JSON.", Out: map[string]any{}, MCP: true},
 	{Name: "install.script", Method: "GET", Path: "/install.sh", Scope: ScopeNone, Summary: "The machine installer (POSIX sh), the release's copy in downloads_dir if present: curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server> (without a code it asks to join and waits for an admin's approval).", Body: "raw"},
+	{Name: "join.page", Join: true, Method: "GET", Path: "/join", Scope: ScopeNone, Summary: "The page a join link opens (machines.invite join_link, join code in the URL fragment): the one install command for the visitor's system (Windows, macOS, Linux). Needs serve.yaml join_url.", Body: "raw"},
+	{Name: "join.file", Join: true, Method: "GET", Path: "/join/{file}", Scope: ScopeNone, Summary: "A file of the join page: install.sh (the machine installer), install.ps1 (the Windows installer: the agent in a WSL2 distro, running with nobody logged in) or join.js. Needs serve.yaml join_url.", Query: []Param{{"file", "string", "install.sh, install.ps1 or join.js"}}, Body: "raw"},
+	{Name: "join.tailnet_key", Join: true, Method: "POST", Path: "/join/tailnet-key", Scope: ScopeNone, Summary: "Exchange an unused join code for a one-time, pre-authorized, tagged Tailscale auth key (10 minutes), so the installer puts the machine on the server's tailnet with no sign-in. At most 3 per code. Needs serve.yaml join_url and tailscale.", In: TailnetKeyRequest{}, Out: TailnetKey{}},
 	{Name: "downloads.get", Method: "GET", Path: "/dl/{file}", Scope: ScopeNone, Summary: "A release binary (pitlane-<os>-<arch>), the base image (pitlane-base-linux-<arch>.tar, a docker-save tar machines load), the macOS menu bar app (pitlane-macos-app.zip), install.sh, SHA256SUMS or its signature SHA256SUMS.sig from the server's downloads_dir, for the installer and the agent.", Query: []Param{{"file", "string", "pitlane-{darwin,linux}-{arm64,amd64}, pitlane-base-linux-{amd64,arm64}.tar, pitlane-macos-app.zip, install.sh, SHA256SUMS or SHA256SUMS.sig"}}, Body: "raw"},
 	{Name: "doctor", Method: "GET", Path: "/v1/doctor", Scope: ScopeRead, Summary: "Server health checks with a next step for each failure.", Out: Doctor{}, MCP: true},
 

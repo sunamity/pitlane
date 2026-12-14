@@ -40,6 +40,9 @@ Usage: [PITLANE_JOIN_CODE=CODE] install.sh --server URL [options]
   PITLANE_JOIN_CODE   (environment) the one-time join code from `pitlane machine invite`.
                       Without one, the machine asks to join, shows a verification code and
                       waits for an admin to approve it (`pitlane machine approve CODE`)
+  PITLANE_JOIN_URL    (environment) the server's public address, from a join link: with a join
+                      code and no TS_AUTHKEY, the installer asks it for a one-time Tailscale
+                      auth key (when the server gives them out) and signs in with it
   TS_AUTHKEY          (environment) sign in to Tailscale with this auth key instead of a
                       browser. Use a reusable, non-ephemeral key of YOUR OWN tailnet (an auth key
                       only works there), optionally tagged, e.g. tag:pitlane-machine. An
@@ -161,8 +164,8 @@ need_value() {
 parse_args() {
 	# Secrets from the environment; options below override them. They are unset again so that
 	# nothing this script starts (brew, official installers) inherits them.
-	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-}
-	unset PITLANE_JOIN_CODE TS_AUTHKEY
+	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-} JOIN_URL=${PITLANE_JOIN_URL:-}
+	unset PITLANE_JOIN_CODE TS_AUTHKEY PITLANE_JOIN_URL
 	SERVER='' NAME='' CPUS='' MEMORY='' LABELS='' SHARE_LINK='' WAIT=''
 	YES=0 NO_SERVICE=0 WANT_APP=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
 	while [ $# -gt 0 ]; do
@@ -361,6 +364,7 @@ setup_tailscale() {
 		warn_ephemeral
 		return 0
 	fi
+	[ -z "$TSKEY" ] && [ -n "$JOIN_URL" ] && [ -n "$CODE" ] && fetch_tskey
 	if [ -n "$TSKEY" ]; then
 		step "Signing in to Tailscale with the auth key (not shown)"
 		if dry; then
@@ -390,6 +394,35 @@ setup_tailscale() {
 	wait_for "Tailscale to connect" 300 ts_running || die "Tailscale is not connected; check \`$TS status\`, then re-run"
 	step "Tailscale: signed in"
 	warn_ephemeral
+}
+
+# fetch_tskey asks the server's public address for a one-time Tailscale auth key for the join
+# code (POST /join/tailnet-key), right before `tailscale up`: it is valid for minutes. The code
+# goes in a file, not on curl's command line (ps). Without one, the sign-in is interactive.
+fetch_tskey() {
+	if dry; then
+		say "    [dry-run] would ask $JOIN_URL for a Tailscale auth key for the join code"
+		return 0
+	fi
+	case $JOIN_URL in https://* | http://127.0.0.1:* | http://localhost:*) ;; *)
+		warn "PITLANE_JOIN_URL $JOIN_URL is not https; not asking it for a Tailscale key"
+		return 0 ;;
+	esac
+	case $CODE in *[!A-Za-z0-9_-]*)
+		warn "the join code has unexpected characters; not asking for a Tailscale key"
+		return 0 ;;
+	esac
+	step "Getting a Tailscale auth key from $JOIN_URL"
+	body=$TMPD/tskey-req out=$TMPD/tskey-resp
+	(umask 077 && printf '{"code":"%s"}' "$CODE" >"$body")
+	if curl -fsS --max-time 60 -X POST -H 'Content-Type: application/json' --data-binary "@$body" -o "$out" "$JOIN_URL/join/tailnet-key" </dev/null 2>"$TMPD/tskey.err"; then
+		TSKEY=$(sed -n 's/.*"auth_key" *: *"\([^"]*\)".*/\1/p' "$out")
+	fi
+	if [ -z "$TSKEY" ]; then
+		msg=$(sed -n 's/.*"message" *: *"\([^"]*\)".*/\1/p' "$out" 2>/dev/null)
+		warn "no Tailscale auth key from the server (${msg:-$(cat "$TMPD/tskey.err" 2>/dev/null)}); sign in to Tailscale instead"
+	fi
+	rm -f "$body" "$out"
 }
 
 open_share_link() {

@@ -214,7 +214,8 @@ func (s *Store) init(ctx context.Context) error {
 // it was, so each is added here when missing, and fill fills it from the old columns in the
 // same transaction.
 var addedColumns = []struct{ table, column, def, fill string }{
-	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0", ""}, // machine log bytes dropped past log_max
+	{"invites", "tailnet_keys", "INTEGER NOT NULL DEFAULT 0", ""}, // Tailscale auth keys got with the code (join.tailnet_key)
+	{"jobs", "log_dropped", "INTEGER NOT NULL DEFAULT 0", ""},     // machine log bytes dropped past log_max
 	// Smart scheduling.
 	{"jobs", "queued_at", "INTEGER NOT NULL DEFAULT 0", ""},   // when it last entered the queue (see repairs)
 	{"jobs", "profile_key", "TEXT NOT NULL DEFAULT ''", ""},   // project/scope[/command hash]

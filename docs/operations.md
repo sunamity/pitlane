@@ -235,6 +235,40 @@ Either way, join then reinstalls the agent service, which restarts the agent on 
 
 `machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
 
+### A join link: computers outside the tailnet, and Windows
+
+With `join_url` set, every invite also carries a **join link** (`pitlane machine invite`, the **Add machine** dialog). Send it to the computer's owner. The page shows the one command for their system, and the computer needs no tailnet, no `gh` and nobody on your side:
+
+- **Windows 10 (2004+) or 11:** one line in PowerShell as administrator. It turns on WSL2 and creates a Linux system of its own, named `pitlane`, in which the normal installer sets up Tailscale, Docker Engine and the agent. Nothing else is installed on Windows. A scheduled task runs it from startup as a hidden local account `pitlane`, so the machine works with nobody signed in. The first time, Windows may ask for a restart; after it, the same line again carries on. To remove it, run the same line with `$env:PITLANE_ACTION='uninstall';` in front. The agent is the Linux one, so jobs, upgrades and the sandbox work as on any Linux machine.
+- **macOS and Linux:** the usual installer, fetched through the public address.
+
+The code is in the link's fragment (`/join#code=…`), which browsers never send to a server. It works once, until it expires (`--ttl`).
+
+**Set it up** in `serve.yaml`:
+
+```yaml
+public_url: http://pitlane.example.ts.net:7420   # required with join_url: the page tells machines this address
+join_url: https://pitlane.example.com     # the public address, e.g. the tunnel's host name (§6)
+tailscale:                                 # optional: machines join the tailnet with no sign-in
+  oauth_client_id: k123abcCNTRL
+  oauth_client_secret_file: /etc/pitlane/tailscale-oauth.secret   # readable by the pitlane user only
+  tags: [tag:pitlane-machine]
+```
+
+1. **The public address must reach `/join` without a login.** Through Cloudflare Access: add a second Access application for the same host name with the path `join`, and the policy action **Bypass** for **Everyone**. It covers `/join`, `/join/install.sh`, `/join/install.ps1`, `/join/join.js` and `POST /join/tailnet-key`. Everything else stays behind Access. On `ui_listen` the server serves nothing else without a login (no `/install.sh`, `/dl`, schema or machine operations).
+2. **With `tailscale`,** the installer asks the server for an auth key right before `tailscale up`, with the join code. The server creates a one-time, pre-authorized, non-ephemeral key with your tags, valid 10 minutes. A join code gets at most 3 keys (a failed request to Tailscale does not count), and the server gives out at most 6 at once, then one per 10 minutes; a request without a valid code is refused before it counts. In the Tailscale admin console:
+   - Access controls: own the tag and limit it to Pitlane:
+     ```json
+     "tagOwners": { "tag:pitlane-machine": ["autogroup:admin"] },
+     "grants": [{ "src": ["tag:pitlane-machine"], "dst": ["<server>"], "ip": ["tcp:7420"] }]
+     ```
+     (with the older `acls` syntax: `{"action": "accept", "src": ["tag:pitlane-machine"], "dst": ["<server>:7420"]}`). A tagged device is not a user: it takes no seat, and with this rule it reaches only the server's port (without the rule, your tailnet's other rules decide, and the join page's claim that it reaches only the server is not true).
+   - Settings, OAuth clients: a client with the **Auth Keys** write scope and the tag `tag:pitlane-machine`. Put its secret into the file, `chmod 600`, owned by `pitlane`.
+   Without `tailscale`, the owner signs in to Tailscale once, interactively.
+3. Restart the server. `pitlane machine invite` now prints the link first.
+
+Removing such a machine: `pitlane machine remove NAME` on the server, and the device in the Tailscale admin console (Machines).
+
 ### Join with approval
 
 A machine can also join without a code: an admin approves it once it has asked. Run the install command without `PITLANE_JOIN_CODE` (or `pitlane machine join --server URL` without `--code`):

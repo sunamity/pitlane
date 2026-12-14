@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Add this computer to Pitlane</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1c1b19; --muted: #6b6862; --line: #dedad3; --bg: #faf9f7; --box: #f1efeb; --accent: #1f5f4a; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #ebe8e2; --muted: #9a968e; --line: #34322e; --bg: #161513; --box: #201f1c; --accent: #7cc4a6; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 680px; margin: 0 auto; padding: 56px 24px 72px; }
+  .kicker { font: 600 11px/1 ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+  h1 { font-size: 26px; line-height: 1.2; font-weight: 600; margin: 10px 0 8px; letter-spacing: -.01em; }
+  p { margin: 0 0 14px; }
+  .muted { color: var(--muted); }
+  nav { display: flex; gap: 22px; border-bottom: 1px solid var(--line); margin: 32px 0 20px; }
+  nav button { appearance: none; background: none; border: 0; border-bottom: 2px solid transparent; padding: 0 0 9px; margin-bottom: -1px; font: inherit; color: var(--muted); cursor: pointer; }
+  nav button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--fg); font-weight: 600; }
+  ol { padding-left: 20px; margin: 0 0 18px; }
+  li { margin: 0 0 8px; }
+  .cmd { position: relative; background: var(--box); border: 1px solid var(--line); border-radius: 6px; padding: 14px 92px 14px 14px; margin: 0 0 18px; }
+  .cmd code { display: block; font: 12.5px/1.6 ui-monospace, "SF Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+  .cmd button { position: absolute; top: 10px; right: 10px; font: 600 12px/1 inherit; padding: 8px 12px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
+  .note { border-left: 2px solid var(--line); padding: 2px 0 2px 14px; color: var(--muted); font-size: 14px; }
+  .bad { border-left-color: #b3412f; color: var(--fg); }
+  kbd { font: 12px ui-monospace, Consolas, monospace; border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
+  footer { margin-top: 40px; font-size: 13px; color: var(--muted); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body data-server="{{.Server}}" data-join="{{.JoinURL}}" data-keys="{{.TailnetKeys}}">
+<main>
+  <div class="kicker">Pitlane</div>
+  <h1>Add this computer as a test machine</h1>
+  <p class="muted">You were invited to lend this computer to a Pitlane server: it runs test jobs in containers while you are not using that capacity. Pick your system and run one command.</p>
+
+  <p id="missing" class="note bad" hidden>This link has no join code. Open the full link you were sent; the part after <code>#</code> is the code.</p>
+
+  <div id="body">
+    <nav role="tablist">
+      <button role="tab" data-os="windows">Windows</button>
+      <button role="tab" data-os="mac">macOS</button>
+      <button role="tab" data-os="linux">Linux</button>
+    </nav>
+
+    <section data-for="windows">
+      <ol>
+        <li>Open <b>PowerShell as administrator</b>: press <kbd>Win</kbd>, type <i>PowerShell</i>, choose <i>Run as administrator</i>.</li>
+        <li>Paste this line and press <kbd>Enter</kbd>:</li>
+      </ol>
+      <div class="cmd"><code id="cmd-windows"></code><button data-copy="cmd-windows">Copy</button></div>
+      <p class="note">It turns on WSL2 (Windows' built-in Linux) and sets up Pitlane in its own Linux system there, with Docker and Tailscale inside it, nothing else on Windows. The first time Windows may ask for a restart: restart, then paste the same line again. Afterwards it runs in the background from startup, also with nobody signed in. To remove it later: the same line with <code>$env:PITLANE_ACTION='uninstall';</code> in front.</p>
+    </section>
+
+    <section data-for="mac" hidden>
+      <ol>
+        <li>Open <b>Terminal</b>.</li>
+        <li>Paste this line and press <kbd>Return</kbd>:</li>
+      </ol>
+      <div class="cmd"><code id="cmd-mac"></code><button data-copy="cmd-mac">Copy</button></div>
+      <p class="note">It checks for Tailscale and a container runtime (OrbStack or Docker Desktop) and asks before it installs either with Homebrew; it may ask for your password.</p>
+    </section>
+
+    <section data-for="linux" hidden>
+      <ol><li>Paste this line in a terminal:</li></ol>
+      <div class="cmd"><code id="cmd-linux"></code><button data-copy="cmd-linux">Copy</button></div>
+      <p class="note">It checks for Tailscale and Docker and asks before it installs them; it uses sudo where it must.</p>
+    </section>
+
+    <p class="note" id="keys-on">The computer joins the server's private network (Tailscale) automatically, as a device that can reach only the Pitlane server.</p>
+    <p class="note" id="keys-off" hidden>You will be asked to sign in to Tailscale once, with an account the server's admin can see.</p>
+  </div>
+
+  <footer>The join code in this link works once. Do not share it.</footer>
+</main>
+<script src="/join/join.js"></script>
+</body>
+</html>

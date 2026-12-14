@@ -216,6 +216,11 @@ func newEnv(t *testing.T, osName, arch string) *env {
 			e.binaryGets.Add(1)
 		}
 		switch {
+		case r.URL.Path == "/join/tailnet-key" && r.Method == "POST":
+			b, _ := io.ReadAll(r.Body)
+			os.WriteFile(filepath.Join(e.state, "tskey-request"), b, 0o644)
+			io.WriteString(w, `{"auth_key":"tskey-auth-FROMSERVER","expires_at":"2030-01-01T00:00:00Z"}`)
+			return
 		case r.URL.Path == "/install.sh":
 			io.WriteString(w, installer)
 			return
@@ -597,6 +602,31 @@ func TestInstallServerUnreachableAfterTailscale(t *testing.T) {
 }
 
 // A refused auth key fails at once, after one try, with Tailscale's answer.
+// With a join link's public address, the installer asks the server for a one-time Tailscale key
+// right before signing in, and never shows it.
+func TestInstallTailnetKeyFromServer(t *testing.T) {
+	e := newEnv(t, "linux", "amd64")
+	e.gate.Store(true)
+	e.tailscaleOnPath()
+	e.touch("docker-up")
+	e.vars["PITLANE_JOIN_CODE"] = "plj_abc"
+	e.vars["PITLANE_JOIN_URL"] = e.url
+	code, out := e.install(shells(t)[0], "--server", e.url, "--yes")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s\ncalls:\n%s", code, out, e.calls())
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.state, "tskey-request")); string(b) != `{"code":"plj_abc"}` {
+		t.Fatalf("key request %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.state, "authkey")); strings.TrimSpace(string(b)) != "tskey-auth-FROMSERVER" {
+		t.Fatalf("tailscale got key %q", b)
+	}
+	if strings.Contains(out+e.calls(), "FROMSERVER") || strings.Contains(e.calls(), "inherited") {
+		t.Fatalf("the key or a secret leaked:\n%s\n%s", out, e.calls())
+	}
+	mustContain(t, "output", out, "Getting a Tailscale auth key")
+}
+
 func TestInstallAuthKeyRefused(t *testing.T) {
 	e := newEnv(t, "linux", "amd64")
 	e.gate.Store(true)

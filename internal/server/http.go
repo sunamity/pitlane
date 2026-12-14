@@ -61,11 +61,13 @@ func (s *Server) Handler() http.Handler {
 }
 
 // UIHandler serves ui_listen, the address a tunnel points at: the web UI and the /v1 operations
-// people use. Nothing a request without a login can reach is served except logging in: no
-// installer, downloads, schema or join, and no machine operations.
+// people use. Nothing a request without a login can reach is served except logging in and the
+// join page (join.*: the page, its installers and a Tailscale key for an unused join code, all
+// not_found without join_url): no /install.sh, downloads, schema or machine join, and no machine
+// operations.
 func (s *Server) UIHandler() http.Handler {
 	h := s.handler(func(op api.Op) bool {
-		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || op.Login)
+		return op.Scope != api.ScopeMachine && (op.Scope != api.ScopeNone || op.Login || op.Join)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), uiListenerKey{}, true)))

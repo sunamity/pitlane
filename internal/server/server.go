@@ -52,6 +52,12 @@ type Options struct {
 	// github_write_token_file): a decision on an approval is then posted to its pull request.
 	// Empty (the default): Pitlane never writes to the repository host.
 	GitHubWriteTokenFile string
+	// JoinURL is the server's public address (serve.yaml join_url), e.g. a tunnel to
+	// ui_listen: invites then carry a join link there, for computers not on the tailnet yet.
+	JoinURL string
+	// Tailscale, when set, lets the server give each joining machine a one-time Tailscale auth
+	// key (join.tailnet_key).
+	Tailscale *TailscaleConfig
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
@@ -93,7 +99,10 @@ type Server struct {
 	renders atomic.Int64
 	// httpClient posts decisions to the repository host; bg tracks those posts.
 	httpClient *http.Client
-	bg         sync.WaitGroup
+
+	tailscale         *tailscaleAPI // nil without serve.yaml tailscale
+	tailnetKeyBuckets *buckets
+	bg                sync.WaitGroup
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -149,7 +158,11 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, gitSlots: make(chan struct{}, gitConcurrency),
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls),
-		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{}}
+		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{},
+		tailnetKeyBuckets: newBuckets(tailnetKeyBurst, tailnetKeyRefill, 1)}
+	if opts.Tailscale != nil {
+		s.tailscale = newTailscaleAPI(*opts.Tailscale)
+	}
 	key, err := loadOrCreateKey(filepath.Join(opts.DataDir, "csrf.key"))
 	if err != nil {
 		return nil, fmt.Errorf("the CSRF key: %w", err)

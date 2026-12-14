@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useMutation } from "@tanstack/react-query"
-import { BotIcon, CheckIcon, CopyIcon, TerminalIcon } from "lucide-react"
+import { BotIcon, CheckIcon, CopyIcon, LinkIcon, TerminalIcon } from "lucide-react"
 import { CopyButton, useCopy } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -41,6 +41,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   const prompt = inv?.agent_prompt ?? ""
   const gh = inv?.gh_install_command ?? ""
   const join = inv?.join_command ?? ""
+  const link = inv?.join_link ?? ""
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -89,8 +90,19 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
           {inv && (
             <>
               {inv.warning && <p className="rounded-md border border-st-lost/30 bg-st-lost/8 px-2.5 py-1.5 text-xs text-foreground/90">{inv.warning}</p>}
+              {link && (
+                <Block icon={<LinkIcon />} title="Link to send" text={link} what="Join link" primary copyLabel="Copy link">
+                  <div data-invite-link className="grid gap-1 px-3 py-2.5">
+                    <code className="font-mono text-xs break-all text-foreground">{link}</code>
+                    <span className="text-2xs text-pretty text-muted-foreground">
+                      For the computer's owner, from anywhere: it shows the one command for Windows, macOS or Linux
+                      {inv.tailnet_keys ? ", and the computer joins the tailnet by itself." : "; they sign in to Tailscale once."} On Windows it keeps running with nobody signed in.
+                    </span>
+                  </div>
+                </Block>
+              )}
               {prompt && (
-                <Block icon={<BotIcon />} title="Prompt for a coding agent" text={prompt} what="Agent prompt" primary>
+                <Block icon={<BotIcon />} title="Prompt for a coding agent" text={prompt} what="Agent prompt" primary={!link}>
                   <pre tabIndex={0} role="region" aria-label="Agent prompt" className={cn("max-h-56 overflow-y-auto px-3 py-2.5 font-sans text-xs leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]", scrollBox)}>
                     {prompt}
                   </pre>
@@ -106,6 +118,8 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                 <summary className="cursor-pointer text-xs font-medium text-foreground/90 select-none">Other ways to join</summary>
                 <div className="mt-2 grid min-w-0 gap-2.5">
                   {[
+                    { label: "Windows, in PowerShell as administrator (what the link shows):", cmd: inv.windows_command ?? "", what: "Windows command" },
+                    { label: "macOS or Linux not on the server's tailnet yet (what the link shows):", cmd: inv.public_install_command ?? "", what: "public install command" },
                     { label: "Not on the server's tailnet yet, with gh signed in (it sets up Tailscale first):", cmd: gh, what: "gh install command" },
                     { label: "Pitlane already installed on the machine:", cmd: join, what: "join command" },
                   ]
@@ -142,7 +156,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
 }
 
 /** A titled box of text to copy: the agent prompt or the install command. */
-function Block({ icon, title, text, what, primary, children }: { icon: React.ReactNode; title: string; text: string; what: string; primary?: boolean; children: React.ReactNode }) {
+function Block({ icon, title, text, what, primary, copyLabel = "Copy prompt", children }: { icon: React.ReactNode; title: string; text: string; what: string; primary?: boolean; copyLabel?: string; children: React.ReactNode }) {
   const { copied, copy } = useCopy()
   return (
     <div className="grid min-w-0 gap-1.5">
@@ -153,7 +167,7 @@ function Block({ icon, title, text, what, primary, children }: { icon: React.Rea
         </span>
         <Button size="xs" variant={primary ? "default" : "outline"} className={primary ? undefined : "bg-background shadow-none"} onClick={() => copy(text, `${what} copied`)} aria-label={primary || copied ? undefined : `Copy ${what.toLowerCase()}`}>
           {copied ? <CheckIcon /> : <CopyIcon />}
-          {copied ? "Copied" : primary ? "Copy prompt" : "Copy"}
+          {copied ? "Copied" : primary ? copyLabel : "Copy"}
         </Button>
       </div>
       <div className="min-w-0 rounded-md border bg-subtle">{children}</div>
