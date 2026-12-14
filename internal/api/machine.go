@@ -43,7 +43,40 @@ type InviteResult struct {
 	AgentPrompt string `json:"agent_prompt,omitempty"`
 	// Warning is set when the server URL will not work from another machine (loopback).
 	Warning string `json:"warning,omitempty"`
+	// JoinLink is a page on the server's public address (serve.yaml join_url) to send to the
+	// person whose computer joins: it shows the one command for their system (Windows, macOS,
+	// Linux) and needs no tailnet. The code rides in the link's fragment, which browsers do not
+	// send to any server. Empty without join_url.
+	JoinLink string `json:"join_link,omitempty"`
+	// WindowsCommand installs on Windows (admin PowerShell), through the public address: the
+	// agent runs in a WSL2 distro and keeps running with nobody logged in. Empty without join_url.
+	WindowsCommand string `json:"windows_command,omitempty"`
+	// PublicInstallCommand is InstallCommand through the public address, for a macOS or Linux
+	// machine not on the tailnet yet. Empty without join_url.
+	PublicInstallCommand string `json:"public_install_command,omitempty"`
+	// TailnetKeys says whether the installer gets a Tailscale auth key from the server (serve.yaml
+	// tailscale), so the machine joins the tailnet with no sign-in.
+	TailnetKeys bool `json:"tailnet_keys,omitempty"`
 }
+
+// TailnetKeyRequest asks for a Tailscale auth key with an unused join code (join.tailnet_key).
+type TailnetKeyRequest struct {
+	Code string `json:"code"`
+}
+
+// TailnetKey is a one-time, pre-authorized, non-ephemeral, tagged Tailscale auth key for a
+// machine that joins: it puts the machine on the server's tailnet. It expires in minutes.
+type TailnetKey struct {
+	AuthKey   string    `json:"auth_key"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// TailnetKeysPerInvite caps the Tailscale keys one join code gets (retries of a failed install).
+const TailnetKeysPerInvite = 3
+
+// EvMachineTailnetKey is emitted when the server got a Tailscale auth key for a join code
+// (never the key or the code).
+const EvMachineTailnetKey = "machine.tailnet_key"
 
 // DownloadFiles are the only names downloads.get serves (GET /dl/{file}): the release binaries,
 // the base image per platform (a docker-save tar machines load, so no registry is needed), the

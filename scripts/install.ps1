@@ -1,0 +1,1167 @@
+# Pitlane machine installer for Windows: makes this PC a Pitlane machine with one line, pasted
+# into PowerShell run as administrator. The server's join page prints it:
+#
+#   $env:PITLANE_SERVER='http://pitlane.example.ts.net:7420'; $env:PITLANE_JOIN_URL='https://pitlane.example.com'; $env:PITLANE_JOIN_CODE='plj_...'; irm https://pitlane.example.com/join/install.ps1 | iex
+#
+# The agent does not run on Windows itself. It runs as the normal Linux agent in a WSL2 distro
+# named "pitlane", set up by the Linux installer (install.sh --yes, fetched from
+# $PITLANE_JOIN_URL/join/install.sh), which installs Tailscale and Docker Engine in the distro,
+# signs in to Tailscale, installs pitlane and its systemd service, and joins.
+#
+# So that the machine works with nobody logged in to Windows, across reboots, this script:
+#   - installs WSL if needed (then asks for a reboot: paste the same line again afterwards);
+#   - creates a hidden local account "pitlane" (not an administrator) with a random password that
+#     is never shown or saved; only Task Scheduler keeps it. Re-running sets a new one;
+#   - writes C:\ProgramData\Pitlane (runner script, join.env, install.log);
+#   - registers the scheduled task "Pitlane" that runs pitlane-wsl.ps1 as that account at
+#     startup, whether anyone is logged on or not. The runner imports Ubuntu 24.04 as the distro
+#     "pitlane" (once), runs install.sh in it while join.env exists, and keeps the distro running.
+#   - follows install.log until the machine has joined.
+#
+# Environment (the join page sets these):
+#   PITLANE_SERVER        the server's tailnet URL, e.g. http://pitlane.example.ts.net:7420
+#   PITLANE_JOIN_URL      the server's public URL; serves /join/install.sh and /join/install.ps1
+#   PITLANE_JOIN_CODE     the one-time join code (secret: never printed, never on a command line)
+#   PITLANE_INSTALL_ARGS  optional: --name NAME, --cpus N, --memory SIZE, --label L for install.sh
+#   PITLANE_ACTION        optional: install (default), status or uninstall
+#
+# Saved as a file it also takes switches:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 [-Status | -Uninstall]
+# The installer keeps a copy as C:\ProgramData\Pitlane\install.ps1 for exactly that.
+#
+# Re-running it is safe. It needs Windows 10 2004 (build 19041) or later, x64 or ARM64, and
+# hardware virtualization turned on. Docker Desktop and Tailscale for Windows are not needed and
+# not installed. This file is ASCII only and must run on Windows PowerShell 5.1.
+
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'An interactive installer talks to the console.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'The random account password exists only in memory, to hand to New-LocalUser.')]
+param(
+    [switch]$Uninstall,
+    [switch]$Status
+)
+
+$PitlaneRoot = Join-Path $env:ProgramData 'Pitlane'
+$PitlaneTask = 'Pitlane'
+$PitlaneUninstallTask = 'Pitlane-Uninstall'
+$PitlaneAccount = 'pitlane'
+$PitlaneDistro = 'pitlane'
+$PitlaneLog = Join-Path $PitlaneRoot 'install.log'
+$PitlaneWsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+$SidSystem = 'S-1-5-18'
+$SidAdministrators = 'S-1-5-32-544'
+$SidUsers = 'S-1-5-32-545'
+# Empty under `irm ... | iex`; the script's path when run as a file.
+$PitlaneSelf = $PSCommandPath
+
+# ---------------------------------------------------------------------------------------------
+# The runner: C:\ProgramData\Pitlane\pitlane-wsl.ps1, started by the task through
+# pitlane-wsl.cmd as the account pitlane, with no console and nobody watching. Everything it
+# does goes to install.log. It must not contain a line starting with '@ (it ends this string).
+# ---------------------------------------------------------------------------------------------
+$RunnerScript = @'
+# pitlane-wsl.ps1: written by the Pitlane installer (install.ps1); rewritten on every install.
+# Started by the scheduled task "Pitlane" (pitlane-wsl.cmd) as the local account pitlane, at
+# startup and every 5 minutes (ignored while it runs). It
+#   1. writes %USERPROFILE%\.wslconfig so WSL never stops the VM for idleness;
+#   2. imports Ubuntu 24.04 as the WSL distro "pitlane" unless this account has it;
+#   3. keeps /etc/wsl.conf in the distro: systemd on, root the default user;
+#   4. while join.env exists: runs the Linux installer (install.sh --yes) in the distro with the
+#      join values in its environment; logs PITLANE-JOINED and deletes join.env on success.
+#      After 3 failures with the same join.env it renames it join.env.failed and stops trying;
+#   5. keeps the distro running (sleep infinity) until that ends, then exits 1 so the task
+#      starts it again.
+# A failure logs "PITLANE-FAILED: reason" and exits 1.
+
+$ErrorActionPreference = 'Continue'
+Set-StrictMode -Version 2
+
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Log = Join-Path $Root 'install.log'
+$JoinEnv = Join-Path $Root 'join.env'
+$Attempts = Join-Path $Root 'join.attempts'
+$Distro = 'pitlane'
+$DistroDir = Join-Path $Root 'distro'
+$Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+$Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+$MaxJoinAttempts = 3
+$Utf8 = New-Object System.Text.UTF8Encoding $false
+$env:WSL_UTF8 = '1'
+try { [Console]::OutputEncoding = $Utf8 } catch { $null = $_ }
+
+function Add-LogLine([string]$Message) {
+    $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Message + "`r`n"
+    for ($i = 0; $i -lt 5; $i++) {
+        try { [IO.File]::AppendAllText($Log, $line, $Utf8); return } catch { Start-Sleep -Milliseconds 200 }
+    }
+}
+
+# Keep install.log under 5 MB: keep its last 1 MB.
+function Limit-Log {
+    try {
+        $f = Get-Item -LiteralPath $Log -ErrorAction Stop
+        if ($f.Length -le 5MB) { return }
+        $fs = [IO.File]::Open($Log, 'Open', 'Read', 'ReadWrite')
+        try {
+            $keep = 1MB
+            $null = $fs.Seek(-$keep, 'End')
+            $buf = New-Object byte[] $keep
+            $n = $fs.Read($buf, 0, $keep)
+        } finally { $fs.Close() }
+        $text = $Utf8.GetString($buf, 0, $n)
+        $cut = $text.IndexOf("`n")
+        if ($cut -ge 0) { $text = $text.Substring($cut + 1) }
+        [IO.File]::WriteAllText($Log, "(install.log trimmed to its last 1 MB)`r`n" + $text, $Utf8)
+    } catch { $null = $_ }
+}
+
+function ConvertTo-CleanLine($Item) {
+    return ([string]$Item) -replace "`0", '' -replace "`r", ''
+}
+
+# Invoke-Logged FILE ARGS: runs a program, logs its output line by line as it comes, returns its
+# exit code. Lines also go to $script:Captured.
+function Invoke-Logged([string]$File, [string[]]$ArgList) {
+    $script:Captured = New-Object System.Collections.Generic.List[string]
+    & $File @ArgList 2>&1 | ForEach-Object {
+        $s = ConvertTo-CleanLine $_
+        if ($s.Trim() -ne '') {
+            $script:Captured.Add($s)
+            Add-LogLine ('  | ' + $s)
+        }
+    }
+    return $LASTEXITCODE
+}
+
+# Invoke-InDistro NAME LINES [ARGS] [EXTRAENV]: runs a shell script as root in the distro. The
+# script travels base64-encoded in the environment (WSLENV, /u: Windows to Linux only), never
+# on the command line, and so do the names in EXTRAENV. ARGS must be plain words (validated).
+function Invoke-InDistro([string]$Name, [string[]]$Lines, [string[]]$ScriptArgs = @(), [string[]]$ExtraEnv = @()) {
+    $text = ($Lines -join "`n") + "`n"
+    $env:PITLANE_STEP = [Convert]::ToBase64String($Utf8.GetBytes($text))
+    $names = @('PITLANE_STEP') + $ExtraEnv
+    $env:WSLENV = (($names | ForEach-Object { $_ + '/u' }) -join ':')
+    $sh = 'umask 077; mkdir -p /root/.pitlane; printf %s $PITLANE_STEP | base64 -d >/root/.pitlane/' + $Name + '.sh; exec /bin/sh /root/.pitlane/' + $Name + '.sh $*'
+    $argList = @('-d', $Distro, '-u', 'root', '--exec', '/bin/sh', '-c', $sh, $Name) + $ScriptArgs
+    try {
+        return (Invoke-Logged $Wsl $argList)
+    } finally {
+        Remove-Item Env:\PITLANE_STEP -ErrorAction SilentlyContinue
+        Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-NativeArch {
+    $a = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+    switch ($a) {
+        'AMD64' { return 'amd64' }
+        'ARM64' { return 'arm64' }
+        default { throw "unsupported CPU architecture $a" }
+    }
+}
+
+# Test-Distro: is the distro registered for this account? (Read from the registry: wsl.exe's
+# messages are localized.)
+function Test-Distro {
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    if (-not (Test-Path $key)) { return $false }
+    foreach ($k in @(Get-ChildItem $key -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if ($p -and $p.PSObject.Properties['DistributionName'] -and $p.DistributionName -eq $Distro) { return $true }
+    }
+    return $false
+}
+
+function Invoke-Download([string]$Url, [string]$Dest) {
+    if (Test-Path $Curl) {
+        $code = Invoke-Logged $Curl @('-fsSL', '--retry', '5', '--retry-delay', '10', '-o', $Dest, $Url)
+        return ($code -eq 0)
+    }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        (New-Object Net.WebClient).DownloadFile($Url, $Dest)
+        return $true
+    } catch {
+        Add-LogLine ('  | ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+# Get-UbuntuImage: downloads Ubuntu 24.04's WSL image for this CPU and checks it against the
+# SHA256SUMS published next to it. Candidates in order: the newest 24.04.x point release's .wsl
+# image, then the cloud-images build (a gzipped root filesystem, like the .wsl).
+function Get-UbuntuImage([string]$Dir) {
+    $arch = Get-NativeArch
+    if ($arch -eq 'amd64') { $release = 'https://releases.ubuntu.com/noble/' } else { $release = 'https://cdimage.ubuntu.com/ubuntu/releases/noble/release/' }
+    $candidates = @(
+        @{ Base = $release; Pattern = '^ubuntu-24\.04(\.(\d+))?-wsl-' + $arch + '\.wsl$' },
+        @{ Base = 'https://cloud-images.ubuntu.com/wsl/releases/24.04/current/'; Pattern = '^ubuntu-noble-wsl-' + $arch + '-wsl\.rootfs\.tar\.gz$' }
+    )
+    $null = New-Item -ItemType Directory -Force -Path $Dir
+    foreach ($c in $candidates) {
+        $sums = Join-Path $Dir 'SHA256SUMS'
+        Add-LogLine ('Fetching ' + $c.Base + 'SHA256SUMS')
+        if (-not (Invoke-Download ($c.Base + 'SHA256SUMS') $sums)) { continue }
+        $best = $null; $bestHash = $null; $bestRank = -1
+        foreach ($l in [IO.File]::ReadAllLines($sums)) {
+            if ($l -notmatch '^([0-9a-fA-F]{64}) [ *](\S+)$') { continue }
+            $hash = $Matches[1]; $file = $Matches[2]
+            if ($file -notmatch $c.Pattern) { continue }
+            $rank = 0
+            if ($Matches.Count -gt 2 -and $Matches[2]) { $rank = [int]$Matches[2] }
+            if ($rank -gt $bestRank) { $best = $file; $bestHash = $hash.ToLowerInvariant(); $bestRank = $rank }
+        }
+        if (-not $best) { Add-LogLine ('  no image for ' + $arch + ' listed there'); continue }
+        # A .wsl image is a gzipped tar; --import is given it under that name.
+        $dest = Join-Path $Dir ($best -replace '\.wsl$', '.tar.gz')
+        if ((Test-Path $dest) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLowerInvariant() -eq $bestHash)) {
+            Add-LogLine ('Already downloaded: ' + $best)
+            return $dest
+        }
+        Add-LogLine ('Downloading ' + $c.Base + $best + ' (about 400 MB)')
+        if (-not (Invoke-Download ($c.Base + $best) $dest)) { continue }
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLowerInvariant()
+        if ($got -ne $bestHash) {
+            Add-LogLine ('  checksum mismatch for ' + $best + ' (SHA256SUMS: ' + $bestHash + ', downloaded: ' + $got + ')')
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        Add-LogLine '  checksum verified'
+        return $dest
+    }
+    throw 'could not download a verified Ubuntu 24.04 WSL image (see above)'
+}
+
+function Install-Distro {
+    $vhdx = Join-Path $DistroDir 'ext4.vhdx'
+    if (Test-Path $vhdx) {
+        # A disk without a registration (e.g. the registry entry was lost): adopt it.
+        Add-LogLine ('Registering the existing distro disk ' + $vhdx)
+        if ((Invoke-Logged $Wsl @('--import-in-place', $Distro, $vhdx)) -eq 0) { return }
+        $aside = $vhdx + '.broken-' + (Get-Date -Format 'yyyyMMddHHmmss')
+        Add-LogLine ('  could not register it; moving it aside as ' + $aside)
+        Move-Item -LiteralPath $vhdx -Destination $aside -Force
+    }
+    $dl = Join-Path $Root 'download'
+    $image = Get-UbuntuImage $dl
+    $null = New-Item -ItemType Directory -Force -Path $DistroDir
+    Add-LogLine ('Importing the WSL distro ' + $Distro + ' into ' + $DistroDir)
+    $code = Invoke-Logged $Wsl @('--import', $Distro, $DistroDir, $image, '--version', '2')
+    if ($code -ne 0) {
+        throw ('wsl.exe --import failed (exit code ' + $code + '). Is virtualization turned on in the firmware (BIOS/UEFI) and is "Virtual Machine Platform" enabled?')
+    }
+    Remove-Item -LiteralPath $dl -Recurse -Force -ErrorAction SilentlyContinue
+    Add-LogLine ('Imported the distro ' + $Distro)
+}
+
+function Set-WslConfig {
+    $path = Join-Path $env:USERPROFILE '.wslconfig'
+    $want = "# Written by Pitlane (pitlane-wsl.ps1) for this account.`r`n[wsl2]`r`nvmIdleTimeout=-1`r`n"
+    $have = $null
+    if (Test-Path -LiteralPath $path) { $have = [IO.File]::ReadAllText($path) }
+    if ($have -ceq $want) { return }
+    [IO.File]::WriteAllText($path, $want, $Utf8)
+    Add-LogLine ('Wrote ' + $path + ' (vmIdleTimeout=-1)')
+    # This account's WSL VM only; it applies the new setting.
+    $null = Invoke-Logged $Wsl @('--shutdown')
+}
+
+function Set-WslConf {
+    $conf = @(
+        '# Written by Pitlane (pitlane-wsl.ps1); rewritten on every start.',
+        '[boot]',
+        'systemd=true',
+        '',
+        '[user]',
+        'default=root'
+    )
+    $env:PITLANE_WSLCONF = [Convert]::ToBase64String($Utf8.GetBytes(($conf -join "`n") + "`n"))
+    $lines = @(
+        'set -eu',
+        'printf %s "$PITLANE_WSLCONF" | base64 -d >/etc/wsl.conf.pitlane',
+        'if cmp -s /etc/wsl.conf.pitlane /etc/wsl.conf; then',
+        '  rm -f /etc/wsl.conf.pitlane',
+        '  echo "wsl.conf: unchanged"',
+        'else',
+        '  mv -f /etc/wsl.conf.pitlane /etc/wsl.conf',
+        '  echo "wsl.conf: changed"',
+        'fi'
+    )
+    try {
+        $code = Invoke-InDistro 'wslconf' $lines @() @('PITLANE_WSLCONF')
+    } finally {
+        Remove-Item Env:\PITLANE_WSLCONF -ErrorAction SilentlyContinue
+    }
+    if ($code -ne 0) { throw ('could not write /etc/wsl.conf in the distro (exit code ' + $code + ')') }
+    if ($script:Captured -contains 'wsl.conf: changed') {
+        Add-LogLine 'Restarting the distro for the new /etc/wsl.conf'
+        $null = Invoke-Logged $Wsl @('--terminate', $Distro)
+    }
+}
+
+function Wait-Systemd {
+    $lines = @(
+        'i=0',
+        's=',
+        'while [ $i -lt 120 ]; do',
+        '  s=$(systemctl is-system-running 2>/dev/null)',
+        '  case $s in running|degraded) echo "systemd: $s"; exit 0 ;; esac',
+        '  i=$((i + 1))',
+        '  sleep 1',
+        'done',
+        'if [ -d /run/systemd/system ]; then echo "systemd: still $s after 2 minutes; going on"; exit 0; fi',
+        'echo "systemd is not running in the distro (is [boot] systemd=true in /etc/wsl.conf honoured?)"',
+        'exit 1'
+    )
+    $code = Invoke-InDistro 'systemd' $lines
+    if ($code -ne 0) { throw 'systemd did not start in the distro' }
+}
+
+# Read-JoinEnv: the PITLANE_* values of join.env, validated again (it is only a file).
+function Read-JoinEnv {
+    $v = @{}
+    foreach ($l in [IO.File]::ReadAllLines($JoinEnv)) {
+        if ($l -match '^(PITLANE_SERVER|PITLANE_JOIN_URL|PITLANE_JOIN_CODE|PITLANE_INSTALL_ARGS)=(.*)$') { $v[$Matches[1]] = $Matches[2] }
+    }
+    $url = '^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+    if (-not ($v['PITLANE_SERVER'] -match $url)) { throw 'join.env: PITLANE_SERVER is missing or not an http(s) URL' }
+    if (-not ($v['PITLANE_JOIN_URL'] -match $url)) { throw 'join.env: PITLANE_JOIN_URL is missing or not an http(s) URL' }
+    if (-not ($v['PITLANE_JOIN_CODE'] -match '^[A-Za-z0-9_.~-]{8,256}$')) { throw 'join.env: PITLANE_JOIN_CODE is missing or malformed' }
+    $words = @()
+    if ($v['PITLANE_INSTALL_ARGS']) { $words = @($v['PITLANE_INSTALL_ARGS'] -split '\s+' | Where-Object { $_ -ne '' }) }
+    if ($words.Count % 2 -ne 0) { throw 'join.env: PITLANE_INSTALL_ARGS must be pairs of an option and a value' }
+    for ($i = 0; $i -lt $words.Count; $i += 2) {
+        if ($words[$i] -cnotmatch '^--(name|cpus|memory|label)$' -or $words[$i + 1] -notmatch '^[A-Za-z0-9._:/-]+$' -or $words[$i + 1].StartsWith('-')) {
+            throw ('join.env: PITLANE_INSTALL_ARGS: not allowed: ' + $words[$i])
+        }
+    }
+    $v['Args'] = $words
+    return $v
+}
+
+function Get-FailureCount([string]$Hash) {
+    if (-not (Test-Path -LiteralPath $Attempts)) { return 0 }
+    $l = @([IO.File]::ReadAllLines($Attempts))
+    if ($l.Count -ge 2 -and $l[0] -eq $Hash) { return [int]$l[1] }
+    return 0
+}
+
+function Invoke-Join {
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $JoinEnv).Hash
+    $failures = Get-FailureCount $hash
+    $reason = $null
+    try {
+        $v = Read-JoinEnv
+    } catch {
+        $reason = $_.Exception.Message
+        $v = $null
+    }
+    if ($v) {
+        Add-LogLine ((@('Running the Linux installer in the distro: install.sh --server', $v['PITLANE_SERVER'], '--yes') + $v['Args']) -join ' ')
+        Add-LogLine '  (the join code is in its environment, not shown)'
+        $lines = @(
+            'exec 2>&1',
+            'set -u',
+            ': "${PITLANE_SERVER:?is not set}" "${PITLANE_JOIN_URL:?is not set}" "${PITLANE_JOIN_CODE:?is not set}"',
+            'need=',
+            'for t in curl ssh-keygen; do',
+            '  if ! command -v $t >/dev/null 2>&1; then need=1; fi',
+            'done',
+            'if [ -n "$need" ]; then',
+            '  echo "Installing curl and openssh-client"',
+            '  apt-get update -q',
+            '  DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl ca-certificates openssh-client',
+            'fi',
+            'd=$(mktemp -d)',
+            'trap "rm -rf $d" EXIT',
+            'echo "Downloading $PITLANE_JOIN_URL/join/install.sh"',
+            'if ! curl -fsSL --retry 5 --retry-delay 5 -o "$d/install.sh" "$PITLANE_JOIN_URL/join/install.sh"; then',
+            '  echo "error: cannot download $PITLANE_JOIN_URL/join/install.sh"',
+            '  exit 3',
+            'fi',
+            'sh "$d/install.sh" --server "$PITLANE_SERVER" --yes "$@" </dev/null'
+        )
+        $env:PITLANE_SERVER = $v['PITLANE_SERVER']
+        $env:PITLANE_JOIN_URL = $v['PITLANE_JOIN_URL']
+        $env:PITLANE_JOIN_CODE = $v['PITLANE_JOIN_CODE']
+        try {
+            $code = Invoke-InDistro 'join' $lines $v['Args'] @('PITLANE_SERVER', 'PITLANE_JOIN_URL', 'PITLANE_JOIN_CODE')
+        } finally {
+            Remove-Item Env:\PITLANE_JOIN_CODE, Env:\PITLANE_JOIN_URL, Env:\PITLANE_SERVER -ErrorAction SilentlyContinue
+        }
+        if ($code -eq 0) {
+            Remove-Item -LiteralPath $JoinEnv, $Attempts -Force -ErrorAction SilentlyContinue
+            Add-LogLine 'PITLANE-JOINED'
+            return
+        }
+        $reason = 'install.sh exited with code ' + $code
+        $err = @($script:Captured | Where-Object { $_ -match '^error: ' })
+        if ($err.Count -gt 0) { $reason = $err[$err.Count - 1].Substring(7) }
+    }
+    $failures++
+    if ($failures -ge $MaxJoinAttempts) {
+        $failed = $JoinEnv + '.failed'
+        Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $JoinEnv -Destination $failed -Force
+        Remove-Item -LiteralPath $Attempts -Force -ErrorAction SilentlyContinue
+        Add-LogLine ('PITLANE-FAILED: ' + $reason + ' (attempt ' + $failures + ' of ' + $MaxJoinAttempts + '; join.env renamed to join.env.failed, not retrying: paste the install line again, with a new join code if it was the code)')
+        return
+    }
+    [IO.File]::WriteAllText($Attempts, $hash + "`r`n" + $failures + "`r`n", $Utf8)
+    Add-LogLine ('PITLANE-FAILED: ' + $reason + ' (attempt ' + $failures + ' of ' + $MaxJoinAttempts + '; retrying in about a minute)')
+    exit 1
+}
+
+try {
+    Limit-Log
+    Add-LogLine ('pitlane-wsl.ps1 started as ' + $env:USERDOMAIN + '\' + $env:USERNAME + ' (pid ' + $PID + ')')
+    Set-WslConfig
+    if (-not (Test-Distro)) { Install-Distro }
+    Set-WslConf
+    Wait-Systemd
+    if (Test-Path -LiteralPath $JoinEnv) { Invoke-Join }
+    Add-LogLine 'Keeping the distro running'
+    $code = Invoke-Logged $Wsl @('-d', $Distro, '-u', 'root', '--exec', '/bin/sleep', 'infinity')
+    Add-LogLine ('The distro stopped (exit code ' + $code + '); the task starts it again')
+    exit 1
+} catch {
+    Add-LogLine ('PITLANE-FAILED: ' + $_.Exception.Message + ' (retrying in about a minute)')
+    exit 1
+}
+'@
+
+# The task runs this wrapper: tasks that run whether a user is logged on or not are reported to
+# behave better through a .cmd than with powershell.exe as the action. It passes the exit code on.
+$RunnerCmd = @(
+    '@echo off',
+    'rem Written by the Pitlane installer (install.ps1). Run by the scheduled task "Pitlane".',
+    '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0pitlane-wsl.ps1"',
+    'exit /b %ERRORLEVEL%'
+) -join "`r`n"
+
+# ---------------------------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------------------------
+
+function Write-Step([string]$Message) { Write-Host ('==> ' + $Message) }
+function Write-Say([string]$Message) { Write-Host $Message }
+function Write-Warn([string]$Message) { Write-Host ('warning: ' + $Message) -ForegroundColor Yellow }
+
+# Invoke-Native FILE ARGS [TIMEOUTSEC]: runs a program with stdin closed (so a program that asks
+# cannot hang), and returns @{ Code; Output }. wsl.exe writes UTF-16 unless WSL_UTF8=1; NULs are
+# stripped either way. A program still running after TIMEOUTSEC is stopped (Code -1).
+function Invoke-Native([string]$File, [string[]]$ArgList, [int]$TimeoutSec = 120) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $File
+    $psi.Arguments = (($ArgList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['WSL_UTF8'] = '1'
+    $p = New-Object Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        $null = $p.Start()
+    } catch {
+        return @{ Code = -2; Output = $_.Exception.Message }
+    }
+    $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $err = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch { $null = $_ }
+        return @{ Code = -1; Output = 'timed out after ' + $TimeoutSec + 's' }
+    }
+    $p.WaitForExit()
+    $text = ($out.Result + $err.Result) -replace "`0", ''
+    return @{ Code = $p.ExitCode; Output = $text.Trim() }
+}
+
+function Write-Indented([string]$Text) {
+    foreach ($l in ($Text -split "`r?`n")) { if ($l.Trim() -ne '') { Write-Say ('    ' + $l) } }
+}
+
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-NativeArch {
+    # The machine's, not this process's: x64 PowerShell on ARM64 Windows reports AMD64 itself.
+    $a = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+    switch ($a) {
+        'AMD64' { return 'x64' }
+        'ARM64' { return 'ARM64' }
+        default { return $a }
+    }
+}
+
+function Get-WindowsBuild {
+    return [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
+}
+
+function Write-Utf8File([string]$Path, [string]$Text) {
+    [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $false))
+}
+
+function Get-Sid([string]$Sid) { return New-Object Security.Principal.SecurityIdentifier $Sid }
+
+function Get-AccountSid {
+    $u = Get-LocalUser -Name $PitlaneAccount -ErrorAction SilentlyContinue
+    if ($u) { return $u.SID }
+    return $null
+}
+
+# Get-RandomPassword: 40 random characters with upper and lower case letters, digits and
+# symbols, for any password policy. It is never shown or written anywhere.
+function Get-RandomPassword {
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+-=?@^_~')
+    $all = ($sets -join '').ToCharArray()
+    $rng = New-Object Security.Cryptography.RNGCryptoServiceProvider
+    $buf = New-Object byte[] 1
+    while ($true) {
+        $sb = New-Object Text.StringBuilder
+        while ($sb.Length -lt 40) {
+            $rng.GetBytes($buf)
+            # Rejection sampling keeps the choice uniform.
+            if ($buf[0] -lt (256 - (256 % $all.Length))) { $null = $sb.Append($all[$buf[0] % $all.Length]) }
+        }
+        $pw = $sb.ToString()
+        $ok = $true
+        foreach ($s in $sets) { if ($pw.IndexOfAny($s.ToCharArray()) -lt 0) { $ok = $false } }
+        if ($ok) { return $pw }
+    }
+}
+
+# LSA: grant and remove user rights ("Log on as a batch job") without secedit.
+function Initialize-Lsa {
+    if ('PitlaneSetup.Lsa' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace PitlaneSetup {
+    public static class Lsa {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LSA_UNICODE_STRING {
+            public ushort Length;
+            public ushort MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LSA_OBJECT_ATTRIBUTES {
+            public int Length;
+            public IntPtr RootDirectory;
+            public IntPtr ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor;
+            public IntPtr SecurityQualityOfService;
+        }
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaOpenPolicy(IntPtr systemName, ref LSA_OBJECT_ATTRIBUTES attributes, uint access, out IntPtr policy);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, LSA_UNICODE_STRING[] rights, uint count);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaRemoveAccountRights(IntPtr policy, byte[] sid, [MarshalAs(UnmanagedType.U1)] bool allRights, LSA_UNICODE_STRING[] rights, uint count);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaClose(IntPtr policy);
+
+        [DllImport("advapi32.dll")]
+        private static extern int LsaNtStatusToWinError(uint status);
+
+        private const uint POLICY_ALL_ACCESS = 0x000F0FFF;
+        private const uint STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034;
+
+        private static IntPtr Open() {
+            LSA_OBJECT_ATTRIBUTES attrs = new LSA_OBJECT_ATTRIBUTES();
+            attrs.Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+            IntPtr policy;
+            uint status = LsaOpenPolicy(IntPtr.Zero, ref attrs, POLICY_ALL_ACCESS, out policy);
+            if (status != 0) {
+                throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(status));
+            }
+            return policy;
+        }
+
+        public static void AddRight(byte[] sid, string right) {
+            IntPtr policy = Open();
+            LSA_UNICODE_STRING[] rights = new LSA_UNICODE_STRING[1];
+            rights[0].Buffer = Marshal.StringToHGlobalUni(right);
+            rights[0].Length = (ushort)(right.Length * 2);
+            rights[0].MaximumLength = (ushort)(right.Length * 2 + 2);
+            try {
+                uint status = LsaAddAccountRights(policy, sid, rights, 1);
+                if (status != 0) {
+                    throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(status));
+                }
+            } finally {
+                Marshal.FreeHGlobal(rights[0].Buffer);
+                LsaClose(policy);
+            }
+        }
+
+        public static void RemoveAllRights(byte[] sid) {
+            IntPtr policy = Open();
+            try {
+                uint status = LsaRemoveAccountRights(policy, sid, true, null, 0);
+                // An account without rights is not found: nothing to remove.
+                if (status != 0) {
+                    if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
+                        throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(status));
+                    }
+                }
+            } finally {
+                LsaClose(policy);
+            }
+        }
+    }
+}
+'@
+}
+
+# Get-DistroRegistered KEY: does the Lxss key (WSL's registrations of one account) hold the
+# distro? Read from the registry: wsl.exe's messages are localized.
+function Get-DistroRegistered([string]$Key) {
+    foreach ($k in @(Get-ChildItem -LiteralPath $Key -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if ($p -and $p.PSObject.Properties['DistributionName'] -and $p.DistributionName -eq $PitlaneDistro) { return $true }
+    }
+    return $false
+}
+
+function Get-SidBinary($Sid) {
+    $b = New-Object byte[] $Sid.BinaryLength
+    $Sid.GetBinaryForm($b, 0)
+    return , $b
+}
+
+# ---------------------------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------------------------
+
+function Read-InstallEnv {
+    $s = @{
+        Server   = [string]$env:PITLANE_SERVER
+        JoinUrl  = [string]$env:PITLANE_JOIN_URL
+        JoinCode = [string]$env:PITLANE_JOIN_CODE
+        Args     = @()
+    }
+    $missing = @()
+    if (-not $s.Server) { $missing += 'PITLANE_SERVER' }
+    if (-not $s.JoinUrl) { $missing += 'PITLANE_JOIN_URL' }
+    if (-not $s.JoinCode) { $missing += 'PITLANE_JOIN_CODE' }
+    if ($missing.Count -gt 0) {
+        throw ('not set: ' + ($missing -join ', ') + '. Paste the whole line from the join page: it sets them before irm ... | iex')
+    }
+    $url = '^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+    $s.Server = $s.Server.Trim().TrimEnd('/')
+    $s.JoinUrl = $s.JoinUrl.Trim().TrimEnd('/')
+    $s.JoinCode = $s.JoinCode.Trim()
+    if ($s.Server -notmatch $url) { throw ('PITLANE_SERVER is not an http(s) URL: ' + $s.Server) }
+    if ($s.JoinUrl -notmatch $url) { throw ('PITLANE_JOIN_URL is not an http(s) URL: ' + $s.JoinUrl) }
+    if ($s.JoinCode -notmatch '^[A-Za-z0-9_.~-]{8,256}$') { throw 'PITLANE_JOIN_CODE does not look like a join code (not shown); copy the line from the join page again' }
+    $words = @()
+    if ($env:PITLANE_INSTALL_ARGS) { $words = @($env:PITLANE_INSTALL_ARGS.Trim() -split '\s+' | Where-Object { $_ -ne '' }) }
+    if ($words.Count % 2 -ne 0) { throw 'PITLANE_INSTALL_ARGS must be pairs of an option and a value, e.g. --cpus 8 --memory 16GiB' }
+    for ($i = 0; $i -lt $words.Count; $i += 2) {
+        if ($words[$i] -cnotmatch '^--(name|cpus|memory|label)$') {
+            throw ('PITLANE_INSTALL_ARGS: only --name, --cpus, --memory and --label are allowed, not ' + $words[$i])
+        }
+        if ($words[$i + 1] -notmatch '^[A-Za-z0-9._:/-]+$' -or $words[$i + 1].StartsWith('-')) {
+            throw ('PITLANE_INSTALL_ARGS: ' + $words[$i] + ' needs a plain value (letters, digits, . _ : / -), not ' + $words[$i + 1])
+        }
+    }
+    $s.Args = $words
+    return $s
+}
+
+function Test-WslReady {
+    $st = Invoke-Native $PitlaneWsl @('--status') 60
+    if ($st.Code -ne 0) { return $false }
+    # Only the Store WSL (the one `wsl --install`/`--update` installs) knows --version.
+    $v = Invoke-Native $PitlaneWsl @('--version') 60
+    return ($v.Code -eq 0)
+}
+
+# Test-RebootPending: a WSL feature is turned on but waits for a restart.
+function Test-RebootPending {
+    foreach ($f in @('VirtualMachinePlatform', 'Microsoft-Windows-Subsystem-Linux')) {
+        $s = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue
+        if ($s -and [string]$s.State -eq 'EnablePending') { return $true }
+    }
+    return $false
+}
+
+# Install-Wsl: returns $true when WSL 2 is ready, $false when Windows must restart first.
+function Install-Wsl {
+    if (-not (Test-Path $PitlaneWsl)) { throw ($PitlaneWsl + ' is missing: this Windows has no WSL support') }
+    if (Test-WslReady) {
+        Write-Step 'WSL is installed; updating it (wsl --update)'
+        $u = Invoke-Native $PitlaneWsl @('--update') 900
+        if ($u.Code -ne 0) { Write-Warn 'wsl --update did not succeed; going on with the installed WSL' }
+        if (Test-RebootPending) { return $false }
+        $vmp = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -ErrorAction SilentlyContinue
+        if ($vmp -and [string]$vmp.State -eq 'Disabled') {
+            Write-Step 'Enabling the Windows feature Virtual Machine Platform (WSL 2 needs it)'
+            $null = Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart
+            return $false
+        }
+        return $true
+    }
+    Write-Step 'Installing WSL (wsl --install --no-distribution); this can take a few minutes'
+    $r = Invoke-Native $PitlaneWsl @('--install', '--no-distribution') 1800
+    Write-Indented $r.Output
+    if ($r.Code -ne 0) {
+        # Older inbox wsl.exe has no --install --no-distribution: turn the features on directly.
+        Write-Step 'Enabling the Windows features for WSL 2 (Microsoft-Windows-Subsystem-Linux, VirtualMachinePlatform)'
+        $null = Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -All -NoRestart
+        $null = Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart
+    }
+    if (Test-RebootPending) { return $false }
+    if (Test-WslReady) { return $true }
+    $u = Invoke-Native $PitlaneWsl @('--update') 900
+    Write-Indented $u.Output
+    if (Test-WslReady) { return $true }
+    # Not ready and nothing says why: most often a restart finishes the installation.
+    return $false
+}
+
+function Test-Virtualization {
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem
+        if ($cs.HypervisorPresent) { return }
+        $cpu = @(Get-CimInstance Win32_Processor)[0]
+        if ($cpu -and -not $cpu.VirtualizationFirmwareEnabled) {
+            Write-Warn 'hardware virtualization looks turned off in the firmware (BIOS/UEFI). WSL 2 needs it: turn on Intel VT-x / AMD SVM, then paste the line again.'
+        }
+    } catch { $null = $_ }
+}
+
+function Set-RootAcl {
+    $null = New-Item -ItemType Directory -Force -Path $PitlaneRoot
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [Security.AccessControl.PropagationFlags]::None
+    foreach ($sid in @($SidSystem, $SidAdministrators)) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $sid), 'FullControl', $inherit, $none, 'Allow')))
+    }
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-AccountSid), 'Modify', $inherit, $none, 'Allow')))
+    Set-Acl -LiteralPath $PitlaneRoot -AclObject $acl
+}
+
+# Protect-File: SYSTEM and Administrators only, plus read for pitlane if asked: the scripts the
+# task runs, and the copy of this installer that administrators run, are not the account's to
+# change.
+function Protect-File([string]$Path, [switch]$AccountReads) {
+    $acl = New-Object Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @($SidSystem, $SidAdministrators)) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $sid), 'FullControl', 'Allow')))
+    }
+    if ($AccountReads) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-AccountSid), 'ReadAndExecute', 'Allow')))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+# Set-Account creates or updates the local account pitlane with a new random password and
+# returns that password (to be handed to Task Scheduler and then dropped).
+function Set-Account {
+    $pw = Get-RandomPassword
+    $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+    $u = Get-LocalUser -Name $PitlaneAccount -ErrorAction SilentlyContinue
+    if ($u) {
+        Write-Step ('Account ' + $PitlaneAccount + ': exists; setting a new random password')
+        Set-LocalUser -Name $PitlaneAccount -Password $secure -PasswordNeverExpires $true -AccountNeverExpires -UserMayChangePassword $false
+        Enable-LocalUser -Name $PitlaneAccount
+    } else {
+        Write-Step ('Creating the hidden local account ' + $PitlaneAccount + ' (not an administrator; random password, not shown or saved)')
+        $null = New-LocalUser -Name $PitlaneAccount -Password $secure -PasswordNeverExpires -AccountNeverExpires -UserMayNotChangePassword `
+            -FullName 'Pitlane' -Description 'Runs the Pitlane WSL machine (task Pitlane)'
+    }
+    $sid = Get-AccountSid
+    # A member of Users like any local account (fails harmlessly when it is one already).
+    Add-LocalGroupMember -SID $SidUsers -Member (Get-LocalUser -Name $PitlaneAccount) -ErrorAction SilentlyContinue
+    # Not on the sign-in screen.
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+    # Never New-Item -Force on an existing key: it would drop the other values.
+    if (-not (Test-Path $key)) { $null = New-Item -Path $key -Force }
+    $null = New-ItemProperty -Path $key -Name $PitlaneAccount -Value 0 -PropertyType DWord -Force
+    Initialize-Lsa
+    [PitlaneSetup.Lsa]::AddRight((Get-SidBinary $sid), 'SeBatchLogonRight')
+    return $pw
+}
+
+function Save-InstallerCopy([string]$JoinUrl) {
+    $dest = Join-Path $PitlaneRoot 'install.ps1'
+    try {
+        if ($PitlaneSelf -and (Test-Path -LiteralPath $PitlaneSelf)) {
+            if ((Resolve-Path -LiteralPath $PitlaneSelf).Path -ne $dest) { Copy-Item -LiteralPath $PitlaneSelf -Destination $dest -Force }
+        } else {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            (New-Object Net.WebClient).DownloadFile($JoinUrl + '/join/install.ps1', $dest)
+        }
+        Protect-File $dest
+        return $true
+    } catch {
+        Write-Warn ('could not keep a copy of this installer in ' + $dest + ': ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Register-PitlaneTask([string]$Password) {
+    $action = New-ScheduledTaskAction -Execute (Join-Path $PitlaneRoot 'pitlane-wsl.cmd') -WorkingDirectory $PitlaneRoot
+    $boot = New-ScheduledTaskTrigger -AtStartup
+    # Every 5 minutes as well, indefinitely: starts the runner again if it is not running (a
+    # running one makes the new start a no-op, MultipleInstances IgnoreNew).
+    $watch = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -MultipleInstances IgnoreNew
+    # -User with -Password: LogonType Password, "run whether user is logged on or not".
+    $null = Register-ScheduledTask -TaskName $PitlaneTask -TaskPath '\' -Action $action -Trigger @($boot, $watch) -Settings $settings `
+        -User ($env:COMPUTERNAME + '\' + $PitlaneAccount) -Password $Password -RunLevel Limited -Force `
+        -Description 'Pitlane: keeps the WSL distro pitlane (the Pitlane machine agent) running, with nobody logged in.'
+}
+
+function Stop-PitlaneTask {
+    $t = Get-ScheduledTask -TaskName $PitlaneTask -ErrorAction SilentlyContinue
+    if ($t -and [string]$t.State -eq 'Running') {
+        Stop-ScheduledTask -TaskName $PitlaneTask
+        Start-Sleep -Seconds 2
+    }
+}
+
+function Get-LogSize {
+    if (Test-Path -LiteralPath $PitlaneLog) { return (Get-Item -LiteralPath $PitlaneLog).Length }
+    return 0
+}
+
+# Watch-Log prints install.log from OFFSET on until PITLANE-JOINED (returns 'joined'), a
+# final PITLANE-FAILED or three failures (returns 'failed'), the task stopping without writing
+# anything (returns 'stopped') or 30 minutes (returns 'timeout').
+function Watch-Log([long]$Offset) {
+    $deadline = (Get-Date).AddMinutes(30)
+    $lastGrowth = Get-Date
+    $seen = $false
+    $pending = ''
+    $failures = 0
+    $script:LastFailure = $null
+    $utf8 = New-Object Text.UTF8Encoding $false
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $PitlaneLog) {
+            $fs = $null
+            try {
+                $fs = [IO.File]::Open($PitlaneLog, 'Open', 'Read', 'ReadWrite, Delete')
+                if ($fs.Length -lt $Offset) { $Offset = 0 }
+                if ($fs.Length -gt $Offset) {
+                    $null = $fs.Seek($Offset, 'Begin')
+                    $buf = New-Object byte[] ($fs.Length - $Offset)
+                    $n = $fs.Read($buf, 0, $buf.Length)
+                    $Offset += $n
+                    $pending += $utf8.GetString($buf, 0, $n)
+                    $lastGrowth = Get-Date
+                    $seen = $true
+                }
+            } catch {
+                $null = $_
+            } finally {
+                if ($fs) { $fs.Close() }
+            }
+            while (($i = $pending.IndexOf("`n")) -ge 0) {
+                $line = $pending.Substring(0, $i).TrimEnd("`r")
+                $pending = $pending.Substring($i + 1)
+                Write-Say ('    ' + $line)
+                if ($line -match 'PITLANE-JOINED') { return 'joined' }
+                if ($line -match 'PITLANE-FAILED: (.*)$') {
+                    $failures++
+                    $script:LastFailure = $Matches[1]
+                    if ($line -match 'not retrying' -or $failures -ge 3) { return 'failed' }
+                }
+            }
+        }
+        # Nothing at all for 3 minutes: the task never got going (logon refused?). Once it has
+        # written, give the restarts (every minute, and the 5-minute trigger) time.
+        $quiet = 180
+        if ($seen) { $quiet = 420 }
+        if (((Get-Date) - $lastGrowth).TotalSeconds -gt $quiet) {
+            $t = Get-ScheduledTask -TaskName $PitlaneTask -ErrorAction SilentlyContinue
+            if (-not $t -or [string]$t.State -ne 'Running') { return 'stopped' }
+        }
+        Start-Sleep -Seconds 2
+    }
+    return 'timeout'
+}
+
+function Format-TaskResult($Code) {
+    $c = [int64]$Code
+    if ($c -lt 0) { $c += 4294967296 }
+    switch ($c) {
+        0 { return '0 (success)' }
+        267009 { return '0x41301 (running)' }
+        267011 { return '0x41303 (has not run yet)' }
+        2147943726 { return '0x8007052E (logon failure: the account or its password was refused)' }
+        2147942405 { return '0x80070005 (access denied)' }
+        default { return ('0x{0:X8}' -f $c) }
+    }
+}
+
+function Write-ManageHelp {
+    $copy = Join-Path $PitlaneRoot 'install.ps1'
+    Write-Say ('  status:     powershell -NoProfile -ExecutionPolicy Bypass -File "' + $copy + '" -Status')
+    Write-Say ('  uninstall:  powershell -NoProfile -ExecutionPolicy Bypass -File "' + $copy + '" -Uninstall')
+    Write-Say ('  log:        ' + $PitlaneLog)
+}
+
+function Invoke-Install {
+    $s = Read-InstallEnv
+    Write-Step ('Pitlane installer for Windows: server ' + $s.Server + ', this PC ' + $env:COMPUTERNAME + ' (' + (Get-NativeArch) + ', build ' + (Get-WindowsBuild) + ')')
+    Test-Virtualization
+    if (-not (Install-Wsl)) {
+        Write-Say ''
+        Write-Say 'WSL is installed, but Windows must restart to finish.'
+        Write-Say 'Restart this PC, then open PowerShell as administrator and paste the same line again.'
+        return 0
+    }
+    Write-Step ('WSL 2 is ready')
+
+    $null = New-Item -ItemType Directory -Force -Path $PitlaneRoot
+    $pw = Set-Account
+    try {
+        Write-Step ('Writing ' + $PitlaneRoot)
+        Set-RootAcl
+        $runner = Join-Path $PitlaneRoot 'pitlane-wsl.ps1'
+        $cmd = Join-Path $PitlaneRoot 'pitlane-wsl.cmd'
+        Write-Utf8File $runner ($RunnerScript -replace "`r`n", "`n")
+        Write-Utf8File $cmd $RunnerCmd
+        Protect-File $runner -AccountReads
+        Protect-File $cmd -AccountReads
+        $null = Save-InstallerCopy $s.JoinUrl
+        # A fresh join.env starts the attempts again.
+        Remove-Item -LiteralPath (Join-Path $PitlaneRoot 'join.env.failed'), (Join-Path $PitlaneRoot 'join.attempts') -Force -ErrorAction SilentlyContinue
+        $envLines = @(
+            '# Written by the Pitlane installer; deleted by pitlane-wsl.ps1 once the machine has joined.',
+            ('PITLANE_SERVER=' + $s.Server),
+            ('PITLANE_JOIN_URL=' + $s.JoinUrl),
+            ('PITLANE_JOIN_CODE=' + $s.JoinCode),
+            ('PITLANE_INSTALL_ARGS=' + ($s.Args -join ' '))
+        )
+        Write-Utf8File (Join-Path $PitlaneRoot 'join.env') (($envLines -join "`r`n") + "`r`n")
+
+        Stop-PitlaneTask
+        Write-Step ('Registering the scheduled task ' + $PitlaneTask + ' (runs as ' + $PitlaneAccount + ' at startup, whether anyone is logged on or not)')
+        Register-PitlaneTask $pw
+    } finally {
+        $pw = $null
+    }
+    $offset = Get-LogSize
+    Start-ScheduledTask -TaskName $PitlaneTask
+    Write-Step 'Started. Following install.log (the first run downloads Ubuntu and installs Docker and Tailscale: 5 to 15 minutes)'
+
+    $result = Watch-Log $offset
+    Write-Say ''
+    switch ($result) {
+        'joined' {
+            Write-Say 'Pitlane machine ready.'
+            Write-Say '  It appears on the server''s Machines page under this PC''s name.'
+            Write-Say ('  It runs in the WSL distro "' + $PitlaneDistro + '" of the hidden account ' + $PitlaneAccount + ', started by the task ' + $PitlaneTask + ' at every startup:')
+            Write-Say '  it works with nobody logged in to Windows. Keep the PC on and plugged in, and sleep off if it should take jobs.'
+            Write-ManageHelp
+            return 0
+        }
+        'failed' {
+            Write-Say ('The machine did not join: ' + $script:LastFailure)
+            Write-ManageHelp
+            return 1
+        }
+        'stopped' {
+            $info = Get-ScheduledTaskInfo -TaskName $PitlaneTask -ErrorAction SilentlyContinue
+            $res = 'unknown'
+            if ($info) { $res = Format-TaskResult $info.LastTaskResult }
+            Write-Say ('The task ' + $PitlaneTask + ' is not running and has written nothing for minutes (last result ' + $res + ').')
+            Write-Say '  Check Task Scheduler (taskschd.msc), task Pitlane, History; and that nothing blocks "Log on as a batch job" for local accounts.'
+            Write-ManageHelp
+            return 1
+        }
+        default {
+            Write-Say 'Still not joined after 30 minutes. The task keeps working in the background; check on it later:'
+            Write-ManageHelp
+            return 1
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------------------------
+
+function Invoke-Status {
+    $t = Get-ScheduledTask -TaskName $PitlaneTask -ErrorAction SilentlyContinue
+    if (-not $t) {
+        Write-Say ('Task ' + $PitlaneTask + ': not installed')
+    } else {
+        $info = Get-ScheduledTaskInfo -TaskName $PitlaneTask
+        Write-Say ('Task ' + $PitlaneTask + ': ' + $t.State + ', last run ' + $info.LastRunTime + ', last result ' + (Format-TaskResult $info.LastTaskResult))
+    }
+    $u = Get-LocalUser -Name $PitlaneAccount -ErrorAction SilentlyContinue
+    if ($u) { Write-Say ('Account ' + $PitlaneAccount + ': present, ' + $(if ($u.Enabled) { 'enabled' } else { 'disabled' })) } else { Write-Say ('Account ' + $PitlaneAccount + ': not present') }
+    # The distro is registered for the account pitlane, so `wsl -l` here would not list it. Its
+    # registration is in that account's registry (loaded while the task runs); its disk is in
+    # C:\ProgramData\Pitlane\distro.
+    $registered = $null
+    if ($u) {
+        $key = 'Registry::HKEY_USERS\' + $u.SID.Value + '\Software\Microsoft\Windows\CurrentVersion\Lxss'
+        if (Test-Path -LiteralPath $key) { $registered = Get-DistroRegistered $key }
+    }
+    $vhdx = Join-Path $PitlaneRoot 'distro\ext4.vhdx'
+    $disk = 'no disk'
+    if (Test-Path -LiteralPath $vhdx) { $disk = ('disk ' + $vhdx + ', ' + [math]::Round((Get-Item -LiteralPath $vhdx).Length / 1GB, 1) + ' GB') }
+    if ($null -eq $registered) {
+        Write-Say ('Distro ' + $PitlaneDistro + ': registration not readable (the account is not logged on); ' + $disk)
+    } elseif ($registered) {
+        Write-Say ('Distro ' + $PitlaneDistro + ': registered; ' + $disk)
+    } else {
+        Write-Say ('Distro ' + $PitlaneDistro + ': not registered; ' + $disk)
+    }
+    foreach ($f in @('join.env', 'join.env.failed')) {
+        if (Test-Path -LiteralPath (Join-Path $PitlaneRoot $f)) { Write-Say ($f + ': present' + $(if ($f -eq 'join.env') { ' (not joined yet)' } else { ' (join gave up: paste the install line again)' })) }
+    }
+    if (Test-Path -LiteralPath $PitlaneLog) {
+        $marks = @(Select-String -LiteralPath $PitlaneLog -Pattern 'PITLANE-(JOINED|FAILED)' -ErrorAction SilentlyContinue)
+        if ($marks.Count -gt 0) { Write-Say ('Last result: ' + $marks[$marks.Count - 1].Line) }
+        Write-Say ('Last lines of ' + $PitlaneLog + ':')
+        Get-Content -LiteralPath $PitlaneLog -Tail 25 | ForEach-Object { Write-Say ('    ' + $_) }
+    } else {
+        Write-Say ($PitlaneLog + ': none yet')
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# Uninstall
+# ---------------------------------------------------------------------------------------------
+
+# Remove-Distro unregisters the distro. It belongs to the account pitlane, so it runs
+# `wsl.exe --unregister pitlane` as that account, in a one-off task.
+function Remove-Distro {
+    $pw = Get-RandomPassword
+    try {
+        Set-LocalUser -Name $PitlaneAccount -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
+        $action = New-ScheduledTaskAction -Execute $PitlaneWsl -Argument ('--unregister ' + $PitlaneDistro)
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        $null = Register-ScheduledTask -TaskName $PitlaneUninstallTask -TaskPath '\' -Action $action -Settings $settings `
+            -User ($env:COMPUTERNAME + '\' + $PitlaneAccount) -Password $pw -RunLevel Limited -Force
+    } finally {
+        $pw = $null
+    }
+    try {
+        $before = (Get-ScheduledTaskInfo -TaskName $PitlaneUninstallTask).LastRunTime
+        Start-ScheduledTask -TaskName $PitlaneUninstallTask
+        $deadline = (Get-Date).AddMinutes(10)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            $t = Get-ScheduledTask -TaskName $PitlaneUninstallTask
+            $info = Get-ScheduledTaskInfo -TaskName $PitlaneUninstallTask
+            if ([string]$t.State -ne 'Running' -and $info.LastRunTime -ne $before -and $info.LastTaskResult -ne 267009) {
+                if ($info.LastTaskResult -eq 0) {
+                    Write-Step ('Unregistered the WSL distro ' + $PitlaneDistro)
+                } else {
+                    Write-Warn ('wsl.exe --unregister ' + $PitlaneDistro + ' as ' + $PitlaneAccount + ' ended with ' + (Format-TaskResult $info.LastTaskResult) + ' (fine if the distro was never imported)')
+                }
+                return
+            }
+        }
+        Write-Warn 'unregistering the distro did not finish within 10 minutes'
+    } finally {
+        Unregister-ScheduledTask -TaskName $PitlaneUninstallTask -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-Uninstall {
+    Write-Step 'Removing Pitlane from this PC'
+    if (Get-ScheduledTask -TaskName $PitlaneTask -ErrorAction SilentlyContinue) {
+        Stop-PitlaneTask
+        Unregister-ScheduledTask -TaskName $PitlaneTask -Confirm:$false
+        Write-Step ('Removed the scheduled task ' + $PitlaneTask)
+    }
+    $sid = Get-AccountSid
+    if ($sid) {
+        Remove-Distro
+        # The account's logon session can take a moment to end after its tasks.
+        $profileGone = $false
+        for ($i = 0; $i -lt 30 -and -not $profileGone; $i++) {
+            $p = Get-CimInstance Win32_UserProfile -Filter ("SID='" + $sid.Value + "'") -ErrorAction SilentlyContinue
+            if (-not $p) { $profileGone = $true; break }
+            if (-not $p.Loaded) {
+                try { $p | Remove-CimInstance -ErrorAction Stop; $profileGone = $true; Write-Step ('Removed the profile of ' + $PitlaneAccount) } catch { $null = $_ }
+            }
+            if (-not $profileGone) { Start-Sleep -Seconds 2 }
+        }
+        if (-not $profileGone) { Write-Warn ('could not remove the profile of ' + $PitlaneAccount + ' (still in use); remove it after a restart: System Properties, Advanced, User Profiles') }
+        Initialize-Lsa
+        try { [PitlaneSetup.Lsa]::RemoveAllRights((Get-SidBinary $sid)) } catch { Write-Warn ('could not remove the user rights of ' + $PitlaneAccount + ': ' + $_.Exception.Message) }
+        Remove-LocalUser -SID $sid
+        Write-Step ('Removed the account ' + $PitlaneAccount)
+    }
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name $PitlaneAccount -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $PitlaneRoot) {
+        Set-Location -LiteralPath $env:SystemRoot
+        $gone = $false
+        for ($i = 0; $i -lt 15 -and -not $gone; $i++) {
+            Remove-Item -LiteralPath $PitlaneRoot -Recurse -Force -ErrorAction SilentlyContinue
+            $gone = -not (Test-Path -LiteralPath $PitlaneRoot)
+            if (-not $gone) { Start-Sleep -Seconds 2 }
+        }
+        if ($gone) { Write-Step ('Removed ' + $PitlaneRoot) } else { Write-Warn ('could not remove all of ' + $PitlaneRoot + '; delete it after a restart') }
+    }
+    Write-Say ''
+    Write-Say 'Pitlane is removed from this PC. WSL itself stays installed.'
+    Write-Say '  The server still lists this machine (offline) until an admin runs: pitlane machine remove <name>'
+    Write-Say '  Its Tailscale device stays in the tailnet until it is removed in the Tailscale admin console (Machines).'
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------------------------
+
+function Invoke-Pitlane([bool]$WantUninstall, [bool]$WantStatus) {
+    Set-StrictMode -Version 2
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $action = 'install'
+    if ($env:PITLANE_ACTION) { $action = $env:PITLANE_ACTION.Trim().ToLowerInvariant() }
+    if ($WantUninstall) { $action = 'uninstall' }
+    if ($WantStatus) { $action = 'status' }
+    try {
+        if ($action -notin @('install', 'status', 'uninstall')) { throw ('PITLANE_ACTION must be install, status or uninstall, not ' + $action) }
+        # A 32-bit PowerShell sees SysWOW64 as System32, where there is no wsl.exe.
+        if (-not [Environment]::Is64BitProcess) { throw 'this is 32-bit PowerShell (x86): open "Windows PowerShell" (not x86) as administrator and paste the line again' }
+        if (-not (Test-Admin)) { throw 'run this in PowerShell as administrator (right-click PowerShell, Run as administrator), then paste the line again' }
+        $build = Get-WindowsBuild
+        if ($build -lt 19041) { throw ('Windows build ' + $build + ' is too old: Pitlane needs Windows 10 version 2004 (build 19041) or later, or Windows 11') }
+        $arch = Get-NativeArch
+        if ($arch -ne 'x64' -and $arch -ne 'ARM64') { throw ('unsupported CPU architecture ' + $arch + ': Pitlane needs x64 or ARM64 Windows') }
+        switch ($action) {
+            'status' { return (Invoke-Status) }
+            'uninstall' { return (Invoke-Uninstall) }
+            default { return (Invoke-Install) }
+        }
+    } catch {
+        Write-Host ('error: ' + $_.Exception.Message) -ForegroundColor Red
+        return 1
+    }
+}
+
+# Under `irm ... | iex` this runs in the caller's session: no `exit` there, it would close the
+# window before the message can be read. As a file, the exit code is the result.
+$PitlaneResult = Invoke-Pitlane $Uninstall.IsPresent $Status.IsPresent
+if ($PitlaneSelf) { exit $PitlaneResult }

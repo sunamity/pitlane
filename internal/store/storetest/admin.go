@@ -151,6 +151,13 @@ func testSettings(t *testing.T, e *env) {
 func testMachines(t *testing.T, e *env) {
 	e.project()
 	e.must(e.s.CreateInvite(e.ctx, org, "code1", e.clock.Now().Add(time.Hour), []string{"linux"}, "admin"))
+	// Tailscale keys: a few per unused code, which stays usable.
+	for range 2 {
+		e.must(e.s.TailnetKey(e.ctx, org, "code1", 2))
+	}
+	e.wantCode(e.s.TailnetKey(e.ctx, org, "code1", 2), api.CodeBusy)
+	e.wantCode(e.s.TailnetKey(e.ctx, org, "nope", 2), api.CodeInviteInvalid)
+	e.wantCode(e.s.TailnetKey(e.ctx, "other-org", "code1", 2), api.CodeInviteInvalid)
 	req := api.JoinRequest{Name: "Builder", Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, Labels: []string{"arm64"}, Platform: "linux/arm64", Version: "v0"}
 	m, err := e.s.Join(e.ctx, org, "code1", req, "mtok1")
 	e.must(err)
@@ -165,6 +172,7 @@ func testMachines(t *testing.T, e *env) {
 
 	_, err = e.s.Join(e.ctx, org, "code1", req, "mtok2")
 	e.wantCode(err, api.CodeInviteInvalid)
+	e.wantCode(e.s.TailnetKey(e.ctx, org, "code1", 9), api.CodeInviteInvalid) // used
 	_, err = e.s.Join(e.ctx, org, "nope", req, "mtok2")
 	e.wantCode(err, api.CodeInviteInvalid)
 	e.must(e.s.CreateInvite(e.ctx, org, "code-expired", e.clock.Now().Add(time.Minute), nil, "admin"))

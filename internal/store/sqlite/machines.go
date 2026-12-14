@@ -198,6 +198,29 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 	return out, err
 }
 
+func (s *Store) TailnetKey(ctx context.Context, org, codeHash string, max int) error {
+	return s.tx(ctx, func(t *txn) error {
+		var expires int64
+		var used sql.NullInt64
+		var keys int
+		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, tailnet_keys FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
+			Scan(&expires, &used, &keys)
+		if errors.Is(err, sql.ErrNoRows) || used.Valid || (err == nil && ms(t.now) >= expires) {
+			return api.E(api.CodeInviteInvalid, "ask an admin for a new join link (machines.invite)", "the join code is unknown, used or expired")
+		}
+		if err != nil {
+			return err
+		}
+		if keys >= max {
+			return api.E(api.CodeBusy, "ask an admin for a new join link (machines.invite)", "this join code already got %d Tailscale keys", keys)
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE invites SET tailnet_keys = tailnet_keys + 1 WHERE hash = ?`, codeHash); err != nil {
+			return err
+		}
+		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineTailnetKey, Actor: "join", Data: map[string]any{"n": keys + 1}})
+	})
+}
+
 // addMachine creates a joined machine and its token, under req.Name or the next free variant of
 // it, and emits machine.joined: the end of an invite join and of an approved join request.
 func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, tokenHash string) (api.Machine, error) {

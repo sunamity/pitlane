@@ -141,6 +141,19 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		}
 	}
 	res.Steps = append(res.Steps, c)
+	if s.opts.JoinURL != "" {
+		j := s.opts.JoinURL
+		res.JoinLink = s.joinLink(inv, req)
+		res.TailnetKeys = s.tailscale != nil
+		res.PublicInstallCommand = "curl -fsSL " + shellQuote(j+"/join/install.sh") + " | " + code + " PITLANE_JOIN_URL=" + shellQuote(j) + " sh -s --" + args
+		ps := "$env:PITLANE_SERVER=" + psQuote(server) + "; $env:PITLANE_JOIN_URL=" + psQuote(j) + "; $env:PITLANE_JOIN_CODE=" + psQuote(inv.Code) + ";"
+		if a := strings.TrimSpace(strings.Replace(args, " --server "+shellQuote(server), "", 1)); a != "" {
+			ps += " $env:PITLANE_INSTALL_ARGS=" + psQuote(a) + ";"
+		}
+		res.WindowsCommand = ps + " irm " + j + "/join/install.ps1 | iex"
+		res.Steps = append([]string{"(0) Easiest, from anywhere: send " + res.JoinLink + " to the computer's owner. It shows the one command for Windows, macOS or Linux" +
+			map[bool]string{true: ", and the computer joins the tailnet by itself.", false: "; they sign in to Tailscale once."}[res.TailnetKeys]}, res.Steps...)
+	}
 	res.AgentPrompt = agentPrompt(res, shareLink)
 	if loopbackURL(server) {
 		res.Warning = "the server URL " + server + " is a loopback address that other machines cannot reach: set public_url in serve.yaml to the server's tailnet URL"
@@ -189,6 +202,9 @@ func loopbackURL(server string) bool {
 	a, err := netip.ParseAddr(h)
 	return err == nil && a.Unmap().IsLoopback()
 }
+
+// psQuote quotes s for PowerShell (a single-quoted string: ” stands for ').
+func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // shellQuote quotes s for sh when it holds anything but plain URL and token characters.
 func shellQuote(s string) string {

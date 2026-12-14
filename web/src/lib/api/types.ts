@@ -497,6 +497,12 @@ export interface InviteResult {
   steps?: string[] | null
   agent_prompt?: string
   warning?: string
+  /** The page to send to the computer's owner (serve.yaml join_url); the code is in its fragment. */
+  join_link?: string
+  windows_command?: string
+  public_install_command?: string
+  /** The installer gets a Tailscale key from the server: no sign-in on the machine. */
+  tailnet_keys?: boolean
 }
 
 export interface Token {
