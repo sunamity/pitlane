@@ -156,6 +156,9 @@ func testMachines(t *testing.T, e *env) {
 		e.must(e.s.TailnetKey(e.ctx, org, "code1", 2))
 	}
 	e.wantCode(e.s.TailnetKey(e.ctx, org, "code1", 2), api.CodeBusy)
+	e.must(e.s.UntailnetKey(e.ctx, org, "code1")) // no key came of one
+	e.must(e.s.TailnetKey(e.ctx, org, "code1", 2))
+	e.wantCode(e.s.TailnetKey(e.ctx, org, "code1", 2), api.CodeBusy)
 	e.wantCode(e.s.TailnetKey(e.ctx, org, "nope", 2), api.CodeInviteInvalid)
 	e.wantCode(e.s.TailnetKey(e.ctx, "other-org", "code1", 2), api.CodeInviteInvalid)
 	req := api.JoinRequest{Name: "Builder", Budget: api.Budget{CPUs: 8, Memory: "16GiB"}, Labels: []string{"arm64"}, Platform: "linux/arm64", Version: "v0"}

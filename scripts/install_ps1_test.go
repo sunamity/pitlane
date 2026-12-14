@@ -190,3 +190,99 @@ func TestInstallPS1NoExitUnderIex(t *testing.T) {
 		t.Error("install.ps1 must end with the guarded exit")
 	}
 }
+
+func TestInstallPS1FolderOwnership(t *testing.T) {
+	s := ps1(t)
+	// The account must never get Modify (which includes DELETE) on the root or on state\ itself:
+	// only inherit-only Modify, on what is inside state\.
+	rule := regexp.MustCompile(`FileSystemAccessRule\(([^,]+), '([^']+)'(.*)`)
+	modify := 0
+	for i, line := range strings.Split(s, "\n") {
+		m := rule.FindStringSubmatch(line)
+		if m == nil || strings.Contains(m[1], "Get-Sid") {
+			continue
+		}
+		if strings.Contains(m[2], "Modify") || strings.Contains(m[2], "FullControl") || strings.Contains(m[2], "Delete") {
+			modify++
+			if !strings.Contains(m[3], "PropagationFlags]::InheritOnly") {
+				t.Errorf("line %d gives the account %s beyond inherit-only: %s", i+1, m[2], strings.TrimSpace(line))
+			}
+		}
+	}
+	if modify != 1 {
+		t.Errorf("want exactly one (inherit-only) Modify rule for the account, found %d", modify)
+	}
+	for _, want := range []string{
+		// A pre-made root is refused unless it is a real folder owned by SYSTEM/Administrators.
+		"[IO.FileAttributes]::ReparsePoint",
+		".GetOwner([Security.Principal.SecurityIdentifier])",
+		"Assert-TrustedDir $PitlaneRoot",
+		"Assert-TrustedDir $PitlaneState",
+		// Created with its ACL in one step, owned by Administrators.
+		"[IO.Directory]::CreateDirectory($PitlaneRoot, (Get-DirSecurity))",
+		"$acl.SetOwner((Get-Sid $SidAdministrators))",
+		"$PitlaneState = Join-Path $PitlaneRoot 'state'",
+		"$PitlaneLog = Join-Path $PitlaneState 'install.log'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("install.ps1 lacks %q", want)
+		}
+	}
+	// Windows PowerShell 5.1's Remove-Item -Recurse follows junctions.
+	for _, line := range strings.Split(s[strings.Index(s, "\n'@\n"):], "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && regexp.MustCompile(`(?i)Remove-Item.*-Recurse`).MatchString(line) {
+			t.Errorf("the installer uses Remove-Item -Recurse; use Remove-Tree (does not follow links): %s", strings.TrimSpace(line))
+		}
+	}
+	if strings.Contains(s, "New-Item -ItemType Directory -Force -Path $PitlaneRoot") {
+		t.Error("the root must not be created with New-Item -Force (accepts someone else's folder)")
+	}
+	// The runner writes only in state\.
+	r := runnerScript(t, s)
+	for i, line := range strings.Split(r, "\n") {
+		if strings.Contains(line, "Join-Path $Root ") && !strings.Contains(line, "Join-Path $Root 'state'") {
+			t.Errorf("runner line %d uses a path in the root, not in state\\: %s", i+1, strings.TrimSpace(line))
+		}
+	}
+	for _, want := range []string{"$Log = Join-Path $State 'install.log'", "$JoinEnv = Join-Path $State 'join.env'", "$DistroDir = Join-Path $State 'distro'", "Join-Path $State 'download'"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("the runner lacks %q", want)
+		}
+	}
+	// join.env.failed keeps no join code.
+	if !strings.Contains(r, "'PITLANE_JOIN_CODE=(removed)'") {
+		t.Error("the runner does not scrub the join code from join.env.failed")
+	}
+}
+
+func TestInstallPS1DistroDoesNotMountWindows(t *testing.T) {
+	r := runnerScript(t, ps1(t))
+	if !strings.Contains(r, "'[automount]',\n        'enabled=false',") {
+		t.Error("the runner's wsl.conf does not turn automount off")
+	}
+	// Without /mnt/c the Windows working directory cannot be translated: start in /.
+	if strings.Count(r, "'-u', 'root', '--cd', '/', '--exec'") != 2 {
+		t.Error("both wsl.exe calls into the distro must pass --cd /")
+	}
+}
+
+func TestInstallPS1LogPrintedWithoutControlCharacters(t *testing.T) {
+	s := ps1(t)
+	for _, want := range []string{
+		`function ConvertTo-SafeText([string]$Text) {` + "\n" + `    return ($Text -replace '(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '')`,
+		`$line = ConvertTo-SafeText (`,
+		`Write-Say ('    ' + (ConvertTo-SafeText $_))`,
+		`(ConvertTo-SafeText $marks[$marks.Count - 1].Line)`,
+		`(ConvertTo-SafeText $script:LastFailure)`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("install.ps1 lacks %q", want)
+		}
+	}
+	// Every print of a log line goes through ConvertTo-SafeText.
+	for i, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, "Write-Say") && (strings.Contains(line, "$_)") || strings.Contains(line, ".Line")) && !strings.Contains(line, "ConvertTo-SafeText") {
+			t.Errorf("line %d prints log text unfiltered: %s", i+1, strings.TrimSpace(line))
+		}
+	}
+}

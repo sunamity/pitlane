@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -20,9 +21,9 @@ import (
 // for its join code.
 
 const (
-	// tailnetKeyBurst and tailnetKeyRefill limit join.tailnet_key server-wide, before the code is
-	// looked up: behind a tunnel every request has the tunnel's address, so a per-source limit
-	// would be one limit anyway.
+	// tailnetKeyBurst and tailnetKeyRefill limit the keys join.tailnet_key gets server-wide, for
+	// valid codes only (behind a tunnel every request has the tunnel's address, so a per-source
+	// limit would be one limit anyway).
 	tailnetKeyBurst  = 6
 	tailnetKeyRefill = 10 * time.Minute
 	maxTailnetKeyReq = 1 << 10
@@ -85,9 +86,6 @@ func (s *Server) joinTailnetKey(c *call) (any, error) {
 		return nil, api.E(api.CodeNotFound, "sign in to Tailscale on the machine instead, or set tailscale in serve.yaml",
 			"this server gives out no Tailscale keys")
 	}
-	if !s.tailnetKeyBuckets.take("all", s.now()) {
-		return nil, api.E(api.CodeBusy, "retry in a few minutes", "too many Tailscale key requests; at most %d at once, then one per %s", tailnetKeyBurst, tailnetKeyRefill)
-	}
 	var req api.TailnetKeyRequest
 	if err := decode(c, &req, maxTailnetKeyReq); err != nil {
 		return nil, err
@@ -95,12 +93,20 @@ func (s *Server) joinTailnetKey(c *call) (any, error) {
 	if req.Code == "" {
 		return nil, api.E(api.CodeInviteInvalid, "open the join link you were sent", "a join code is required")
 	}
-	if err := s.store.TailnetKey(c.r.Context(), c.org(), hashSecret(strings.TrimSpace(req.Code)), api.TailnetKeysPerInvite); err != nil {
+	// The code first: only a valid one spends the server-wide limit, so requests without one
+	// cannot keep real joins from getting keys. Codes are random, so guessing one is hopeless.
+	ctx, hash := c.r.Context(), hashSecret(strings.TrimSpace(req.Code))
+	if err := s.store.TailnetKey(ctx, c.org(), hash, api.TailnetKeysPerInvite); err != nil {
 		return nil, err
 	}
 	now := s.now()
-	key, err := s.tailscale.authKey(c.r.Context(), now)
+	if !s.tailnetKeyBuckets.take("all", now) {
+		s.store.UntailnetKey(context.WithoutCancel(ctx), c.org(), hash)
+		return nil, api.E(api.CodeBusy, "retry in a few minutes", "too many Tailscale key requests; at most %d at once, then one per %s", tailnetKeyBurst, tailnetKeyRefill)
+	}
+	key, err := s.tailscale.authKey(ctx, now)
 	if err != nil {
+		s.store.UntailnetKey(context.WithoutCancel(ctx), c.org(), hash) // the code keeps its tries
 		s.log.Error("tailscale auth key", "err", err)
 		return nil, api.E(api.CodeInternal, "ask the server's admin to check serve.yaml tailscale (the OAuth client, its auth_keys scope and tags)", "the server could not get a Tailscale key")
 	}

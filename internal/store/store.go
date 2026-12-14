@@ -151,6 +151,8 @@ type Store interface {
 	// machine.tailnet_key; at most max per invite (busy past it), invite_invalid for an unknown,
 	// used or expired code. The code is not used up.
 	TailnetKey(ctx context.Context, org, codeHash string, max int) error
+	// UntailnetKey gives back a count TailnetKey took, when no key came of it.
+	UntailnetKey(ctx context.Context, org, codeHash string) error
 	Machines(ctx context.Context, org string) ([]api.Machine, error)
 	// TouchMachine records a lease poll: last seen, and budget/labels/version when given. The
 	// budget is the machine's own (MachineBudget); a budget set on the server stays in force.

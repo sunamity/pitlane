@@ -85,7 +85,7 @@ func TestJoinLink(t *testing.T) {
 		t.Fatalf("join link: %+v", inv)
 	}
 	for _, want := range []string{"$env:PITLANE_JOIN_CODE='" + inv.Code + "'", "$env:PITLANE_SERVER='http://pitlane.example.ts.net:7420'",
-		"$env:PITLANE_INSTALL_ARGS='--cpus 4 --memory 8GiB'", "irm https://pitlane.example.com/join/install.ps1 | iex"} {
+		"$env:PITLANE_INSTALL_ARGS='--cpus 4 --memory 8GiB'", "irm 'https://pitlane.example.com/join/install.ps1' | iex", "-bor 3072"} {
 		if !strings.Contains(inv.WindowsCommand, want) {
 			t.Fatalf("windows command lacks %q: %s", want, inv.WindowsCommand)
 		}
@@ -133,14 +133,25 @@ func TestJoinLink(t *testing.T) {
 	}
 	resp, data = post(t, ui.URL+"/join/tailnet-key", api.TailnetKeyRequest{Code: "plj_nope"})
 	h.wantError("unknown code", resp, data, api.CodeInviteInvalid)
-	// The server-wide limit holds before any code is looked up (6 at once).
-	for range 2 {
+	// Requests without a valid code do not spend the server-wide limit (6 at once): a real
+	// code still gets a key after many of them.
+	for range 20 {
 		post(t, ui.URL+"/join/tailnet-key", api.TailnetKeyRequest{Code: "plj_nope"})
 	}
-	resp, data = post(t, ui.URL+"/join/tailnet-key", api.TailnetKeyRequest{Code: "plj_nope"})
+	var inv2 api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv2)
+	for range 3 {
+		if resp, data := post(t, ui.URL+"/join/tailnet-key", api.TailnetKeyRequest{Code: inv2.Code}); resp.StatusCode != 200 {
+			t.Fatalf("key after junk requests: %d %s", resp.StatusCode, data)
+		}
+	}
+	// The 7th valid request server-wide waits, and does not use up one of the code's tries.
+	var inv3 api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv3)
+	resp, data = post(t, ui.URL+"/join/tailnet-key", api.TailnetKeyRequest{Code: inv3.Code})
 	h.wantError("rate limit", resp, data, api.CodeBusy)
-	if keys.Load() != 3 {
-		t.Fatalf("keys minted: %d", keys.Load())
+	if !strings.Contains(string(data), "too many") || keys.Load() != 6 {
+		t.Fatalf("limit: %s, keys %d", data, keys.Load())
 	}
 	var m api.JoinResult
 	h.call("POST", "/v1/machines/join", "", api.JoinRequest{Code: inv.Code, Name: "pc", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Platform: "linux/amd64", Version: "test"}, &m)
@@ -179,12 +190,14 @@ func TestJoinPageOff(t *testing.T) {
 func TestLoadConfigJoin(t *testing.T) {
 	dir := t.TempDir()
 	for body, want := range map[string]string{
-		"join_url: http://x.example.com\n":      "join_url",
-		"join_url: https://x.example.com/sub\n": "join_url",
-		"tailscale: {oauth_client_id: a}\n":     "needs join_url",
-		"join_url: https://x.example.com\ntailscale: {oauth_client_id: a, oauth_client_secret_file: /f}\n":                              "tags",
-		"join_url: https://x.example.com\ntailscale: {oauth_client_id: a, oauth_client_secret_file: /f, tags: [pitlane]}\n":             "tag:",
-		"join_url: https://x.example.com\ntailscale: {oauth_client_id: a, oauth_client_secret_file: /f, tags: [tag:pitlane-machine]}\n": "",
+		"join_url: http://x.example.com\n":                                    "join_url",
+		"join_url: https://x.example.com/sub\n":                               "join_url",
+		"tailscale: {oauth_client_id: a}\n":                                   "needs join_url",
+		"join_url: https://x.example.com\n":                                   "needs public_url",
+		"public_url: http://p:7420\njoin_url: https://a$(calc).example.com\n": "join_url",
+		"public_url: http://p:7420\njoin_url: https://x.example.com\ntailscale: {oauth_client_id: a, oauth_client_secret_file: /f}\n":                                   "tags",
+		"public_url: http://p:7420\njoin_url: https://x.example.com\ntailscale: {oauth_client_id: a, oauth_client_secret_file: /f, tags: [pitlane]}\n":                  "tag:",
+		"public_url: http://p:7420\njoin_url: https://x.example.com:8443\ntailscale: {oauth_client_id: a, oauth_client_secret_file: /f, tags: [tag:pitlane-machine]}\n": "",
 	} {
 		p := filepath.Join(dir, "serve.yaml")
 		os.WriteFile(p, []byte(body), 0o644)

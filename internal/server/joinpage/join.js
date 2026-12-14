@@ -29,10 +29,12 @@
   var shArgs = args.length ? " " + args.join(" ") : "";
   var sh = "curl -fsSL " + sq(join + "/join/install.sh") + " | PITLANE_JOIN_CODE=" + sq(code) +
     " PITLANE_JOIN_URL=" + sq(join) + " sh -s -- --server " + sq(server) + shArgs;
-  var ps = "$env:PITLANE_SERVER=" + pq(server) + "; $env:PITLANE_JOIN_URL=" + pq(join) +
+  // Windows PowerShell 5.1 may default to TLS 1.0, which tunnels refuse: add TLS 1.2 (3072).
+  var ps = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; " +
+    "$env:PITLANE_SERVER=" + pq(server) + "; $env:PITLANE_JOIN_URL=" + pq(join) +
     "; $env:PITLANE_JOIN_CODE=" + pq(code) + ";" +
     (args.length ? " $env:PITLANE_INSTALL_ARGS=" + pq(args.join(" ")) + ";" : "") +
-    " irm " + join + "/join/install.ps1 | iex";
+    " irm " + pq(join + "/join/install.ps1") + " | iex";
   document.getElementById("cmd-windows").textContent = ps;
   document.getElementById("cmd-mac").textContent = sh;
   document.getElementById("cmd-linux").textContent = sh;

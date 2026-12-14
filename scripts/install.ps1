@@ -12,7 +12,9 @@
 #   - installs WSL if needed (then asks for a reboot: paste the same line again afterwards);
 #   - creates a hidden local account "pitlane" (not an administrator) with a random password that
 #     is never shown or saved; only Task Scheduler keeps it. Re-running sets a new one;
-#   - writes C:\ProgramData\Pitlane (runner script, join.env, install.log);
+#   - writes C:\ProgramData\Pitlane: the runner script and a copy of this installer, which only
+#     SYSTEM and Administrators may change, and state\ (join.env, install.log, the distro's
+#     disk), the only place the account pitlane may write;
 #   - registers the scheduled task "Pitlane" that runs pitlane-wsl.ps1 as that account at
 #     startup, whether anyone is logged on or not. The runner imports Ubuntu 24.04 as the distro
 #     "pitlane" (once), runs install.sh in it while join.env exists, and keeps the distro running.
@@ -45,7 +47,8 @@ $PitlaneTask = 'Pitlane'
 $PitlaneUninstallTask = 'Pitlane-Uninstall'
 $PitlaneAccount = 'pitlane'
 $PitlaneDistro = 'pitlane'
-$PitlaneLog = Join-Path $PitlaneRoot 'install.log'
+$PitlaneState = Join-Path $PitlaneRoot 'state'
+$PitlaneLog = Join-Path $PitlaneState 'install.log'
 $PitlaneWsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $SidSystem = 'S-1-5-18'
 $SidAdministrators = 'S-1-5-32-544'
@@ -64,23 +67,26 @@ $RunnerScript = @'
 # startup and every 5 minutes (ignored while it runs). It
 #   1. writes %USERPROFILE%\.wslconfig so WSL never stops the VM for idleness;
 #   2. imports Ubuntu 24.04 as the WSL distro "pitlane" unless this account has it;
-#   3. keeps /etc/wsl.conf in the distro: systemd on, root the default user;
+#   3. keeps /etc/wsl.conf in the distro: systemd on, root the default user, Windows drives not
+#      mounted (nothing here needs /mnt/c);
 #   4. while join.env exists: runs the Linux installer (install.sh --yes) in the distro with the
 #      join values in its environment; logs PITLANE-JOINED and deletes join.env on success.
 #      After 3 failures with the same join.env it renames it join.env.failed and stops trying;
 #   5. keeps the distro running (sleep infinity) until that ends, then exits 1 so the task
 #      starts it again.
-# A failure logs "PITLANE-FAILED: reason" and exits 1.
+# A failure logs "PITLANE-FAILED: reason" and exits 1. It writes only in state\ (the one folder
+# this account may change; the folder above is the administrators').
 
 $ErrorActionPreference = 'Continue'
 Set-StrictMode -Version 2
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Log = Join-Path $Root 'install.log'
-$JoinEnv = Join-Path $Root 'join.env'
-$Attempts = Join-Path $Root 'join.attempts'
+$State = Join-Path $Root 'state'
+$Log = Join-Path $State 'install.log'
+$JoinEnv = Join-Path $State 'join.env'
+$Attempts = Join-Path $State 'join.attempts'
 $Distro = 'pitlane'
-$DistroDir = Join-Path $Root 'distro'
+$DistroDir = Join-Path $State 'distro'
 $Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 $MaxJoinAttempts = 3
@@ -141,7 +147,7 @@ function Invoke-InDistro([string]$Name, [string[]]$Lines, [string[]]$ScriptArgs 
     $names = @('PITLANE_STEP') + $ExtraEnv
     $env:WSLENV = (($names | ForEach-Object { $_ + '/u' }) -join ':')
     $sh = 'umask 077; mkdir -p /root/.pitlane; printf %s $PITLANE_STEP | base64 -d >/root/.pitlane/' + $Name + '.sh; exec /bin/sh /root/.pitlane/' + $Name + '.sh $*'
-    $argList = @('-d', $Distro, '-u', 'root', '--exec', '/bin/sh', '-c', $sh, $Name) + $ScriptArgs
+    $argList = @('-d', $Distro, '-u', 'root', '--cd', '/', '--exec', '/bin/sh', '-c', $sh, $Name) + $ScriptArgs
     try {
         return (Invoke-Logged $Wsl $argList)
     } finally {
@@ -241,7 +247,7 @@ function Install-Distro {
         Add-LogLine ('  could not register it; moving it aside as ' + $aside)
         Move-Item -LiteralPath $vhdx -Destination $aside -Force
     }
-    $dl = Join-Path $Root 'download'
+    $dl = Join-Path $State 'download'
     $image = Get-UbuntuImage $dl
     $null = New-Item -ItemType Directory -Force -Path $DistroDir
     Add-LogLine ('Importing the WSL distro ' + $Distro + ' into ' + $DistroDir)
@@ -272,7 +278,15 @@ function Set-WslConf {
         'systemd=true',
         '',
         '[user]',
-        'default=root'
+        'default=root',
+        '',
+        '# No C:\ (or any Windows drive) under /mnt: nothing in the distro needs Windows files.',
+        '# Interop stays on (WSLENV carries the join values in); Windows paths stay off $PATH.',
+        '[automount]',
+        'enabled=false',
+        '',
+        '[interop]',
+        'appendWindowsPath=false'
     )
     $env:PITLANE_WSLCONF = [Convert]::ToBase64String($Utf8.GetBytes(($conf -join "`n") + "`n"))
     $lines = @(
@@ -399,11 +413,12 @@ function Invoke-Join {
     }
     $failures++
     if ($failures -ge $MaxJoinAttempts) {
+        # join.env.failed keeps the rest for diagnostics, not the join code.
         $failed = $JoinEnv + '.failed'
-        Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
-        Move-Item -LiteralPath $JoinEnv -Destination $failed -Force
-        Remove-Item -LiteralPath $Attempts -Force -ErrorAction SilentlyContinue
-        Add-LogLine ('PITLANE-FAILED: ' + $reason + ' (attempt ' + $failures + ' of ' + $MaxJoinAttempts + '; join.env renamed to join.env.failed, not retrying: paste the install line again, with a new join code if it was the code)')
+        $kept = @([IO.File]::ReadAllLines($JoinEnv) | ForEach-Object { if ($_ -match '^PITLANE_JOIN_CODE=') { 'PITLANE_JOIN_CODE=(removed)' } else { $_ } })
+        [IO.File]::WriteAllText($failed, (($kept -join "`r`n") + "`r`n"), $Utf8)
+        Remove-Item -LiteralPath $JoinEnv, $Attempts -Force -ErrorAction SilentlyContinue
+        Add-LogLine ('PITLANE-FAILED: ' + $reason + ' (attempt ' + $failures + ' of ' + $MaxJoinAttempts + '; join.env renamed to join.env.failed without the join code, not retrying: paste the install line again, with a new join code if it was the code)')
         return
     }
     [IO.File]::WriteAllText($Attempts, $hash + "`r`n" + $failures + "`r`n", $Utf8)
@@ -420,7 +435,7 @@ try {
     Wait-Systemd
     if (Test-Path -LiteralPath $JoinEnv) { Invoke-Join }
     Add-LogLine 'Keeping the distro running'
-    $code = Invoke-Logged $Wsl @('-d', $Distro, '-u', 'root', '--exec', '/bin/sleep', 'infinity')
+    $code = Invoke-Logged $Wsl @('-d', $Distro, '-u', 'root', '--cd', '/', '--exec', '/bin/sleep', 'infinity')
     Add-LogLine ('The distro stopped (exit code ' + $code + '); the task starts it again')
     exit 1
 } catch {
@@ -745,24 +760,123 @@ function Test-Virtualization {
     } catch { $null = $_ }
 }
 
-function Set-RootAcl {
-    $null = New-Item -ItemType Directory -Force -Path $PitlaneRoot
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetAccessRuleProtection($true, $false)
-    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-    $none = [Security.AccessControl.PropagationFlags]::None
-    foreach ($sid in @($SidSystem, $SidAdministrators)) {
-        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $sid), 'FullControl', $inherit, $none, 'Allow')))
-    }
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-AccountSid), 'Modify', $inherit, $none, 'Allow')))
-    Set-Acl -LiteralPath $PitlaneRoot -AclObject $acl
+# The folders. Any member of Users may create a folder in C:\ProgramData, so the root may be there
+# before this script: a folder (or a link to one, e.g. to C:\Windows\System32) that someone else
+# controls. A root that is a link, or that is not owned by SYSTEM or an administrator, is refused.
+# The root is created with its final ACL in one step, owned by Administrators:
+#   root\     SYSTEM, Administrators: full control; pitlane: read and execute (no delete, no write)
+#   state\    the same, and pitlane: write (not delete) on the folder itself, modify inside it
+# so the account can neither rename nor delete the root, state\ or the scripts that run as it or as
+# an administrator. It can turn an empty state\ into a link, so that is checked wherever state\ is
+# used.
+
+# Get-PathAttribute: a path's own attributes, not a link target's (GetFileAttributesEx does not
+# follow reparse points, and works on broken links); $null if there is nothing there.
+function Get-PathAttribute([string]$Path) {
+    try { return [IO.File]::GetAttributes($Path) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $null }
 }
 
-# Protect-File: SYSTEM and Administrators only, plus read for pitlane if asked: the scripts the
-# task runs, and the copy of this installer that administrators run, are not the account's to
-# change.
+function Test-ReparsePoint([string]$Path) {
+    $a = Get-PathAttribute $Path
+    return ($null -ne $a -and ($a -band [IO.FileAttributes]::ReparsePoint))
+}
+
+# Assert-TrustedDir: PATH is a real folder (not a link, not a file), owned by SYSTEM,
+# Administrators or the administrator running this.
+function Assert-TrustedDir([string]$Path) {
+    $a = Get-PathAttribute $Path
+    if ($null -eq $a) { throw ($Path + ' is missing') }
+    if ($a -band [IO.FileAttributes]::ReparsePoint) { throw ($Path + ' is a link (junction or symbolic link), not a folder: someone may be redirecting this installer. Check it, delete the link (rmdir "' + $Path + '"), then run this again') }
+    if (-not ($a -band [IO.FileAttributes]::Directory)) { throw ($Path + ' is a file, not a folder; delete it, then run this again') }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
+    $trusted = @($SidSystem, $SidAdministrators, [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    if ($trusted -notcontains $owner.Value) {
+        $name = $owner.Value
+        try { $name = $owner.Translate([Security.Principal.NTAccount]).Value } catch { $null = $_ }
+        throw ($Path + ' already exists and is owned by ' + $name + ', not by SYSTEM or Administrators: someone else made it. Check it, delete it, then run this again')
+    }
+}
+
+function Get-DirSecurity([switch]$State) {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner((Get-Sid $SidAdministrators))
+    $acl.SetAccessRuleProtection($true, $false)
+    $all = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [Security.AccessControl.PropagationFlags]::None
+    foreach ($sid in @($SidSystem, $SidAdministrators)) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $sid), 'FullControl', $all, $none, 'Allow')))
+    }
+    $account = Get-AccountSid
+    if (-not $State) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account, 'ReadAndExecute', $all, $none, 'Allow')))
+    } else {
+        # The folder itself: list, create files and folders; no DELETE (no renaming state\).
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account, 'ReadAndExecute, Write', [Security.AccessControl.InheritanceFlags]::None, $none, 'Allow')))
+        # Everything in it: modify.
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($account, 'Modify', $all, [Security.AccessControl.PropagationFlags]::InheritOnly, 'Allow')))
+    }
+    return $acl
+}
+
+# Initialize-PitlaneDir: the root and state\ (needs the account). A state\ that is a link is removed
+# (the link, not what it points to) and made again.
+function Initialize-PitlaneDir {
+    if ($null -eq (Get-PathAttribute $PitlaneRoot)) {
+        # Created with its ACL: there is no moment in which others may write in it. If someone
+        # made it in between, this returns their folder, and the check below refuses it.
+        $null = [IO.Directory]::CreateDirectory($PitlaneRoot, (Get-DirSecurity))
+    }
+    Assert-TrustedDir $PitlaneRoot
+    Set-Acl -LiteralPath $PitlaneRoot -AclObject (Get-DirSecurity)
+    if (Test-ReparsePoint $PitlaneState) {
+        Write-Warn ($PitlaneState + ' was a link; removing the link and making the folder again')
+        [IO.Directory]::Delete($PitlaneState, $false)
+    }
+    if ($null -eq (Get-PathAttribute $PitlaneState)) {
+        $null = [IO.Directory]::CreateDirectory($PitlaneState, (Get-DirSecurity -State))
+    }
+    Assert-TrustedDir $PitlaneState
+    Set-Acl -LiteralPath $PitlaneState -AclObject (Get-DirSecurity -State)
+}
+
+# Test-StateDir: may an administrator read and write in state\? (A real folder, not a link.)
+function Test-StateDir {
+    $a = Get-PathAttribute $PitlaneState
+    return ($null -ne $a -and ($a -band [IO.FileAttributes]::Directory) -and -not ($a -band [IO.FileAttributes]::ReparsePoint))
+}
+
+# Remove-Tree: deletes PATH and everything in it without following links: a junction or
+# symbolic link is removed itself, never what it points to. (Windows PowerShell 5.1's
+# Remove-Item -Recurse follows junctions.)
+function Remove-Tree([string]$Path) {
+    $a = Get-PathAttribute $Path
+    if ($null -eq $a) { return }
+    if ($a -band [IO.FileAttributes]::ReparsePoint) {
+        if ($a -band [IO.FileAttributes]::Directory) { [IO.Directory]::Delete($Path, $false) } else { [IO.File]::Delete($Path) }
+        return
+    }
+    if ($a -band [IO.FileAttributes]::Directory) {
+        foreach ($e in @([IO.Directory]::GetFileSystemEntries($Path))) { Remove-Tree $e }
+        [IO.Directory]::Delete($Path, $false)
+        return
+    }
+    if ($a -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal) }
+    [IO.File]::Delete($Path)
+}
+
+# ConvertTo-SafeText: install.log is written by the account pitlane (and by what runs in the
+# distro): drop control and format characters (escape sequences, bidi overrides) but tabs before
+# an administrator's console shows it.
+function ConvertTo-SafeText([string]$Text) {
+    return ($Text -replace '(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '')
+}
+
+# Protect-File: owned by Administrators; SYSTEM and Administrators only, plus read for pitlane if
+# asked: the scripts the task runs, and the copy of this installer that administrators run, are
+# not the account's to change.
 function Protect-File([string]$Path, [switch]$AccountReads) {
     $acl = New-Object Security.AccessControl.FileSecurity
+    $acl.SetOwner((Get-Sid $SidAdministrators))
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($sid in @($SidSystem, $SidAdministrators)) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((Get-Sid $sid), 'FullControl', 'Allow')))
@@ -841,7 +955,7 @@ function Stop-PitlaneTask {
 }
 
 function Get-LogSize {
-    if (Test-Path -LiteralPath $PitlaneLog) { return (Get-Item -LiteralPath $PitlaneLog).Length }
+    if ((Test-StateDir) -and (Test-Path -LiteralPath $PitlaneLog)) { return (Get-Item -LiteralPath $PitlaneLog).Length }
     return 0
 }
 
@@ -857,7 +971,7 @@ function Watch-Log([long]$Offset) {
     $script:LastFailure = $null
     $utf8 = New-Object Text.UTF8Encoding $false
     while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $PitlaneLog) {
+        if ((Test-StateDir) -and -not (Test-ReparsePoint $PitlaneLog) -and (Test-Path -LiteralPath $PitlaneLog)) {
             $fs = $null
             try {
                 $fs = [IO.File]::Open($PitlaneLog, 'Open', 'Read', 'ReadWrite, Delete')
@@ -877,7 +991,7 @@ function Watch-Log([long]$Offset) {
                 if ($fs) { $fs.Close() }
             }
             while (($i = $pending.IndexOf("`n")) -ge 0) {
-                $line = $pending.Substring(0, $i).TrimEnd("`r")
+                $line = ConvertTo-SafeText ($pending.Substring(0, $i).TrimEnd("`r"))
                 $pending = $pending.Substring($i + 1)
                 Write-Say ('    ' + $line)
                 if ($line -match 'PITLANE-JOINED') { return 'joined' }
@@ -933,11 +1047,12 @@ function Invoke-Install {
     }
     Write-Step ('WSL 2 is ready')
 
-    $null = New-Item -ItemType Directory -Force -Path $PitlaneRoot
+    # Checked before anything else is done (Initialize-PitlaneDir checks again).
+    if ($null -ne (Get-PathAttribute $PitlaneRoot)) { Assert-TrustedDir $PitlaneRoot }
     $pw = Set-Account
     try {
         Write-Step ('Writing ' + $PitlaneRoot)
-        Set-RootAcl
+        Initialize-PitlaneDir
         $runner = Join-Path $PitlaneRoot 'pitlane-wsl.ps1'
         $cmd = Join-Path $PitlaneRoot 'pitlane-wsl.cmd'
         Write-Utf8File $runner ($RunnerScript -replace "`r`n", "`n")
@@ -945,8 +1060,11 @@ function Invoke-Install {
         Protect-File $runner -AccountReads
         Protect-File $cmd -AccountReads
         $null = Save-InstallerCopy $s.JoinUrl
-        # A fresh join.env starts the attempts again.
-        Remove-Item -LiteralPath (Join-Path $PitlaneRoot 'join.env.failed'), (Join-Path $PitlaneRoot 'join.attempts') -Force -ErrorAction SilentlyContinue
+        # A fresh join.env starts the attempts again. (Remove-Tree: the account may have put links
+        # there.)
+        foreach ($f in @('join.env', 'join.env.failed', 'join.attempts')) { Remove-Tree (Join-Path $PitlaneState $f) }
+        # Left in the root by an earlier version of this installer.
+        foreach ($f in @('join.env', 'join.env.failed', 'join.attempts', 'install.log', 'download')) { Remove-Tree (Join-Path $PitlaneRoot $f) }
         $envLines = @(
             '# Written by the Pitlane installer; deleted by pitlane-wsl.ps1 once the machine has joined.',
             ('PITLANE_SERVER=' + $s.Server),
@@ -954,7 +1072,8 @@ function Invoke-Install {
             ('PITLANE_JOIN_CODE=' + $s.JoinCode),
             ('PITLANE_INSTALL_ARGS=' + ($s.Args -join ' '))
         )
-        Write-Utf8File (Join-Path $PitlaneRoot 'join.env') (($envLines -join "`r`n") + "`r`n")
+        if (-not (Test-StateDir)) { throw ($PitlaneState + ' changed into a link while being written; run this again') }
+        Write-Utf8File (Join-Path $PitlaneState 'join.env') (($envLines -join "`r`n") + "`r`n")
 
         Stop-PitlaneTask
         Write-Step ('Registering the scheduled task ' + $PitlaneTask + ' (runs as ' + $PitlaneAccount + ' at startup, whether anyone is logged on or not)')
@@ -978,7 +1097,7 @@ function Invoke-Install {
             return 0
         }
         'failed' {
-            Write-Say ('The machine did not join: ' + $script:LastFailure)
+            Write-Say ('The machine did not join: ' + (ConvertTo-SafeText $script:LastFailure))
             Write-ManageHelp
             return 1
         }
@@ -1021,9 +1140,11 @@ function Invoke-Status {
         $key = 'Registry::HKEY_USERS\' + $u.SID.Value + '\Software\Microsoft\Windows\CurrentVersion\Lxss'
         if (Test-Path -LiteralPath $key) { $registered = Get-DistroRegistered $key }
     }
-    $vhdx = Join-Path $PitlaneRoot 'distro\ext4.vhdx'
+    $stateOk = Test-StateDir
+    if (-not $stateOk -and (Test-ReparsePoint $PitlaneState)) { Write-Warn ($PitlaneState + ' is a link, not a folder: not reading it. Run the installer again (it replaces the link) or uninstall') }
+    $vhdx = Join-Path $PitlaneState 'distro\ext4.vhdx'
     $disk = 'no disk'
-    if (Test-Path -LiteralPath $vhdx) { $disk = ('disk ' + $vhdx + ', ' + [math]::Round((Get-Item -LiteralPath $vhdx).Length / 1GB, 1) + ' GB') }
+    if ($stateOk -and (Test-Path -LiteralPath $vhdx)) { $disk = ('disk ' + $vhdx + ', ' + [math]::Round((Get-Item -LiteralPath $vhdx).Length / 1GB, 1) + ' GB') }
     if ($null -eq $registered) {
         Write-Say ('Distro ' + $PitlaneDistro + ': registration not readable (the account is not logged on); ' + $disk)
     } elseif ($registered) {
@@ -1032,13 +1153,14 @@ function Invoke-Status {
         Write-Say ('Distro ' + $PitlaneDistro + ': not registered; ' + $disk)
     }
     foreach ($f in @('join.env', 'join.env.failed')) {
-        if (Test-Path -LiteralPath (Join-Path $PitlaneRoot $f)) { Write-Say ($f + ': present' + $(if ($f -eq 'join.env') { ' (not joined yet)' } else { ' (join gave up: paste the install line again)' })) }
+        if ($stateOk -and (Test-Path -LiteralPath (Join-Path $PitlaneState $f))) { Write-Say ($f + ': present' + $(if ($f -eq 'join.env') { ' (not joined yet)' } else { ' (join gave up: paste the install line again)' })) }
     }
-    if (Test-Path -LiteralPath $PitlaneLog) {
+    if ($stateOk -and -not (Test-ReparsePoint $PitlaneLog) -and (Test-Path -LiteralPath $PitlaneLog)) {
+        # Written by the account pitlane: printed without control characters.
         $marks = @(Select-String -LiteralPath $PitlaneLog -Pattern 'PITLANE-(JOINED|FAILED)' -ErrorAction SilentlyContinue)
-        if ($marks.Count -gt 0) { Write-Say ('Last result: ' + $marks[$marks.Count - 1].Line) }
+        if ($marks.Count -gt 0) { Write-Say ('Last result: ' + (ConvertTo-SafeText $marks[$marks.Count - 1].Line)) }
         Write-Say ('Last lines of ' + $PitlaneLog + ':')
-        Get-Content -LiteralPath $PitlaneLog -Tail 25 | ForEach-Object { Write-Say ('    ' + $_) }
+        Get-Content -LiteralPath $PitlaneLog -Tail 25 | ForEach-Object { Write-Say ('    ' + (ConvertTo-SafeText $_)) }
     } else {
         Write-Say ($PitlaneLog + ': none yet')
     }
@@ -1085,6 +1207,15 @@ function Remove-Distro {
     }
 }
 
+# Stop-AccountProcess: ends whatever still runs as the account, so that nothing changes state\
+# while it is deleted.
+function Stop-AccountProcess($Sid) {
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+        if ($o -and $o.Sid -eq $Sid.Value) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Invoke-Uninstall {
     Write-Step 'Removing Pitlane from this PC'
     if (Get-ScheduledTask -TaskName $PitlaneTask -ErrorAction SilentlyContinue) {
@@ -1095,6 +1226,7 @@ function Invoke-Uninstall {
     $sid = Get-AccountSid
     if ($sid) {
         Remove-Distro
+        Stop-AccountProcess $sid
         # The account's logon session can take a moment to end after its tasks.
         $profileGone = $false
         for ($i = 0; $i -lt 30 -and -not $profileGone; $i++) {
@@ -1112,12 +1244,19 @@ function Invoke-Uninstall {
         Write-Step ('Removed the account ' + $PitlaneAccount)
     }
     Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name $PitlaneAccount -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $PitlaneRoot) {
+    if ($null -ne (Get-PathAttribute $PitlaneRoot)) {
         Set-Location -LiteralPath $env:SystemRoot
+        # The join values first, whatever else cannot be deleted yet (e.g. a disk still in use).
+        if (Test-StateDir) {
+            foreach ($f in @('join.env', 'join.env.failed', 'join.attempts')) {
+                try { Remove-Tree (Join-Path $PitlaneState $f) } catch { Write-Warn ('could not delete ' + (Join-Path $PitlaneState $f) + ': ' + $_.Exception.Message) }
+            }
+        }
         $gone = $false
         for ($i = 0; $i -lt 15 -and -not $gone; $i++) {
-            Remove-Item -LiteralPath $PitlaneRoot -Recurse -Force -ErrorAction SilentlyContinue
-            $gone = -not (Test-Path -LiteralPath $PitlaneRoot)
+            # Never Remove-Item -Recurse: the account may have left links in state\.
+            try { Remove-Tree $PitlaneRoot } catch { $null = $_ }
+            $gone = ($null -eq (Get-PathAttribute $PitlaneRoot))
             if (-not $gone) { Start-Sleep -Seconds 2 }
         }
         if ($gone) { Write-Step ('Removed ' + $PitlaneRoot) } else { Write-Warn ('could not remove all of ' + $PitlaneRoot + '; delete it after a restart') }

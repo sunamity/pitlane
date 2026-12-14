@@ -123,7 +123,7 @@ func (t *tailscaleAPI) authKey(ctx context.Context, now time.Time) (string, erro
 		Key string `json:"key"`
 	}
 	if err := t.do(req, &out); err != nil {
-		if strings.Contains(err.Error(), "401") {
+		if se, ok := err.(*statusError); ok && se.code == http.StatusUnauthorized {
 			t.mu.Lock()
 			t.token = "" // a revoked token: exchange again next time
 			t.mu.Unlock()
@@ -151,7 +151,14 @@ func (t *tailscaleAPI) do(req *http.Request, out any) error {
 			Message string `json:"message"`
 		}
 		json.Unmarshal(b, &e)
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(e.Message))
+		return &statusError{code: resp.StatusCode, msg: resp.Status + ": " + strings.TrimSpace(e.Message)}
 	}
 	return json.Unmarshal(b, out)
 }
+
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return e.msg }

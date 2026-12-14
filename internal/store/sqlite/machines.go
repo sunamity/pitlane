@@ -214,10 +214,17 @@ func (s *Store) TailnetKey(ctx context.Context, org, codeHash string, max int) e
 		if keys >= max {
 			return api.E(api.CodeBusy, "ask an admin for a new join link (machines.invite)", "this join code already got %d Tailscale keys", keys)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE invites SET tailnet_keys = tailnet_keys + 1 WHERE hash = ?`, codeHash); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE invites SET tailnet_keys = tailnet_keys + 1 WHERE hash = ? AND org = ?`, codeHash, org); err != nil {
 			return err
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineTailnetKey, Actor: "join", Data: map[string]any{"n": keys + 1}})
+	})
+}
+
+func (s *Store) UntailnetKey(ctx context.Context, org, codeHash string) error {
+	return s.tx(ctx, func(t *txn) error {
+		_, err := t.ExecContext(ctx, `UPDATE invites SET tailnet_keys = tailnet_keys - 1 WHERE hash = ? AND org = ? AND tailnet_keys > 0`, codeHash, org)
+		return err
 	})
 }
 

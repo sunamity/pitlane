@@ -150,7 +150,8 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		if a := strings.TrimSpace(strings.Replace(args, " --server "+shellQuote(server), "", 1)); a != "" {
 			ps += " $env:PITLANE_INSTALL_ARGS=" + psQuote(a) + ";"
 		}
-		res.WindowsCommand = ps + " irm " + j + "/join/install.ps1 | iex"
+		// Windows PowerShell 5.1 may default to TLS 1.0, which tunnels refuse: add TLS 1.2 (3072).
+		res.WindowsCommand = psTLS + ps + " irm " + psQuote(j+"/join/install.ps1") + " | iex"
 		res.Steps = append([]string{"(0) Easiest, from anywhere: send " + res.JoinLink + " to the computer's owner. It shows the one command for Windows, macOS or Linux" +
 			map[bool]string{true: ", and the computer joins the tailnet by itself.", false: "; they sign in to Tailscale once."}[res.TailnetKeys]}, res.Steps...)
 	}
@@ -202,6 +203,9 @@ func loopbackURL(server string) bool {
 	a, err := netip.ParseAddr(h)
 	return err == nil && a.Unmap().IsLoopback()
 }
+
+// psTLS lets Windows PowerShell 5.1 speak TLS 1.2 (3072) for the rest of the line.
+const psTLS = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
 
 // psQuote quotes s for PowerShell (a single-quoted string: ” stands for ').
 func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }

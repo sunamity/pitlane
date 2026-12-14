@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,9 @@ import (
 	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/vcs"
 )
+
+// joinHost is a host name with an optional port: join_url goes into commands people paste.
+var joinHost = regexp.MustCompile(`^[A-Za-z0-9.-]+(:[0-9]{1,5})?$`)
 
 // DefaultConfigPath is where Main looks for serve.yaml.
 const DefaultConfigPath = "/etc/pitlane/serve.yaml"
@@ -154,8 +158,11 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	}
 	if cfg.JoinURL != "" {
 		u, err := url.Parse(cfg.JoinURL)
-		if err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(cfg.JoinURL, " '\"\\") {
+		if err != nil || u.Scheme != "https" || !joinHost.MatchString(u.Host) || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			return cfg, fmt.Errorf("%s: join_url %q: want the server's public https base URL, such as https://pitlane.example.com", path, cfg.JoinURL)
+		}
+		if cfg.PublicURL == "" {
+			return cfg, fmt.Errorf("%s: join_url needs public_url: the join page tells machines the server's tailnet URL", path)
 		}
 	}
 	if t := cfg.Tailscale; t != nil {

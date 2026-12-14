@@ -247,6 +247,7 @@ The code is in the link's fragment (`/join#code=…`), which browsers never send
 **Set it up** in `serve.yaml`:
 
 ```yaml
+public_url: http://pitlane.example.ts.net:7420   # required with join_url: the page tells machines this address
 join_url: https://pitlane.example.com     # the public address, e.g. the tunnel's host name (§6)
 tailscale:                                 # optional: machines join the tailnet with no sign-in
   oauth_client_id: k123abcCNTRL
@@ -255,13 +256,13 @@ tailscale:                                 # optional: machines join the tailnet
 ```
 
 1. **The public address must reach `/join` without a login.** Through Cloudflare Access: add a second Access application for the same host name with the path `join`, and the policy action **Bypass** for **Everyone**. It covers `/join`, `/join/install.sh`, `/join/install.ps1`, `/join/join.js` and `POST /join/tailnet-key`. Everything else stays behind Access. On `ui_listen` the server serves nothing else without a login (no `/install.sh`, `/dl`, schema or machine operations).
-2. **With `tailscale`,** the installer asks the server for an auth key right before `tailscale up`, with the join code. The server creates a one-time, pre-authorized, non-ephemeral key with your tags, valid 10 minutes. A join code gets at most 3 keys, and the server gives out at most 6 at once, then one per 10 minutes, whoever asks. In the Tailscale admin console:
+2. **With `tailscale`,** the installer asks the server for an auth key right before `tailscale up`, with the join code. The server creates a one-time, pre-authorized, non-ephemeral key with your tags, valid 10 minutes. A join code gets at most 3 keys (a failed request to Tailscale does not count), and the server gives out at most 6 at once, then one per 10 minutes; a request without a valid code is refused before it counts. In the Tailscale admin console:
    - Access controls: own the tag and limit it to Pitlane:
      ```json
      "tagOwners": { "tag:pitlane-machine": ["autogroup:admin"] },
      "grants": [{ "src": ["tag:pitlane-machine"], "dst": ["<server>"], "ip": ["tcp:7420"] }]
      ```
-     (with the older `acls` syntax: `{"action": "accept", "src": ["tag:pitlane-machine"], "dst": ["<server>:7420"]}`). A tagged device is not a user: it takes no seat, and it reaches only the server's port.
+     (with the older `acls` syntax: `{"action": "accept", "src": ["tag:pitlane-machine"], "dst": ["<server>:7420"]}`). A tagged device is not a user: it takes no seat, and with this rule it reaches only the server's port (without the rule, your tailnet's other rules decide, and the join page's claim that it reaches only the server is not true).
    - Settings, OAuth clients: a client with the **Auth Keys** write scope and the tag `tag:pitlane-machine`. Put its secret into the file, `chmod 600`, owned by `pitlane`.
    Without `tailscale`, the owner signs in to Tailscale once, interactively.
 3. Restart the server. `pitlane machine invite` now prints the link first.
