@@ -1106,7 +1106,16 @@ func TestMainStartsAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- Main(ctx, []string{"--config", path, "--grace", "1s"}) }()
-	time.Sleep(time.Second)
+	// Start-up (sweeping, pruning, the helper image check) takes a while on a busy Docker
+	// host: wait for two polls, not for a fixed time.
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		mu.Lock()
+		n := len(polls)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+	}
 	cancel()
 	select {
 	case err := <-done:
