@@ -54,7 +54,7 @@ func TestAvailabilityCommand(t *testing.T) {
 	if code := ta.run("availability", "--config", cfg, "schedule", "Funday"); code == 0 {
 		t.Fatal("bad schedule accepted")
 	}
-	for _, args := range [][]string{{"resume", "--finish"}, {"resume", "--for", "1h"}, {"pause", "--for", "-1h"}, {"pause", "--clear"}, {"pause", "--on-stop", "finish"}, {"schedule", "--clear", "--on-stop", "finish"}} {
+	for _, args := range [][]string{{"resume", "--finish"}, {"resume", "--for", "1h"}, {"pause", "--for", "-1h"}, {"pause", "--for", "0s"}, {"pause", "--for", "500ms"}, {"pause", "--clear"}, {"pause", "--on-stop", "finish"}, {"schedule", "--clear", "--on-stop", "finish"}} {
 		ta := newTestApp(t, nil)
 		if code := ta.run(append([]string{"availability", "--config", cfg}, args...)...); code == 0 {
 			t.Errorf("%v accepted", args)

@@ -11,10 +11,12 @@ $failures = New-Object System.Collections.Generic.List[string]
 function Check([bool]$Ok, [string]$What) {
     if ($Ok) { Write-Host ('ok    ' + $What) } else { Write-Host ('FAIL  ' + $What); $failures.Add($What) }
 }
-function Throws([scriptblock]$Block, [string]$What) {
-    $threw = $false
-    try { & $Block } catch { $threw = $true }
-    Check $threw $What
+# Throws: the block throws, with a message matching Pattern (so a typo's CommandNotFound does
+# not pass).
+function Throws([scriptblock]$Block, [string]$Pattern, [string]$What) {
+    $msg = $null
+    try { & $Block } catch { $msg = $_.Exception.Message }
+    Check ($null -ne $msg -and $msg -match $Pattern) ($What + ' (' + $msg + ')')
 }
 
 $installer = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'install.ps1'
@@ -54,7 +56,7 @@ $mon = [datetime]'2026-12-14' # a Monday
 Check (Test-InSchedule $w $mon.AddHours(7)) 'nights and weekends: Monday 07:00 is in'
 Check (-not (Test-InSchedule $w $mon.AddHours(12))) 'nights and weekends: Monday 12:00 is out'
 Check ((Get-NextChange $w $mon.AddHours(12)) -eq $mon.AddHours(18)) 'nights and weekends: from Monday 12:00 the next change is 18:00'
-Throws { ConvertFrom-Schedule 'Funday' } 'a bad schedule throws'
+Throws { ConvertFrom-Schedule 'Funday' } 'schedule days' 'a bad schedule throws'
 
 # --- RFC 3339 and the timed pause ---
 $t = ConvertFrom-Rfc3339 '2026-12-15T07:00:00Z'
@@ -62,11 +64,12 @@ Check ($t -eq ([datetime]::SpecifyKind([datetime]'2026-12-15T07:00:00', 'Utc')).
 $t2 = ConvertFrom-Rfc3339 '2026-12-15T08:00:00+01:00'
 Check ($t2 -eq $t) 'RFC 3339 with an offset'
 Check ((ConvertFrom-Rfc3339 (ConvertTo-Rfc3339 $t)) -eq $t) 'RFC 3339 round trip'
-Throws { ConvertFrom-Rfc3339 'tomorrow' } 'a bad time throws'
+Throws { ConvertFrom-Rfc3339 'tomorrow' } 'want a time like' 'a bad time throws'
+Throws { ConvertFrom-Rfc3339 '2026-12-15T07:00:00z' } 'want a time like' 'a lowercase z is refused, as Go does'
 Check ((ConvertFrom-PauseLength '1h30m').TotalMinutes -eq 90) '--for 1h30m'
 Check ((ConvertFrom-PauseLength '45m').TotalMinutes -eq 45) '--for 45m'
-Throws { ConvertFrom-PauseLength '0m' } '--for 0m throws'
-Throws { ConvertFrom-PauseLength '2 hours' } '--for "2 hours" throws'
+Throws { ConvertFrom-PauseLength '0m' } 'more than zero' '--for 0m throws'
+Throws { ConvertFrom-PauseLength '2 hours' } 'want hours and minutes' '--for "2 hours" throws'
 
 $now = Get-Date
 $f = New-AvailabilitySetting
@@ -93,19 +96,24 @@ $null = Invoke-Owner @('schedule', 'Sun-Fri 18:00-08:00, Sat-Sun', '--on-stop', 
 $null = Invoke-Owner @('resume')
 $g = Read-Availability
 Check ($g.paused -eq '' -and $g.paused_until -eq '' -and $g.schedule -eq 'Sun-Fri 18:00-08:00, Sat-Sun' -and $g.on_stop -eq 'finish') 'resume keeps the schedule'
-Throws { Invoke-Owner @('resume', '--for', '1h') } 'resume --for throws'
-Throws { Invoke-Owner @('schedule', '--clear', '--on-stop', 'finish') } 'schedule --clear --on-stop throws'
+Throws { Invoke-Owner @('resume', '--for', '1h') } 'go with pause' 'resume --for throws'
+Throws { Invoke-Owner @('schedule', '--clear', '--on-stop', 'finish') } 'go with schedule|takes no --on-stop' 'schedule --clear --on-stop throws'
 # The Go agent writes paused_until like this.
 [IO.File]::WriteAllText($AvailFile, "paused: now`npaused_until: `"2026-12-15T08:00:00+01:00`"`nschedule: daily`n")
 $g = Read-Availability
 Check ($g.paused_until -eq '2026-12-15T08:00:00+01:00') 'reads a file the agent wrote'
 [IO.File]::WriteAllText($AvailFile, "paused_until: `"2026-12-15T08:00:00+01:00`"`n")
-Throws { Read-Availability } 'paused_until without paused throws'
+Throws { Read-Availability } 'without paused' 'paused_until without paused throws'
 # A broken file: status refuses, a change writes it afresh.
 [IO.File]::WriteAllText($AvailFile, "paused: sometimes`n")
-Throws { Invoke-Owner @('status') } 'status of a broken file throws'
+Throws { Invoke-Owner @('status') } 'paused "sometimes"' 'status of a broken file throws'
 $null = Invoke-Owner @('pause')
 Check ((Read-Availability).paused -eq 'now') 'pause over a broken file writes it afresh'
+
+# A file that does not read is never written afresh; a broken one is.
+Check (Test-ReadFailure (New-Object IO.IOException 'busy')) 'an I/O error is a read failure'
+Check (Test-ReadFailure (New-Object Management.Automation.MethodInvocationException 'x', (New-Object UnauthorizedAccessException 'no'))) 'an access error inside is a read failure'
+Check (-not (Test-ReadFailure (New-Object Exception 'paused "x": want now or finish'))) 'a parse error is not'
 
 # --- the hours grid ---
 $grid = ConvertTo-HourGrid 'Sun-Fri 18:00-08:00, Sat-Sun'
@@ -126,7 +134,7 @@ Check ($null -eq (ConvertTo-HourGrid 'Mon 18:30-22:00')) 'minutes: no grid (show
 Check ((ConvertFrom-HourGrid (ConvertTo-HourGrid '')) -eq '') 'all hours: no schedule'
 Check ((ConvertFrom-HourGrid (ConvertTo-HourGrid 'Mon-Fri 09:00-17:00')) -eq 'Mon-Fri 09:00-17:00') 'office hours stay as written'
 Check ((ConvertFrom-HourGrid (ConvertTo-HourGrid 'Mon 22:00-24:00')) -eq 'Mon 22:00-24:00') 'a run to midnight'
-Throws { ConvertFrom-HourGrid (New-Object 'bool[,]' 7, 24) } 'no hours throws'
+Throws { ConvertFrom-HourGrid (New-Object 'bool[,]' 7, 24) } 'no hours chosen' 'no hours throws'
 Check ((Get-NextMorning ([datetime]'2026-12-14T07:00')) -eq [datetime]'2026-12-14T08:00') 'next 08:00, before it'
 Check ((Get-NextMorning ([datetime]'2026-12-14T09:00')) -eq [datetime]'2026-12-15T08:00') 'next 08:00, after it'
 

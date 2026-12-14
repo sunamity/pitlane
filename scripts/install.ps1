@@ -752,13 +752,23 @@ function Read-Availability {
     return $f
 }
 
+# Test-ReadFailure: did reading the file fail (I/O, access), not its contents? A change may write
+# a broken file afresh (a broken file is no reason to keep the owner from pausing), but never one
+# that did not read: rewriting it would lose the settings in it.
+function Test-ReadFailure($e) {
+    foreach ($x in @($e, $e.InnerException)) {
+        if ($x -is [IO.IOException] -or $x -is [UnauthorizedAccessException]) { return $true }
+    }
+    return $false
+}
+
 function New-AvailabilitySetting { return @{ paused = ''; paused_until = ''; schedule = ''; on_stop = '' } }
 
 # ConvertFrom-Rfc3339 "2026-12-15T08:00:00+01:00" (or ...Z, with fractions of a second): the
 # local time it names.
 function ConvertFrom-Rfc3339([string]$Text) {
     $t = $Text
-    if ($t.EndsWith('Z') -or $t.EndsWith('z')) { $t = $t.Substring(0, $t.Length - 1) + '+00:00' }
+    if ($t.EndsWith('Z')) { $t = $t.Substring(0, $t.Length - 1) + '+00:00' } # as Go: not z
     $dto = [DateTimeOffset]::MinValue
     $formats = [string[]]@("yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFFFzzz")
     if (-not [DateTimeOffset]::TryParseExact($t, $formats, $Inv, [Globalization.DateTimeStyles]::None, [ref]$dto)) {
@@ -935,10 +945,7 @@ function Invoke-Owner([string[]]$Argv) {
     try {
         $f = Read-Availability
     } catch {
-        # A change rewrites it: a broken file is no reason to keep the owner from pausing. One
-        # that does not read at all is kept: rewriting it would lose it.
-        $e = $_.Exception
-        if ($verb -ceq 'status' -or $e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e.InnerException -is [IO.IOException] -or $e.InnerException -is [UnauthorizedAccessException]) { throw }
+        if ($verb -ceq 'status' -or (Test-ReadFailure $_.Exception)) { throw }
         [Console]::Error.WriteLine('warning: ' + $_.Exception.Message + '; writing it afresh')
         $f = New-AvailabilitySetting
     }
@@ -1088,8 +1095,7 @@ function Get-TrayStatus {
     try { $f = Read-Availability } catch {
         return @{ kind = 'problem'; text = 'Settings file cannot be read'; detail = $_.Exception.Message; settings = $null; paused = $false }
     }
-    $task = $null
-    try { $task = [string](Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop).State } catch { $task = $null }
+    $task = Get-PitlaneTaskState
     $st = Get-AvailabilityState $f (Get-Date)
     $until = ''
     if ($null -ne $st.until) { $until = ' until ' + (Format-When $st.until) }
@@ -1105,9 +1111,11 @@ function Get-TrayStatus {
         $out.kind = 'working'
         $out.text = 'Takes jobs' + $until
     }
-    if ($null -ne $task -and $task -cne 'Running') {
+    if ($task -ceq 'Disabled') {
         $out.kind = 'problem'
-        $out.detail = 'Pitlane is not running (task ' + $TaskName + ': ' + $task + '). It starts with Windows; restart the PC, or run the installer again.'
+        $out.detail = 'Pitlane is turned off (the task ' + $TaskName + ' is disabled): run the installer again.'
+    } elseif ($null -ne $task -and $task -cne 'Running') {
+        $out.detail = 'Pitlane is not running just now (task ' + $TaskName + ': ' + $task + '); it starts with Windows.'
     }
     return $out
 }
@@ -1117,6 +1125,18 @@ function Get-NextMorning([datetime]$At) {
     $m = $At.Date.AddHours(8)
     if ($m -le $At) { $m = $m.AddDays(1) }
     return $m
+}
+
+# Get-PitlaneTaskState: the task's state (Running, Ready, Disabled; $null when this account may
+# not see it), asked of Task Scheduler at most once a minute: the icon refreshes every 10 seconds
+# on the UI thread.
+$script:TaskStateAt = [datetime]::MinValue
+$script:TaskState = $null
+function Get-PitlaneTaskState {
+    if (((Get-Date) - $script:TaskStateAt).TotalSeconds -lt 60) { return $script:TaskState }
+    $script:TaskStateAt = Get-Date
+    try { $script:TaskState = [string](Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop).State } catch { $script:TaskState = $null }
+    return $script:TaskState
 }
 
 function Get-HoursText($f) {
@@ -1376,7 +1396,10 @@ function Start-Tray {
         param([scriptblock]$Change)
         try {
             $f = $null
-            try { $f = Read-Availability } catch { $f = New-AvailabilitySetting } # a change writes it afresh
+            try { $f = Read-Availability } catch {
+                if (Test-ReadFailure $_.Exception) { throw } # did not read: keep it (and its hours)
+                $f = New-AvailabilitySetting # broken: a change writes it afresh
+            }
             & $Change $f
             Write-Availability $f
         } catch {
@@ -1963,12 +1986,16 @@ function Stop-Tray {
     Stop-ScheduledTask -TaskName $PitlaneTrayTask -ErrorAction SilentlyContinue
     $exe = Join-Path $PitlaneBin 'pitlane-tray.exe'
     $ps1 = Join-Path $PitlaneBin 'pitlane-tray.ps1'
+    $ids = @()
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pitlane-tray.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
         $line = [string]$p.CommandLine
         if ($p.ExecutablePath -eq $exe -or $line.IndexOf($ps1, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            $ids += $p.ProcessId
         }
     }
+    # Stop-Process does not wait: the launcher must be gone before it is replaced.
+    if ($ids.Count -gt 0) { Wait-Process -Id $ids -Timeout 15 -ErrorAction SilentlyContinue }
 }
 
 # Install-Tray: bin\pitlane-tray.ps1 and its launcher, the task "Pitlane tray" that starts it
@@ -1982,7 +2009,13 @@ function Install-Tray {
     Protect-File $ps1 -UsersRead
     $launch = $null
     try {
-        if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
+        foreach ($old in @(Get-ChildItem -LiteralPath $PitlaneBin -Filter 'pitlane-tray.exe.old-*' -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $exe) {
+            # A running exe cannot be deleted but can be renamed: set aside, removed next time.
+            try { Remove-Item -LiteralPath $exe -Force } catch { Rename-Item -LiteralPath $exe -NewName ('pitlane-tray.exe.old-' + [Guid]::NewGuid().ToString('N')) }
+        }
         Add-Type -TypeDefinition $TrayLauncherSource -OutputAssembly $exe -OutputType WindowsApplication
         Protect-File $exe -UsersRead
         $launch = New-ScheduledTaskAction -Execute $exe

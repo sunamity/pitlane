@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -54,8 +55,8 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	switch {
 	case (*finish || *pauseFor != 0) && verb != "pause":
 		return a.usageErr(cf, "--finish and --for go with pause")
-	case *pauseFor < 0:
-		return a.usageErr(cf, "--for must be positive")
+	case flagSet(cf.FlagSet, "for") && *pauseFor < time.Second:
+		return a.usageErr(cf, "--for must be at least 1s")
 	case (*onStop != "" || *clear) && verb != "schedule":
 		return a.usageErr(cf, "--on-stop and --clear go with schedule")
 	case *onStop != "" && *clear:
@@ -116,4 +117,11 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, "(%s)\n", path)
 	return 0
+}
+
+// flagSet reports whether the flag name was given.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
