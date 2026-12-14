@@ -29,8 +29,10 @@ private struct Header: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(title).font(.headline)
-            Circle().fill(dotColor).frame(width: 7, height: 7)
-            Text(status).foregroundStyle(.secondary).lineLimit(1)
+            if model.hasToken || !model.isMachine { // a friend's Mac needs no sign-in: no "signed out"
+                Circle().fill(dotColor).frame(width: 7, height: 7)
+                Text(status).foregroundStyle(.secondary).lineLimit(1)
+            }
             Spacer()
             Button {
                 SettingsWindow.show(model)
@@ -90,8 +92,13 @@ private struct Content: View {
             if let why = offline(s.connection) {
                 Notice(text: why, button: "Retry") { model.retry() }
             }
+            if model.isMachine {
+                OwnerSection(now: now)
+            }
             if let why = model.tokenProblem {
                 Notice(text: why, button: "Sign in again…") { SettingsWindow.show(model) }
+            } else if !model.hasToken && model.isMachine {
+                QuietLink(text: "Sign in to see the server's jobs\u{2026}") { SettingsWindow.show(model) }
             } else if !model.hasToken {
                 Notice(text: "Sign in with a server address and a token.", button: "Sign in…") { SettingsWindow.show(model) }
             }
@@ -124,10 +131,6 @@ private struct Content: View {
                     Empty(text: scope == .mine ? "No recent jobs of yours." : "No recent jobs.")
                 }
                 ForEach(recent) { j in RecentRow(job: j, now: now) }
-                if let m = s.thisMachine {
-                    SectionTitle("This Mac")
-                    ThisMacRow(machine: m)
-                }
             }
         }
         .padding(.vertical, 4)
@@ -320,6 +323,82 @@ private struct RecentRow: View {
     }
 }
 
+/// This Mac's owner controls: when it takes jobs. They need no sign-in (the pitlane CLI writes
+/// availability.yaml); signed in, the machine's row on the server follows.
+@MainActor
+private struct OwnerSection: View {
+    @EnvironmentObject var model: AppModel
+    let now: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionTitle("This Mac")
+            VStack(alignment: .leading, spacing: 4) {
+                if let o = model.owner {
+                    HStack(spacing: 6) {
+                        Circle().fill(color(o)).frame(width: 8, height: 8)
+                        Text(o.summary(now: now)).lineLimit(1)
+                    }
+                    Text(o.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                } else if model.ownerError == nil && model.ownerControl != nil {
+                    Text("Reading\u{2026}").foregroundStyle(.secondary)
+                }
+                if let err = model.ownerError ?? (model.ownerControl == nil ? AppModel.noCLI : nil) {
+                    Text(err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if model.owner?.isPaused == true {
+                        Button("Resume") { model.ownerResume() }
+                    } else {
+                        Menu("Pause") {
+                            Button("Pause now (running jobs go back to the queue)") { model.ownerPause(.now) }
+                            Button("Pause after the running jobs finish") { model.ownerPause(.finish) }
+                            Divider()
+                            Button("Pause for 1 hour") { model.ownerPause(.forSeconds(3600)) }
+                            Button("Pause until 08:00") { model.ownerPause(.forSeconds(OwnerCommand.untilMorning(now: Date()))) }
+                        }
+                        .fixedSize()
+                    }
+                    Button("Working hours\u{2026}") { HoursWindow.show(model) }
+                    Spacer()
+                    if model.ownerBusy { ProgressView().controlSize(.small) }
+                }
+                .disabled(model.ownerControl == nil || model.ownerBusy || model.owner == nil)
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            if let m = model.state.thisMachine {
+                ThisMacRow(machine: m)
+            }
+        }
+    }
+
+    func color(_ o: OwnerStatus) -> Color {
+        switch o.reason {
+        case "paused": return .gray
+        case "off_schedule": return Color(red: 0.36, green: 0.49, blue: 0.69)
+        default: return Color(red: 0.18, green: 0.62, blue: 0.36)
+        }
+    }
+}
+
+/// A plain text button, for what a friend's Mac does not need.
+@MainActor
+private struct QuietLink: View {
+    let text: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+}
+
 @MainActor
 private struct ThisMacRow: View {
     @EnvironmentObject var model: AppModel
@@ -327,7 +406,6 @@ private struct ThisMacRow: View {
 
     var body: some View {
         let m = machine
-        let blocked = model.state.capabilities?.machinesBlocked
         LinkRow(url: model.links?.machines) {
             Image(systemName: "desktopcomputer").foregroundStyle(m.online ? Color.primary : .secondary)
             VStack(alignment: .leading, spacing: 1) {
@@ -335,13 +413,7 @@ private struct ThisMacRow: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
-            if model.busy.contains("machine") {
-                ProgressView().controlSize(.small)
-            } else {
-                Button(m.isPaused ? "Resume" : "Pause") { model.setThisMachinePaused(!m.isPaused) }
-                    .disabled(blocked != nil)
-                    .help(blocked ?? (m.isPaused ? "Take jobs again" : "Take no new jobs; running ones finish"))
-            }
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
         }
     }
 

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,11 +47,28 @@ func TestAvailabilityCommand(t *testing.T) {
 	if f, _ := availability.Load(file); f.Paused != "" || f.Schedule != "Sun-Fri 18:00-08:00, Sat-Sun" || f.OnStop != "finish" {
 		t.Fatalf("file: %+v", f)
 	}
+	// What the Mac app reads.
+	ta := newTestApp(t, nil)
+	if code := ta.run("availability", "--config", cfg, "--json"); code != 0 {
+		t.Fatalf("json: %d %s", code, ta.errb.String())
+	}
+	var js struct {
+		Schedule string                `json:"schedule"`
+		OnStop   string                `json:"on_stop"`
+		Windows  []availability.Window `json:"windows"`
+		Until    *time.Time            `json:"until"`
+	}
+	if err := json.Unmarshal([]byte(ta.out.String()), &js); err != nil || js.OnStop != "finish" || len(js.Windows) != 8 || js.Until == nil {
+		t.Fatalf("json: %v %s", err, ta.out.String())
+	}
+	if w := js.Windows[0]; w.Day != 0 || w.Start != 18*60 || w.End != 8*60 { // Sun-Fri 18:00-08:00 first
+		t.Fatalf("first window: %+v", w)
+	}
 	run("schedule", "--clear")
 	if f, _ := availability.Load(file); f != (availability.File{}) {
 		t.Fatalf("cleared: %+v", f)
 	}
-	ta := newTestApp(t, nil)
+	ta = newTestApp(t, nil)
 	if code := ta.run("availability", "--config", cfg, "schedule", "Funday"); code == 0 {
 		t.Fatal("bad schedule accepted")
 	}

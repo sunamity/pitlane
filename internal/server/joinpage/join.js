@@ -36,7 +36,8 @@
     (args.length ? " $env:PITLANE_INSTALL_ARGS=" + pq(args.join(" ")) + ";" : "") +
     " irm " + pq(join + "/join/install.ps1") + " | iex";
   document.getElementById("cmd-windows").textContent = ps;
-  document.getElementById("cmd-mac").textContent = sh;
+  // On a Mac also the menu bar app: its owner section pauses and sets working hours.
+  document.getElementById("cmd-mac").textContent = sh + " --app";
   document.getElementById("cmd-linux").textContent = sh;
 
   var tabs = document.querySelectorAll("nav button");

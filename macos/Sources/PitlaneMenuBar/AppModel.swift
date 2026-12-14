@@ -16,10 +16,18 @@ final class AppModel: ObservableObject {
     @Published private(set) var busy = Set<String>()
     @Published private(set) var loginItemEnabled = LoginItem.isEnabled
     @Published private(set) var loginItemNeedsApproval = LoginItem.needsApproval
+    /// This Mac's availability, as its owner set it (nil until read; this Mac is no machine).
+    @Published private(set) var owner: OwnerStatus?
+    /// Why it could not be read or changed.
+    @Published var ownerError: String?
+    @Published private(set) var ownerBusy = false
 
     let monitor: PitlaneMonitor
     let notifier = Notifier()
     let local = LocalPitlane.read()
+    /// The pitlane CLI that changes this Mac's availability; nil when this Mac is no machine.
+    let ownerControl: OwnerControl?
+    private var ownerTimer: Timer?
 
     init() {
         var s = SettingsStore.load() ?? AppSettings()
@@ -27,6 +35,11 @@ final class AppModel: ObservableObject {
             s.server = server // prefilled from the pitlane CLI on this Mac
         }
         settings = s
+        if local.agentName != nil, let bin = ProcessOwnerRunner.locate() {
+            ownerControl = OwnerControl(runner: ProcessOwnerRunner(binary: bin))
+        } else {
+            ownerControl = nil
+        }
         monitor = PitlaneMonitor(settings: s)
         monitor.onChange = { [weak self] st in self?.state = st }
         monitor.onNotify = { [weak self] n in self?.notifier.post(n) }
@@ -34,7 +47,17 @@ final class AppModel: ObservableObject {
         notifier.onOpen = { _ = openURL($0) }
         notifier.setUp()
         connectWithSavedToken()
+        if ownerControl != nil {
+            refreshOwner()
+            // A schedule window or a timed pause ends by itself: read it again now and then.
+            ownerTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refreshOwner() }
+            }
+        }
     }
+
+    /// This Mac runs jobs (its agent joined from here), so its owner section shows.
+    var isMachine: Bool { local.agentName != nil }
 
     var identity: Identity { monitor.identity }
     var links: WebLinks? { monitor.links }
@@ -135,6 +158,7 @@ final class AppModel: ObservableObject {
 
     func menuOpened() {
         monitor.markFailuresSeen()
+        refreshOwner()
     }
 
     func retry() {
@@ -150,9 +174,55 @@ final class AppModel: ObservableObject {
         run(j.id) { try await self.monitor.cancel(jobID: j.id) }
     }
 
-    func setThisMachinePaused(_ paused: Bool) {
-        run("machine") { try await self.monitor.setThisMachinePaused(paused) }
+    // ---- the owner's availability (no server token) ----
+
+    func refreshOwner() {
+        guard let c = ownerControl, !ownerBusy else { return }
+        Task { @MainActor in
+            do {
+                owner = try await c.status()
+                ownerError = nil
+            } catch {
+                ownerError = error.localizedDescription
+            }
+        }
     }
+
+    func ownerPause(_ p: OwnerCommand.Pause) {
+        changeOwner { try await $0.pause(p) }
+    }
+
+    func ownerResume() {
+        changeOwner { try await $0.resume() }
+    }
+
+    /// Working hours ("" for any time); throws so the window can stay open with the reason.
+    func ownerSchedule(_ text: String, onStopFinish: Bool) async throws {
+        guard let c = ownerControl else { throw OwnerError("This Mac is not a Pitlane machine.") }
+        ownerBusy = true
+        defer { ownerBusy = false }
+        owner = try await c.schedule(text, onStopFinish: onStopFinish)
+        ownerError = nil
+    }
+
+    private func changeOwner(_ change: @escaping (OwnerControl) async throws -> OwnerStatus) {
+        guard let c = ownerControl else {
+            ownerError = Self.noCLI
+            return
+        }
+        ownerBusy = true
+        Task { @MainActor in
+            defer { ownerBusy = false }
+            do {
+                owner = try await change(c)
+                ownerError = nil
+            } catch {
+                ownerError = error.localizedDescription
+            }
+        }
+    }
+
+    static let noCLI = "The pitlane command is not where the installer puts it (/usr/local/bin, /opt/homebrew/bin or ~/.local/bin): run the installer again."
 
     private func run(_ key: String, _ action: @escaping () async throws -> Void) {
         busy.insert(key)
