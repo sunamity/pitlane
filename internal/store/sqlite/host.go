@@ -28,10 +28,11 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	}
 	prev, had := hosts[name]
 	hosts[name] = h
-	owner := had && (prev.Availability == nil) != (h.Availability == nil) // the owner paused or resumed it
-	wake := had && (owner || moreRoom(prev, h, now) && s.queuedMayUse(org, h))
-	if c := s.cache[org]; owner && c != nil {
-		c.preemptIdle = false // a preemption plan may have counted on it, or may now
+	// The owner paused or resumed it (no sample yet counts as available).
+	owner := (had && prev.Availability != nil) != (h.Availability != nil)
+	wake := owner || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	if owner {
+		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
 	}
 	s.mu.Unlock()
 	if wake {

@@ -63,7 +63,7 @@ func (a *Agent) applyAvailability(st availability.State) {
 	} else {
 		a.unavail = &st
 	}
-	changed := (was == nil) != st.Available || (was != nil && (was.Reason != st.Reason || was.Requeue != st.Requeue))
+	changed := (was == nil) != st.Available || (was != nil && (was.Reason != st.Reason || was.Requeue != st.Requeue || !was.Until.Equal(st.Until)))
 	var stop []*runningJob
 	if !st.Available && st.Requeue {
 		for _, rj := range a.running {
