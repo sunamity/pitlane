@@ -186,13 +186,14 @@ func TestInstallPS1TaskAndDistro(t *testing.T) {
 func TestInstallPS1NoExitUnderIex(t *testing.T) {
 	s := ps1(t)
 	// Under `irm | iex` the script runs in the user's session: `exit` would close the window.
-	// The runner and the owner's command (their own processes) may exit; the installer only at
+	// The runner, the owner's command and the tray icon (their own processes) may exit; the installer only at
 	// its very end, as a file.
 	runnerFirst, runnerLast := lineRange(s, runnerScript(t, s))
 	ownerFirst, ownerLast := lineRange(s, ownerScript(t, s))
+	trayFirst, trayLast := lineRange(s, hereString(t, s, "$TrayScript"))
 	exit := regexp.MustCompile(`(^|[;{}\s])exit(\s|$)`)
 	for i, line := range strings.Split(s, "\n") {
-		if (i >= runnerFirst && i <= runnerLast) || (i >= ownerFirst && i <= ownerLast) {
+		if (i >= runnerFirst && i <= runnerLast) || (i >= ownerFirst && i <= ownerLast) || (i >= trayFirst && i <= trayLast) {
 			continue
 		}
 		trimmed := strings.TrimSpace(line)

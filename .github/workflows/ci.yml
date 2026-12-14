@@ -57,6 +57,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows-scripts:
+    # install.ps1's owner command and tray icon, run by Windows PowerShell 5.1.
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: install.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test/install_ps1_test.ps1
+
   web:
     runs-on: ubuntu-latest
     permissions:

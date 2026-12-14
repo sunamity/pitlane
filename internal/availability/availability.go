@@ -22,6 +22,9 @@ type File struct {
 	// Paused stops new jobs: "" (not paused), "now" (running jobs go back to the queue at once)
 	// or "finish" (running jobs finish first).
 	Paused string `yaml:"paused,omitempty"`
+	// PausedUntil ends the pause by itself (RFC 3339, e.g. 2026-12-15T08:00:00+01:00); empty:
+	// until resumed. Kept in the file so the pause ends even with nothing else running.
+	PausedUntil string `yaml:"paused_until,omitempty"`
 	// Schedule is when the machine takes jobs, in its local time, e.g.
 	// "Sun-Fri 18:00-08:00, Sat-Sun". Empty: always.
 	Schedule string `yaml:"schedule,omitempty"`
@@ -44,6 +47,14 @@ func (f File) Validate() error {
 	case "", PauseNow, PauseFinish:
 	default:
 		return fmt.Errorf("paused %q: want now or finish (or nothing)", f.Paused)
+	}
+	if f.PausedUntil != "" {
+		if f.Paused == "" {
+			return fmt.Errorf("paused_until %q without paused", f.PausedUntil)
+		}
+		if _, err := time.Parse(time.RFC3339, f.PausedUntil); err != nil {
+			return fmt.Errorf("paused_until %q: want a time like 2026-12-15T08:00:00+01:00", f.PausedUntil)
+		}
 	}
 	switch f.OnStop {
 	case "", StopRequeue, StopFinish:
@@ -136,14 +147,18 @@ func (f File) Save(path string) error {
 type State struct {
 	Available bool
 	Reason    string    // "paused" or "off_schedule" when not available
-	Until     time.Time // when it changes by the schedule (zero: not by the schedule)
+	Until     time.Time // when it changes by itself: the schedule, or the pause's end (zero: not)
 	Requeue   bool      // running jobs go back to the queue (not available only)
 }
 
 // At is the file's state at t (in t's location: the machine's local time).
 func (f File) At(t time.Time) State {
 	if f.Paused != "" {
-		return State{Reason: "paused", Requeue: f.Paused == PauseNow}
+		until, _ := time.Parse(time.RFC3339, f.PausedUntil)
+		if until.IsZero() || t.Before(until) {
+			return State{Reason: "paused", Requeue: f.Paused == PauseNow, Until: until.In(t.Location())}
+		}
+		// The pause is over: the schedule decides.
 	}
 	s, err := ParseSchedule(f.Schedule)
 	if err != nil || s == nil {
@@ -292,7 +307,7 @@ func (st State) String() string {
 	case st.Available:
 		return "takes jobs" + until
 	case st.Reason == "paused":
-		return "paused by its owner"
+		return "paused by its owner" + until
 	}
 	return "off schedule" + until
 }
