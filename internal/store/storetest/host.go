@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -126,5 +127,52 @@ func testHostStats(t *testing.T, e *env) {
 	m = e.join("build-box", 8, "32GiB")
 	if h := e.host(m); h != nil {
 		t.Fatalf("host of a removed machine: %+v", h)
+	}
+}
+
+// A machine whose owner pauses it hands its job back without spending an attempt, counts
+// offline to the scheduler while its sample says so, and wakes it when the owner resumes.
+func testOwnerAvailability(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.MaxAttempts = 1 })
+	m := e.join("laptop", 4, "8GiB")
+	j := e.submit("unit")
+	for i := range 3 { // more often than max_attempts allows
+		l := e.claim(m)
+		if l == nil || l.JobID != j.ID {
+			t.Fatalf("claim %d: %+v", i, l)
+		}
+		e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StateYielded, Reason: "owner"}))
+		if got := e.job(j.ID); got.State != api.StateQueued {
+			t.Fatalf("yield %d: %s", i, got.State)
+		}
+	}
+	if !strings.Contains(e.log(j.ID), "for its owner") {
+		t.Fatalf("log: %s", e.log(j.ID))
+	}
+
+	// Away: offline to the scheduler.
+	away := hostSample(16, 4)
+	away.Availability = &api.Availability{State: "paused"}
+	e.must(e.s.SetHostStats(e.ctx, org, m, away))
+	if got := e.shown(j.ID); got.WaitReason != "no machine online" {
+		t.Fatalf("away: %q", got.WaitReason)
+	}
+	ch := e.s.SchedChanges()
+	e.must(e.s.SetHostStats(e.ctx, org, m, hostSample(16, 4)))
+	if !fired(ch) {
+		t.Fatal("the owner resuming is no scheduling change")
+	}
+	if got := e.shown(j.ID); got.WaitReason == "no machine online" {
+		t.Fatalf("resumed: %q", got.WaitReason)
+	}
+
+	// A cancel requested meanwhile wins over the yield.
+	l := e.claim(m)
+	_, err := e.s.Cancel(e.ctx, org, j.ID, "", "ops", false)
+	e.must(err)
+	e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StateYielded}))
+	if got := e.job(j.ID); got.State != api.StateCancelled {
+		t.Fatalf("cancel wins: %s", got.State)
 	}
 }

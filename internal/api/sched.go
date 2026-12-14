@@ -6,6 +6,11 @@ package api
 // the server asked it to preempt, and the server puts the job back in the queue.
 const StatePreempted = "preempted"
 
+// StateYielded is a report state, never a job state: a machine reports it after stopping a job
+// because its owner paused it or its schedule window ended (availability.yaml). The server puts
+// the job back in the queue at once, and the attempt does not count against max_attempts.
+const StateYielded = "yielded"
+
 // EvJobPreempted is emitted when a preempted job is put back in the queue.
 const EvJobPreempted = "job.preempted"
 

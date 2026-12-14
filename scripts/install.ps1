@@ -16,7 +16,7 @@
 #     SYSTEM and Administrators may change, and state\ (join.env, install.log, the distro's
 #     disk), the only place the account pitlane may write;
 #   - gives the PC's owner (the user who ran this) the command `pitlane` (bin\pitlane.cmd, on the
-#     machine PATH): pitlane status | pause [--finish] | resume | schedule "Mon-Fri 18:00-08:00,
+#     machine PATH): pitlane status | pause [--finish] | resume | schedule "Sun-Fri 18:00-08:00,
 #     Sat-Sun" [--on-stop requeue|finish] | schedule --clear. It writes control\availability.yaml,
 #     which only that user and administrators may change; the distro sees control\ read-only;
 #   - registers the scheduled task "Pitlane" that runs pitlane-wsl.ps1 as that account at
@@ -549,7 +549,7 @@ $OwnerScript = @'
 # pitlane-owner.ps1: written by the Pitlane installer (install.ps1); rewritten on every install.
 # Run by pitlane.cmd: when this PC takes Pitlane jobs, set by its owner.
 #   pitlane [availability] status | pause [--finish] | resume
-#   pitlane [availability] schedule "Mon-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]
+#   pitlane [availability] schedule "Sun-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]
 #   pitlane [availability] schedule --clear
 # It writes ..\control\availability.yaml. The Pitlane agent in the WSL distro reads that file
 # (mounted read-only at /etc/pitlane-owner) every 15 seconds. The file's format and the schedule
@@ -620,12 +620,12 @@ function Get-ScheduleDay([string]$Text) {
     }
 }
 
-# ConvertFrom-Schedule "Mon-Fri 18:00-08:00, Sat-Sun": the windows, each @(day, start, end) in
+# ConvertFrom-Schedule "Sun-Fri 18:00-08:00, Sat-Sun": the windows, each @(day, start, end) in
 # minutes; an end at or before the start runs past midnight. Empty: none (always available).
 # Stricter than the agent in one way: printable ASCII only, so the file needs no other escapes.
 function ConvertFrom-Schedule([string]$Spec) {
     $list = New-Object System.Collections.Generic.List[object]
-    if ($Spec -cnotmatch '^[\x20-\x7e]*$') { throw 'schedule: use only letters, digits, spaces and , - : (e.g. "Mon-Fri 18:00-08:00, Sat-Sun")' }
+    if ($Spec -cnotmatch '^[\x20-\x7e]*$') { throw 'schedule: use only letters, digits, spaces and , - : (e.g. "Sun-Fri 18:00-08:00, Sat-Sun")' }
     $Spec = $Spec.Trim()
     if ($Spec -eq '') { return , $list }
     foreach ($entry in $Spec.Split(',')) {
@@ -792,7 +792,7 @@ function Write-Usage {
     Write-Line '  pitlane status                 show the settings and whether it takes jobs now'
     Write-Line '  pitlane pause [--finish]       take no jobs; running jobs go back to the queue (--finish: they finish)'
     Write-Line '  pitlane resume                 take jobs again'
-    Write-Line '  pitlane schedule "Mon-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]'
+    Write-Line '  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun" [--on-stop requeue|finish]'
     Write-Line '                                 take jobs only then; at the end of a window running jobs'
     Write-Line '                                 go back to the queue (requeue, the default) or finish'
     Write-Line '  pitlane schedule --clear       take jobs at any time'
@@ -865,7 +865,15 @@ function Invoke-Owner([string[]]$Argv) {
     if (($clear -or $null -ne $onStop) -and $verb -cne 'schedule') { throw '--clear and --on-stop go with schedule' }
     if ($null -ne $onStop -and @('requeue', 'finish') -cnotcontains $onStop) { throw ('--on-stop "' + $onStop + '": want requeue or finish') }
 
-    $f = Read-Availability
+    if ($clear -and $null -ne $onStop) { throw 'schedule --clear takes no --on-stop' }
+    try {
+        $f = Read-Availability
+    } catch {
+        # A change rewrites it: a broken file is no reason to keep the owner from pausing.
+        if ($verb -ceq 'status') { throw }
+        [Console]::Error.WriteLine('warning: ' + $_.Exception.Message + '; writing it afresh')
+        $f = @{ paused = ''; schedule = ''; on_stop = '' }
+    }
     switch ($verb) {
         'pause' { if ($finish) { $f.paused = 'finish' } else { $f.paused = 'now' } }
         'resume' { $f.paused = '' }
@@ -1626,7 +1634,7 @@ function Write-ManageHelp {
     Write-Say ('  log:        ' + $PitlaneLog)
     Write-Say 'When this PC takes jobs, set by you in a new (normal) PowerShell or cmd window:'
     Write-Say '  pitlane pause           (pitlane resume; pitlane status)'
-    Write-Say '  pitlane schedule "Mon-Fri 18:00-08:00, Sat-Sun"   (local time; pitlane schedule --clear)'
+    Write-Say '  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"   (local time; pitlane schedule --clear)'
 }
 
 function Invoke-Install {

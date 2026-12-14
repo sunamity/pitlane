@@ -133,7 +133,7 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 	if b, err = t.base(ctx, org); err != nil {
 		return nil, nil, time.Time{}, err
 	}
-	var h hostInput
+	h := hostInput{away: t.s.ownerAway(org, t.now)}
 	if b.set.HostMemory {
 		if h.avail, hostStale = t.s.hostMem(org, t.now); len(h.avail) > 0 {
 			// Heartbeats change it without a scheduling change, so the cached inputs have it old.
@@ -150,10 +150,15 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 type hostInput struct {
 	avail  map[string]int64
 	memNow map[string]int64
+	away   map[string]bool // the owner does not let it take jobs now
 }
 
-// apply sets m's host memory and its running jobs' current memory.
+// apply sets m's host memory and its running jobs' current memory, and takes it offline while
+// its owner does not let it work.
 func (h hostInput) apply(m *sched.Machine) {
+	if h.away[m.Name] {
+		m.Online = false
+	}
 	avail, ok := h.avail[m.Name]
 	if !ok {
 		return

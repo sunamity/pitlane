@@ -9,8 +9,8 @@ import (
 	"github.com/sunamity/pitlane/internal/availability"
 )
 
-// errOwner stops a job because the machine's owner paused it or its schedule window ended; like
-// a shutdown, the job is not reported and the server requeues it.
+// errOwner stops a job because the machine's owner paused it or its schedule window ended; it is
+// reported yielded, and the server requeues it without counting the attempt.
 var errOwner = errors.New("stopped for the machine's owner")
 
 // availCheck is how often the agent reads availability.yaml.
@@ -30,21 +30,26 @@ func (a *Agent) watchAvailability(ctx context.Context) {
 }
 
 // checkAvailability reads availability.yaml once and applies it (Run calls it before the first
-// lease poll too). A file that does not parse counts as empty, logged once per error.
+// lease poll too). A file that does not read keeps the last setting (paused,
+// if none read yet), logged once per error.
 func (a *Agent) checkAvailability() {
 	if a.availFile == "" {
 		return
 	}
 	f, err := availability.Load(a.availFile)
 	if err != nil {
+		// Keep the last choice: a broken file must not undo a pause. Before any read worked, the
+		// owner's choice is unknown: take no jobs until it reads.
 		if msg := err.Error(); msg != a.availErr {
-			a.logf("availability: %v; taking jobs as if it were empty", err)
+			a.logf("availability: %v; keeping the last setting until it reads", err)
 			a.availErr = msg
 		}
-		f = availability.File{}
-	} else {
-		a.availErr = ""
+		if !a.availRead {
+			a.applyAvailability(availability.State{Reason: "paused"})
+		}
+		return
 	}
+	a.availErr, a.availRead = "", true
 	a.applyAvailability(f.At(time.Now()))
 }
 

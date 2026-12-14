@@ -32,8 +32,8 @@ func TestAvailabilityCommand(t *testing.T) {
 		t.Fatalf("file: %+v", f)
 	}
 	run("resume")
-	run("schedule", "Mon-Fri 18:00-08:00, Sat-Sun", "--on-stop", "finish")
-	if f, _ := availability.Load(file); f.Paused != "" || f.Schedule != "Mon-Fri 18:00-08:00, Sat-Sun" || f.OnStop != "finish" {
+	run("schedule", "Sun-Fri 18:00-08:00, Sat-Sun", "--on-stop", "finish")
+	if f, _ := availability.Load(file); f.Paused != "" || f.Schedule != "Sun-Fri 18:00-08:00, Sat-Sun" || f.OnStop != "finish" {
 		t.Fatalf("file: %+v", f)
 	}
 	run("schedule", "--clear")
@@ -43,5 +43,32 @@ func TestAvailabilityCommand(t *testing.T) {
 	ta := newTestApp(t, nil)
 	if code := ta.run("availability", "--config", cfg, "schedule", "Funday"); code == 0 {
 		t.Fatal("bad schedule accepted")
+	}
+	for _, args := range [][]string{{"resume", "--finish"}, {"pause", "--clear"}, {"pause", "--on-stop", "finish"}, {"schedule", "--clear", "--on-stop", "finish"}} {
+		ta := newTestApp(t, nil)
+		if code := ta.run(append([]string{"availability", "--config", cfg}, args...)...); code == 0 {
+			t.Errorf("%v accepted", args)
+		}
+	}
+	// A broken file: status says so, a change writes it afresh.
+	os.WriteFile(file, []byte("paused: sometimes\n"), 0o600)
+	ta = newTestApp(t, nil)
+	if code := ta.run("availability", "--config", cfg); code == 0 {
+		t.Fatal("status of a broken file: ok")
+	}
+	if out := run("pause"); !strings.Contains(out, "paused by its owner") {
+		t.Fatalf("pause over a broken file: %s", out)
+	}
+	if f, err := availability.Load(file); err != nil || f.Paused != availability.PauseNow {
+		t.Fatalf("rewritten: %+v %v", f, err)
+	}
+	// No agent config: no file written somewhere the agent does not read.
+	ta = newTestApp(t, nil)
+	missing := filepath.Join(dir, "nope", "agent.yaml")
+	if code := ta.run("availability", "--config", missing, "pause"); code == 0 || !strings.Contains(ta.errb.String(), "--config") {
+		t.Fatalf("missing config: %d %s", code, ta.errb.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "nope")); err == nil {
+		t.Fatal("wrote next to a missing config")
 	}
 }

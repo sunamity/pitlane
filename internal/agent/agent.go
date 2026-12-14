@@ -152,6 +152,7 @@ type Agent struct {
 	availFile string              // availability.yaml: the owner's pause and schedule
 	availErr  string              // the last error reading it (logged once); watchAvailability's
 	unavail   *availability.State // set while the owner keeps the machine from taking jobs
+	availRead bool                // availability.yaml has read once
 	upCancel  context.CancelFunc  // cancels the upgrade under way
 	upDone    sync.WaitGroup      // the upgrade goroutine
 	leasing   bool                // a lease poll is open (beginLease)
@@ -265,10 +266,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	fatal := a.poll(ctx, func(l *api.Lease) {
 		jctx, jcancel := context.WithCancelCause(jobsCtx)
 		rj := &runningJob{lease: l, cancel: jcancel, done: make(chan struct{})}
-		a.mu.Lock()
-		prev := a.running[l.JobID]
-		a.running[l.JobID] = rj
-		a.mu.Unlock()
+		prev := a.track(rj)
 		if prev != nil {
 			// The server requeued the job (e.g. heartbeats were lost) and handed it back: the attempt
 			// still running here is stale. Stop it, then run the new attempt.
@@ -363,6 +361,21 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 		bo.Reset()
 	}
 	return nil
+}
+
+// track records rj as running and returns the attempt of the same job it replaces, if any. A
+// lease that arrives while the owner keeps the machine from working (the pause came while the
+// poll was open) is handed back at once: rj starts cancelled for its owner, and reports yielded.
+func (a *Agent) track(rj *runningJob) (prev *runningJob) {
+	a.mu.Lock()
+	prev = a.running[rj.lease.JobID]
+	a.running[rj.lease.JobID] = rj
+	away := a.unavail != nil
+	a.mu.Unlock()
+	if away {
+		rj.cancel(errOwner)
+	}
+	return prev
 }
 
 func (a *Agent) signal() {

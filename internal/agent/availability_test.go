@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/availability"
 )
 
@@ -47,5 +49,42 @@ func TestOwnerAvailability(t *testing.T) {
 	a.checkAvailability()
 	if a.availabilityStatus() != nil {
 		t.Fatal("resumed: still unavailable")
+	}
+}
+
+// A broken file keeps the last setting, and before any read pauses; a lease that arrives
+// during a pause starts cancelled for the owner.
+func TestOwnerAvailabilityUnreadable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "availability.yaml")
+	a := &Agent{availFile: path, logger: log.New(io.Discard, "", 0), running: map[string]*runningJob{}, wake: make(chan struct{}, 1)}
+	os.WriteFile(path, []byte("paused: sometimes\n"), 0o600)
+	a.checkAvailability()
+	if st := a.availabilityStatus(); st == nil || st.State != "paused" {
+		t.Fatalf("broken before any read: %+v", st)
+	}
+	availability.File{}.Save(path)
+	a.checkAvailability()
+	if st := a.availabilityStatus(); st != nil {
+		t.Fatalf("fixed: %+v", st)
+	}
+	availability.File{Paused: availability.PauseFinish}.Save(path)
+	a.checkAvailability()
+	os.WriteFile(path, []byte("{{{"), 0o600)
+	a.checkAvailability()
+	if st := a.availabilityStatus(); st == nil || st.State != "paused" {
+		t.Fatalf("broken after a pause: %+v", st)
+	}
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	a.track(&runningJob{lease: &api.Lease{JobID: "j2"}, cancel: cancel})
+	if !errors.Is(context.Cause(ctx), errOwner) {
+		t.Fatalf("lease during a pause: %v", context.Cause(ctx))
+	}
+	availability.File{}.Save(path)
+	a.checkAvailability()
+	ctx3, cancel3 := context.WithCancelCause(context.Background())
+	a.track(&runningJob{lease: &api.Lease{JobID: "j3"}, cancel: cancel3})
+	if ctx3.Err() != nil {
+		t.Fatal("lease while available: cancelled")
 	}
 }

@@ -34,6 +34,22 @@ func TestSchedule(t *testing.T) {
 	if n := s.Next(at("Sun 2026-12-20 12:00")); !n.Equal(at("Mon 2026-12-21 00:00")) {
 		t.Errorf("next after the weekend: %v", n)
 	}
+	// The documented example: all nights and the weekend, Monday morning included.
+	doc, err := ParseSchedule("Sun-Fri 18:00-08:00, Sat-Sun")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for when, want := range map[string]bool{
+		"Mon 2026-12-14 07:00": true, "Mon 2026-12-14 12:00": false, "Fri 2026-12-18 23:00": true,
+		"Sat 2026-12-19 12:00": true, "Sun 2026-12-20 12:00": true, "Mon 2026-12-21 07:59": true,
+	} {
+		if got := doc.In(at(when)); got != want {
+			t.Errorf("documented example, %s: %v, want %v", when, got, want)
+		}
+	}
+	if n := doc.Next(at("Sun 2026-12-20 12:00")); !n.Equal(at("Mon 2026-12-21 08:00")) {
+		t.Errorf("documented example, next: %v", n)
+	}
 	for _, bad := range []string{"Mon 25:00-08:00", "Funday", "Mon 08:00-08:00", "Mon 8-9", "Mon 08:00-09:00 extra"} {
 		if _, err := ParseSchedule(bad); err == nil {
 			t.Errorf("%q parsed", bad)

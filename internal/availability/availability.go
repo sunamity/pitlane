@@ -7,6 +7,7 @@ package availability
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,7 +23,7 @@ type File struct {
 	// or "finish" (running jobs finish first).
 	Paused string `yaml:"paused,omitempty"`
 	// Schedule is when the machine takes jobs, in its local time, e.g.
-	// "Mon-Fri 18:00-08:00, Sat-Sun". Empty: always.
+	// "Sun-Fri 18:00-08:00, Sat-Sun". Empty: always.
 	Schedule string `yaml:"schedule,omitempty"`
 	// OnStop is what happens to running jobs when a schedule window ends: "requeue" (default:
 	// they go back to the queue and the computer is free on time) or "finish".
@@ -56,7 +57,7 @@ func (f File) Validate() error {
 // Load reads path; a missing file is an empty one (always available).
 func Load(path string) (File, error) {
 	var f File
-	b, err := os.ReadFile(path)
+	b, err := readSmall(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return f, nil
 	}
@@ -70,6 +71,33 @@ func Load(path string) (File, error) {
 		return f, fmt.Errorf("%s: %w", path, err)
 	}
 	return f, nil
+}
+
+// maxSize caps what Load reads: the file is a few lines.
+const maxSize = 64 << 10
+
+// readSmall reads path if it is a regular file of at most maxSize bytes.
+func readSmall(path string) ([]byte, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	fi, err := fh.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(fh, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxSize {
+		return nil, fmt.Errorf("%s: larger than %d KiB", path, maxSize>>10)
+	}
+	return b, nil
 }
 
 // Save writes path through a temporary file next to it.
@@ -140,7 +168,7 @@ type window struct {
 var dayNames = map[string]time.Weekday{"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday,
 	"wed": time.Wednesday, "thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday}
 
-// ParseSchedule parses "Mon-Fri 18:00-08:00, Sat-Sun": comma-separated entries, each days
+// ParseSchedule parses "Sun-Fri 18:00-08:00, Sat-Sun": comma-separated entries, each days
 // (Mon, Mon-Fri, Sat-Sun, daily) and optionally a time range; without one, the whole day. A
 // range that ends at or before its start runs past midnight: "Mon 22:00-06:00" is Monday 22:00
 // to Tuesday 06:00. An empty spec is nil: always.

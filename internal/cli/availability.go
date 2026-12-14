@@ -14,7 +14,7 @@ import (
 // weekly schedule in availability.yaml next to the agent's config. It needs no server token; the
 // agent reads the file within 15 seconds and tells the server.
 func (a *App) cmdAvailability(ctx context.Context, args []string) int {
-	cf := a.newFlags("availability", "[status | pause [--finish] | resume | schedule \"Mon-Fri 18:00-08:00, Sat-Sun\" [--on-stop requeue|finish] | schedule --clear]   (on the machine)")
+	cf := a.newFlags("availability", "[status | pause [--finish] | resume | schedule \"Sun-Fri 18:00-08:00, Sat-Sun\" [--on-stop requeue|finish] | schedule --clear]   (on the machine)")
 	cfgPath := cf.String("config", agent.DefaultConfigPath(), "the agent's config (availability.yaml sits next to it)")
 	finish := cf.Bool("finish", false, "pause: let running jobs finish (default: they go back to the queue now)")
 	onStop := cf.String("on-stop", "", "schedule: when a window ends, requeue running jobs (default) or let them finish")
@@ -23,13 +23,15 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	if !ok {
 		return code
 	}
-	path := filepath.Join(filepath.Dir(*cfgPath), "availability.yaml")
-	if c, err := agent.LoadConfig(*cfgPath); err == nil && c.AvailabilityFile != "" {
-		path = c.AvailabilityFile
-	}
-	f, err := availability.Load(path)
+	// The file must be the one the agent reads: next to its config, which needs to load. A
+	// system service runs with root's config, which a plain user's default path is not.
+	c, err := agent.LoadConfig(*cfgPath)
 	if err != nil {
-		return a.fail(cf.c, err)
+		return a.fail(cf.c, fmt.Errorf("the agent's config (%w): run this as the user the agent runs as (sudo, for a system service), or pass --config", err))
+	}
+	path := c.AvailabilityFile
+	if path == "" {
+		path = filepath.Join(filepath.Dir(*cfgPath), "availability.yaml")
 	}
 	verb := "status"
 	if len(rest) > 0 {
@@ -45,6 +47,23 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	}
 	if len(rest) > want || (len(rest) < want && verb != "status") {
 		return a.usageErr(cf, "%s: wrong number of arguments", verb)
+	}
+	switch {
+	case *finish && verb != "pause":
+		return a.usageErr(cf, "--finish goes with pause")
+	case (*onStop != "" || *clear) && verb != "schedule":
+		return a.usageErr(cf, "--on-stop and --clear go with schedule")
+	case *onStop != "" && *clear:
+		return a.usageErr(cf, "schedule --clear takes no --on-stop")
+	}
+	f, err := availability.Load(path)
+	if err != nil {
+		if verb == "status" {
+			return a.fail(cf.c, err)
+		}
+		// A change rewrites it: a broken file is no reason to keep the owner from pausing.
+		fmt.Fprintf(a.Stderr, "warning: %v; writing it afresh\n", err)
+		f = availability.File{}
 	}
 	switch verb {
 	case "pause":

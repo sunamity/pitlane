@@ -366,7 +366,7 @@ func TestInstallPS1OwnerCommand(t *testing.T) {
 		"$script:OwnerSid = Get-OwnerSid",
 		// The install summary tells the owner about it.
 		"'  pitlane pause ",
-		`'  pitlane schedule "Mon-Fri 18:00-08:00, Sat-Sun"`,
+		`'  pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("install.ps1 lacks %q", want)

@@ -1108,7 +1108,7 @@ func TestMainStartsAndStops(t *testing.T) {
 	go func() { done <- Main(ctx, []string{"--config", path, "--grace", "1s"}) }()
 	// Start-up (sweeping, pruning, the helper image check) takes a while on a busy Docker
 	// host: wait for two polls, not for a fixed time.
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		mu.Lock()
 		n := len(polls)
 		mu.Unlock()
