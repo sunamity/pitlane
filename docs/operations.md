@@ -450,6 +450,22 @@ What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorizat
 - **Only the UI.** `ui_listen` serves the UI and the `/v1` operations people use. Every `/v1` call there needs a login; the installer, downloads, `/healthz`, `/v1/schema`, joining and machine operations are not served on it, so machines cannot use the tunnel.
 - `ui_listen` without `auth` serves the same, with token login only.
 
+### The owner decides when: pause and schedule
+
+Whoever sits at a machine can keep it from taking jobs, without any server token. On the machine:
+
+```sh
+pitlane availability                                     # what it does now
+pitlane availability pause                               # no new jobs; running ones go back to the queue now
+pitlane availability pause --finish                      # no new jobs; running ones finish
+pitlane availability resume
+pitlane availability schedule "Mon-Fri 18:00-08:00, Sat-Sun"   # takes jobs only then, in local time
+pitlane availability schedule "..." --on-stop finish     # when a window ends, let running jobs finish
+pitlane availability schedule --clear
+```
+
+The settings live in `availability.yaml` next to the agent's config (`availability_file` in `agent.yaml` moves it). The agent reads it every 15 seconds. A schedule is comma-separated entries of days (`Mon`, `Mon-Fri`, `Sat-Sun`, `daily`) and an optional `HH:MM-HH:MM`; a range that ends before it starts runs past midnight (`Mon-Fri 18:00-08:00` includes Saturday until 08:00). When a window ends, running jobs go back to the queue by default, so the computer is free on time. Jobs stopped that way are not reported; the server requeues them once their lease expires (30 seconds). `pitlane machines` and the Machines page show "paused by its owner" or "off schedule until …". An admin's drain, pause and budget (§7) still apply on top.
+
 ## 7. Drain, pause, remove
 
 ```sh

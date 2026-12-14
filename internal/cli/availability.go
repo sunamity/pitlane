@@ -1,0 +1,91 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/agent"
+	"github.com/sunamity/pitlane/internal/availability"
+)
+
+// cmdAvailability is the machine owner's say over when this computer takes jobs: a pause and a
+// weekly schedule in availability.yaml next to the agent's config. It needs no server token; the
+// agent reads the file within 15 seconds and tells the server.
+func (a *App) cmdAvailability(ctx context.Context, args []string) int {
+	cf := a.newFlags("availability", "[status | pause [--finish] | resume | schedule \"Mon-Fri 18:00-08:00, Sat-Sun\" [--on-stop requeue|finish] | schedule --clear]   (on the machine)")
+	cfgPath := cf.String("config", agent.DefaultConfigPath(), "the agent's config (availability.yaml sits next to it)")
+	finish := cf.Bool("finish", false, "pause: let running jobs finish (default: they go back to the queue now)")
+	onStop := cf.String("on-stop", "", "schedule: when a window ends, requeue running jobs (default) or let them finish")
+	clear := cf.Bool("clear", false, "schedule: remove the schedule (take jobs at any time)")
+	rest, code, ok := a.parseExact(cf, args, -1)
+	if !ok {
+		return code
+	}
+	path := filepath.Join(filepath.Dir(*cfgPath), "availability.yaml")
+	if c, err := agent.LoadConfig(*cfgPath); err == nil && c.AvailabilityFile != "" {
+		path = c.AvailabilityFile
+	}
+	f, err := availability.Load(path)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	verb := "status"
+	if len(rest) > 0 {
+		verb = rest[0]
+	}
+	nargs := map[string]int{"status": 1, "pause": 1, "resume": 1, "schedule": 2}
+	want, known := nargs[verb]
+	if !known {
+		return a.usageErr(cf, "unknown %q: want status, pause, resume or schedule", verb)
+	}
+	if verb == "schedule" && *clear {
+		want = 1
+	}
+	if len(rest) > want || (len(rest) < want && verb != "status") {
+		return a.usageErr(cf, "%s: wrong number of arguments", verb)
+	}
+	switch verb {
+	case "pause":
+		f.Paused = availability.PauseNow
+		if *finish {
+			f.Paused = availability.PauseFinish
+		}
+	case "resume":
+		f.Paused = ""
+	case "schedule":
+		if *clear {
+			f.Schedule, f.OnStop = "", ""
+		} else {
+			f.Schedule = rest[1]
+		}
+		if *onStop != "" {
+			f.OnStop = *onStop
+		}
+	}
+	if verb != "status" {
+		if err := f.Save(path); err != nil {
+			return a.fail(cf.c, fmt.Errorf("%s: %w", path, err))
+		}
+	}
+	st := f.At(time.Now())
+	if cf.c.json {
+		a.printJSON(map[string]any{"file": path, "paused": f.Paused, "schedule": f.Schedule, "on_stop": f.OnStop,
+			"available": st.Available, "reason": st.Reason, "until": st.Until})
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, "This machine %s.\n", st)
+	if f.Paused == availability.PauseNow && verb == "pause" {
+		fmt.Fprintln(a.Stdout, "Running jobs go back to the queue within 15 seconds.")
+	}
+	if f.Schedule != "" {
+		stop := "go back to the queue"
+		if f.OnStop == availability.StopFinish {
+			stop = "finish"
+		}
+		fmt.Fprintf(a.Stdout, "Schedule (local time): %s; when a window ends, running jobs %s.\n", f.Schedule, stop)
+	}
+	fmt.Fprintf(a.Stdout, "(%s)\n", path)
+	return 0
+}

@@ -147,6 +147,7 @@ func commands() []command {
 		{"token", "create | revoke", (*App).cmdToken},
 		{"events", "List or follow (-f) the event stream", (*App).cmdEvents},
 		{"usage", "Metered usage", (*App).cmdUsage},
+		{"availability", "On a machine: its owner's pause and weekly schedule (status | pause [--finish] | resume | schedule SPEC)", (*App).cmdAvailability},
 		{"savings", "Hosted-runner equivalent cost of the runs, less what the machines cost (savings config | machine | rate)", (*App).cmdSavings},
 		{"profiles", "Learned usage per scope against the declared cost", (*App).cmdProfiles},
 		{"caches", "Synced caches the server holds, per project: entries, size, last used", (*App).cmdCaches},

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/availability"
 	"github.com/sunamity/pitlane/internal/docker"
 )
 
@@ -66,6 +67,10 @@ func Main(ctx context.Context, args []string) error {
 		return err
 	}
 	a.Grace = *grace
+	a.availFile = cfg.AvailabilityFile
+	if a.availFile == "" {
+		a.availFile = filepath.Join(filepath.Dir(*cfgPath), "availability.yaml")
+	}
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -142,14 +147,18 @@ type Agent struct {
 	// Rolling upgrades (upgrade.go), guarded by mu: the upgrade under way or the last one that
 	// failed, versions that failed, and the binary to start once Run returns. exe is this
 	// agent's binary (Run resolves it; tests set it); stopRun ends Run (Main sets it).
-	upgrade  *api.UpgradeStatus
-	upCancel context.CancelFunc // cancels the upgrade under way
-	upDone   sync.WaitGroup     // the upgrade goroutine
-	leasing  bool               // a lease poll is open (beginLease)
-	failedUp map[string]time.Time
-	reexec   string
-	exe      string
-	stopRun  func()
+	upgrade *api.UpgradeStatus
+
+	availFile string              // availability.yaml: the owner's pause and schedule
+	availErr  string              // the last error reading it (logged once); watchAvailability's
+	unavail   *availability.State // set while the owner keeps the machine from taking jobs
+	upCancel  context.CancelFunc  // cancels the upgrade under way
+	upDone    sync.WaitGroup      // the upgrade goroutine
+	leasing   bool                // a lease poll is open (beginLease)
+	failedUp  map[string]time.Time
+	reexec    string
+	exe       string
+	stopRun   func()
 }
 
 // runningJob is one attempt this agent holds.
@@ -242,6 +251,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.logf("%s ready: budget %g cpus / %s, job limit %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, jobLimitText(a.cfg.Budget.Jobs), a.labels, a.dk.Host(), info.OSType, info.Architecture)
 	go a.reportHost(ctx, api.HostStatsInterval)
+	a.checkAvailability()
+	go a.watchAvailability(ctx)
 
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
 	jobsCtx, killJobs := context.WithCancelCause(context.WithoutCancel(ctx))
@@ -377,6 +388,9 @@ func (a *Agent) hasCapacity() bool {
 	defer a.mu.Unlock()
 	if a.draining() {
 		return false // for an upgrade
+	}
+	if a.unavail != nil {
+		return false // its owner's pause or schedule
 	}
 	var cpus float64
 	var mem int64

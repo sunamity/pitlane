@@ -28,7 +28,7 @@ import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
 import { jobTotal, parseSize, type HostStats, type Job, type Machine, type MachineUpgrade } from "@/lib/api/types"
-import { budgetText, formatAgo, formatBytes, formatCpus, formatDuration, formatGiB } from "@/lib/format"
+import { budgetText, formatAgo, formatBytes, formatCpus, formatDateTime, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
 import { jobLabel } from "@/components/job-name"
 import { toastError } from "@/lib/errors"
@@ -315,6 +315,15 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
             </span>
           </div>
           {m.upgrade && <UpgradeLine u={m.upgrade} jobs={m.jobs?.length ?? 0} />}
+          {m.online && m.host?.availability && (
+            <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-owner={m.host.availability.state}>
+              <span className="size-1.5 shrink-0 rounded-full bg-st-neutral" />
+              <span>
+                {m.host.availability.state === "paused" ? "Paused by its owner" : "Off its owner's schedule"}
+                {m.host.availability.until && ` until ${formatDateTime(m.host.availability.until)}`}; takes no jobs
+              </span>
+            </div>
+          )}
           {busy && (
             <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-busy-outside>
               <span className="size-1.5 shrink-0 rounded-full bg-st-lost" />

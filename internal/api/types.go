@@ -691,6 +691,15 @@ type HostStats struct {
 	// upgrade it was told about (machine.stats only; never in machines.list).
 	AgentVersion string         `json:"agent_version,omitempty"`
 	Upgrade      *UpgradeStatus `json:"upgrade,omitempty"`
+	// Availability is set while the machine's owner keeps it from taking jobs (a pause, or
+	// outside their schedule: availability.yaml on the machine).
+	Availability *Availability `json:"availability,omitempty"`
+}
+
+// Availability is why a machine takes no jobs by its owner's choice.
+type Availability struct {
+	State string     `json:"state"`           // paused | off_schedule
+	Until *time.Time `json:"until,omitempty"` // when the schedule lets it take jobs again
 }
 
 // MemAvailable is the memory the host has left for new work, when the sample says so and jobs

@@ -168,6 +168,9 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	case errors.Is(cause, errShutdown):
 		a.logf("job %s: stopped by shutdown; the server will requeue it", l.JobID)
 		return
+	case errors.Is(cause, errOwner):
+		a.logf("job %s: stopped for the machine's owner (paused or off schedule); the server will requeue it", l.JobID)
+		return
 	}
 	fctx, fcancel := context.WithTimeout(context.Background(), time.Minute)
 	defer fcancel()
