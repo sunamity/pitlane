@@ -464,6 +464,8 @@ pitlane availability schedule "..." --on-stop finish     # when a window ends, l
 pitlane availability schedule --clear
 ```
 
+On Windows (the join link's installer) the same works as `pitlane pause`, `pitlane resume`, `pitlane schedule "…"` and `pitlane status` in any PowerShell or cmd window of the computer's owner, without administrator rights: they write `C:\ProgramData\Pitlane\control\availability.yaml`, which the Linux system reads through a read-only mount; it uses the Windows time zone.
+
 The settings live in `availability.yaml` next to the agent's config (`availability_file` in `agent.yaml` moves it). The agent reads it every 15 seconds. A schedule is comma-separated entries of days (`Mon`, `Mon-Fri`, `Sat-Sun`, `daily`) and an optional `HH:MM-HH:MM`; a range that ends before it starts runs past midnight (`Mon-Fri 18:00-08:00` includes Saturday until 08:00). When a window ends, running jobs go back to the queue by default, so the computer is free on time. Jobs stopped that way are not reported; the server requeues them once their lease expires (30 seconds). `pitlane machines` and the Machines page show "paused by its owner" or "off schedule until …". An admin's drain, pause and budget (§7) still apply on top.
 
 ## 7. Drain, pause, remove

@@ -51,7 +51,7 @@
         <li>Paste this line and press <kbd>Enter</kbd>:</li>
       </ol>
       <div class="cmd"><code id="cmd-windows"></code><button data-copy="cmd-windows">Copy</button></div>
-      <p class="note">It turns on WSL2 (Windows' built-in Linux) and sets up Pitlane in its own Linux system there, with Docker and Tailscale inside it, nothing else on Windows. The first time Windows may ask for a restart: restart, then paste the same line again. Afterwards it runs in the background from startup, also with nobody signed in. To remove it later: the same line with <code>$env:PITLANE_ACTION='uninstall';</code> in front.</p>
+      <p class="note">It turns on WSL2 (Windows' built-in Linux) and sets up Pitlane in its own Linux system there, with Docker and Tailscale inside it, nothing else on Windows. The first time Windows may ask for a restart: restart, then paste the same line again. Afterwards it runs in the background from startup, also with nobody signed in. You decide when: <code>pitlane pause</code>, <code>pitlane resume</code> or <code>pitlane schedule "Mon-Fri 18:00-08:00, Sat-Sun"</code> in any PowerShell window. To remove it later: the same line with <code>$env:PITLANE_ACTION='uninstall';</code> in front.</p>
     </section>
 
     <section data-for="mac" hidden>
@@ -60,7 +60,7 @@
         <li>Paste this line and press <kbd>Return</kbd>:</li>
       </ol>
       <div class="cmd"><code id="cmd-mac"></code><button data-copy="cmd-mac">Copy</button></div>
-      <p class="note">It checks for Tailscale and a container runtime (OrbStack or Docker Desktop) and asks before it installs either with Homebrew; it may ask for your password.</p>
+      <p class="note">It checks for Tailscale and a container runtime (OrbStack or Docker Desktop) and asks before it installs either with Homebrew; it may ask for your password. You decide when it works: <code>pitlane availability pause</code>, <code>resume</code> or <code>schedule "Mon-Fri 18:00-08:00, Sat-Sun"</code>.</p>
     </section>
 
     <section data-for="linux" hidden>
