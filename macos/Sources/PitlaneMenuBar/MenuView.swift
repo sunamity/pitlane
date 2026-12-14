@@ -350,12 +350,16 @@ private struct OwnerSection: View {
                     if model.owner?.isPaused == true {
                         Button("Resume") { model.ownerResume() }
                     } else {
+                        // Also with no state read (a broken file): a pause writes it afresh.
                         Menu("Pause") {
-                            Button("Pause now (running jobs go back to the queue)") { model.ownerPause(.now) }
-                            Button("Pause after the running jobs finish") { model.ownerPause(.finish) }
-                            Divider()
-                            Button("Pause for 1 hour") { model.ownerPause(.forSeconds(3600)) }
-                            Button("Pause until 08:00") { model.ownerPause(.forSeconds(OwnerCommand.untilMorning(now: Date()))) }
+                            Section("Running jobs go back to the queue") {
+                                Button("Pause now") { model.ownerPause(.now) }
+                                Button("Pause for 1 hour") { model.ownerPause(.forSeconds(3600)) }
+                                Button("Pause until 08:00") { model.ownerPause(.forSeconds(OwnerCommand.untilMorning(now: Date()))) }
+                            }
+                            Section("Running jobs finish") {
+                                Button("Pause after the running jobs") { model.ownerPause(.finish) }
+                            }
                         }
                         .fixedSize()
                     }
@@ -363,7 +367,7 @@ private struct OwnerSection: View {
                     Spacer()
                     if model.ownerBusy { ProgressView().controlSize(.small) }
                 }
-                .disabled(model.ownerControl == nil || model.ownerBusy || model.owner == nil)
+                .disabled(model.ownerControl == nil || model.ownerBusy)
                 .padding(.top, 2)
             }
             .padding(.horizontal, 12)

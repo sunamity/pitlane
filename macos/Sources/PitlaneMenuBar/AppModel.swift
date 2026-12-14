@@ -27,7 +27,10 @@ final class AppModel: ObservableObject {
     let local = LocalPitlane.read()
     /// The pitlane CLI that changes this Mac's availability; nil when this Mac is no machine.
     let ownerControl: OwnerControl?
+    /// Fires when the state changes by itself (owner.until): a window or a timed pause ends.
     private var ownerTimer: Timer?
+    /// Bumped by each change: a status read started before it is dropped.
+    private var ownerGeneration = 0
 
     init() {
         var s = SettingsStore.load() ?? AppSettings()
@@ -49,10 +52,6 @@ final class AppModel: ObservableObject {
         connectWithSavedToken()
         if ownerControl != nil {
             refreshOwner()
-            // A schedule window or a timed pause ends by itself: read it again now and then.
-            ownerTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refreshOwner() }
-            }
         }
     }
 
@@ -178,13 +177,32 @@ final class AppModel: ObservableObject {
 
     func refreshOwner() {
         guard let c = ownerControl, !ownerBusy else { return }
+        let gen = ownerGeneration
         Task { @MainActor in
             do {
-                owner = try await c.status()
-                ownerError = nil
+                let st = try await c.status()
+                guard gen == ownerGeneration else { return } // a change answered since
+                setOwner(st)
             } catch {
+                guard gen == ownerGeneration else { return }
                 ownerError = error.localizedDescription
             }
+        }
+    }
+
+    /// Shows st, and reads again when it changes by itself (no polling in between: the menu
+    /// reads it whenever it opens).
+    private func setOwner(_ st: OwnerStatus) {
+        owner = st
+        ownerError = nil
+        ownerTimer?.invalidate()
+        ownerTimer = nil
+        if let until = st.until {
+            let t = Timer(fire: until.addingTimeInterval(2), interval: 0, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.refreshOwner() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            ownerTimer = t
         }
     }
 
@@ -200,9 +218,9 @@ final class AppModel: ObservableObject {
     func ownerSchedule(_ text: String, onStopFinish: Bool) async throws {
         guard let c = ownerControl else { throw OwnerError("This Mac is not a Pitlane machine.") }
         ownerBusy = true
+        ownerGeneration += 1
         defer { ownerBusy = false }
-        owner = try await c.schedule(text, onStopFinish: onStopFinish)
-        ownerError = nil
+        setOwner(try await c.schedule(text, onStopFinish: onStopFinish))
     }
 
     private func changeOwner(_ change: @escaping (OwnerControl) async throws -> OwnerStatus) {
@@ -211,11 +229,11 @@ final class AppModel: ObservableObject {
             return
         }
         ownerBusy = true
+        ownerGeneration += 1
         Task { @MainActor in
             defer { ownerBusy = false }
             do {
-                owner = try await change(c)
-                ownerError = nil
+                setOwner(try await change(c))
             } catch {
                 ownerError = error.localizedDescription
             }

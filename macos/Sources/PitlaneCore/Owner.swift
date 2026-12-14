@@ -22,7 +22,8 @@ public struct OwnerStatus: Decodable, Equatable, Sendable {
     public var requeue: Bool
     /// When the state changes by itself (the schedule, or the pause's end).
     public var until: Date?
-    public var windows: [ScheduleWindow]
+    /// Nil from a CLI older than the app's owner controls: the grid then edits text only.
+    public var windows: [ScheduleWindow]?
 
     enum CodingKeys: String, CodingKey {
         case file, paused, schedule, available, reason, requeue, until, windows
@@ -39,9 +40,20 @@ public struct OwnerStatus: Decodable, Equatable, Sendable {
         onStop = try c.decodeIfPresent(String.self, forKey: .onStop) ?? ""
         available = try c.decode(Bool.self, forKey: .available)
         reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
-        requeue = try c.decodeIfPresent(Bool.self, forKey: .requeue) ?? false
-        until = try c.decodeIfPresent(Date.self, forKey: .until)
-        windows = try c.decodeIfPresent([ScheduleWindow].self, forKey: .windows) ?? []
+        // An older CLI has no requeue: what File.At would say.
+        requeue = try c.decodeIfPresent(Bool.self, forKey: .requeue)
+            ?? (reason == "paused" ? paused == "now" : reason == "off_schedule" && onStop != "finish")
+        // An older CLI writes Go's zero time ("0001-01-01T00:00:00Z") for "never".
+        until = try c.decodeIfPresent(Date.self, forKey: .until).flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        windows = try c.decodeIfPresent([ScheduleWindow].self, forKey: .windows)
+    }
+
+    /// The hours as a grid, when they can be edited as one: no schedule, or one in whole hours
+    /// that the CLI listed (never guessed: an older CLI lists none).
+    public var hourGrid: HourGrid? {
+        if schedule.isEmpty { return HourGrid(all: true) }
+        guard let w = windows, !w.isEmpty else { return nil }
+        return HourGrid(windows: w)
     }
 
     public var isPaused: Bool { reason == "paused" }
@@ -255,10 +267,16 @@ public struct ProcessOwnerRunner: OwnerRunner {
                     cont.resume(throwing: OwnerError("Could not run \(binary.path): \(error.localizedDescription)"))
                     return
                 }
+                // A CLI that hangs must not keep the controls waiting: 20 seconds, then it stops.
+                let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timeout)
                 let o = out.fileHandleForReading.readDataToEndOfFile()
                 let e = err.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
-                if p.terminationStatus == 0 {
+                timeout.cancel()
+                if p.terminationReason == .uncaughtSignal {
+                    cont.resume(throwing: OwnerError("pitlane availability did not answer within 20 seconds."))
+                } else if p.terminationStatus == 0 {
                     cont.resume(returning: o)
                 } else {
                     cont.resume(throwing: OwnerError(OwnerControl.describe(stdout: o, stderr: e)))

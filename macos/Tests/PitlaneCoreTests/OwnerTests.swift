@@ -48,7 +48,7 @@ final class OwnerTests: XCTestCase {
         let st = try PitlaneJSON.decoder().decode(OwnerStatus.self, from: Data(nightsJSON.utf8))
         XCTAssertFalse(st.available)
         XCTAssertFalse(st.isPaused)
-        XCTAssertEqual(st.windows.count, 8)
+        XCTAssertEqual(st.windows?.count, 8)
         let now = RFC3339.parse("2026-12-14T12:00:00+01:00")!
         XCTAssertEqual(st.summary(now: now, calendar: utcPlus1), "Outside working hours until 18:00")
         XCTAssertEqual(st.summary(now: now.addingTimeInterval(-86400), calendar: utcPlus1), "Outside working hours until Mon 18:00")
@@ -58,13 +58,21 @@ final class OwnerTests: XCTestCase {
         let paused = try PitlaneJSON.decoder().decode(OwnerStatus.self, from: Data(#"{"available": true, "paused": "finish", "reason": "paused", "requeue": false}"#.utf8))
         XCTAssertTrue(paused.isPaused)
         XCTAssertNil(paused.until)
+        XCTAssertFalse(paused.requeue)
+        XCTAssertEqual(paused.hourGrid, HourGrid(all: true), "no schedule: all hours")
+
+        // A CLI older than the app's controls: no windows, no requeue, a zero until.
+        let old = try PitlaneJSON.decoder().decode(OwnerStatus.self, from: Data(#"{"available": false, "paused": "now", "reason": "paused", "schedule": "Sat-Sun", "until": "0001-01-01T00:00:00Z"}"#.utf8))
+        XCTAssertNil(old.until)
+        XCTAssertTrue(old.requeue)
+        XCTAssertNil(old.hourGrid, "hours not listed: edited as text, never saved as any time")
         XCTAssertEqual(paused.summary(now: now), "Paused")
         XCTAssertEqual(paused.detail, "Running jobs finish; no new ones start.")
     }
 
     func testGridRoundTrip() throws {
         let st = try PitlaneJSON.decoder().decode(OwnerStatus.self, from: Data(nightsJSON.utf8))
-        let g = try XCTUnwrap(HourGrid(windows: st.windows))
+        let g = try XCTUnwrap(st.hourGrid)
         XCTAssertTrue(g[0, 7]) // Monday 07:00, from Sunday night
         XCTAssertFalse(g[0, 8])
         XCTAssertTrue(g[0, 18])

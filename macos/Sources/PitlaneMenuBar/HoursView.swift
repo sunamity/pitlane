@@ -46,7 +46,8 @@ struct HoursView: View {
     init(initial: OwnerStatus?) {
         let schedule = initial?.schedule ?? ""
         let choice: Choice = schedule.isEmpty ? .any : (schedule == OwnerPresets.nightsAndWeekends ? .nights : .custom)
-        let g = HourGrid(windows: initial?.windows ?? [])
+        let g: HourGrid?
+        if let i = initial { g = i.hourGrid } else { g = HourGrid(all: true) }
         gridEditable = g != nil
         _choice = State(initialValue: choice)
         _grid = State(initialValue: g ?? HourGrid(all: false))
@@ -99,7 +100,7 @@ struct HoursView: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Save") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(saving)
+                    .disabled(saving || model.ownerBusy)
             }
         }
         .padding(20)
@@ -119,9 +120,15 @@ struct HoursView: View {
                     error = "No hours are marked: to take no jobs at all, use Pause."
                     return
                 }
-                schedule = s
+                // Drawn like the preset: saved as the preset, which reads better.
+                let preset = HourGrid(windows: OwnerPresets.nightsAndWeekendsWindows)?.schedule
+                schedule = s == preset ? OwnerPresets.nightsAndWeekends : s
             } else {
                 schedule = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if schedule.isEmpty {
+                    error = "Enter the hours (e.g. Mon-Fri 18:00-08:00), or choose Any time."
+                    return
+                }
             }
         }
         saving = true
