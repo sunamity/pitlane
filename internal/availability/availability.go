@@ -284,6 +284,23 @@ func (s Schedule) In(t time.Time) bool {
 	return false
 }
 
+// Window is one weekly window, for display (the Mac app's grid): Day 0 is Sunday; Start and
+// End are minutes from midnight, End <= Start running past midnight into the next day.
+type Window struct {
+	Day   int `json:"day"`
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
+// Windows lists the schedule's windows.
+func (s Schedule) Windows() []Window {
+	out := make([]Window, 0, len(s))
+	for _, w := range s {
+		out = append(out, Window{int(w.day), w.start, w.end})
+	}
+	return out
+}
+
 // Next is the next minute after t at which In changes, within a week (zero: never).
 func (s Schedule) Next(t time.Time) time.Time {
 	now := s.In(t)

@@ -100,8 +100,14 @@ func (a *App) cmdAvailability(ctx context.Context, args []string) int {
 	}
 	st := f.At(time.Now())
 	if cf.c.json {
-		a.printJSON(map[string]any{"file": path, "paused": f.Paused, "paused_until": f.PausedUntil, "schedule": f.Schedule, "on_stop": f.OnStop,
-			"available": st.Available, "reason": st.Reason, "until": st.Until})
+		// The Mac app reads this: windows for its grid, so it parses no schedule of its own.
+		sched, _ := availability.ParseSchedule(f.Schedule) // Load validated it
+		out := map[string]any{"file": path, "paused": f.Paused, "paused_until": f.PausedUntil, "schedule": f.Schedule, "on_stop": f.OnStop,
+			"available": st.Available, "reason": st.Reason, "requeue": st.Requeue, "windows": sched.Windows()}
+		if !st.Until.IsZero() {
+			out["until"] = st.Until
+		}
+		a.printJSON(out)
 		return 0
 	}
 	fmt.Fprintf(a.Stdout, "This machine %s.\n", st)
