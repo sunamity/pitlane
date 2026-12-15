@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 struct MenuView: View {
     @EnvironmentObject var model: AppModel
+    @State private var height: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -18,7 +19,38 @@ struct MenuView: View {
             Footer()
         }
         .frame(width: 380)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { g in Color.clear.preference(key: MenuHeight.self, value: g.size.height) })
+        .onPreferenceChange(MenuHeight.self) { height = $0 }
+        .background(FitWindow(height: height))
         .onAppear { model.menuOpened() }
+    }
+}
+
+private struct MenuHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// Keeps the menu's window as tall as the menu. SwiftUI grows a MenuBarExtra window when its
+/// content grows but does not shrink it again, and then centres the content in the empty space
+/// (a list of jobs that empties leaves a panel that is mostly blank). The top edge stays put,
+/// under the menu bar.
+@MainActor
+private struct FitWindow: NSViewRepresentable {
+    let height: CGFloat
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let height = height
+        DispatchQueue.main.async {
+            guard height > 0, let w = view.window else { return }
+            let content = w.contentRect(forFrameRect: w.frame)
+            guard abs(content.height - height) > 0.5 else { return }
+            let fitted = NSRect(x: content.minX, y: content.maxY - height, width: content.width, height: height)
+            w.setFrame(w.frameRect(forContentRect: fitted), display: true)
+        }
     }
 }
 
