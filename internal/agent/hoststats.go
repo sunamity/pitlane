@@ -376,9 +376,9 @@ func withRuntime(s *api.HostStats, goos string, info docker.Info) (local bool) {
 // hostStats is one sample with the runtime's size and the disk jobs fill: the runtime's data
 // root when the runtime is a local engine on this host; else the runtime's own disk, measured
 // from inside it (vmDisk), with the work_dir's volume as the host's disk.
-func (a *Agent) hostStats(ctx context.Context, hs *hostSampler) api.HostStats {
+func (a *Agent) hostStats(ctx context.Context, hs *hostSampler, runtimeOK bool) api.HostStats {
 	s := hs.sample(ctx)
-	if time.Since(hs.infoAt) >= infoEvery {
+	if runtimeOK && time.Since(hs.infoAt) >= infoEvery {
 		if info, err := a.dk.Info(ctx); err == nil {
 			hs.info, hs.infoAt = info, time.Now()
 		}
@@ -540,8 +540,9 @@ func (a *Agent) reportHost(ctx context.Context, every time.Duration) {
 	var lastErr string
 	for {
 		wait := every
-		h := a.hostStats(ctx, hs)
-		h.AgentVersion, h.Upgrade, h.Availability = Version, a.upgradeStatus(), a.availabilityStatus()
+		why := a.checkRuntime(ctx, false)
+		h := a.hostStats(ctx, hs, why == "")
+		h.AgentVersion, h.Upgrade, h.Availability, h.RuntimeError = Version, a.upgradeStatus(), a.availabilityStatus(), why
 		reply, err := a.mc.Stats(ctx, h)
 		var ae *api.Error
 		switch {

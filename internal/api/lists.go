@@ -11,6 +11,7 @@ var EventTypes = []string{
 	EvJobPhase, EvWorkUpdated, EvImageBuilt, EvImageLoaded, EvImageDeleted,
 	EvApprovalRequested, EvApprovalWithdrawn, EvApprovalDecided, EvAttachmentAdded, EvAttachmentDeleted, EvMachineBudget,
 	EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueLinked, EvMachineTailnetKey, EvMachineDiskLow, EvMachineDiskOK,
+	EvMachineUnhealthy, EvMachineHealthy, EvMachineQuarantined, EvMachineUnquarantined,
 }
 
 // ErrorCodes lists every stable error code.

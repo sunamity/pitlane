@@ -42,16 +42,22 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	// the floor or rose above it.
 	owner := (had && prev.Availability != nil) != (h.Availability != nil)
 	disk := (had && diskShortOf(prev, floor, now) != nil) != (diskShortOf(h, floor, now) != nil)
-	wake := owner || disk || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
-	if owner || disk {
+	// Its container runtime stopped working or works again.
+	sick := (had && sickOf(prev, now) != "") != (h.RuntimeError != "")
+	wake := owner || disk || sick || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	if owner || disk || sick {
 		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
 	}
 	was, known := s.low[org][name]
+	wasSick, knownSick := s.sick[org][name]
 	s.mu.Unlock()
 	if wake {
 		s.schedNotify.Broadcast()
 	}
-	return s.latchDisk(ctx, org, name, h, floor, was, known)
+	if err := s.latchDisk(ctx, org, name, h, floor, was, known); err != nil {
+		return err
+	}
+	return s.latchHealth(ctx, org, name, h, wasSick, knownSick)
 }
 
 // diskLatch is whether a machine's disk counts as low after a sample with free bytes free (nil:
@@ -239,5 +245,6 @@ func (s *Store) forgetHost(org, name string) {
 	s.mu.Lock()
 	delete(s.host[org], name)
 	delete(s.low[org], name)
+	delete(s.sick[org], name)
 	s.mu.Unlock()
 }

@@ -486,7 +486,10 @@ func TestServerBudget(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	dk, err := docker.New("unix://" + t.TempDir() + "/none.sock")
+	// A runtime that answers its ping: an unhealthy one would keep the poll loop from asking.
+	rt := httptest.NewServer(&brokenDocker{arch: "amd64"})
+	defer rt.Close()
+	dk, err := docker.New("tcp://" + strings.TrimPrefix(rt.URL, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}

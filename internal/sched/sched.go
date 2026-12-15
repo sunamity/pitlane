@@ -116,6 +116,10 @@ type Machine struct {
 	// by its latest fresh sample: it takes no new jobs and counts as offline, and a job that only
 	// it could run says why it waits.
 	DiskShort *DiskShort
+	// Held says why it takes no new jobs although it calls in (it then counts as offline): its
+	// container runtime does not work, or it is quarantined. A job that only it could run says
+	// so.
+	Held string
 }
 
 // DiskShort is a machine's free disk for jobs and the floor it is below, bytes.
@@ -140,12 +144,15 @@ type Job struct {
 	Need     Resources // scheduling cost: min(declared, estimate), see SchedCost
 	Class    string
 	Requires []string
-	Queued   time.Time // when it (last) entered the queue
-	Project  string
-	Fair     string        // fairness key: the requester label, else the submitting token
-	Est      time.Duration // predicted duration (p75); 0 = unknown
-	EstP90   time.Duration
-	Timeout  time.Duration
+	// Exclude is the machines it no longer goes to: they failed it with an infrastructure
+	// error.
+	Exclude []string
+	Queued  time.Time // when it (last) entered the queue
+	Project string
+	Fair    string        // fairness key: the requester label, else the submitting token
+	Est     time.Duration // predicted duration (p75); 0 = unknown
+	EstP90  time.Duration
+	Timeout time.Duration
 }
 
 // p90 is how long j is conservatively expected to run: its p90, else its timeout (0: unknown).
@@ -360,7 +367,7 @@ func (s *State) fits(m *Machine, j Job) bool {
 
 // fitsBudget is fits without the host: Pitlane's own accounting only.
 func (s *State) fitsBudget(m *Machine, j Job) bool {
-	return m.State == Active && hasLabels(m.Labels, j.Requires) && m.hasSlot(len(m.Running)) &&
+	return m.State == Active && j.May(m) && m.hasSlot(len(m.Running)) &&
 		fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
 }
 
@@ -395,7 +402,7 @@ func (s *State) hostRoom(m *Machine) (room int64, ok bool) {
 
 // everFits reports whether m could take j once idle: active, online, labels, budget.
 func (s *State) everFits(m *Machine, j Job) bool {
-	return m.State == Active && m.Online && hasLabels(m.Labels, j.Requires) && fitsIn(s.capacity(m), j.Need)
+	return m.State == Active && m.Online && j.May(m) && fitsIn(s.capacity(m), j.Need)
 }
 
 // classOpen reports whether j's class may start on some machine that could take it: no limit,
@@ -651,6 +658,12 @@ func (s *State) NextChange() time.Time {
 // HeartbeatInterval is how often a machine should send log/heartbeat calls for a lease TTL.
 func HeartbeatInterval(ttl time.Duration) time.Duration {
 	return min(3*time.Second, ttl/6)
+}
+
+// May reports whether j may run on m at all: m has its labels and did not fail it with an
+// infrastructure error.
+func (j Job) May(m *Machine) bool {
+	return hasLabels(m.Labels, j.Requires) && !slices.Contains(j.Exclude, m.Name)
 }
 
 func hasLabels(have, need []string) bool {

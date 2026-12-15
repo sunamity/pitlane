@@ -191,6 +191,37 @@ function DiskLine({ m }: { m: Machine }) {
   )
 }
 
+/** Its container runtime does not answer its agent: a line under the name, like the disk's. */
+function HealthLine({ m }: { m: Machine }) {
+  if (!m.online || !m.unhealthy) return null
+  return (
+    <div className="flex items-start gap-1.5 pt-0.5 text-xs text-muted-foreground" data-unhealthy>
+      <span className="mt-[5px] size-1.5 shrink-0 rounded-full bg-st-failed" />
+      <span className="min-w-0 break-words">
+        Unhealthy: <span className="text-foreground">{m.unhealthy}</span>; takes no jobs until it answers
+      </span>
+    </div>
+  )
+}
+
+/** Kept from jobs after infrastructure errors in a row, until a trial job's command starts or someone resumes it. */
+function QuarantineLine({ m, now }: { m: Machine; now: number }) {
+  const q = m.quarantine
+  if (!q) return null
+  const left = Date.parse(q.until) - now
+  return (
+    <div className="flex items-start gap-1.5 pt-0.5 text-xs text-muted-foreground" data-quarantine={q.trial ? "trial" : "waiting"}>
+      <span className="mt-[5px] size-1.5 shrink-0 rounded-full bg-st-failed" />
+      <span className="min-w-0 break-words">
+        Quarantined after {m.infra_errors ?? 0} infrastructure errors in a row: <span className="text-foreground">{q.reason}</span>
+        {q.trial || left <= 0 ? "; its next job is a trial" : `; a trial job in ${formatDuration(left)}`}
+      </span>
+    </div>
+  )
+}
+
+const STATE_VERB: Record<string, string> = { active: "Resumed", draining: "Drained", paused: "Paused" }
+
 function MachineMenu({ m }: { m: Machine }) {
   const qc = useQueryClient()
   const { copy } = useCopy()
@@ -199,9 +230,9 @@ function MachineMenu({ m }: { m: Machine }) {
   const [editing, setEditing] = React.useState(false)
   const act = useMutation({
     mutationFn: (op: "drain" | "pause" | "resume") => ({ drain: api.machinesDrain, pause: api.machinesPause, resume: api.machinesResume })[op](m.name),
-    onSuccess: (r) => {
+    onSuccess: (r, op) => {
       void qc.invalidateQueries({ queryKey: ["machines"] })
-      toast(`${m.name} is ${(STATE_TEXT[r.state] ?? r.state).toLowerCase()}`)
+      toast(op === "resume" && m.quarantine && m.state === "active" ? `${m.name} is out of quarantine` : `${m.name} is ${(STATE_TEXT[r.state] ?? r.state).toLowerCase()}`)
     },
     onError: (e) => toastError(e),
   })
@@ -229,6 +260,14 @@ function MachineMenu({ m }: { m: Machine }) {
             </DropdownMenuItem>
           ) : (
             <>
+              {m.quarantine && (
+                <DropdownMenuItem onSelect={() => act.mutate("resume")}>
+                  <PlayIcon />
+                  <span className="grid">
+                    Lift quarantine<span className="text-2xs text-muted-foreground">Take jobs again now, without a trial</span>
+                  </span>
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onSelect={() => act.mutate("drain")}>
                 <LogOutIcon />
                 <span className="grid">
@@ -352,6 +391,14 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
             <span className="tabular">{/^\d/.test(m.version) ? `v${m.version}` : m.version}</span>
             <span className="text-faint">·</span>
             <span>{m.online ? `seen ${formatAgo(m.last_seen, now)}` : `last seen ${formatAgo(m.last_seen, now)}`}</span>
+            {m.state_by && m.state_at && (
+              <>
+                <span className="text-faint">·</span>
+                <span data-state-by title={formatDateTime(m.state_at)}>
+                  {STATE_VERB[m.state] ?? "Set"} by {m.state_by} {formatAgo(m.state_at, now)}
+                </span>
+              </>
+            )}
             <span className="hidden items-center gap-1 pl-1 sm:flex">
               {(m.labels ?? []).map((l) => (
                 <LabelChip key={l} k="label" v={l} className="[&>span:first-child]:hidden" />
@@ -369,6 +416,8 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
             </div>
           )}
           <DiskLine m={m} />
+          <HealthLine m={m} />
+          <QuarantineLine m={m} now={now} />
           {busy && (
             <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-busy-outside>
               <span className="size-1.5 shrink-0 rounded-full bg-st-lost" />

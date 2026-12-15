@@ -371,13 +371,20 @@ func TestCommandsAgainstFake(t *testing.T) {
 			Host: &api.HostStats{DiskTotal: 1007 << 30, DiskFree: &vmFree, HostDiskTotal: 476 << 30, HostDiskFree: &vmFree, HostDiskName: "Windows"}},
 		{Name: "mbp-alice", State: "active", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Host: &api.HostStats{Stale: true}},
 		{Name: "old-agent", State: "active", Budget: api.Budget{CPUs: 2, Memory: "4GiB"}},
+		{Name: "pc-dave", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Unhealthy: "Docker not responding: docker: 503: Docker Desktop is unable to start"},
+		{Name: "pc-erin", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, InfraErrors: 3,
+			Quarantine: &api.Quarantine{Reason: "helper image: no space left on device", Until: time.Now().Add(12 * time.Minute), Wait: "15m"}},
+		{Name: "pc-finn", State: "active", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Quarantine: &api.Quarantine{Reason: "x", Trial: true}},
 	}
 	if out := expect(0, "machines"); !strings.Contains(out, "HOST") || !strings.Contains(out, "63% cpu, 41GiB/57GiB") ||
 		!strings.Contains(out, "4 cpu / 12GiB / 1 job") || !strings.Contains(out, "3 cpu / 8GiB / 0 jobs") ||
 		!strings.Contains(out, "stale") || !regexp.MustCompile(`old-agent\s+active\s+no\s+-\s+2 cpu`).MatchString(out) ||
 		!strings.Contains(out, "41GiB/57GiB, disk 29/926GiB free") || !strings.Contains(out, "active (disk full: no new jobs)") ||
 		!strings.Contains(out, "vm 8GiB, disk 4/60GiB free (critical), host 300/926GiB free") ||
-		!strings.Contains(out, "disk 4/1007GiB free, windows 4/476GiB free") {
+		!strings.Contains(out, "disk 4/1007GiB free, windows 4/476GiB free") ||
+		!strings.Contains(out, "active (unhealthy: no jobs)") || !strings.Contains(out, "pc-dave is unhealthy: Docker not responding: docker: 503") ||
+		!strings.Contains(out, "active (quarantined for 12m)") || !strings.Contains(out, "active (quarantined: next job is a trial)") ||
+		!strings.Contains(out, "pc-erin is quarantined after infrastructure errors in a row (last: helper image: no space left on device); `pitlane machine resume pc-erin` lifts it now") {
 		t.Fatalf("machines:\n%s", out)
 	}
 	if out := expect(0, "machines", "--json"); !regexp.MustCompile(`"free_jobs":\s*0`).MatchString(out) || strings.Count(out, "free_jobs") != 1 {

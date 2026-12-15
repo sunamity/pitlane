@@ -133,9 +133,10 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 	if b, err = t.base(ctx, org); err != nil {
 		return nil, nil, time.Time{}, err
 	}
-	h := hostInput{away: t.s.ownerAway(org, t.now)}
+	h := hostInput{away: t.s.ownerAway(org, t.now), sick: t.s.unhealthy(org, t.now)}
 	// A disk sample going stale lets its machine take jobs again.
 	h.disk, hostStale = t.s.diskShort(org, t.now, b.set.MinFreeDisk)
+	hostStale = earliest(hostStale, b.quarantineEnds(t.now)) // a quarantine's trial is due then
 	if b.set.HostMemory {
 		var memStale time.Time
 		if h.avail, memStale = t.s.hostMem(org, t.now); len(h.avail) > 0 {
@@ -156,6 +157,7 @@ type hostInput struct {
 	memNow map[string]int64
 	away   map[string]bool            // the owner does not let it take jobs now
 	disk   map[string]sched.DiskShort // its disk for jobs is below min_free_disk
+	sick   map[string]string          // its container runtime does not work: why
 }
 
 // apply sets m's host memory and its running jobs' current memory, and takes it offline while
@@ -166,6 +168,9 @@ func (h hostInput) apply(m *sched.Machine) {
 	}
 	if d, ok := h.disk[m.Name]; ok && m.Online {
 		m.Online, m.DiskShort = false, &d
+	}
+	if why := h.sick[m.Name]; why != "" && m.Online {
+		m.Online, m.Held = false, m.Name+" is unhealthy: "+why
 	}
 	avail, ok := h.avail[m.Name]
 	if !ok {
@@ -209,6 +214,7 @@ func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string, h
 			m.Online = now.Sub(r.last) < store.OnlineWindow
 		}
 		host.apply(&m)
+		b.views[name].quar.apply(&m, now)
 		m.Waiting = slices.Contains(waiting, name)
 		m.Warm = map[string]bool{}
 		for p, at := range b.warm[name] {
@@ -267,22 +273,23 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 	keyOf := map[string]string{}
 	atDeclared := map[string]bool{} // killed for memory below the declared limit: declared memory from now on
 	rows, err := t.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, queued_at, project, profile_key,
-		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0), oom_retries > 0 FROM jobs WHERE org = ? AND state = 'queued'
+		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0), oom_retries > 0, infra_excluded FROM jobs WHERE org = ? AND state = 'queued'
 		ORDER BY priority DESC, seq`, org)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var j sched.Job
-		var requires, key string
+		var requires, key, excluded string
 		var queued, timeout int64
 		var oom bool
 		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &queued, &j.Project,
-			&key, &j.Fair, &timeout, &oom); err != nil {
+			&key, &j.Fair, &timeout, &oom, &excluded); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		j.Queued, j.Requires, j.Timeout = fromMs(queued), fromJSON[[]string](requires), time.Duration(timeout)*time.Second
+		j.Exclude = fromJSON[[]string](excluded)
 		b.queue = append(b.queue, j)
 		b.declared[j.ID], keyOf[j.ID], atDeclared[j.ID] = j.Need, key, oom
 	}

@@ -176,6 +176,8 @@ export interface Settings {
   upgrade_parallel: number
   /** Free disk a machine keeps for jobs (e.g. 15GiB); below it, it takes no new jobs. "0": off. */
   min_free_disk: string
+  /** Times a job that hit an infrastructure error runs again on another machine; null: the default (2); 0: off. */
+  infra_retries: number | null
   // Images built from project repositories.
   build_timeout: string
   image_max: string
@@ -310,6 +312,9 @@ export interface Job {
   preemptions?: number
   /** Times it was killed for memory below its declared limit and requeued at its declared memory. */
   oom_retries?: number
+  /** Times it ran again after an infrastructure error, and the machines that failed it so (it no longer goes there). */
+  infra_retries?: number
+  infra_excluded?: string[]
   /** What a running attempt does, as its machine last reported: setup, services or running. */
   phase?: "setup" | "services" | "running" | (string & {})
   /** Why a queued job waits: the scheduler's explanation. */
@@ -447,6 +452,25 @@ export interface Machine {
   min_free_disk?: number
   /** The disk jobs fill against min_free_disk: low below twice it, critical below it (no new jobs). */
   disk_state?: "low" | "critical"
+  /** Why its container runtime does not answer its agent, by a fresh sample: it takes no jobs until it does. */
+  unhealthy?: string
+  /** Infrastructure errors in a row (any jobs); a command that starts resets it. */
+  infra_errors?: number
+  /** Kept from jobs after infrastructure errors in a row, until a trial job's command starts or someone resumes it. */
+  quarantine?: Quarantine
+  /** Who last paused, resumed or drained it, and when. */
+  state_by?: string
+  state_at?: string
+}
+
+export interface Quarantine {
+  reason: string // the last infrastructure error
+  since: string
+  /** When it gets one trial job. */
+  until: string
+  wait: string // e.g. "15m"; doubles after a failed trial, at most 2h
+  /** The wait is over: its next job is the trial. */
+  trial?: boolean
 }
 
 /** One sample of a machine's whole host, Pitlane's jobs and everything else. Fields the agent could not read are absent. */
@@ -473,6 +497,8 @@ export interface HostStats {
   /** macOS: the container runtime's VM, which caps the jobs. */
   runtime_cpus?: number
   runtime_mem_total?: number
+  /** Set while the agent's check of its container runtime fails. */
+  runtime_error?: string
 }
 
 /** A pending join request (machines.requests, admin): a machine without a code asked to join. */
@@ -545,6 +571,10 @@ export const EVENT_TYPES = [
   "machine.budget",
   "machine.disk_low",
   "machine.disk_ok",
+  "machine.unhealthy",
+  "machine.healthy",
+  "machine.quarantined",
+  "machine.unquarantined",
   "machine.removed",
   "project.applied",
   "settings.changed",

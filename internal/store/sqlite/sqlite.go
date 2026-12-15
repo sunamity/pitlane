@@ -45,6 +45,7 @@ type Store struct {
 	cache map[string]*schedCache              // per org
 	host  map[string]map[string]api.HostStats // org -> machine -> latest host sample (host.go)
 	low   map[string]map[string]bool          // org -> machine -> its disk_low column, once read (host.go)
+	sick  map[string]map[string]bool          // org -> machine -> its unhealthy column, once read (health.go)
 }
 
 var _ store.Store = (*Store)(nil)
@@ -189,7 +190,8 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		o.Waiting = func(string) []string { return nil }
 	}
 	s := &Store{db: db, logDir: o.LogDir, now: o.Now, waiting: o.Waiting, notify: store.NewNotifier(),
-		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]map[string]api.HostStats{}, low: map[string]map[string]bool{}}
+		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]map[string]api.HostStats{}, low: map[string]map[string]bool{},
+		sick: map[string]map[string]bool{}}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -298,6 +300,22 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// the average).
 	{"jobs", "u_p95", "REAL NOT NULL DEFAULT 0",
 		"UPDATE jobs SET u_p95 = COALESCE(json_extract(usage, '$.p95_cpus'), 0) WHERE u_samples > 0 AND json_valid(usage)"},
+	// 1: the machine's container runtime was unhealthy at its last health event (machine.unhealthy
+	// was the last), so a server restart does not tell it again.
+	{"machines", "unhealthy", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Infrastructure errors in a row, and the quarantine they led to (health.go): since 0 when
+	// not quarantined; until is when it gets a trial job; wait the current wait, ms.
+	{"machines", "infra_streak", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"machines", "quarantine_since", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"machines", "quarantine_until", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"machines", "quarantine_wait", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"machines", "quarantine_reason", "TEXT NOT NULL DEFAULT ''", ""},
+	// Who last set the machine's state (pause, resume, drain) and when (ms; 0: nobody yet).
+	{"machines", "state_by", "TEXT NOT NULL DEFAULT ''", ""},
+	{"machines", "state_at", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Retries after infrastructure errors, and the machines that failed the job so (JSON list).
+	{"jobs", "infra_retries", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"jobs", "infra_excluded", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

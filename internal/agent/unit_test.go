@@ -805,3 +805,50 @@ func TestBuildRefusal(t *testing.T) {
 		}
 	}
 }
+
+// An error before the command starts is the machine's (an infrastructure error, which the
+// server runs again elsewhere) unless the job causes it itself; one after it started, a cancel
+// and one the job causes never are.
+func TestFailMarksInfra(t *testing.T) {
+	j := &job{log: &logBuffer{}}
+	j.phase.Store(api.PhaseSetup)
+	ctx := context.Background()
+	for _, c := range []struct {
+		err   error
+		infra bool
+	}{
+		{fmt.Errorf("helper image pitlane-base:v1: %w", &docker.Error{Status: 503, Message: "Docker Desktop is unable to start"}), true},
+		{errors.New("create job container: dial unix /var/run/docker.sock: connect: no such file or directory"), true},
+		{jobFault{errors.New("image build failed: exit 3")}, false},
+		{fmt.Errorf("service db: %w", errServices{&errNotReady{service: "db", timeout: "30s"}}), false},
+		{jobFault{fmt.Errorf("pull image nope:1: %w", &docker.Error{Status: 404, Message: "manifest unknown"})}, false},
+		// The image has no sh: Docker refuses the start the same way on every machine.
+		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 400, Message: `exec: "sh": executable file not found in $PATH`})), false},
+		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 500, Message: "no space left on device"})), true},
+	} {
+		if r := j.fail(ctx, c.err); r.State != api.StateError || r.Infra != c.infra {
+			t.Errorf("%v: %+v, want infra %v", c.err, r, c.infra)
+		}
+	}
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(errCancelled)
+	if r := j.fail(cctx, errors.New("x")); r.Infra || r.State != api.StateCancelled {
+		t.Errorf("cancelled: %+v", r)
+	}
+	j.phase.Store(api.PhaseRunning)
+	if r := j.fail(ctx, errors.New("wait for job container: EOF")); r.Infra {
+		t.Errorf("after the command started: %+v", r)
+	}
+	for _, c := range []struct {
+		err     error
+		missing bool
+	}{
+		{&docker.Error{Status: 404, Message: "pull access denied for nope, repository does not exist"}, true},
+		{errors.New("docker: 500: manifest unknown: manifest unknown"), true},
+		{errors.New("Get https://registry-1.docker.io/v2/: dial tcp: i/o timeout"), false},
+	} {
+		if got := docker.IsMissingImage(c.err); got != c.missing {
+			t.Errorf("IsMissingImage(%v) = %v", c.err, got)
+		}
+	}
+}

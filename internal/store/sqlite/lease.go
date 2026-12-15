@@ -40,6 +40,13 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 				return nil // too little disk: it waits for a sample with room (SetHostStats)
 			}
 		}
+		if t.s.unhealthy(org, t.now)[machine] != "" {
+			return nil // its container runtime does not work: it waits for a sample that says it does
+		}
+		if v := b.views[machine]; v != nil && v.quar.holds(t.now) {
+			out.Recheck = v.quar.until // then it gets a trial job
+			return nil
+		}
 		d := st.Pick(machine)
 		// A host sample going stale stops holding jobs back; a new one that leaves more room is
 		// a scheduling change of its own (SetHostStats).
@@ -152,6 +159,11 @@ func (s *Store) AppendLog(ctx context.Context, org, machine, id, lease string, o
 			if err := t.emit(ctx, jobEvent(api.EvJobPhase, "", l.job, map[string]any{"phase": phase, "attempt": l.job.Attempt})); err != nil {
 				return err
 			}
+			if phase == api.PhaseRunning { // its machine works: it starts commands
+				if err := t.infraReset(ctx, org, machine, "", "job "+id+"'s command started there"); err != nil {
+					return err
+				}
+			}
 		}
 		// A retry may resend bytes the server already holds; keep only the new suffix. Bytes
 		// over log_max still count as accepted, so the machine's offsets keep moving.
@@ -219,6 +231,14 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			// Killed at its declared memory (or already retried there): an ordinary failure.
 			code := 137
 			r = api.Report{State: api.StateFailed, ExitCode: &code, Reason: "out of memory", Usage: r.Usage}
+		}
+		if r.State == api.StateError && r.Infra {
+			return t.infraError(ctx, l.job, machine, r.Reason)
+		}
+		if r.State == api.StatePassed || r.State == api.StateFailed { // its command ran there
+			if err := t.infraReset(ctx, org, machine, "", "job "+id+"'s command ran there"); err != nil {
+				return err
+			}
 		}
 		if err := t.recordUsage(ctx, l.job, r.Usage); err != nil {
 			return err
@@ -340,9 +360,9 @@ func (t *txn) requeue(ctx context.Context, j api.Job, why, actor string) error {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
-// counted is how many of a job's attempts count against max_attempts: preemptions and
-// requeues for memory below the declared limit do not.
-func counted(j api.Job) int { return j.Attempt - j.Preemptions - j.OOMRetries }
+// counted is how many of a job's attempts count against max_attempts: preemptions, requeues for
+// memory below the declared limit and retries after infrastructure errors do not.
+func counted(j api.Job) int { return j.Attempt - j.Preemptions - j.OOMRetries - j.InfraRetries }
 
 // oomRequeue requeues a job killed for memory at a hard limit below its declared one. The next
 // attempt is scheduled (and limited) at its declared memory, and this one does not count against

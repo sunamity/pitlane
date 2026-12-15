@@ -58,6 +58,25 @@ func (c *Client) DistributionInspect(ctx context.Context, ref string) error {
 	return c.call(ctx, "GET", "/distribution/"+ref+"/json", nil, nil, nil)
 }
 
+// IsMissingImage reports whether a pull failed because the image is not there for the
+// caller: no such repository or tag, an invalid reference, or no access to it. The image's
+// fault, not the daemon's.
+func IsMissingImage(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsNotFound(err) || IsAuthError(err) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, k := range []string{"manifest unknown", "repository does not exist", "invalid reference format", "manifest for", "not found: manifest"} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsAuthError reports whether a pull failed for lack of credentials (or access to a private image).
 func IsAuthError(err error) bool {
 	if err == nil {

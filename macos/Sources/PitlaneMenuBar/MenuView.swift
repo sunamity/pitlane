@@ -455,10 +455,15 @@ private struct ThisMacRow: View {
                 if model.busy.contains("machine") {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button(m.isPaused ? "Resume on server" : "Pause on server") { model.setThisMachinePaused(!m.isPaused) }
-                        .help(m.isPaused
-                            ? "Lift the server's pause: the scheduler gives this Mac jobs again (the owner's pause above still applies)."
-                            : "Pause this Mac on the server: no new jobs until someone with the operate scope resumes it here, in the web UI or with pitlane machine resume. Running jobs finish.")
+                    if m.quarantine != nil && !m.isPaused {
+                        Button("Lift quarantine") { model.setThisMachinePaused(false) }
+                            .help("Lift the quarantine: the scheduler gives this Mac jobs again now, without waiting for a trial job.")
+                    } else {
+                        Button(m.isPaused ? "Resume on server" : "Pause on server") { model.setThisMachinePaused(!m.isPaused) }
+                            .help(m.isPaused
+                                ? "Lift the server's pause: the scheduler gives this Mac jobs again (the owner's pause above still applies)."
+                                : "Pause this Mac on the server: no new jobs until someone with the operate scope resumes it here, in the web UI or with pitlane machine resume. Running jobs finish.")
+                    }
                 }
             } else {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
@@ -469,6 +474,19 @@ private struct ThisMacRow: View {
     var detail: String {
         let m = machine
         var parts = [m.online ? m.state : "offline"]
+        // Why the Mac takes no jobs comes first: the line is cut at the menu's width.
+        if m.online, m.unhealthy != nil {
+            parts.append("unhealthy: no jobs")
+        }
+        if let q = m.quarantine {
+            if q.trial == true {
+                parts.append("quarantined: next job is a trial")
+            } else if let until = q.until {
+                parts.append("quarantined until " + until.formatted(date: .omitted, time: .shortened))
+            } else {
+                parts.append("quarantined")
+            }
+        }
         if let h = m.host, h.stale != true {
             let disks = Format.disks(h, state: m.diskState)
             // A disk running out comes first: the line is cut at the menu's width.

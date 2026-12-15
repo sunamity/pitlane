@@ -117,9 +117,21 @@ func (c *Client) Ping(ctx context.Context) error {
 		return fmt.Errorf("docker ping %s: %w", c.host, err)
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != 200 {
-		return &Error{Status: resp.StatusCode, Message: "ping failed"}
+		// Docker Desktop answers 503 with why while its VM does not start.
+		msg := strings.TrimSpace(string(body))
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(body, &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
+		if msg == "" || msg == "OK" {
+			msg = "ping failed"
+		}
+		return &Error{Status: resp.StatusCode, Message: msg}
 	}
 	if v := resp.Header.Get("Api-Version"); v != "" {
 		c.version = "v" + v

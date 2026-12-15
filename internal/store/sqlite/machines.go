@@ -18,6 +18,7 @@ type machineView struct {
 	api     api.Machine
 	sched   sched.Machine
 	running []runningRow
+	quar    quarantine // health.go
 }
 
 // runningRow is a running job as the scheduler sees it.
@@ -32,7 +33,8 @@ type runningRow struct {
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
-		state, last_seen FROM machines WHERE org = ?`, org)
+		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at
+		FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, err
 	}
@@ -42,9 +44,10 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var own api.Budget
 		var set api.Budget
 		var labels string
-		var seen int64
+		var seen, qSince, qUntil, qWait, stateAt int64
+		var q quarantine
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
-			&m.State, &seen); err != nil {
+			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -54,8 +57,14 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 			m.Budget = inForce(set, own, m.ServerBudget)
 		}
 		m.Labels, m.LastSeen = emptyIfNil(fromJSON[[]string](labels)), fromMs(seen)
+		if stateAt > 0 {
+			m.StateAt = new(fromMs(stateAt))
+		}
+		if qSince > 0 {
+			q.since, q.until, q.wait = fromMs(qSince), fromMs(qUntil), time.Duration(qWait)*time.Millisecond
+		}
 		mem, _ := api.ParseSize(m.Budget.Memory)
-		views[m.Name] = &machineView{api: m, sched: sched.Machine{Name: m.Name, State: m.State,
+		views[m.Name] = &machineView{api: m, quar: q, sched: sched.Machine{Name: m.Name, State: m.State,
 			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels}}
 	}
 	rows.Close()
@@ -145,6 +154,10 @@ func (s *Store) export(org string, v *machineView, now time.Time, floor int64) a
 	m.Online = now.Sub(m.LastSeen) < store.OnlineWindow
 	m.Host = s.hostStats(org, m.Name, now)
 	m.MinFreeDisk, m.DiskState = floor, api.DiskStateOf(m.Host, floor)
+	if m.Host != nil && !m.Host.Stale {
+		m.Unhealthy = m.Host.RuntimeError
+	}
+	m.Quarantine = v.quar.export(now)
 	return m
 }
 
@@ -333,17 +346,24 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 	}
 	var out api.Machine
 	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `UPDATE machines SET state = ? WHERE org = ? AND name = ?`, state, org, name)
+		res, err := t.ExecContext(ctx, `UPDATE machines SET state = ?, state_by = ?, state_at = ? WHERE org = ? AND name = ?`,
+			state, actor, ms(t.now), org, name)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return notFound("machine", name, "machines.list")
 		}
-		if out, err = t.s.machine(ctx, t, org, name); err != nil {
+		if err := t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}}); err != nil {
 			return err
 		}
-		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}})
+		if state == sched.Active { // a resume lifts a quarantine too
+			if err := t.infraReset(ctx, org, name, actor, "resumed by "+actor); err != nil {
+				return err
+			}
+		}
+		out, err = t.s.machine(ctx, t, org, name)
+		return err
 	})
 	return out, err
 }

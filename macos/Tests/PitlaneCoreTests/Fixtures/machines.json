@@ -37,6 +37,8 @@
     "org": "default",
     "platform": "linux/amd64",
     "state": "active",
+    "state_at": "2026-12-09T14:18:27.700Z",
+    "state_by": "menubar",
     "version": "test",
     "waiting": false
   }

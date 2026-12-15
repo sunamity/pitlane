@@ -704,6 +704,25 @@ func TestExplain(t *testing.T) {
 	if r := state(plain, []Machine{mac, mach("m1", 8, 8)}, qj("c", 0, 1, res(1, 1))).Explain()["c"].Reason; r != "starting" {
 		t.Errorf("another machine takes it: %q", r)
 	}
+	// Unhealthy or quarantined (Held): offline, and named when the job has nowhere else to go.
+	sick := mach("sick", 8, 8)
+	sick.Online, sick.Held = false, "sick is unhealthy: Docker not responding"
+	if r := state(plain, []Machine{sick}, qj("a", 0, 1, res(1, 1))).Explain()["a"].Reason; r != sick.Held {
+		t.Errorf("only machine unhealthy: %q", r)
+	}
+	// Excluded after an infrastructure error there: never placed there, and it says so.
+	ex := qj("x", 0, 1, res(1, 1))
+	ex.Exclude = []string{"m1"}
+	st := state(plain, []Machine{mach("m1", 8, 8)}, ex)
+	if d := st.Pick("m1"); d.OK {
+		t.Errorf("picked on the machine that failed it: %+v", d)
+	}
+	if r := st.Explain()["x"].Reason; r != "failed on m1 with an infrastructure error; waiting for another machine" {
+		t.Errorf("excluded: %q", r)
+	}
+	if d := state(plain, []Machine{mach("m1", 8, 8), mach("m2", 8, 8)}, ex).Pick("m2"); !d.OK || d.Job.ID != "x" {
+		t.Errorf("another machine: %+v", d)
+	}
 }
 
 func TestLearn(t *testing.T) {

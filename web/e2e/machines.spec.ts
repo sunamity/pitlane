@@ -38,6 +38,19 @@ function fakeMachines(now: number) {
       budget: { cpus: 4, memory: "8GiB" }, budget_override: { cpus: 16, memory: "32GiB" }, machine_budget: { cpus: 4, memory: "8GiB" },
       labels: ["linux"], jobs: [], free_cpus: 4, free_memory: 8 * GiB, last_seen: ago(600),
     },
+    {
+      // Docker Desktop does not start: the agent says so and takes no jobs.
+      org: "default", name: "pc-dave", platform: "linux/amd64", version: "1.6.0", state: "active", online: true, waiting: false,
+      budget: { cpus: 4, memory: "8GiB" }, labels: ["linux"], jobs: [], free_cpus: 4, free_memory: 8 * GiB, last_seen: ago(3),
+      unhealthy: "Docker not responding: docker: 503: Docker Desktop is unable to start",
+    },
+    {
+      // Quarantined after infrastructure errors in a row; someone resumed it from a pause before.
+      org: "default", name: "pc-erin", platform: "linux/amd64", version: "1.6.0", state: "active", online: true, waiting: false,
+      budget: { cpus: 4, memory: "8GiB" }, labels: ["linux"], jobs: [], free_cpus: 4, free_memory: 8 * GiB, last_seen: ago(3),
+      infra_errors: 3, state_by: "bob", state_at: ago(7200),
+      quarantine: { reason: "helper image pitlane-base:v1.6.0: no space left on device", since: ago(180), until: new Date(now + 12 * 60_000).toISOString(), wait: "15m" },
+    },
   ]
 }
 
@@ -86,6 +99,18 @@ test("machines show the whole host above Pitlane's budget", async ({ page }) => 
   await expect(page.locator('[data-machine="build-box"] [data-host="fresh"]')).toContainText("212 GiB free")
   await expect(page.locator('[data-machine="build-box"] [data-disk]')).toHaveCount(0)
   await expect(page.locator('[data-machine="ci-arm"] [data-host="stale"]')).toContainText("no recent stats")
+  // Health: a runtime that does not answer, a quarantine with its trial, who resumed it.
+  await expect(page.locator('[data-machine="pc-dave"] [data-unhealthy]')).toContainText(
+    "Unhealthy: Docker not responding: docker: 503: Docker Desktop is unable to start; takes no jobs until it answers",
+  )
+  await expect(page.locator('[data-machine="pc-erin"] [data-quarantine="waiting"]')).toContainText(
+    "Quarantined after 3 infrastructure errors in a row: helper image pitlane-base:v1.6.0: no space left on device; a trial job in",
+  )
+  await expect(page.locator('[data-machine="pc-erin"] [data-state-by]')).toContainText("Resumed by bob")
+  await expect(page.locator('[data-machine="build-box"] [data-unhealthy], [data-machine="build-box"] [data-quarantine]')).toHaveCount(0)
+  await page.getByRole("button", { name: "Actions for pc-erin" }).click()
+  await expect(page.getByRole("menuitem", { name: /Lift quarantine/ })).toBeVisible()
+  await page.keyboard.press("Escape")
   await expect(page.locator("[data-summary-host]")).toContainText("Hosts 42% CPU, 64 of 93 GiB used")
   // A budget set on the server: marked on the card; the dialog shows the host's size and the machine's own, and warns past the host.
   await expect(page.locator('[data-machine="build-box"] [data-budget-set]')).toHaveText("Set here, its own: 8 CPU · 24GiB")
