@@ -306,6 +306,9 @@ public final class PitlaneMonitor {
                 }
             }
         }
+        if fresh, let n = NotificationRules.diskLow(ev, thisMachine: state.thisMachineName, settings: settings, links: links) {
+            post(n)
+        }
         onEvent?(ev)
     }
 

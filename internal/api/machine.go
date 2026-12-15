@@ -238,7 +238,14 @@ type StatsReply struct {
 	Budget *Budget `json:"budget,omitempty"`
 	// Upgrade tells the agent to upgrade to the server's release now (agent_upgrades).
 	Upgrade *AgentUpgrade `json:"upgrade,omitempty"`
+	// MinFreeDisk is the min_free_disk setting, bytes (absent when off): with less free on the
+	// disk its jobs fill, the agent prunes its unused volumes and images early.
+	MinFreeDisk int64 `json:"min_free_disk,omitempty"`
 }
+
+// DiskRecoverMargin is how far above min_free_disk a low disk must get for the machine to count
+// as having room again (EvMachineDiskOK).
+const DiskRecoverMargin = 1 << 30
 
 // ApproveRequest approves a join request. Omitted fields keep what the machine asked for. Labels,
 // when given, replace its labels.

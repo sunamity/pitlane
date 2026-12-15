@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/docker"
 )
 
@@ -20,6 +21,8 @@ import (
 const (
 	volumeStateFile = "volumes.json"
 	pruneEvery      = time.Hour
+	// pruneLowEvery is how often the prune runs while the disk jobs fill is below min_free_disk.
+	pruneLowEvery = 10 * time.Minute
 )
 
 func (a *Agent) volumeStatePath() string { return filepath.Join(a.cfg.WorkDir, volumeStateFile) }
@@ -164,9 +167,34 @@ func (a *Agent) pruneVolumes(ctx context.Context, now time.Time) {
 	}
 }
 
-// pruneDue reports whether the hourly volume prune is due.
-func (a *Agent) pruneDue(now time.Time) bool {
+// pruneDue reports whether the volume prune is due: hourly, or every pruneLowEvery while the
+// disk is low (low reports that).
+func (a *Agent) pruneDue(now time.Time) (due, low bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return now.Sub(a.lastPrune) >= pruneEvery
+	since := now.Sub(a.lastPrune)
+	return since >= pruneEvery || a.diskLow && since >= pruneLowEvery, a.diskLow
+}
+
+// learnDisk keeps whether the disk jobs fill has less free than min_free_disk (the server's
+// floor, 0: off) by the sample h the server took.
+func (a *Agent) learnDisk(h api.HostStats, floor int64) {
+	low := floor > 0 && h.DiskFree != nil && *h.DiskFree < floor
+	a.mu.Lock()
+	was := a.diskLow
+	a.diskLow = low
+	a.mu.Unlock()
+	if low && !was {
+		a.logf("the disk for jobs has %s free, less than min_free_disk %s: the server gives this machine no new jobs; removing unused volumes and images now",
+			api.FormatMem(*h.DiskFree), api.FormatMem(floor))
+	}
+}
+
+// diskPruned asks for the disk to be measured again and reported soon, after a prune for it.
+func (a *Agent) diskPruned() {
+	a.remeasure.Store(true)
+	select {
+	case a.statsWake <- struct{}{}:
+	default:
+	}
 }

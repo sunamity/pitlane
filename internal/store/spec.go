@@ -596,7 +596,14 @@ func settingSizes(s *api.Settings) []sizeSetting {
 		{"attachment_max", "25MiB", &s.AttachmentMax, 64 << 10, false, "a size of at least 64KiB, like 25MiB"},
 		{"attachments_project_max", "2GiB", &s.AttachmentsProjectMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
 		{"attachments_total_max", "10GiB", &s.AttachmentsTotalMax, 1 << 20, true, "0 (no cap) or a size of at least 1MiB"},
+		{"min_free_disk", "15GiB", &s.MinFreeDisk, 1 << 20, true, "0 (off) or a size of at least 1MiB, like 15GiB"},
 	}
+}
+
+// MinFreeDisk is the min_free_disk setting in bytes (0: off).
+func MinFreeDisk(s api.Settings) int64 {
+	n, _ := api.ParseSize(valid(s).MinFreeDisk)
+	return n
 }
 
 // CacheSyncLimits are cache_sync_max (0: no cap) and cache_entry_max in bytes.
@@ -781,6 +788,7 @@ type Sched struct {
 	// 0: declared limits.
 	MemoryLimitFactor float64
 	FairHalflife      time.Duration // 0: fair share off
+	MinFreeDisk       int64         // bytes; 0: off
 }
 
 // Learning reports whether costs are learned from measured runs.
@@ -805,6 +813,7 @@ func SchedSettings(s api.Settings) Sched {
 		MemoryHeadroom:    n.MemoryHeadroom,
 		MemoryLimitFactor: *n.MemoryLimitFactor,
 		FairHalflife:      duration(n.FairHalflife),
+		MinFreeDisk:       MinFreeDisk(n),
 	}
 }
 

@@ -4,8 +4,22 @@
       "cpus": 4,
       "memory": "8GiB"
     },
+    "disk_state": "critical",
     "free_cpus": 3,
     "free_memory": 7516192768,
+    "host": {
+      "cpu_percent": 18,
+      "cpus": 12,
+      "disk_free": 4617089843,
+      "disk_total": 64424509440,
+      "host_disk_free": 31138512896,
+      "host_disk_total": 994284929024,
+      "mem_total": 38654705664,
+      "mem_used": 23622320128,
+      "runtime_cpus": 6,
+      "runtime_mem_total": 8589934592,
+      "sampled_at": "2026-12-09T14:18:27.702Z"
+    },
     "jobs": [
       "j7r7ahe4aagqpivha"
     ],
@@ -17,6 +31,7 @@
       "cpus": 4,
       "memory": "8GiB"
     },
+    "min_free_disk": 16106127360,
     "name": "studio-mac",
     "online": true,
     "org": "default",

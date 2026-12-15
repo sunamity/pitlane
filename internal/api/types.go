@@ -366,6 +366,10 @@ type Settings struct {
 	// yet installing and starts none.
 	AgentUpgrades   string `json:"agent_upgrades"`
 	UpgradeParallel int    `json:"upgrade_parallel"`
+	// MinFreeDisk is the free disk a machine keeps for jobs: below it (the disk its jobs fill, by
+	// its latest host sample) it takes no new jobs, and its agent prunes its unused volumes and
+	// images early. Default "15GiB"; "0" turns it off.
+	MinFreeDisk string `json:"min_free_disk"`
 }
 
 // ---- jobs ----
@@ -650,6 +654,32 @@ type Machine struct {
 	// everything else running there. Absent until a sample arrives (older agents never send one;
 	// the server keeps samples in memory only, so they refill after a restart).
 	Host *HostStats `json:"host,omitempty"`
+	// MinFreeDisk is the min_free_disk setting in force, bytes (absent when off). DiskState
+	// compares the disk jobs fill (Host.DiskFree, a fresh sample) with it: "low" below twice the
+	// floor, "critical" below it, when the machine takes no new jobs (running ones go on).
+	// Absent while there is room or nothing fresh to compare.
+	MinFreeDisk int64  `json:"min_free_disk,omitempty"`
+	DiskState   string `json:"disk_state,omitempty"`
+}
+
+// The disk states of a machine (Machine.DiskState).
+const (
+	DiskLow      = "low"
+	DiskCritical = "critical"
+)
+
+// DiskStateOf is a host sample's disk state under the floor min_free_disk: "" (room, no fresh
+// measurement, or no floor), DiskLow or DiskCritical.
+func DiskStateOf(h *HostStats, floor int64) string {
+	switch {
+	case h == nil || h.Stale || h.DiskFree == nil || floor <= 0:
+		return ""
+	case *h.DiskFree < floor:
+		return DiskCritical
+	case *h.DiskFree < 2*floor:
+		return DiskLow
+	}
+	return ""
 }
 
 // HostStatsInterval is how often an agent reports its host (machine.stats), whether or not it
@@ -679,10 +709,16 @@ type HostStats struct {
 	// reclaimable page cache counts as free; on macOS app, wired and compressed memory.
 	MemTotal int64  `json:"mem_total,omitempty"`
 	MemUsed  *int64 `json:"mem_used,omitempty"`
-	// DiskTotal and DiskFree are the volume holding the container runtime's data (Linux, local
-	// Docker) or the agent's work_dir, bytes; DiskFree is what an unprivileged user may still use.
+	// DiskTotal and DiskFree are the disk jobs fill, bytes: the volume holding the container
+	// runtime's data (a local engine), or the runtime's own disk measured from a small container
+	// when the runtime is a VM or another host (Docker Desktop, OrbStack, colima, WSL2). DiskFree
+	// is what an unprivileged user may still use. Absent when it could not be measured.
 	DiskTotal int64  `json:"disk_total,omitempty"`
 	DiskFree  *int64 `json:"disk_free,omitempty"`
+	// HostDiskTotal and HostDiskFree are the host's own volume (the agent's work_dir) when it is
+	// not the disk jobs fill (the runtime is a VM): the Mac's or the PC's disk, bytes.
+	HostDiskTotal int64  `json:"host_disk_total,omitempty"`
+	HostDiskFree  *int64 `json:"host_disk_free,omitempty"`
 	// RuntimeCPUs and RuntimeMemTotal size the container runtime when it is not this host (the
 	// OrbStack or Docker Desktop VM on macOS): what jobs here are capped by.
 	RuntimeCPUs     int   `json:"runtime_cpus,omitempty"`
@@ -817,11 +853,15 @@ const (
 	EvMachineState       = "machine.state"
 	EvMachineRemoved     = "machine.removed"
 	EvMachineBudget      = "machine.budget" // a budget was set on the server or reset (machines.set_budget)
-	EvProjectApplied     = "project.applied"
-	EvSettingsChanged    = "settings.changed"
-	EvSavingsChanged     = "savings.changed" // savings.config_put
-	EvTokenCreated       = "token.created"
-	EvTokenRevoked       = "token.revoked"
+	// A machine's disk for jobs fell below min_free_disk, and later had room again (above the
+	// floor by DiskRecoverMargin, so a disk hovering at the floor does not flap).
+	EvMachineDiskLow  = "machine.disk_low"
+	EvMachineDiskOK   = "machine.disk_ok"
+	EvProjectApplied  = "project.applied"
+	EvSettingsChanged = "settings.changed"
+	EvSavingsChanged  = "savings.changed" // savings.config_put
+	EvTokenCreated    = "token.created"
+	EvTokenRevoked    = "token.revoked"
 )
 
 // Event is one line of the stream (SSE `GET /v1/events?since=`; `id:` is Seq) and of the audit log.

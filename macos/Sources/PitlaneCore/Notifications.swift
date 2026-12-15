@@ -10,6 +10,7 @@ public struct PlannedNotification: Equatable, Sendable {
         case prMerged
         case releasePublished
         case machineStopped
+        case diskLow
     }
 
     /// Unique per thing notified about, so the same thing is never notified twice (and a
@@ -85,6 +86,21 @@ public enum NotificationRules {
         let body = after == nil ? "The server no longer lists \(b.name)." : "The Pitlane agent on this Mac stopped reporting: no jobs run here until it is back."
         return PlannedNotification(id: "machine:\(b.name):\(Int(now.timeIntervalSince1970))", kind: .machineStopped,
                                    title: "This Mac stopped (\(b.name))", body: body, url: links?.machines)
+    }
+
+    /// This Mac's disk for jobs fell below the server's min_free_disk (machine.disk_low): it takes
+    /// no new jobs until there is room. Once per drop: the server tells it again only after the
+    /// disk had room (machine.disk_ok).
+    public static func diskLow(_ ev: Event, thisMachine: String?, settings: AppSettings, links: WebLinks?) -> PlannedNotification? {
+        guard settings.notifyDiskLow, ev.type == EventType.machineDiskLow, let m = ev.machine, m == thisMachine else { return nil }
+        var body = "No new jobs run here until there is room; running ones go on."
+        if let free = ev.data?["disk_free"]?.number {
+            var what = "\(Format.gib(Int64(free))) GiB free for jobs"
+            if let floor = ev.data?["min_free_disk"]?.number { what += ", needs \(Format.gib(Int64(floor))) GiB" }
+            body = what + ". " + body
+        }
+        return PlannedNotification(id: "disk:\(m):\(ev.seq)", kind: .diskLow, title: "This Mac is low on disk (\(m))", body: body,
+                                   url: links?.machines)
     }
 
     /// Pull requests that merged and releases that were published since the earlier read of a

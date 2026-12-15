@@ -121,6 +121,11 @@ func newPitlaneServer(t *testing.T) *pitlaneServer {
 	go func() { defer close(done); srv.Run(ctx) }()
 	t.Cleanup(func() { cancel(); ts.Close(); <-done; srv.Close() })
 	ps.url, ps.client = ts.URL, ts.Client()
+	// A test runner's disk may have less free than min_free_disk: its machines still take jobs.
+	var set api.Settings
+	ps.call("GET", "/v1/settings", nil, &set)
+	set.MinFreeDisk = "0"
+	ps.call("PUT", "/v1/settings", set, nil)
 	return ps
 }
 

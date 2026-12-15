@@ -96,6 +96,9 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		}
 	}
 	if len(online) == 0 {
+		if r := s.diskShort(j); r != "" {
+			return r
+		}
 		return "no machine online"
 	}
 	var labelled []*Machine
@@ -105,6 +108,9 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		}
 	}
 	if len(labelled) == 0 {
+		if r := s.diskShort(j); r != "" {
+			return r
+		}
 		for _, l := range j.Requires {
 			if !slices.ContainsFunc(online, func(m *Machine) bool { return slices.Contains(m.Labels, l) }) {
 				return "needs label " + l
@@ -120,6 +126,9 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		ever = ever || fitsIn(c, j.Need)
 	}
 	if !ever {
+		if r := s.diskShort(j); r != "" {
+			return r
+		}
 		if j.Need.CPUs > biggest.CPUs+cpuEpsilon {
 			return fmt.Sprintf("no machine has %s CPU", fmtCPU(j.Need.CPUs))
 		}
@@ -170,6 +179,18 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		return fmt.Sprintf("host of %s has %s free, job needs %s", short.Name, api.FormatMem(max(shortRoom, 0)), api.FormatMem(j.Need.Mem))
 	case behindFair:
 		return "behind fair share"
+	}
+	return ""
+}
+
+// diskShort names a machine that could run j but for its low disk, "" if none: the reason j
+// waits when no machine that is online could run it.
+func (s *State) diskShort(j Job) string {
+	for k := range s.Machines {
+		m := &s.Machines[k]
+		if d := m.DiskShort; d != nil && m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.capacity(m), j.Need) {
+			return fmt.Sprintf("%s has %s free disk, needs %s", m.Name, api.FormatMem(max(d.Free, 0)), api.FormatMem(d.Floor))
+		}
 	}
 	return ""
 }

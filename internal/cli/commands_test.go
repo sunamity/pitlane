@@ -361,16 +361,20 @@ func TestCommandsAgainstFake(t *testing.T) {
 	if out := expect(0, "events", "--since", "1", "--json"); strings.Count(out, "\n") != 1 || !strings.Contains(out, `"job.finished"`) {
 		t.Fatalf("events %q", out)
 	}
-	cpu, used := 63.4, int64(41<<30)
+	cpu, used, free, vmFree, macFree := 63.4, int64(41<<30), int64(29<<30), int64(4<<30), int64(300<<30)
 	f.Canned["machines.list"] = []api.Machine{
 		{Name: "build-box", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "12GiB", Jobs: 1}, FreeCPUs: 3, FreeMem: 8 << 30, FreeJobs: new(0),
-			Host: &api.HostStats{CPUPercent: &cpu, MemTotal: 57 << 30, MemUsed: &used}},
+			Host: &api.HostStats{CPUPercent: &cpu, MemTotal: 57 << 30, MemUsed: &used, DiskTotal: 926 << 30, DiskFree: &free}},
+		{Name: "mac-bob", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, DiskState: api.DiskCritical, MinFreeDisk: 15 << 30,
+			Host: &api.HostStats{RuntimeMemTotal: 8 << 30, DiskTotal: 60 << 30, DiskFree: &vmFree, HostDiskTotal: 926 << 30, HostDiskFree: &macFree}},
 		{Name: "mbp-alice", State: "active", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Host: &api.HostStats{Stale: true}},
 		{Name: "old-agent", State: "active", Budget: api.Budget{CPUs: 2, Memory: "4GiB"}},
 	}
 	if out := expect(0, "machines"); !strings.Contains(out, "HOST") || !strings.Contains(out, "63% cpu, 41GiB/57GiB") ||
 		!strings.Contains(out, "4 cpu / 12GiB / 1 job") || !strings.Contains(out, "3 cpu / 8GiB / 0 jobs") ||
-		!strings.Contains(out, "stale") || !regexp.MustCompile(`old-agent\s+active\s+no\s+-\s+2 cpu`).MatchString(out) {
+		!strings.Contains(out, "stale") || !regexp.MustCompile(`old-agent\s+active\s+no\s+-\s+2 cpu`).MatchString(out) ||
+		!strings.Contains(out, "41GiB/57GiB, disk 29/926GiB free") || !strings.Contains(out, "active (disk full: no new jobs)") ||
+		!strings.Contains(out, "vm 8GiB, disk 4/60GiB free (critical), host 300/926GiB free") {
 		t.Fatalf("machines:\n%s", out)
 	}
 	if out := expect(0, "machines", "--json"); !regexp.MustCompile(`"free_jobs":\s*0`).MatchString(out) || strings.Count(out, "free_jobs") != 1 {

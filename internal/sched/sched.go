@@ -112,7 +112,14 @@ type Machine struct {
 	// running there counted (Pitlane's jobs and other work); nil: unknown, or jobs run in a VM
 	// the host's numbers do not describe. Used only with Policy.HostMemory.
 	HostMem *int64
+	// DiskShort is set while the disk its jobs fill has less free than the floor (min_free_disk)
+	// by its latest fresh sample: it takes no new jobs and counts as offline, and a job that only
+	// it could run says why it waits.
+	DiskShort *DiskShort
 }
+
+// DiskShort is a machine's free disk for jobs and the floor it is below, bytes.
+type DiskShort struct{ Free, Floor int64 }
 
 // hasSlot reports whether another job can start alongside running jobs.
 func (m *Machine) hasSlot(running int) bool {

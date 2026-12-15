@@ -356,13 +356,15 @@ type HostConfig struct {
 	MemoryReservation int64 `json:"MemoryReservation,omitempty"`
 	// MemorySwap is memory plus swap; equal to Memory means no swap. Unset, Docker allows swap
 	// up to Memory again, so a container over its limit pages out instead of being killed.
-	MemorySwap  int64    `json:"MemorySwap,omitempty"`
-	NetworkMode string   `json:"NetworkMode,omitempty"`
-	Init        *bool    `json:"Init,omitempty"`
-	PidsLimit   *int64   `json:"PidsLimit,omitempty"`
-	CapDrop     []string `json:"CapDrop,omitempty"`
-	CapAdd      []string `json:"CapAdd,omitempty"`
-	SecurityOpt []string `json:"SecurityOpt,omitempty"`
+	MemorySwap  int64  `json:"MemorySwap,omitempty"`
+	NetworkMode string `json:"NetworkMode,omitempty"`
+	Init        *bool  `json:"Init,omitempty"`
+	PidsLimit   *int64 `json:"PidsLimit,omitempty"`
+	// ReadonlyRootfs mounts the container's root file system read-only.
+	ReadonlyRootfs bool     `json:"ReadonlyRootfs,omitempty"`
+	CapDrop        []string `json:"CapDrop,omitempty"`
+	CapAdd         []string `json:"CapAdd,omitempty"`
+	SecurityOpt    []string `json:"SecurityOpt,omitempty"`
 	// CgroupParent places the container's cgroup under this one: a slice such as pitlane.slice
 	// with the systemd cgroup driver, a path under the cgroup root with cgroupfs.
 	CgroupParent string `json:"CgroupParent,omitempty"`

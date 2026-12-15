@@ -191,7 +191,15 @@ func TestMachineStats(t *testing.T) {
 	h := newHarness(t)
 	name, mtok := h.joinMachine("build-box")
 	cpu, used, load := 140.0, int64(20<<30), 6.5
-	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{CPUPercent: &cpu, CPUs: 10, Load1: &load, MemTotal: 16 << 30, MemUsed: &used}, nil)
+	// The disk jobs fill (the VM's) has 20 GiB, under twice the 15 GiB floor; the Mac's own
+	// reports more free than it has.
+	free, hostFree := int64(20<<30), int64(900<<30)
+	var reply api.StatsReply
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{CPUPercent: &cpu, CPUs: 10, Load1: &load, MemTotal: 16 << 30, MemUsed: &used,
+		DiskTotal: 60 << 30, DiskFree: &free, HostDiskTotal: 500 << 30, HostDiskFree: &hostFree}, &reply)
+	if reply.MinFreeDisk != 15<<30 || reply.Budget != nil {
+		t.Fatalf("stats reply: %+v", reply)
+	}
 	var ms []api.Machine
 	h.call("GET", "/v1/machines", h.admin, nil, &ms)
 	if len(ms) != 1 || ms[0].Name != name || ms[0].Host == nil {
@@ -201,8 +209,26 @@ func TestMachineStats(t *testing.T) {
 	if *got.CPUPercent != 100 || *got.MemUsed != 16<<30 || *got.Load1 != 6.5 || got.CPUs != 10 || got.Stale || got.SampledAt.IsZero() {
 		t.Fatalf("host: %+v", got)
 	}
-	neg := -1.0
+	if got.DiskTotal != 60<<30 || *got.DiskFree != 20<<30 || got.HostDiskTotal != 500<<30 || *got.HostDiskFree != 500<<30 {
+		t.Fatalf("disks: %+v", got)
+	}
+	if ms[0].MinFreeDisk != 15<<30 || ms[0].DiskState != api.DiskLow {
+		t.Fatalf("disk state: %d %q", ms[0].MinFreeDisk, ms[0].DiskState)
+	}
+	// min_free_disk 0: nothing to tell the machine (a 204), no disk state.
+	var set api.Settings
+	h.call("GET", "/v1/settings", h.admin, nil, &set)
+	set.MinFreeDisk = "0"
+	h.call("PUT", "/v1/settings", h.admin, set, &set)
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{DiskTotal: 60 << 30, DiskFree: &free}, nil)
+	ms = nil
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	if ms[0].MinFreeDisk != 0 || ms[0].DiskState != "" {
+		t.Fatalf("no floor: %d %q", ms[0].MinFreeDisk, ms[0].DiskState)
+	}
+	neg, negDisk := -1.0, int64(-1)
 	h.fail("POST", "/v1/machine/stats", mtok, api.HostStats{Load5: &neg}, api.CodeBadRequest)
+	h.fail("POST", "/v1/machine/stats", mtok, api.HostStats{HostDiskFree: &negDisk}, api.CodeBadRequest)
 	h.fail("POST", "/v1/machine/stats", h.admin, api.HostStats{}, api.CodeForbidden)
 }
 
@@ -219,13 +245,16 @@ func TestMachineSetBudget(t *testing.T) {
 	h.fail("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}, Reset: true}, api.CodeBadRequest)
 	h.fail("POST", "/v1/machines/ghost/budget", h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}}, api.CodeNotFound)
 
-	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, nil) // none set: 204
+	var reply api.StatsReply
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, &reply) // none set: min_free_disk only
+	if reply.Budget != nil || reply.MinFreeDisk == 0 {
+		t.Fatalf("stats reply: %+v", reply)
+	}
 	var m api.Machine
 	h.call("POST", path, h.admin, api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}}, &m)
 	if m.Budget != set || m.BudgetOverride == nil || *m.BudgetOverride != set || *m.MachineBudget != own {
 		t.Fatalf("set: %+v", m)
 	}
-	var reply api.StatsReply
 	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, &reply)
 	if reply.Budget == nil || *reply.Budget != set {
 		t.Fatalf("stats reply: %+v", reply)
@@ -265,7 +294,11 @@ func TestMachineSetBudget(t *testing.T) {
 	if reset.Budget != own || reset.BudgetOverride != nil {
 		t.Fatalf("reset: %+v", reset)
 	}
-	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, nil)
+	reply = api.StatsReply{}
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{}, &reply)
+	if reply.Budget != nil {
+		t.Fatalf("stats reply after reset: %+v", reply)
+	}
 	var ms []api.Machine
 	h.call("GET", "/v1/machines", h.admin, nil, &ms)
 	if len(ms) != 1 || ms[0].Budget != own || ms[0].BudgetOverride != nil {

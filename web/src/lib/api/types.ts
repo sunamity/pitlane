@@ -174,6 +174,8 @@ export interface Settings {
   /** on: machines upgrade to the server's release one at a time, after their running jobs. */
   agent_upgrades: string
   upgrade_parallel: number
+  /** Free disk a machine keeps for jobs (e.g. 15GiB); below it, it takes no new jobs. "0": off. */
+  min_free_disk: string
   // Images built from project repositories.
   build_timeout: string
   image_max: string
@@ -441,6 +443,10 @@ export interface Machine {
   last_seen: string
   /** The whole host by the agent's latest sample (absent from older agents). */
   host?: HostStats
+  /** The min_free_disk setting in force, bytes (absent when off or from older servers). */
+  min_free_disk?: number
+  /** The disk jobs fill against min_free_disk: low below twice it, critical below it (no new jobs). */
+  disk_state?: "low" | "critical"
 }
 
 /** One sample of a machine's whole host, Pitlane's jobs and everything else. Fields the agent could not read are absent. */
@@ -456,8 +462,12 @@ export interface HostStats {
   load15?: number
   mem_total?: number // bytes
   mem_used?: number
+  /** The disk jobs fill: the runtime's data disk, its VM's on macOS and Windows. */
   disk_total?: number
   disk_free?: number
+  /** The host's own disk when it is not the one jobs fill (the runtime is a VM). */
+  host_disk_total?: number
+  host_disk_free?: number
   /** macOS: the container runtime's VM, which caps the jobs. */
   runtime_cpus?: number
   runtime_mem_total?: number
@@ -531,6 +541,8 @@ export const EVENT_TYPES = [
   "machine.invited",
   "machine.state",
   "machine.budget",
+  "machine.disk_low",
+  "machine.disk_ok",
   "machine.removed",
   "project.applied",
   "settings.changed",

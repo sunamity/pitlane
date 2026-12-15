@@ -165,6 +165,100 @@ func TestWithDisk(t *testing.T) {
 	}
 }
 
+func TestParseDF(t *testing.T) {
+	for _, tc := range []struct {
+		name, out   string
+		total, free int64
+	}{
+		{"debian", "Filesystem     1024-blocks     Used Available Capacity Mounted on\noverlay           61255492 40123456  18000000      70% /\n", 61255492 << 10, 18000000 << 10},
+		{"busybox", "Filesystem           1024-blocks    Used Available Capacity Mounted on\noverlay               61255492  40123456  18000000  70% /\n", 61255492 << 10, 18000000 << 10},
+		{"wrapped name", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/mapper/a-very-long-volume-name\n  1000 400 600 40% /\n", 1000 << 10, 600 << 10},
+	} {
+		total, free, err := parseDF(tc.out)
+		if err != nil || total != tc.total || free != tc.free {
+			t.Errorf("%s: %d %d %v", tc.name, total, free, err)
+		}
+	}
+	for _, bad := range []string{"", "Filesystem 1024-blocks Used Available Capacity Mounted on\n", "df: /: No such file\n", "Filesystem\noverlay x y z 1% /\n"} {
+		if _, _, err := parseDF(bad); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
+	}
+}
+
+// The disk of a runtime in a VM: measured when due, kept between measurements and for a while
+// when one fails, dropped once too old; a failure is told once, a missing base image never.
+func TestWithVMDisk(t *testing.T) {
+	var h hostSampler
+	calls, fail := 0, error(nil)
+	measure := func(context.Context) (int64, int64, error) {
+		calls++
+		if fail != nil {
+			return 0, 0, fail
+		}
+		return 60 * testGiB, int64(calls) * testGiB, nil
+	}
+	t0 := time.Unix(1_000_000, 0)
+	var s api.HostStats
+	if err := h.withVMDisk(context.Background(), &s, t0, false, measure); err != nil || s.DiskTotal != 60*testGiB || *s.DiskFree != testGiB {
+		t.Fatalf("first: %+v %v", s, err)
+	}
+	s = api.HostStats{}
+	h.withVMDisk(context.Background(), &s, t0.Add(time.Minute), false, measure)
+	if calls != 1 || *s.DiskFree != testGiB {
+		t.Fatalf("cached: %d calls, %+v", calls, s)
+	}
+	h.withVMDisk(context.Background(), &s, t0.Add(2*time.Minute), true, measure) // after a prune
+	if calls != 2 || *s.DiskFree != 2*testGiB {
+		t.Fatalf("forced: %d calls, %+v", calls, s)
+	}
+	fail = errors.New("docker: 500: boom")
+	err1 := h.withVMDisk(context.Background(), &s, t0.Add(8*time.Minute), false, measure)
+	err2 := h.withVMDisk(context.Background(), &s, t0.Add(9*time.Minute), false, measure)
+	if calls != 4 || err1 == nil || err2 != nil || *s.DiskFree != 2*testGiB {
+		t.Fatalf("failing: %d calls, %v %v, %+v", calls, err1, err2, s)
+	}
+	h.withVMDisk(context.Background(), &s, t0.Add(9*time.Minute+30*time.Second), false, measure)
+	if calls != 4 {
+		t.Fatalf("retried within a minute: %d calls", calls)
+	}
+	s = api.HostStats{}
+	fail = errNoBaseImage
+	h.vmErr = ""
+	if err := h.withVMDisk(context.Background(), &s, t0.Add(17*time.Minute+time.Second), false, measure); err != nil || s.DiskFree != nil || s.DiskTotal != 0 {
+		t.Fatalf("too old, no base image: %+v %v", s, err)
+	}
+}
+
+// Below min_free_disk the prune runs every 10 minutes instead of hourly; asking for a new
+// measurement wakes the host report.
+func TestPruneWhenDiskLow(t *testing.T) {
+	a := &Agent{logger: log.New(io.Discard, "", 0), statsWake: make(chan struct{}, 1)}
+	now := time.Now()
+	a.lastPrune = now.Add(-15 * time.Minute)
+	if due, low := a.pruneDue(now); due || low {
+		t.Fatalf("15 minutes after a prune: due %v low %v", due, low)
+	}
+	free := int64(4 * testGiB)
+	a.learnDisk(api.HostStats{DiskFree: &free}, 15*testGiB)
+	if due, low := a.pruneDue(now); !due || !low {
+		t.Fatalf("disk low: due %v low %v", due, low)
+	}
+	a.lastPrune = now.Add(-5 * time.Minute)
+	if due, _ := a.pruneDue(now); due {
+		t.Fatal("disk low, 5 minutes after a prune")
+	}
+	a.learnDisk(api.HostStats{DiskFree: &free}, 0) // the floor is off
+	a.lastPrune = now.Add(-15 * time.Minute)
+	if due, low := a.pruneDue(now); due || low {
+		t.Fatalf("no floor: due %v low %v", due, low)
+	}
+	a.diskPruned()
+	if !a.remeasure.Load() || len(a.statsWake) != 1 {
+		t.Fatal("no new measurement asked for")
+	}
+}
+
 // The agent reports its host periodically; a server that does not know machine.stats (an older
 // version) is told once and asked again much later.
 func TestReportHost(t *testing.T) {
@@ -209,8 +303,10 @@ func TestReportHost(t *testing.T) {
 	mu.Lock()
 	second := got[1]
 	mu.Unlock()
-	if second.DiskTotal <= 0 || second.DiskFree == nil {
-		t.Fatalf("no work_dir disk: %+v", second)
+	// No engine to tell whether it is a local one: the work_dir's volume is the host's disk, and
+	// the disk jobs fill is unknown.
+	if second.HostDiskTotal <= 0 || second.HostDiskFree == nil || second.DiskTotal != 0 || second.DiskFree != nil {
+		t.Fatalf("disks: %+v", second)
 	}
 	if runtime.GOOS == "linux" && (second.MemTotal <= 0 || second.MemUsed == nil || second.CPUPercent == nil || second.CPUs <= 0) {
 		t.Fatalf("linux host: %+v", second)

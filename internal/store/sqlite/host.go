@@ -2,15 +2,20 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // Host samples (machine.stats) live in memory only: one per machine, the latest. They refill
-// within a sample interval after a restart.
+// within a sample interval after a restart. Only whether a machine's disk is low (its disk_low
+// column, with machine.disk_low and machine.disk_ok) is stored, so a restart does not tell it
+// again.
 
 // hostWake is how much more memory a host must have available than in its previous sample for
 // the new one to count as a scheduling change (it may let a held-back job start). Less room is
@@ -18,6 +23,11 @@ import (
 const hostWake = 256 << 20
 
 func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostStats) error {
+	set, err := settings(ctx, s.db, org)
+	if err != nil {
+		return err
+	}
+	floor := store.MinFreeDisk(set)
 	now := s.now()
 	h.SampledAt, h.Stale = now.UTC(), false
 	s.mu.Lock()
@@ -28,17 +38,98 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	}
 	prev, had := hosts[name]
 	hosts[name] = h
-	// The owner paused or resumed it (no sample yet counts as available).
+	// The owner paused or resumed it (no sample yet counts as available), or its disk fell below
+	// the floor or rose above it.
 	owner := (had && prev.Availability != nil) != (h.Availability != nil)
-	wake := owner || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
-	if owner {
+	disk := (had && diskShortOf(prev, floor, now) != nil) != (diskShortOf(h, floor, now) != nil)
+	wake := owner || disk || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	if owner || disk {
 		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
 	}
+	was, known := s.low[org][name]
 	s.mu.Unlock()
 	if wake {
 		s.schedNotify.Broadcast()
 	}
-	return nil
+	return s.latchDisk(ctx, org, name, h, floor, was, known)
+}
+
+// diskLatch is whether a machine's disk counts as low after a sample with free bytes free (nil:
+// not measured), given whether it did before: it becomes low below the floor and has room again
+// only DiskRecoverMargin above it, so a disk hovering at the floor gives no stream of events.
+// Without a floor nothing is low.
+func diskLatch(was bool, free *int64, floor int64) bool {
+	switch {
+	case floor <= 0:
+		return false
+	case free == nil:
+		return was
+	case was:
+		return *free < floor+api.DiskRecoverMargin
+	}
+	return *free < floor
+}
+
+// latchDisk records a machine's disk going low or having room again (diskLatch) in its
+// disk_low column, with its event. was is the column as last read (known: read at all).
+func (s *Store) latchDisk(ctx context.Context, org, name string, h api.HostStats, floor int64, was, known bool) error {
+	if !known {
+		var n int
+		err := s.db.QueryRowContext(ctx, `SELECT disk_low FROM machines WHERE org = ? AND name = ?`, org, name).Scan(&n)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // removed meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		was = n == 1
+		s.rememberLow(org, name, was)
+	}
+	low := diskLatch(was, h.DiskFree, floor)
+	if low == was {
+		return nil
+	}
+	err := s.tx(ctx, func(t *txn) error {
+		res, err := t.ExecContext(ctx, `UPDATE machines SET disk_low = ? WHERE org = ? AND name = ? AND disk_low = ?`,
+			boolInt(low), org, name, boolInt(was))
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil // removed, or another sample recorded it
+		}
+		typ, data := api.EvMachineDiskOK, map[string]any{"min_free_disk": floor}
+		if low {
+			typ = api.EvMachineDiskLow
+		}
+		if h.DiskFree != nil {
+			data["disk_free"] = *h.DiskFree
+		}
+		if h.DiskTotal > 0 {
+			data["disk_total"] = h.DiskTotal
+		}
+		return t.emit(ctx, api.Event{Org: org, Type: typ, Machine: name, Data: data})
+	})
+	if err == nil {
+		s.rememberLow(org, name, low)
+	}
+	return err
+}
+
+func (s *Store) rememberLow(org, name string, low bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.low[org] == nil {
+		s.low[org] = map[string]bool{}
+	}
+	s.low[org][name] = low
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // queuedMayUse reports whether the room h leaves may matter to the org's queue, as far as the
@@ -115,9 +206,38 @@ func (s *Store) ownerAway(org string, now time.Time) map[string]bool {
 	return out
 }
 
+// diskShortOf is a sample's free disk for jobs against the floor when a fresh sample shows less
+// free than the floor, nil otherwise: a missing or stale measurement never holds a machine back.
+func diskShortOf(h api.HostStats, floor int64, now time.Time) *sched.DiskShort {
+	if floor <= 0 || h.DiskFree == nil || *h.DiskFree >= floor || now.Sub(h.SampledAt) >= api.HostStatsStale {
+		return nil
+	}
+	return &sched.DiskShort{Free: *h.DiskFree, Floor: floor}
+}
+
+// diskShort is the machines of the org that take no new jobs for their disk (diskShortOf), and
+// the earliest time one of their samples goes stale.
+func (s *Store) diskShort(org string, now time.Time, floor int64) (map[string]sched.DiskShort, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out map[string]sched.DiskShort
+	var stale time.Time
+	for name, h := range s.host[org] {
+		if d := diskShortOf(h, floor, now); d != nil {
+			if out == nil {
+				out = map[string]sched.DiskShort{}
+			}
+			out[name] = *d
+			stale = earliest(stale, h.SampledAt.Add(api.HostStatsStale))
+		}
+	}
+	return out, stale
+}
+
 // forgetHost drops a removed machine's sample.
 func (s *Store) forgetHost(org, name string) {
 	s.mu.Lock()
 	delete(s.host[org], name)
+	delete(s.low[org], name)
 	s.mu.Unlock()
 }

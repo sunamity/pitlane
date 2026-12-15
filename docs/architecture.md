@@ -142,6 +142,7 @@ The other machine must either be waiting now and pick this very job itself, or (
 | `preempt_after` | `2m` | `0` |
 | `backfill` | `on` | `off`: reservation rule only |
 | `respect_host_memory` | `on` | `off`: the budget alone |
+| `min_free_disk` | `15GiB` | `0`: no floor (a machine with less free disk for jobs takes none; [operations](operations.md), Disk) |
 | `reserve_after` | `10m` | `0`: no reservation |
 
 **Upgrading** a server from v0.1 turns all of these on with their defaults, and running jobs keep going (an in-flight cancel carries over; the database keeps v0.1's columns, so v0.1 can still open it). To keep the v0.1 behaviour, or to turn any one feature off, set its value from the last column, e.g. `pitlane settings set --cpu-overcommit 1 --pack-window 1 --profile-window -1 --memory-limit-factor 0 --hold-max 0 --fair-halflife 0 --starve-after 0 --preempt-after 0 --backfill off --respect-host-memory off` for all of them. Every change applies to the next decision; jobs already leased keep their frozen scheduling cost.

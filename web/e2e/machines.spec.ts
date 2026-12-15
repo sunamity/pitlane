@@ -15,11 +15,16 @@ function fakeMachines(now: number) {
       labels: ["linux", "amd64"], jobs: ["j00000000000000a1", "j00000000000000a2"],
       free_cpus: 2, free_memory: 4 * GiB, last_seen: ago(2),
       host: { sampled_at: ago(4), cpu_percent: 71.4, cpus: 10, load1: 6.4, load5: 7.9, load15: 8.8, mem_total: 57 * GiB, mem_used: 41.3 * GiB, disk_total: 480 * GiB, disk_free: 212 * GiB },
+      min_free_disk: 15 * GiB,
     },
     {
       org: "default", name: "mbp-alice", platform: "darwin/arm64", version: "1.6.0", state: "active", online: true, waiting: true,
       budget: { cpus: 6, memory: "8GiB" }, labels: ["mac", "arm64"], jobs: [], free_cpus: 6, free_memory: 8 * GiB, last_seen: ago(1),
-      host: { sampled_at: ago(9), cpu_percent: 18.2, cpus: 12, load1: 2.1, load5: 2.3, load15: 2.4, mem_total: 36 * GiB, mem_used: 22.4 * GiB, runtime_cpus: 6, runtime_mem_total: 8 * GiB },
+      host: {
+        sampled_at: ago(9), cpu_percent: 18.2, cpus: 12, load1: 2.1, load5: 2.3, load15: 2.4, mem_total: 36 * GiB, mem_used: 22.4 * GiB, runtime_cpus: 6, runtime_mem_total: 8 * GiB,
+        disk_total: 60 * GiB, disk_free: 4.3 * GiB, host_disk_total: 926 * GiB, host_disk_free: 29 * GiB,
+      },
+      min_free_disk: 15 * GiB, disk_state: "critical",
     },
     {
       org: "default", name: "ci-arm", platform: "linux/arm64", version: "1.5.2", state: "active", online: false, waiting: false,
@@ -73,6 +78,13 @@ test("machines show the whole host above Pitlane's budget", async ({ page }) => 
   await expect(page.locator('[data-machine="build-box"] [data-busy-outside]')).toContainText("Busy outside Pitlane: 51% CPU, 33 GiB memory")
   await expect(page.locator('[data-machine="mbp-alice"] [data-host-vm]')).toContainText("Jobs run in a VM: 6 CPU · 8 GiB")
   await expect(page.locator('[data-machine="mbp-alice"] [data-busy-outside]')).toHaveCount(0)
+  // Disks: the one jobs fill (a Mac's VM disk, nearly full) and the Mac's own; the Linux box has room.
+  await expect(page.locator('[data-machine="mbp-alice"] [data-disk="critical"]')).toContainText("Disk full for jobs: 4.3 GiB free, needs 15 GiB; no new jobs")
+  await expect(page.locator('[data-machine="mbp-alice"]').getByRole("meter", { name: /disk for jobs$/ })).toBeVisible()
+  await expect(page.locator('[data-machine="mbp-alice"] [data-host="fresh"]')).toContainText("4.3 GiB free")
+  await expect(page.locator('[data-machine="mbp-alice"] [data-host="fresh"]')).toContainText(/Mac\s*29 GiB free/)
+  await expect(page.locator('[data-machine="build-box"] [data-host="fresh"]')).toContainText("212 GiB free")
+  await expect(page.locator('[data-machine="build-box"] [data-disk]')).toHaveCount(0)
   await expect(page.locator('[data-machine="ci-arm"] [data-host="stale"]')).toContainText("no recent stats")
   await expect(page.locator("[data-summary-host]")).toContainText("Hosts 42% CPU, 64 of 93 GiB used")
   // A budget set on the server: marked on the card; the dialog shows the host's size and the machine's own, and warns past the host.

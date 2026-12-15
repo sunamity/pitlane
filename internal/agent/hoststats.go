@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,10 +35,26 @@ type hostSampler struct {
 	memTotal int64       // ...
 	info     docker.Info // the container runtime, read at most every infoEvery (its /info is not cheap)
 	infoAt   time.Time
+
+	// The disk of a runtime that is not this host (vmDisk): the last measurement, when it was
+	// taken and when one was last tried, and the last error (logged once).
+	vmTotal, vmFree int64
+	vmAt, vmTried   time.Time
+	vmErr           string
 }
 
 // infoEvery is how often the runtime's size and data root are read again.
 const infoEvery = 5 * time.Minute
+
+// The disk of a container runtime in a VM is measured from a small container every vmDiskEvery,
+// again after vmDiskRetry when that failed; a measurement older than vmDiskKeep is no longer
+// reported. One run may take vmDiskTimeout (the report waits for it).
+const (
+	vmDiskEvery   = 5 * time.Minute
+	vmDiskRetry   = time.Minute
+	vmDiskKeep    = 15 * time.Minute
+	vmDiskTimeout = 10 * time.Second
+)
 
 func newHostSampler() *hostSampler {
 	return &hostSampler{goos: runtime.GOOS, proc: "/proc", run: runTool, disk: diskspace.Of}
@@ -309,8 +326,9 @@ func withRuntime(s *api.HostStats, goos string, info docker.Info) (local bool) {
 	return false
 }
 
-// hostStats is one sample with the runtime's size, its disk the runtime's data root when the
-// runtime is a local engine on this host, else the work_dir's volume.
+// hostStats is one sample with the runtime's size and the disk jobs fill: the runtime's data
+// root when the runtime is a local engine on this host; else the runtime's own disk, measured
+// from inside it (vmDisk), with the work_dir's volume as the host's disk.
 func (a *Agent) hostStats(ctx context.Context, hs *hostSampler) api.HostStats {
 	s := hs.sample(ctx)
 	if time.Since(hs.infoAt) >= infoEvery {
@@ -318,12 +336,105 @@ func (a *Agent) hostStats(ctx context.Context, hs *hostSampler) api.HostStats {
 			hs.info, hs.infoAt = info, time.Now()
 		}
 	}
+	force := a.remeasure.Swap(false)
 	if !hs.infoAt.IsZero() && withRuntime(&s, hs.goos, hs.info) && strings.HasPrefix(a.dk.Host(), "unix://") {
 		hs.withDisk(&s, hs.info.DockerRootDir, a.cfg.WorkDir)
-	} else {
-		hs.withDisk(&s, a.cfg.WorkDir)
+		return s
+	}
+	if total, free, err := hs.disk(a.cfg.WorkDir); a.cfg.WorkDir != "" && err == nil && total > 0 {
+		s.HostDiskTotal, s.HostDiskFree = total, &free
+	}
+	if err := hs.withVMDisk(ctx, &s, time.Now(), force, a.runtimeDisk); err != nil {
+		a.logf("disk of the container runtime: %v", err)
 	}
 	return s
+}
+
+// withVMDisk adds the disk of a runtime that is not this host: measured by measure when due (or
+// now), else the last measurement while it is recent. It returns a measurement's error the
+// first time it is seen.
+func (h *hostSampler) withVMDisk(ctx context.Context, s *api.HostStats, now time.Time, force bool,
+	measure func(context.Context) (total, free int64, err error)) error {
+	var newErr error
+	due := h.vmAt.IsZero() || now.Sub(h.vmAt) >= vmDiskEvery
+	if force || due && now.Sub(h.vmTried) >= vmDiskRetry {
+		h.vmTried = now
+		mctx, cancel := context.WithTimeout(ctx, vmDiskTimeout)
+		total, free, err := measure(mctx)
+		cancel()
+		switch {
+		case err == nil:
+			h.vmTotal, h.vmFree, h.vmAt, h.vmErr = total, free, now, ""
+		case errors.Is(err, errNoBaseImage) || ctx.Err() != nil:
+		case err.Error() != h.vmErr:
+			h.vmErr, newErr = err.Error(), err
+		}
+	}
+	if !h.vmAt.IsZero() && now.Sub(h.vmAt) < vmDiskKeep {
+		free := h.vmFree
+		s.DiskTotal, s.DiskFree = h.vmTotal, &free
+	}
+	return newErr
+}
+
+// errNoBaseImage: the base image is not on the runtime yet (it is loaded for the first job), so
+// there is nothing to measure the runtime's disk with. It is never pulled for that.
+var errNoBaseImage = errors.New("the base image is not loaded yet")
+
+// runtimeDisk measures the container runtime's own disk, where images, volumes and containers
+// live, from inside it: df of a container's root, which is on that disk. The container is the
+// base image already there, without network, read-only and small; it carries the agent's labels,
+// so one left behind is swept like any other.
+func (a *Agent) runtimeDisk(ctx context.Context) (total, free int64, err error) {
+	img := a.cfg.HelperImage
+	if img == "" {
+		return 0, 0, errNoBaseImage
+	}
+	if ok, err := a.dk.ImageExists(ctx, img); err != nil {
+		return 0, 0, err
+	} else if !ok {
+		return 0, 0, errNoBaseImage
+	}
+	out, code, err := a.runCapture(ctx, docker.ContainerConfig{
+		Image:      img,
+		Entrypoint: []string{},
+		Cmd:        []string{"df", "-kP", "/"},
+		HostConfig: docker.HostConfig{NetworkMode: "none", ReadonlyRootfs: true, Memory: 64 << 20, NanoCPUs: 500_000_000},
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if code != 0 {
+		return 0, 0, fmt.Errorf("df exited with %d: %s", code, strings.TrimSpace(out))
+	}
+	return parseDF(out)
+}
+
+// parseDF reads POSIX df -kP output ("Filesystem 1024-blocks Used Available Capacity Mounted
+// on", then one line per file system) into the size and the space available of the first file
+// system, bytes.
+func parseDF(out string) (total, free int64, err error) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for i, l := range lines {
+		if i == 0 || strings.TrimSpace(l) == "" {
+			continue // the header
+		}
+		f := strings.Fields(l)
+		// A long file system name may stand on a line of its own, the numbers on the next.
+		if len(f) == 1 && i+1 < len(lines) {
+			f = append(f, strings.Fields(lines[i+1])...)
+		}
+		if len(f) < 6 {
+			break
+		}
+		t, err1 := strconv.ParseInt(f[1], 10, 64)
+		a, err2 := strconv.ParseInt(f[3], 10, 64)
+		if err1 != nil || err2 != nil || t <= 0 || a < 0 {
+			break
+		}
+		return t << 10, a << 10, nil
+	}
+	return 0, 0, fmt.Errorf("df: unexpected output %q", strings.TrimSpace(out))
 }
 
 // statsRetryOld is how long the agent waits before trying machine.stats again on a server that
@@ -358,6 +469,7 @@ func (a *Agent) reportHost(ctx context.Context, every time.Duration) {
 			lastErr = ""
 			a.learnBudget(reply.Budget)
 			a.learnUpgrade(ctx, reply.Upgrade)
+			a.learnDisk(h, reply.MinFreeDisk)
 		}
 		select {
 		case <-ctx.Done():

@@ -49,6 +49,18 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(m.freeCpus, 3)
         XCTAssertEqual(Format.budget(m.budget), "4 cpu / 8 GiB")
         XCTAssertNotNil(m.lastSeen)
+        // The VM's disk, the one jobs fill, is below the server's floor; the Mac's own has room.
+        let h = try XCTUnwrap(m.host)
+        XCTAssertEqual(h.diskTotal, 60 * 1_073_741_824)
+        XCTAssertEqual(h.hostDiskFree, 29 * 1_073_741_824)
+        XCTAssertEqual(m.minFreeDisk, 15 * 1_073_741_824)
+        XCTAssertEqual(m.diskState, DiskState.critical)
+        XCTAssertEqual(Format.disks(h, state: m.diskState), "disk full: 4.3 GiB free · Mac 29 GiB free")
+        // An older server's machine has none of it.
+        let old = try JSONDecoder().decode(Machine.self, from: Data(#"{"name":"m","budget":{"cpus":1,"memory":"1GiB"},"state":"active","online":true,"host":{"cpus":4}}"#.utf8))
+        XCTAssertNil(old.diskState)
+        XCTAssertNil(old.minFreeDisk)
+        XCTAssertNil(Format.disks(try XCTUnwrap(old.host), state: old.diskState))
     }
 
     func testApprovals() throws {

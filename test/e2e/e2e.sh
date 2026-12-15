@@ -206,6 +206,7 @@ SERVER_PID=$!
 wait_for "server answers /healthz" 30 server_up
 wait_for "admin token written" 10 test -s "$DATA/admin.token"
 expect 0 login pl login --server "$URL" --token "$(cat "$DATA/admin.token")"
+expect 0 min-free-disk pl settings set --min-free-disk 0 # a CI runner's disk may have less free than the default floor
 
 expect 0 schema pl schema
 python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$LOGS/schema.out" || die "pitlane schema: not JSON"

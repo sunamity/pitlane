@@ -113,13 +113,44 @@ public struct HostStats: Codable, Equatable, Sendable {
     public var cpus: Int?
     public var memTotal: Int64?
     public var memUsed: Int64?
+    /// The disk jobs fill: Docker's data disk, its VM's on a Mac. Absent from older agents.
+    public var diskTotal: Int64?
+    public var diskFree: Int64?
+    /// The Mac's own disk, when it is not the one jobs fill (the runtime is a VM).
+    public var hostDiskTotal: Int64?
+    public var hostDiskFree: Int64?
 
     enum CodingKeys: String, CodingKey {
         case stale, cpus
         case cpuPercent = "cpu_percent"
         case memTotal = "mem_total"
         case memUsed = "mem_used"
+        case diskTotal = "disk_total"
+        case diskFree = "disk_free"
+        case hostDiskTotal = "host_disk_total"
+        case hostDiskFree = "host_disk_free"
     }
+
+    public init(stale: Bool? = nil, cpuPercent: Double? = nil, cpus: Int? = nil, memTotal: Int64? = nil, memUsed: Int64? = nil,
+                diskTotal: Int64? = nil, diskFree: Int64? = nil, hostDiskTotal: Int64? = nil, hostDiskFree: Int64? = nil) {
+        self.stale = stale
+        self.cpuPercent = cpuPercent
+        self.cpus = cpus
+        self.memTotal = memTotal
+        self.memUsed = memUsed
+        self.diskTotal = diskTotal
+        self.diskFree = diskFree
+        self.hostDiskTotal = hostDiskTotal
+        self.hostDiskFree = hostDiskFree
+    }
+}
+
+/// A machine's disk for jobs against the server's min_free_disk (Machine.diskState).
+public enum DiskState {
+    /// Below twice the floor: it still takes jobs.
+    public static let low = "low"
+    /// Below the floor: it takes no new jobs; running ones go on.
+    public static let critical = "critical"
 }
 
 public enum MachineState {
@@ -142,6 +173,10 @@ public struct Machine: Codable, Equatable, Identifiable, Sendable {
     public var freeMemory: Int64?
     public var lastSeen: Date?
     public var host: HostStats?
+    /// The server's min_free_disk, bytes, and the disk jobs fill against it (DiskState). Absent
+    /// from older servers, when the floor is off, and while there is room.
+    public var minFreeDisk: Int64?
+    public var diskState: String?
 
     public var id: String { name }
 
@@ -150,6 +185,8 @@ public struct Machine: Codable, Equatable, Identifiable, Sendable {
         case freeCpus = "free_cpus"
         case freeMemory = "free_memory"
         case lastSeen = "last_seen"
+        case minFreeDisk = "min_free_disk"
+        case diskState = "disk_state"
     }
 
     public init(name: String, budget: Budget, state: String, online: Bool, jobs: [String]? = nil) {
@@ -310,6 +347,8 @@ public enum EventType {
     public static let machineState = "machine.state"
     public static let machineRemoved = "machine.removed"
     public static let machineBudget = "machine.budget"
+    public static let machineDiskLow = "machine.disk_low"
+    public static let machineDiskOK = "machine.disk_ok"
     public static let approvalRequested = "approval.requested"
     public static let approvalWithdrawn = "approval.withdrawn"
     public static let approvalDecided = "approval.decided"
@@ -321,7 +360,7 @@ public enum EventType {
     /// What the app asks the stream for (the types query parameter).
     public static let followed = [
         jobQueued, jobStarted, jobRequeued, jobFinished, jobCancelRequested, jobPreempted,
-        machineJoined, machineState, machineRemoved, machineBudget,
+        machineJoined, machineState, machineRemoved, machineBudget, machineDiskLow, machineDiskOK,
         approvalRequested, approvalWithdrawn, approvalDecided, attachmentAdded, attachmentDeleted,
         workUpdated, tokenRevoked,
     ]

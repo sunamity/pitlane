@@ -105,6 +105,15 @@ final class FormatAndLinksTests: XCTestCase {
         XCTAssertEqual(Format.budget(Budget(cpus: 1.5, memory: "512MiB")), "1.5 cpu / 512 MiB")
         XCTAssertEqual(Format.memory("8GiB"), "8 GiB")
         XCTAssertEqual(Format.memory("GiB"), "GiB")
+        let g: Int64 = 1_073_741_824
+        XCTAssertEqual(Format.gib(43 * g / 10), "4.3")
+        XCTAssertEqual(Format.gib(4 * g), "4")
+        XCTAssertEqual(Format.gib(0), "0")
+        XCTAssertEqual(Format.gib(996 * g / 100), "10")
+        XCTAssertEqual(Format.gib(926 * g + g / 3), "926")
+        XCTAssertEqual(Format.disks(HostStats(diskTotal: 480 * g, diskFree: 212 * g), state: nil), "disk 212 GiB free")
+        XCTAssertEqual(Format.disks(HostStats(diskFree: 25 * g, hostDiskFree: 300 * g), state: DiskState.low), "disk low: 25 GiB free · Mac 300 GiB free")
+        XCTAssertEqual(Format.disks(HostStats(hostDiskFree: 300 * g), state: nil), "Mac 300 GiB free")
     }
 
     func testWebLinks() throws {

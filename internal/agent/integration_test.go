@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
@@ -1059,6 +1060,42 @@ func TestCheckHelperImageWarnsOnce(t *testing.T) {
 	}
 	if cs, _ := dk.ContainerList(ctx, a.owned()); len(cs) != 0 {
 		t.Errorf("the check left %d container(s)", len(cs))
+	}
+}
+
+// The disk of the container runtime, measured from a small container of the base image: it
+// matches the runtime's data root on this host's engine and leaves nothing behind.
+func TestRuntimeDisk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	dk, err := docker.New(dockertest.Host(t))
+	if err != nil || dk.Ping(ctx) != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	const img = "alpine:3.20"
+	suffix := randHex(4)
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "pt-disk-" + suffix, Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		HelperImage: "pitlane-base:absent-" + suffix, WorkDir: t.TempDir(), InstallID: "inst-" + suffix})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.extra = map[string]string{testLabel: "1"}
+	if _, _, err := a.runtimeDisk(ctx); !errors.Is(err, errNoBaseImage) {
+		t.Fatalf("without the base image: %v", err)
+	}
+	if _, err := dk.EnsureImage(ctx, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.HelperImage = img
+	total, free, err := a.runtimeDisk(ctx)
+	if err != nil || total <= 0 || free < 0 || free > total {
+		t.Fatalf("runtime disk: %d %d %v", total, free, err)
+	}
+	if cs, _ := dk.ContainerList(ctx, a.owned()); len(cs) != 0 {
+		t.Errorf("the measurement left %d container(s)", len(cs))
 	}
 }
 

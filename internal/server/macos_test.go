@@ -99,6 +99,12 @@ func TestMacOSFixtures(t *testing.T) {
 	h.call("POST", "/v1/machines/"+machine+"/resume", app, nil, &api.Machine{})
 	var cancel api.CancelResult
 	h.call("POST", "/v1/jobs/"+queued.ID+"/cancel", app, api.CancelRequest{Reason: "cancelled from the Pitlane menu bar app"}, &cancel)
+	// The Mac's latest host sample: its VM's disk, the one jobs fill, is below min_free_disk
+	// (machine.disk_low), the Mac's own has room. Before the last submit, so the newest
+	// event stays a job's.
+	cpu, memUsed, vmFree, macFree := 18.0, int64(22<<30), int64(43<<30)/10, int64(29<<30)
+	h.call("POST", "/v1/machine/stats", mtok, api.HostStats{CPUPercent: &cpu, CPUs: 12, MemTotal: 36 << 30, MemUsed: &memUsed,
+		RuntimeCPUs: 6, RuntimeMemTotal: 8 << 30, DiskTotal: 60 << 30, DiskFree: &vmFree, HostDiskTotal: 926 << 30, HostDiskFree: &macFree}, &api.StatsReply{})
 	queued2 := submit("Queued behind the others")
 	_ = queued2
 
