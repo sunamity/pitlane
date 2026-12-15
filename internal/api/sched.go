@@ -43,7 +43,7 @@ type JobUsage struct {
 // Estimate is a cost learned from a scope's recent measured runs: memory from the runs that
 // passed or failed, CPU and durations from the runs that passed.
 type Estimate struct {
-	CPUs        float64 `json:"cpus"`           // p75 of average CPU (passed runs)
+	CPUs        float64 `json:"cpus"`           // p75 of each passed run's p95 CPU (its average where no p95 was recorded)
 	Memory      int64   `json:"memory"`         // p90 of peak memory (passed and failed runs) x memory_headroom
 	DurationS   float64 `json:"duration_s"`     // p75 of wall time (passed runs)
 	DurationP90 float64 `json:"duration_p90_s"` // p90 of wall time (backfill uses it)

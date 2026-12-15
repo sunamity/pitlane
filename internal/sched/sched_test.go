@@ -738,6 +738,37 @@ func TestLearn(t *testing.T) {
 	}
 }
 
+// CPU is learned from each passed run's p95, not its average: a job idle through its setup and
+// busy in bursts is counted at its busy level. A run without p95 counts its average, and a p95
+// below the average (never measured so) does not lower it.
+func TestLearnCPUFromP95(t *testing.T) {
+	run := func(avg, p95 float64) Sample {
+		return Sample{PeakMem: gib, AvgCPUs: avg, P95CPUs: p95, Duration: time.Minute}
+	}
+	// Moniary's e2e shards: about 2 cpus on average, 5 at p95.
+	e := Learn([]Sample{run(2, 5), run(2.1, 5), run(1.9, 5)}, 1)
+	if e.CPUs != 5 {
+		t.Errorf("p95 runs: cpus %v, want 5", e.CPUs)
+	}
+	if got := SchedCost(res(5, 8), &e); got.CPUs != 5 {
+		t.Errorf("scheduled as %v cpus, want the declared 5", got.CPUs)
+	}
+	if e := Learn([]Sample{run(1, 0), run(2, 0), run(3, 0)}, 1); e.CPUs != 2.5 {
+		t.Errorf("old runs (no p95) learn from avg: %v, want p75 2.5", e.CPUs)
+	}
+	// Old and new runs mixed: per run max(p95, avg) = 1, 2, 4, 4 -> p75 = 4.
+	if e := Learn([]Sample{run(1, 0), run(2, 0), run(1, 4), run(1.5, 4)}, 1); e.CPUs != 4 {
+		t.Errorf("mixed runs: %v, want 4", e.CPUs)
+	}
+	if e := Learn([]Sample{run(3, 2), run(3, 2), run(3, 2)}, 1); e.CPUs != 3 {
+		t.Errorf("p95 below avg: %v, want the avg 3", e.CPUs)
+	}
+	// A failed run's p95 counts for nothing.
+	if e := Learn([]Sample{run(1, 1), run(1, 1), run(1, 1), {PeakMem: gib, AvgCPUs: 8, P95CPUs: 16, Failed: true}}, 1); e.CPUs != 1 {
+		t.Errorf("failed run's p95: %v, want 1", e.CPUs)
+	}
+}
+
 func TestSchedCost(t *testing.T) {
 	decl := res(4, 8)
 	if got := SchedCost(decl, nil); got != decl {

@@ -433,8 +433,8 @@ func samplesByKey(ctx context.Context, q querier, org string, keys []string, win
 			args = append(args, k)
 		}
 		args = append(args, window)
-		rows, err := q.QueryContext(ctx, `SELECT profile_key, u_peak, u_cpu, u_ms, failed FROM (
-			SELECT profile_key, u_peak, u_cpu, u_ms, state = 'failed' AS failed,
+		rows, err := q.QueryContext(ctx, `SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, failed FROM (
+			SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, state = 'failed' AS failed,
 				ROW_NUMBER() OVER (PARTITION BY profile_key ORDER BY finished_at DESC) AS n
 			FROM jobs WHERE org = ? AND `+profileRuns+` AND profile_key IN (`+placeholders(len(batch))+`)
 		) WHERE n <= ?`, args...)
@@ -445,7 +445,7 @@ func samplesByKey(ctx context.Context, q querier, org string, keys []string, win
 			var key string
 			var s sched.Sample
 			var durMs int64
-			if err := rows.Scan(&key, &s.PeakMem, &s.AvgCPUs, &durMs, &s.Failed); err != nil {
+			if err := rows.Scan(&key, &s.PeakMem, &s.AvgCPUs, &s.P95CPUs, &durMs, &s.Failed); err != nil {
 				rows.Close()
 				return nil, err
 			}

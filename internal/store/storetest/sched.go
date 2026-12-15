@@ -121,6 +121,23 @@ func testProfiles(t *testing.T, e *env) {
 		t.Fatalf("after a failure at 3GiB (p90 2.2GiB x 1.2): %+v", p.Estimate)
 	}
 
+	// CPU is learned from each passed run's p95, not its average: a scope idle through its setup
+	// and busy in bursts is counted at its busy level. A run without p95 counts its average.
+	for _, p95 := range []float64{1.5, 1.5, 0} {
+		e.submit("full")
+		e.run(m, api.StatePassed, &api.JobUsage{PeakMemory: gib, AvgCPUs: 0.5, P95CPUs: p95, DurationMs: 60000, Samples: 10})
+	}
+	p = e.profiles()["full"]
+	if !p.Active || p.Estimate.CPUs != 1.5 || p.SchedCost.CPUs != 1.5 {
+		t.Fatalf("p95 1.5, 1.5 and a run with avg 0.5 only: p75 1.5: %+v", p)
+	}
+	e.submit("full")
+	if l := e.claim(m); l == nil || l.SchedCost == nil || l.SchedCost.CPUs != 1.5 {
+		t.Fatalf("scheduled by p95: %+v", l)
+	} else {
+		e.must(e.s.Report(e.ctx, org, m, l.JobID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))
+	}
+
 	// Learning off: declared costs only.
 	e.settings(func(s *api.Settings) { s.ProfileWindow = -1 })
 	e.submit("unit")

@@ -177,7 +177,7 @@ var Ops = []Op{
 	{Name: "images.delete", Method: "DELETE", Path: "/v1/images/{key}", Scope: ScopeAdmin, Summary: "Delete a stored image (every platform, or one); the next job that needs it builds it again.", Query: []Param{pathKey, {"platform", "string", "only this platform slug (linux-amd64, linux-arm64)"}}, Out: []Image{}, MCP: true},
 	{Name: "caches.list", Method: "GET", Path: "/v1/caches", Scope: ScopeRead, Summary: "Synced caches the server holds, per project and cache: entries, bytes and when one was last used or added.", Query: []Param{qProject}, Out: []CacheSummary{}, MCP: true},
 	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeRead, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, scheduling knobs, min_free_disk.", Out: Settings{}, MCP: true},
-	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeRead, Summary: "Learned usage per project scope: measured estimate against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
+	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeRead, Summary: "Learned usage per project scope: measured estimate (CPU: p75 over passed runs of each run's p95 CPU; memory: p90 of peaks x memory_headroom) against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
 	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},
 
 	// access

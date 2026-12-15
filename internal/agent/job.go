@@ -364,7 +364,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		Image:      image,
 		Entrypoint: []string{}, // the image needs only a POSIX shell; its entrypoint is not used
 		Cmd:        []string{"sh", "-c", jobScript},
-		Env:        j.env(),
+		Env:        j.env(hard),
 		WorkingDir: pathWorkspace,
 		Labels:     j.labels,
 		HostConfig: docker.HostConfig{
@@ -548,8 +548,10 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	return rep
 }
 
-// env is the job's environment: the spec's env plus the PITLANE_* variables.
-func (j *job) env() []string {
+// env is the job's environment: the spec's env plus the PITLANE_* variables. PITLANE_CPUS and
+// PITLANE_MEMORY are the job container's limits (memory: its hard limit in bytes), so a command
+// can size its own parallelism (test workers, browsers) to them instead of to the machine.
+func (j *job) env(memLimit int64) []string {
 	l, spec := j.l, j.l.Spec
 	env := map[string]string{}
 	for k, v := range spec.Env {
@@ -576,6 +578,8 @@ func (j *job) env() []string {
 		"PITLANE_OUT":     pathOut,
 		"PITLANE_SETUP":   strings.Join(spec.Setup, "\n"),
 		"PITLANE_COMMAND": spec.Command,
+		"PITLANE_CPUS":    strconv.FormatFloat(spec.Cost.CPUs, 'f', -1, 64),
+		"PITLANE_MEMORY":  strconv.FormatInt(memLimit, 10),
 	} {
 		env[k] = v
 	}

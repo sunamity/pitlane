@@ -9,7 +9,8 @@ import (
 // Sample is one finished run of a scope as the machine measured it.
 type Sample struct {
 	PeakMem  int64   // bytes
-	AvgCPUs  float64 // cores
+	AvgCPUs  float64 // cores, mean over the run
+	P95CPUs  float64 // cores, 95th percentile of the run's samples (0: not recorded, runs from before)
 	Duration time.Duration
 	// Failed runs (including those killed for memory at their declared limit) count for memory
 	// only: what a run needed is as real when it failed, but a failure that stops early says
@@ -18,8 +19,10 @@ type Sample struct {
 }
 
 // Estimate is a learned cost: est_memory = p90(peak of every run) x headroom, est_cpu =
-// p75(avg CPU of the passed runs), est_duration = p75 of the passed runs (DurationP90 for
-// conservative use).
+// p75(per-run p95 CPU of the passed runs), est_duration = p75 of the passed runs (DurationP90
+// for conservative use). CPU learns from each run's busy level (its p95), not its average: a run
+// with a long idle setup and busy bursts averages far below what it takes while it is busy, and
+// jobs scheduled by their averages overload a machine when their bursts meet.
 type Estimate struct {
 	CPUs        float64
 	Mem         int64
@@ -28,6 +31,10 @@ type Estimate struct {
 	Samples     int // runs memory is learned from, passed or failed
 	Passed      int // runs CPU and duration are learned from
 }
+
+// CPUs is what the run is counted as taking: its p95 CPU, never below its average (the average
+// alone for runs recorded before p95 was).
+func (s Sample) CPUs() float64 { return max(s.P95CPUs, s.AvgCPUs) }
 
 // MinSamples is how many passed runs a scope needs before its estimate is used.
 const MinSamples = 3
@@ -47,7 +54,7 @@ func Learn(samples []Sample, headroom float64) Estimate {
 	for _, s := range samples {
 		peaks = append(peaks, float64(s.PeakMem))
 		if !s.Failed {
-			cpus, durs = append(cpus, s.AvgCPUs), append(durs, float64(s.Duration))
+			cpus, durs = append(cpus, s.CPUs()), append(durs, float64(s.Duration))
 		}
 	}
 	return Estimate{
