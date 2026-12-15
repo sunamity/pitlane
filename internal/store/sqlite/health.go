@@ -142,10 +142,11 @@ func (b *base) quarantineEnds(now time.Time) time.Time {
 	return at
 }
 
-// infraStrike counts an infrastructure error on machine: the QuarantineAfter-th in a row
-// quarantines it for QuarantineFirst; one on its trial job (after the wait) quarantines it again
-// for twice as long, at most QuarantineMax.
-func (t *txn) infraStrike(ctx context.Context, org, machine, reason string) error {
+// infraStrike counts an infrastructure error on machine, on an attempt claimed at claimed: the
+// QuarantineAfter-th in a row quarantines it for QuarantineFirst; one on its trial job (claimed
+// once the wait was over) quarantines it again for twice as long, at most QuarantineMax. An
+// attempt claimed before the quarantine ended (one that was running when it began) is no trial.
+func (t *txn) infraStrike(ctx context.Context, org, machine, reason string, claimed time.Time) error {
 	var streak int
 	var since, until, wait int64
 	err := t.QueryRowContext(ctx, `SELECT infra_streak, quarantine_since, quarantine_until, quarantine_wait FROM machines
@@ -159,7 +160,7 @@ func (t *txn) infraStrike(ctx context.Context, org, machine, reason string) erro
 	streak++
 	start := time.Duration(0)
 	switch {
-	case since > 0 && !t.now.Before(fromMs(until)): // its trial failed
+	case since > 0 && !t.now.Before(fromMs(until)) && !claimed.Before(fromMs(until)): // its trial failed
 		start = min(2*time.Duration(wait)*time.Millisecond, api.QuarantineMax)
 	case since == 0 && streak >= api.QuarantineAfter:
 		start, since = api.QuarantineFirst, ms(t.now)
@@ -210,7 +211,11 @@ func (t *txn) infraReset(ctx context.Context, org, machine, actor, why string) e
 // ends in error with the reason; a cancel wins.
 func (t *txn) infraError(ctx context.Context, j api.Job, machine, reason string) error {
 	actor := store.MachineTokenPrefix + machine
-	if err := t.infraStrike(ctx, j.Org, machine, reason); err != nil {
+	claimed := t.now
+	if j.StartedAt != nil {
+		claimed = *j.StartedAt
+	}
+	if err := t.infraStrike(ctx, j.Org, machine, reason, claimed); err != nil {
 		return err
 	}
 	if j.CancelReq {

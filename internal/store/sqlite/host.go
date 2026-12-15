@@ -54,10 +54,32 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	if wake {
 		s.schedNotify.Broadcast()
 	}
+	if err := s.reported(ctx, org, name); err != nil {
+		return err
+	}
 	if err := s.latchDisk(ctx, org, name, h, floor, was, known); err != nil {
 		return err
 	}
 	return s.latchHealth(ctx, org, name, h, wasSick, knownSick)
+}
+
+// reported counts a host report as a call from the machine: an agent that asks for no jobs (its
+// runtime is down, it waits for room or drains for an upgrade) still reports every
+// HostStatsInterval, so it stays online, and an unhealthy machine shows as unhealthy, not gone.
+// Back online is a scheduling change, as for a lease poll (TouchMachine).
+func (s *Store) reported(ctx context.Context, org, name string) error {
+	return s.tx(ctx, func(t *txn) error {
+		var last int64
+		err := t.QueryRowContext(ctx, `SELECT last_seen FROM machines WHERE org = ? AND name = ?`, org, name).Scan(&last)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // removed meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		t.sched = t.now.Sub(fromMs(last)) >= store.OnlineWindow
+		return t.seen(ctx, org, name)
+	})
 }
 
 // diskLatch is whether a machine's disk counts as low after a sample with free bytes free (nil:

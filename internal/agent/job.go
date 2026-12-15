@@ -253,13 +253,18 @@ func isJobFault(err error) bool {
 
 // badRequest marks a 400 from the daemon on creating or starting a container as the job's own:
 // Docker answers it for what the job's spec decides (a command the image does not have, such as
-// sh, or a limit it refuses), the same on every machine.
+// sh, or a limit it refuses), the same on every machine. Except more CPUs than this runtime has
+// ("Range of CPUs is from 0.01 to 4.00"): a machine with a bigger runtime can run it, so it stays
+// an infrastructure error, and says so.
 func badRequest(err error) error {
 	var de *docker.Error
-	if errors.As(err, &de) && de.Status == http.StatusBadRequest {
-		return jobFault{err}
+	if !errors.As(err, &de) || de.Status != http.StatusBadRequest {
+		return err
 	}
-	return err
+	if strings.Contains(de.Message, "Range of CPUs") {
+		return fmt.Errorf("%w (the job's CPUs exceed this machine's container runtime; another machine may have more)", err)
+	}
+	return jobFault{err}
 }
 
 func (j *job) execute(ctx context.Context) *api.Report {
@@ -781,8 +786,10 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 			return errStale
 		}
 		err = fmt.Errorf("fetch bundle: %w", err)
-		if apiErr := (*api.Error)(nil); errors.As(err, &apiErr) {
-			return jobFault{err} // the server refused it: no other machine gets it either
+		// The server refused it (4xx): no other machine gets it either. A 5xx (a proxy while
+		// the server restarts) is no answer about the job.
+		if apiErr := (*api.Error)(nil); errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
+			return jobFault{err}
 		}
 		return err
 	}

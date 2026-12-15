@@ -92,6 +92,40 @@ func testHealth(t *testing.T, e *env) {
 	if l := e.claim(m); l == nil || l.JobID != j2.ID {
 		t.Fatalf("claim with a stale sample: %+v", l)
 	}
+
+	// An agent whose runtime is down asks for no jobs, only reports: a report is a call, so the
+	// machine stays online, held back as unhealthy, well past store.OnlineWindow (here one that
+	// joined and never polled). One that stops reporting too goes offline as before.
+	d := e.join("down", 8, "32GiB", "arm64")
+	j3 := e.submit("arm")
+	for i := 0; i < 4; i++ {
+		e.clock.Advance(store.OnlineWindow / 2)
+		e.must(e.s.SetHostStats(e.ctx, org, d, sickSample(why)))
+	}
+	if got := e.machineNamed(d); !got.Online || got.Unhealthy != why {
+		t.Fatalf("reporting while unhealthy for %s: online %v, %q", 2*store.OnlineWindow, got.Online, got.Unhealthy)
+	}
+	if got := e.shown(j3.ID).WaitReason; got != d+" is unhealthy: "+why {
+		t.Fatalf("wait reason while it reports: %q", got)
+	}
+	e.clock.Advance(store.OnlineWindow)
+	if got := e.machineNamed(d); got.Online {
+		t.Fatal("a machine that stopped reporting stays online")
+	}
+	// Its first report brings it back online: a scheduling change, and it takes the job once
+	// healthy.
+	ch = e.s.SchedChanges()
+	e.must(e.s.SetHostStats(e.ctx, org, d, sickSample(why)))
+	if !fired(ch) {
+		t.Fatal("a machine back online by its report is no scheduling change")
+	}
+	if got := e.machineNamed(d); !got.Online {
+		t.Fatal("a report does not bring it back online")
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, d, hostSample(64, 8)))
+	if l := e.claim(d); l == nil || l.JobID != j3.ID {
+		t.Fatalf("claim once healthy: %+v", l)
+	}
 }
 
 // Infrastructure errors: the job runs again on a machine that has not failed it so, up to
@@ -334,7 +368,36 @@ func testQuarantine(t *testing.T, e *env) {
 		t.Fatalf("unquarantined events: %+v", evs)
 	}
 	j := e.submit("unit")
-	if l := e.claim(q); l == nil || l.JobID != j.ID {
+	l = e.claim(q)
+	if l == nil || l.JobID != j.ID {
 		t.Fatalf("a resumed machine takes jobs: %+v", l)
+	}
+
+	// Jobs claimed before a quarantine began that fail after its wait are no trials: they count,
+	// but the wait does not double.
+	e.settings(func(s *api.Settings) { s.LeaseTTL = "2h" })
+	straggler := e.claim(q) // l and straggler run on, claimed before the quarantine
+	if straggler == nil {
+		e.submit("unit")
+		straggler = e.claim(q)
+	}
+	for range api.QuarantineAfter {
+		e.submit("unit")
+		e.infraFail(q, "broken again")
+	}
+	if got := e.machineNamed(q); got.Quarantine == nil || got.Quarantine.Wait != "15m" {
+		t.Fatalf("quarantined with jobs running: %+v", got.Quarantine)
+	}
+	e.clock.Advance(api.QuarantineFirst)
+	e.must(e.s.TouchMachine(e.ctx, org, q, store.Touch{}))
+	for _, old := range []*api.Lease{l, straggler} {
+		e.must(e.s.Report(e.ctx, org, q, old.JobID, old.LeaseID, api.Report{State: api.StateError, Reason: "straggler", Infra: true}))
+	}
+	if got := e.machineNamed(q); got.Quarantine == nil || got.Quarantine.Wait != "15m" || !got.Quarantine.Trial ||
+		got.InfraErrors != api.QuarantineAfter+2 {
+		t.Fatalf("after jobs claimed before the quarantine failed: %+v (%d errors)", got.Quarantine, got.InfraErrors)
+	}
+	if evs := e.events(api.EvMachineQuarantined); len(evs) != 4 {
+		t.Fatalf("quarantined events: %d", len(evs))
 	}
 }

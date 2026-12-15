@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -825,6 +826,8 @@ func TestFailMarksInfra(t *testing.T) {
 		// The image has no sh: Docker refuses the start the same way on every machine.
 		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 400, Message: `exec: "sh": executable file not found in $PATH`})), false},
 		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 500, Message: "no space left on device"})), true},
+		// More CPUs than this runtime has: another machine may have them.
+		{badRequest(fmt.Errorf("create job container: %w", &docker.Error{Status: 400, Message: "Range of CPUs is from 0.01 to 4.00, as there are only 4 CPUs available"})), true},
 	} {
 		if r := j.fail(ctx, c.err); r.State != api.StateError || r.Infra != c.infra {
 			t.Errorf("%v: %+v, want infra %v", c.err, r, c.infra)
@@ -850,5 +853,55 @@ func TestFailMarksInfra(t *testing.T) {
 		if got := docker.IsMissingImage(c.err); got != c.missing {
 			t.Errorf("IsMissingImage(%v) = %v", c.err, got)
 		}
+	}
+}
+
+// One failed ping stops lease polls but does not make the machine unhealthy for the server:
+// runtimeSickAfter failures in a row, or failures for runtimeSickFor, do. A passed ping clears
+// both. A ping that times out is tried once more before it counts.
+func TestRuntimeHealthNeedsLastingFailures(t *testing.T) {
+	a := &Agent{logger: log.New(io.Discard, "", 0)}
+	t0 := time.Now()
+	const why = "Docker not responding: timeout"
+	for i := 1; i < runtimeSickAfter; i++ {
+		if got, sick, changed := a.noteRuntime(why, t0.Add(time.Duration(i)*time.Second)); got != why || sick != "" || changed {
+			t.Fatalf("failure %d: %q %q %v", i, got, sick, changed)
+		}
+	}
+	if _, sick, changed := a.noteRuntime(why+" (3)", t0.Add(3*time.Second)); sick != why+" (3)" || !changed {
+		t.Fatalf("failure %d: %q %v", runtimeSickAfter, sick, changed)
+	}
+	if _, sick, changed := a.noteRuntime(why+" (4)", t0.Add(4*time.Second)); sick != why+" (4)" || changed {
+		t.Fatalf("still failing: %q %v", sick, changed)
+	}
+	if got, sick, changed := a.noteRuntime("", t0.Add(5*time.Second)); got != "" || sick != "" || !changed {
+		t.Fatalf("passed: %q %q %v", got, sick, changed)
+	}
+	// Two failures far apart in time are enough.
+	a.noteRuntime(why, t0)
+	if _, sick, changed := a.noteRuntime(why, t0.Add(runtimeSickFor)); sick != why || !changed {
+		t.Fatalf("failures for %s: %q %v", runtimeSickFor, sick, changed)
+	}
+
+	// A ping that hangs once (a slow VM) is retried: the check passes.
+	var pings atomic.Int32
+	rt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/_ping") && pings.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * runtimeCheckTimeout):
+			}
+			return
+		}
+		w.Write([]byte("OK"))
+	}))
+	defer rt.Close()
+	dk, err := docker.New("tcp://" + strings.TrimPrefix(rt.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Agent{dk: dk, logger: log.New(io.Discard, "", 0), statsWake: make(chan struct{}, 1)}
+	if why := b.checkRuntime(context.Background(), true); why != "" || pings.Load() != 2 {
+		t.Fatalf("a ping that timed out once: %q after %d pings", why, pings.Load())
 	}
 }

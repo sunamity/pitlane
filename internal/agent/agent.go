@@ -140,9 +140,13 @@ type Agent struct {
 	done      chan struct{}
 
 	lastPrune time.Time // last volume prune (guarded by mu)
-	// runtimeErr is why the container runtime did not answer its last check, "" when it did
-	// (guarded by mu; health.go).
-	runtimeErr string
+	// The container runtime's health (guarded by mu; health.go): runtimeErr is why it did not
+	// answer its last check ("" when it did), runtimeFails the checks in a row it failed since
+	// runtimeSince, and runtimeSick what the host reports say (set once failures last).
+	runtimeErr   string
+	runtimeFails int
+	runtimeSince time.Time
+	runtimeSick  string
 	// diskLow: the disk jobs fill has less free than min_free_disk, by the last sample the server
 	// took (guarded by mu); the volume prune then runs more often. remeasure asks the next host
 	// sample to measure the runtime's disk again (after such a prune).
@@ -238,6 +242,9 @@ func (a *Agent) StopJobs() {
 // after running jobs finished (or were stopped after Grace).
 func (a *Agent) Run(ctx context.Context) error {
 	defer close(a.done)
+	if a.exe == "" {
+		a.exe = executable() // an upgrade may come while it waits for the runtime
+	}
 	info, err := a.awaitRuntime(ctx)
 	if err != nil {
 		return nil // stopped before the runtime answered
@@ -247,9 +254,6 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.labels = machineLabels(a.cfg.Labels, a.arch)
 	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
 		return err
-	}
-	if a.exe == "" {
-		a.exe = executable()
 	}
 	a.sweep(ctx)
 	a.pruneVolumes(ctx, time.Now()) // no job runs yet

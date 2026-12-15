@@ -19,15 +19,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Client talks to one Docker daemon.
 type Client struct {
-	host    string // as resolved: unix:///path or tcp://host:port
-	base    string // http base URL
-	version string // API version prefix, e.g. "v1.52" (set by Ping)
-	hc      *http.Client
+	host string // as resolved: unix:///path or tcp://host:port
+	base string // http base URL
+	hc   *http.Client
+	// version is the API version prefix, e.g. "v1.52", set by Ping: the agent pings from its
+	// lease poll and its host reports at once, while jobs make calls.
+	mu      sync.Mutex
+	version string
 }
 
 // Error is a non-2xx answer from the daemon.
@@ -134,15 +138,20 @@ func (c *Client) Ping(ctx context.Context) error {
 		return &Error{Status: resp.StatusCode, Message: msg}
 	}
 	if v := resp.Header.Get("Api-Version"); v != "" {
+		c.mu.Lock()
 		c.version = "v" + v
+		c.mu.Unlock()
 	}
 	return nil
 }
 
 func (c *Client) url(path string, q url.Values) string {
 	u := c.base
-	if c.version != "" {
-		u += "/" + c.version
+	c.mu.Lock()
+	v := c.version
+	c.mu.Unlock()
+	if v != "" {
+		u += "/" + v
 	}
 	u += path
 	if len(q) > 0 {

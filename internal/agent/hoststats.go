@@ -542,7 +542,7 @@ func (a *Agent) reportHost(ctx context.Context, every time.Duration) {
 		wait := every
 		why := a.checkRuntime(ctx, false)
 		h := a.hostStats(ctx, hs, why == "")
-		h.AgentVersion, h.Upgrade, h.Availability, h.RuntimeError = Version, a.upgradeStatus(), a.availabilityStatus(), why
+		h.AgentVersion, h.Upgrade, h.Availability, h.RuntimeError = Version, a.upgradeStatus(), a.availabilityStatus(), a.runtimeSickness()
 		reply, err := a.mc.Stats(ctx, h)
 		var ae *api.Error
 		switch {
