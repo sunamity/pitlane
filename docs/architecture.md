@@ -207,7 +207,7 @@ A project, a scope or a service may declare `build: {context, dockerfile, args}`
 
 A shared cache may also **sync** a subdirectory between machines through the server ([Synced caches](#synced-caches), below).
 
-A shared cache's volume is `pitlane-cache-<hash>`, the hash of org, project and cache name, labelled `dev.pitlane.project` and `dev.pitlane.cache.name`, so no two projects' names can collide. (Volumes named `pitlane-cache-<project>-<name>` and `pitlane-git-<project>` by earlier versions are no longer used; they age out through the pruning below.) The agent removes mirror and shared cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job.
+A shared cache's volume is `pitlane-cache-<hash>`, the hash of org, project and cache name, labelled `dev.pitlane.project` and `dev.pitlane.cache.name`, so no two projects' names can collide. (Volumes named `pitlane-cache-<project>-<name>` and `pitlane-git-<project>` by earlier versions are no longer used; they age out through the pruning below.) The agent removes mirror and shared cache volumes no job has used for `volume_retention` (default 14 days), and only while it runs no job; while its disk is below `min_free_disk`, those unused for 24 hours.
 
 ### Synced caches
 

@@ -21,9 +21,20 @@ import (
 const (
 	volumeStateFile = "volumes.json"
 	pruneEvery      = time.Hour
-	// pruneLowEvery is how often the prune runs while the disk jobs fill is below min_free_disk.
+	// pruneLowEvery is how often the prune runs while the disk jobs fill is below min_free_disk,
+	// and lowRetention how long a volume or image may then stay unused.
 	pruneLowEvery = 10 * time.Minute
+	lowRetention  = 24 * time.Hour
 )
+
+// pruneRetention is how long Pitlane's volumes and images stay unused: volume_retention (0:
+// forever), but no more than lowRetention while the disk is below min_free_disk.
+func pruneRetention(configured time.Duration, low bool) time.Duration {
+	if low && (configured == 0 || configured > lowRetention) {
+		return lowRetention
+	}
+	return configured
+}
 
 func (a *Agent) volumeStatePath() string { return filepath.Join(a.cfg.WorkDir, volumeStateFile) }
 
@@ -105,12 +116,13 @@ func staleVolumes(vols []docker.Volume, state map[string]time.Time, now time.Tim
 	return remove, next
 }
 
-// pruneVolumes removes this install's mirror and cache volumes unused for volume_retention. The
-// caller guarantees that no job runs or starts meanwhile.
+// pruneVolumes removes this install's mirror and cache volumes and its images unused for
+// volume_retention, or for a day while the disk is low (pruneRetention). The caller guarantees
+// that no job runs or starts meanwhile.
 func (a *Agent) pruneVolumes(ctx context.Context, now time.Time) {
-	retention := a.cfg.volumeRetention()
 	a.mu.Lock()
 	a.lastPrune = now
+	retention := pruneRetention(a.cfg.volumeRetention(), a.diskLow)
 	a.mu.Unlock()
 	if retention == 0 {
 		return
@@ -185,7 +197,7 @@ func (a *Agent) learnDisk(h api.HostStats, floor int64) {
 	a.diskLow = low
 	a.mu.Unlock()
 	if low && !was {
-		a.logf("the disk for jobs has %s free, less than min_free_disk %s: the server gives this machine no new jobs; removing unused volumes and images now",
+		a.logf("the disk for jobs has %s free, less than min_free_disk %s: the server gives this machine no new jobs; removing Pitlane's volumes and images unused for a day",
 			api.FormatMem(*h.DiskFree), api.FormatMem(floor))
 	}
 }

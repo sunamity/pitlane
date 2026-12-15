@@ -743,8 +743,9 @@ echo survived`
 		t.Errorf("job directories left: %d", len(ents))
 	}
 
-	// Volume retention: 15 days later the mirror and cache volumes (unused for more than the
-	// default 14 days) go; another install's volume with the same agent name and labels stays.
+	// Volume retention: the mirror and cache volumes stay for the default 14 days, but on a disk
+	// below min_free_disk they go after a day; another install's volume with the same agent name
+	// and labels stays.
 	foreign, _ := docker.Select(map[string]string{LabelAgent: name, LabelInstall: "other-" + suffix})
 	foreignVol := "pitlane-git-foreign-" + suffix
 	fl := foreign.With(LabelMirror, "1").Labels()
@@ -757,9 +758,17 @@ echo survived`
 	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 2 {
 		t.Errorf("volumes pruned too early: %d left", len(vs))
 	}
-	a.pruneVolumes(ctx, time.Now().Add(15*24*time.Hour))
+	a.pruneVolumes(ctx, time.Now().Add(2*24*time.Hour)) // within volume_retention (14 days)
+	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 2 {
+		t.Errorf("volumes pruned within volume_retention: %d left", len(vs))
+	}
+	// Below min_free_disk, a day unused is enough.
+	a.mu.Lock()
+	a.diskLow = true
+	a.mu.Unlock()
+	a.pruneVolumes(ctx, time.Now().Add(2*24*time.Hour))
 	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 0 {
-		t.Errorf("unused mirror/cache volumes kept: %+v", vs)
+		t.Errorf("unused mirror/cache volumes kept on a low disk: %+v", vs)
 	}
 	if vs, _ := dk.VolumeList(ctx, foreign); len(vs) != 1 {
 		t.Errorf("another install's volume was touched: %+v", vs)

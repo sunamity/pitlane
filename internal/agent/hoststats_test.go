@@ -257,6 +257,17 @@ func TestPruneWhenDiskLow(t *testing.T) {
 	if !a.remeasure.Load() || len(a.statsWake) != 1 {
 		t.Fatal("no new measurement asked for")
 	}
+	// On a low disk, volumes and images unused for a day go, or sooner if volume_retention says so.
+	day := 24 * time.Hour
+	for _, tc := range []struct {
+		configured time.Duration
+		low        bool
+		want       time.Duration
+	}{{14 * day, false, 14 * day}, {14 * day, true, day}, {0, false, 0}, {0, true, day}, {time.Hour, true, time.Hour}} {
+		if got := pruneRetention(tc.configured, tc.low); got != tc.want {
+			t.Errorf("pruneRetention(%s, %v) = %s, want %s", tc.configured, tc.low, got, tc.want)
+		}
+	}
 }
 
 // The agent reports its host periodically; a server that does not know machine.stats (an older
