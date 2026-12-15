@@ -132,7 +132,7 @@ export function ProfilesPage() {
               "Scope",
               <span key="r" className="block text-right">Runs</span>,
               "Declared",
-              "Learned (CPU p75 · memory p90 × headroom)",
+              "Learned (CPU p75 of run p95 · memory p90 × headroom)",
               "Duration (p75 · p90)",
               "Scheduled as",
             ]}

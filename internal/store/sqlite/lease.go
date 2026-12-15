@@ -425,8 +425,8 @@ func (t *txn) recordUsage(ctx context.Context, j api.Job, u *api.JobUsage) error
 		dur = max(t.now.Sub(*j.StartedAt).Milliseconds(), dur)
 	}
 	t.learned = n > 0 // a new sample for its profile: estimates change
-	_, err := t.ExecContext(ctx, `UPDATE jobs SET usage = ?, u_samples = ?, u_peak = ?, u_cpu = ?, u_ms = ? WHERE id = ?`,
-		toJSON(u), n, u.PeakMemory, u.AvgCPUs, dur, j.ID)
+	_, err := t.ExecContext(ctx, `UPDATE jobs SET usage = ?, u_samples = ?, u_peak = ?, u_cpu = ?, u_p95 = ?, u_ms = ? WHERE id = ?`,
+		toJSON(u), n, u.PeakMemory, u.AvgCPUs, u.P95CPUs, dur, j.ID)
 	return err
 }
 

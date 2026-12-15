@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/sched"
 	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/internal/store/storetest"
 )
@@ -367,5 +369,68 @@ func TestDiskLowSurvivesReopen(t *testing.T) {
 	}
 	if n := count(s); n != 1 {
 		t.Fatalf("after a restart: %d disk_low events", n)
+	}
+}
+
+// u_p95 added to a database with measured runs is filled from their usage JSON, so profiles
+// learn CPU from p95 at once; a run whose usage has none (or no usage at all) keeps 0 and
+// learning falls back to its average.
+func TestMigrateFillsP95(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`ALTER TABLE jobs DROP COLUMN u_p95`)
+	for i, usage := range []string{`{"peak_memory":1073741824,"avg_cpus":2,"p95_cpus":5,"duration_ms":60000,"samples":10}`,
+		`{"peak_memory":1073741824,"avg_cpus":3,"duration_ms":60000,"samples":10}`, ``} {
+		samples := 10
+		if usage == "" {
+			samples = 0
+		}
+		exec(`INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
+			state, submitted_by, created_at, finished_at, class, cpus, mem, requires, profile_key, usage, u_samples, u_peak, u_cpu, u_ms)
+			VALUES (?, 'default', 'p', 's', 'c', 1, '{}', '{}', 0, '', 0, 'passed', 'alice', ?, ?, '', 1, 1, '[]', 'p/s', ?, ?, 1073741824, ?, 60000)`,
+			fmt.Sprint("j", i), 1000+i, 2000+i, usage, samples, 2+i)
+	}
+	s.Close()
+	s, err = Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got := map[string]float64{}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, u_p95 FROM jobs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		var p95 float64
+		if err := rows.Scan(&id, &p95); err != nil {
+			t.Fatal(err)
+		}
+		got[id] = p95
+	}
+	rows.Close()
+	if got["j0"] != 5 || got["j1"] != 0 || got["j2"] != 0 {
+		t.Fatalf("u_p95 filled from usage: %v", got)
+	}
+	ss, err := samplesByKey(ctx, s.db, "default", []string{"p/s"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := ss["p/s"]
+	slices.SortFunc(s2, func(a, b sched.Sample) int { return cmp.Compare(a.AvgCPUs, b.AvgCPUs) })
+	if len(s2) != 2 || s2[0].AvgCPUs != 2 || s2[0].P95CPUs != 5 || s2[1].AvgCPUs != 3 || s2[1].P95CPUs != 0 {
+		t.Fatalf("samples carry p95: %+v", s2)
 	}
 }

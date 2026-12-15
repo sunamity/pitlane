@@ -293,6 +293,11 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// 1: the machine's disk for jobs is low (machine.disk_low was the last of its disk events),
 	// so a server restart does not tell it again.
 	{"machines", "disk_low", "INTEGER NOT NULL DEFAULT 0", ""},
+	// A measured run's p95 CPU (u_cpu is its average), which profiles learn CPU from. Runs
+	// recorded before have it in their usage JSON; 0 where they do not (learning falls back to
+	// the average).
+	{"jobs", "u_p95", "REAL NOT NULL DEFAULT 0",
+		"UPDATE jobs SET u_p95 = COALESCE(json_extract(usage, '$.p95_cpus'), 0) WHERE u_samples > 0 AND json_valid(usage)"},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

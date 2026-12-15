@@ -244,7 +244,7 @@ export interface Resources {
 
 /** A cost learned from a scope's recent successful runs (api.Estimate). */
 export interface Estimate {
-  cpus: number // p75 of average CPU
+  cpus: number // p75 of each passed run's p95 CPU
   memory: number // bytes: p90 of peak memory x memory_headroom
   duration_s: number // p75 of wall time
   duration_p90_s: number

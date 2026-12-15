@@ -972,7 +972,7 @@ func (a *App) cmdProfiles(ctx context.Context, args []string) int {
 		return 0
 	}
 	tw := a.table()
-	fmt.Fprintln(tw, "PROJECT\tSCOPE\tRUNS\tDECLARED\tMEASURED (cpu p75, mem p90 x headroom)\tDURATION (p75/p90)\tSCHEDULED AS")
+	fmt.Fprintln(tw, "PROJECT\tSCOPE\tRUNS\tDECLARED\tMEASURED (cpu p75 of run p95, mem p90 x headroom)\tDURATION (p75/p90)\tSCHEDULED AS")
 	for _, p := range ps {
 		scope := p.Scope
 		if p.CommandHash != "" {

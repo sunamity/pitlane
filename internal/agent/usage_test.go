@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -174,5 +175,28 @@ func TestHardMem(t *testing.T) {
 	j.l.MemoryLimitFactor, j.l.SchedCost = 1.5, &api.Resources{CPUs: 0.5, Memory: 1024 * mib}
 	if got := j.hardMem(768 * mib); got != 768*mib {
 		t.Errorf("scheduled at declared: %d MiB", got/mib)
+	}
+}
+
+// The job container's environment carries its limits: PITLANE_CPUS (the declared cpus, as a
+// decimal) and PITLANE_MEMORY (the hard memory limit, in bytes), next to the other PITLANE_*
+// variables. The spec's env cannot override them.
+func TestJobEnvLimits(t *testing.T) {
+	const mib = 1 << 20
+	spec := api.JobSpec{Cost: api.Cost{CPUs: 2.5, Memory: "768MiB"}, Env: map[string]string{"PITLANE_CPUS": "99", "FOO": "bar"}}
+	j := &job{a: &Agent{cfg: &Config{Name: "m1"}}, l: &api.Lease{JobID: "j1", Spec: spec}}
+	env := map[string]string{}
+	for _, kv := range j.env(384 * mib) {
+		k, v, _ := strings.Cut(kv, "=")
+		env[k] = v
+	}
+	if env["PITLANE_CPUS"] != "2.5" || env["PITLANE_MEMORY"] != "402653184" || env["PITLANE_JOB_ID"] != "j1" || env["PITLANE_MACHINE"] != "m1" || env["FOO"] != "bar" {
+		t.Errorf("env: %v", env)
+	}
+	j.l.Spec.Cost.CPUs = 5
+	for _, kv := range j.env(768 * mib) {
+		if strings.HasPrefix(kv, "PITLANE_CPUS=") && kv != "PITLANE_CPUS=5" {
+			t.Errorf("whole cpus: %s", kv)
+		}
 	}
 }
