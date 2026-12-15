@@ -173,6 +173,11 @@ final class AppModel: ObservableObject {
         run(j.id) { try await self.monitor.cancel(jobID: j.id) }
     }
 
+    /// The server's pause of this Mac (an admin's, operate scope), beside the owner's own.
+    func setThisMachinePaused(_ paused: Bool) {
+        run("machine") { try await self.monitor.setThisMachinePaused(paused) }
+    }
+
     // ---- the owner's availability (no server token) ----
 
     func refreshOwner() {
