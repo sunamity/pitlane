@@ -114,6 +114,8 @@ final class FormatAndLinksTests: XCTestCase {
         XCTAssertEqual(Format.disks(HostStats(diskTotal: 480 * g, diskFree: 212 * g), state: nil), "disk 212 GiB free")
         XCTAssertEqual(Format.disks(HostStats(diskFree: 25 * g, hostDiskFree: 300 * g), state: DiskState.low), "disk low: 25 GiB free · Mac 300 GiB free")
         XCTAssertEqual(Format.disks(HostStats(hostDiskFree: 300 * g), state: nil), "Mac 300 GiB free")
+        XCTAssertEqual(Format.disks(HostStats(diskFree: 12 * g, hostDiskFree: 12 * g, hostDiskName: "Windows"), state: nil),
+                       "disk 12 GiB free · Windows 12 GiB free")
     }
 
     func testWebLinks() throws {

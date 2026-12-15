@@ -116,9 +116,11 @@ public struct HostStats: Codable, Equatable, Sendable {
     /// The disk jobs fill: Docker's data disk, its VM's on a Mac. Absent from older agents.
     public var diskTotal: Int64?
     public var diskFree: Int64?
-    /// The Mac's own disk, when it is not the one jobs fill (the runtime is a VM).
+    /// The Mac's own disk, when it is not the one jobs fill (the runtime is a VM); on a Windows
+    /// PC (WSL2) the Windows drive, named by hostDiskName.
     public var hostDiskTotal: Int64?
     public var hostDiskFree: Int64?
+    public var hostDiskName: String?
 
     enum CodingKeys: String, CodingKey {
         case stale, cpus
@@ -129,10 +131,12 @@ public struct HostStats: Codable, Equatable, Sendable {
         case diskFree = "disk_free"
         case hostDiskTotal = "host_disk_total"
         case hostDiskFree = "host_disk_free"
+        case hostDiskName = "host_disk_name"
     }
 
     public init(stale: Bool? = nil, cpuPercent: Double? = nil, cpus: Int? = nil, memTotal: Int64? = nil, memUsed: Int64? = nil,
-                diskTotal: Int64? = nil, diskFree: Int64? = nil, hostDiskTotal: Int64? = nil, hostDiskFree: Int64? = nil) {
+                diskTotal: Int64? = nil, diskFree: Int64? = nil, hostDiskTotal: Int64? = nil, hostDiskFree: Int64? = nil,
+                hostDiskName: String? = nil) {
         self.stale = stale
         self.cpuPercent = cpuPercent
         self.cpus = cpus
@@ -142,6 +146,7 @@ public struct HostStats: Codable, Equatable, Sendable {
         self.diskFree = diskFree
         self.hostDiskTotal = hostDiskTotal
         self.hostDiskFree = hostDiskFree
+        self.hostDiskName = hostDiskName
     }
 }
 

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -111,7 +112,7 @@ func hostSummary(h *api.HostStats, diskState string) string {
 		parts = append(parts, "disk "+d)
 	}
 	if d := diskText(h.HostDiskTotal, h.HostDiskFree); d != "" {
-		parts = append(parts, "host "+d)
+		parts = append(parts, strings.ToLower(cmp.Or(h.HostDiskName, "host"))+" "+d)
 	}
 	return dash(strings.Join(parts, ", "))
 }

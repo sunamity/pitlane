@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -714,6 +715,29 @@ func (c *Client) OwnedImageTags(ctx context.Context, labelKey string) ([]string,
 		}
 	}
 	return tags, nil
+}
+
+// ImageRefs lists the tags of repository repo on the runtime, newest image first. A tag counts
+// as repo's when its name is repo, also as Podman (localhost/) or Docker Hub spell it.
+func (c *Client) ImageRefs(ctx context.Context, repo string) ([]string, error) {
+	var out []struct {
+		RepoTags []string `json:"RepoTags"`
+		Created  int64    `json:"Created"`
+	}
+	if err := c.call(ctx, "GET", "/images/json", nil, nil, &out); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Created > out[j].Created })
+	var refs []string
+	for _, im := range out {
+		for _, t := range im.RepoTags {
+			name, _ := SplitRef(t)
+			if name == repo || name == "localhost/"+repo || name == "docker.io/library/"+repo {
+				refs = append(refs, t)
+			}
+		}
+	}
+	return refs, nil
 }
 
 // imagePath is /images/<ref> with each path segment of ref escaped (the daemon's route takes the

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
+	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -112,6 +114,34 @@ func TestDistributionInspectRequest(t *testing.T) {
 	}
 	if r := f.requests(); len(r) != 1 || r[0] != "GET /distribution/ghcr.io/example-org/base:v1/json?" {
 		t.Fatalf("requests %q", r)
+	}
+}
+
+// ImageRefs lists a repository's tags newest first, as Docker or Podman spells them, and no
+// other repository's.
+func TestImageRefs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images/json" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `[
+			{"RepoTags": ["pitlane-base:1.0.0"], "Created": 100},
+			{"RepoTags": ["other/pitlane-base:9", "pitlane-base-x:1", "alpine:3"], "Created": 400},
+			{"RepoTags": ["localhost/pitlane-base:1.2.0"], "Created": 300},
+			{"RepoTags": null, "Created": 500},
+			{"RepoTags": ["pitlane-base:1.1.0", "pitlane-base:latest"], "Created": 200}]`)
+	}))
+	defer srv.Close()
+	c, err := New("tcp://" + strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs, err := c.ImageRefs(context.Background(), "pitlane-base")
+	want := []string{"localhost/pitlane-base:1.2.0", "pitlane-base:1.1.0", "pitlane-base:latest", "pitlane-base:1.0.0"}
+	if err != nil || !slices.Equal(refs, want) {
+		t.Fatalf("refs %q %v, want %q", refs, err, want)
 	}
 }
 

@@ -153,11 +153,11 @@ function HostPanel({ m, now, className }: { m: Machine; now: number; className?:
       ) : null}
       {h.host_disk_total && h.host_disk_free != null ? (
         <Bar
-          label={hostDiskLabel(m.platform)}
+          label={h.host_disk_name ?? hostDiskLabel(m.platform)}
           aria={`${m.name} host disk`}
           value={gib(h.host_disk_total - h.host_disk_free)}
           total={gib(h.host_disk_total)}
-          title={`This machine's own disk: ${formatDiskGiB(h.host_disk_free)} of ${formatDiskGiB(h.host_disk_total)} GiB free`}
+          title={`${h.host_disk_name === "Windows" ? "The Windows drive WSL keeps its disk on (it caps the disk jobs fill)" : "This machine's own disk"}: ${formatDiskGiB(h.host_disk_free)} of ${formatDiskGiB(h.host_disk_total)} GiB free`}
         >
           <span className="text-foreground">{formatDiskGiB(h.host_disk_free)}</span> GiB free
         </Bar>

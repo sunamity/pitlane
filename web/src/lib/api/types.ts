@@ -462,12 +462,14 @@ export interface HostStats {
   load15?: number
   mem_total?: number // bytes
   mem_used?: number
-  /** The disk jobs fill: the runtime's data disk, its VM's on macOS and Windows. */
+  /** The disk jobs fill: the runtime's data disk, its VM's on macOS; under WSL2 its free space is at most the Windows drive's. */
   disk_total?: number
   disk_free?: number
-  /** The host's own disk when it is not the one jobs fill (the runtime is a VM). */
+  /** The host's own disk when it is not the one jobs fill: the Mac's (the runtime is a VM), or under WSL2 the Windows drive. */
   host_disk_total?: number
   host_disk_free?: number
+  /** Names the host's disk when the platform does not: "Windows" under WSL2. */
+  host_disk_name?: string
   /** macOS: the container runtime's VM, which caps the jobs. */
   runtime_cpus?: number
   runtime_mem_total?: number

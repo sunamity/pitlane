@@ -38,14 +38,14 @@ public enum Format {
 
     /// A host's disks for the menu: the one jobs fill ("disk 4.3 GiB free", "disk full: …" or
     /// "disk low: …" by the machine's disk state), then the Mac's own when it is another ("Mac 29
-    /// GiB free"). Nil when neither is known.
+    /// GiB free"; on a Windows PC "Windows 29 GiB free"). Nil when neither is known.
     public static func disks(_ h: HostStats, state: String?) -> String? {
         var parts = [String]()
         if let free = h.diskFree {
             let label = state == DiskState.critical ? "disk full:" : state == DiskState.low ? "disk low:" : "disk"
             parts.append("\(label) \(gib(free)) GiB free")
         }
-        if let free = h.hostDiskFree { parts.append("Mac \(gib(free)) GiB free") }
+        if let free = h.hostDiskFree { parts.append("\(h.hostDiskName ?? "Mac") \(gib(free)) GiB free") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 

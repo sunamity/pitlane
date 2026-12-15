@@ -230,6 +230,104 @@ func TestWithVMDisk(t *testing.T) {
 	}
 }
 
+// A measurement that was low stays reported while new ones fail (a disk too full to start the
+// df container on), so the machine stays held back and the agent keeps pruning.
+func TestWithVMDiskKeepsLowReading(t *testing.T) {
+	h := hostSampler{floor: 15 * testGiB}
+	fail := error(nil)
+	measure := func(context.Context) (int64, int64, error) { return 60 * testGiB, 4 * testGiB, fail }
+	t0 := time.Unix(1_000_000, 0)
+	var s api.HostStats
+	h.withVMDisk(context.Background(), &s, t0, false, measure)
+	fail = errors.New("docker: 500: no space left on device")
+	for _, after := range []time.Duration{time.Hour, 24 * time.Hour} {
+		s = api.HostStats{}
+		h.withVMDisk(context.Background(), &s, t0.Add(after), false, measure)
+		if s.DiskFree == nil || *s.DiskFree != 4*testGiB {
+			t.Fatalf("%s after the last measurement: %+v", after, s)
+		}
+	}
+	a := &Agent{logger: log.New(io.Discard, "", 0)}
+	a.learnDisk(s, h.floor)
+	if _, low := a.pruneDue(time.Now()); !low {
+		t.Fatal("the agent forgot the disk is low")
+	}
+	// Within the low band (below twice the floor) it is kept too; with room it ages out.
+	for free, kept := range map[int64]bool{20 * testGiB: true, 40 * testGiB: false} {
+		h := hostSampler{floor: 15 * testGiB, vmTotal: 60 * testGiB, vmFree: free, vmAt: t0, vmTried: t0}
+		s = api.HostStats{}
+		h.withVMDisk(context.Background(), &s, t0.Add(time.Hour), false, measure)
+		if (s.DiskFree != nil) != kept {
+			t.Errorf("%d GiB free an hour ago: reported %v, want %v", free/testGiB, s.DiskFree != nil, kept)
+		}
+	}
+}
+
+// A runtime that hangs does not hold the host report: the measurement is waited for at most
+// vmWait, taken at a later report when it ends, and no second one starts meanwhile.
+func TestWithVMDiskDoesNotWait(t *testing.T) {
+	h := hostSampler{vmWait: 20 * time.Millisecond}
+	release := make(chan struct{})
+	calls := 0
+	measure := func(context.Context) (int64, int64, error) {
+		calls++
+		<-release
+		return 60 * testGiB, 30 * testGiB, nil
+	}
+	t0 := time.Unix(1_000_000, 0)
+	var s api.HostStats
+	start := time.Now()
+	h.withVMDisk(context.Background(), &s, t0, false, measure)
+	if time.Since(start) > 5*time.Second || s.DiskFree != nil {
+		t.Fatalf("waited %s: %+v", time.Since(start), s)
+	}
+	h.withVMDisk(context.Background(), &s, t0.Add(2*time.Minute), true, measure)
+	if s.DiskFree != nil {
+		t.Fatalf("still running: %+v", s)
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for s.DiskFree == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		h.withVMDisk(context.Background(), &s, t0.Add(3*time.Minute), false, measure)
+	}
+	if s.DiskFree == nil || *s.DiskFree != 30*testGiB || calls != 1 {
+		t.Fatalf("late measurement: %d calls, %+v", calls, s)
+	}
+}
+
+// Under WSL2 the Windows drive is the host's disk and caps the free space of the disk jobs fill
+// (the distro's virtual disk grows into it).
+func TestWindowsDiskUnderWSL(t *testing.T) {
+	proc := t.TempDir()
+	if isWSL(proc) {
+		t.Fatal("WSL without its marks")
+	}
+	os.MkdirAll(proc+"/sys/kernel", 0o755)
+	os.WriteFile(proc+"/sys/kernel/osrelease", []byte("5.15.167.4-microsoft-standard-WSL2\n"), 0o644)
+	if !isWSL(proc) {
+		t.Fatal("WSL2 kernel not recognised")
+	}
+	h := hostSampler{wsl: true, winDrive: "/mnt/c", disk: func(dir string) (int64, int64, error) {
+		if dir != "/mnt/c" {
+			return 0, 0, errors.New("no")
+		}
+		return 500 * testGiB, 12 * testGiB, nil
+	}}
+	free := int64(950 * testGiB)
+	s := api.HostStats{DiskTotal: 1007 * testGiB, DiskFree: &free}
+	h.withWindowsDisk(&s)
+	if s.HostDiskName != "Windows" || s.HostDiskTotal != 500*testGiB || *s.HostDiskFree != 12*testGiB || *s.DiskFree != 12*testGiB {
+		t.Fatalf("WSL2: %+v", s)
+	}
+	h.wsl = false
+	s = api.HostStats{DiskTotal: 1007 * testGiB, DiskFree: &free}
+	h.withWindowsDisk(&s)
+	if s.HostDiskTotal != 0 || *s.DiskFree != 950*testGiB {
+		t.Fatalf("not WSL: %+v", s)
+	}
+}
+
 // Below min_free_disk the prune runs every 10 minutes instead of hourly; asking for a new
 // measurement wakes the host report.
 func TestPruneWhenDiskLow(t *testing.T) {

@@ -367,6 +367,8 @@ func TestCommandsAgainstFake(t *testing.T) {
 			Host: &api.HostStats{CPUPercent: &cpu, MemTotal: 57 << 30, MemUsed: &used, DiskTotal: 926 << 30, DiskFree: &free}},
 		{Name: "mac-bob", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, DiskState: api.DiskCritical, MinFreeDisk: 15 << 30,
 			Host: &api.HostStats{RuntimeMemTotal: 8 << 30, DiskTotal: 60 << 30, DiskFree: &vmFree, HostDiskTotal: 926 << 30, HostDiskFree: &macFree}},
+		{Name: "pc-carol", State: "active", Online: true, Budget: api.Budget{CPUs: 4, Memory: "8GiB"},
+			Host: &api.HostStats{DiskTotal: 1007 << 30, DiskFree: &vmFree, HostDiskTotal: 476 << 30, HostDiskFree: &vmFree, HostDiskName: "Windows"}},
 		{Name: "mbp-alice", State: "active", Budget: api.Budget{CPUs: 4, Memory: "8GiB"}, Host: &api.HostStats{Stale: true}},
 		{Name: "old-agent", State: "active", Budget: api.Budget{CPUs: 2, Memory: "4GiB"}},
 	}
@@ -374,7 +376,8 @@ func TestCommandsAgainstFake(t *testing.T) {
 		!strings.Contains(out, "4 cpu / 12GiB / 1 job") || !strings.Contains(out, "3 cpu / 8GiB / 0 jobs") ||
 		!strings.Contains(out, "stale") || !regexp.MustCompile(`old-agent\s+active\s+no\s+-\s+2 cpu`).MatchString(out) ||
 		!strings.Contains(out, "41GiB/57GiB, disk 29/926GiB free") || !strings.Contains(out, "active (disk full: no new jobs)") ||
-		!strings.Contains(out, "vm 8GiB, disk 4/60GiB free (critical), host 300/926GiB free") {
+		!strings.Contains(out, "vm 8GiB, disk 4/60GiB free (critical), host 300/926GiB free") ||
+		!strings.Contains(out, "disk 4/1007GiB free, windows 4/476GiB free") {
 		t.Fatalf("machines:\n%s", out)
 	}
 	if out := expect(0, "machines", "--json"); !regexp.MustCompile(`"free_jobs":\s*0`).MatchString(out) || strings.Count(out, "free_jobs") != 1 {

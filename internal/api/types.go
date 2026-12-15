@@ -711,14 +711,20 @@ type HostStats struct {
 	MemUsed  *int64 `json:"mem_used,omitempty"`
 	// DiskTotal and DiskFree are the disk jobs fill, bytes: the volume holding the container
 	// runtime's data (a local engine), or the runtime's own disk measured from a small container
-	// when the runtime is a VM or another host (Docker Desktop, OrbStack, colima, WSL2). DiskFree
-	// is what an unprivileged user may still use. Absent when it could not be measured.
+	// when the runtime is a VM or another host (Docker Desktop, OrbStack, colima). DiskFree is
+	// what an unprivileged user may still use; under WSL2 it is at most the Windows drive's free
+	// space (HostDiskFree), since the distro's virtual disk grows into that drive. Absent when it
+	// could not be measured. While measuring fails and the last measurement was below twice
+	// min_free_disk, the agent keeps reporting that one.
 	DiskTotal int64  `json:"disk_total,omitempty"`
 	DiskFree  *int64 `json:"disk_free,omitempty"`
-	// HostDiskTotal and HostDiskFree are the host's own volume (the agent's work_dir) when it is
-	// not the disk jobs fill (the runtime is a VM): the Mac's or the PC's disk, bytes.
+	// HostDiskTotal and HostDiskFree are the host's own volume when it is not the disk jobs fill,
+	// bytes: the agent's work_dir when the runtime is a VM (the Mac's disk), or under WSL2 the
+	// Windows drive holding the distro (/mnt/c). HostDiskName names it when the platform does
+	// not ("Windows" under WSL2); absent otherwise.
 	HostDiskTotal int64  `json:"host_disk_total,omitempty"`
 	HostDiskFree  *int64 `json:"host_disk_free,omitempty"`
+	HostDiskName  string `json:"host_disk_name,omitempty"`
 	// RuntimeCPUs and RuntimeMemTotal size the container runtime when it is not this host (the
 	// OrbStack or Docker Desktop VM on macOS): what jobs here are capped by.
 	RuntimeCPUs     int   `json:"runtime_cpus,omitempty"`

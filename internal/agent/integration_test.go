@@ -1092,8 +1092,16 @@ func TestRuntimeDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.extra = map[string]string{testLabel: "1"}
-	if _, _, err := a.runtimeDisk(ctx); !errors.Is(err, errNoBaseImage) {
-		t.Fatalf("without the base image: %v", err)
+	// Without this version's base image, another pitlane-base already there is used (as after
+	// an upgrade); with none, nothing is measured (and nothing pulled).
+	if others, err := dk.ImageRefs(ctx, api.BaseImageRepo); err != nil {
+		t.Fatal(err)
+	} else if img, err := a.diskImage(ctx); len(others) == 0 && !errors.Is(err, errNoBaseImage) || len(others) > 0 && (err != nil || img != others[0]) {
+		t.Fatalf("without this version's base image (others %q): %q %v", others, img, err)
+	} else if len(others) > 0 {
+		if total, _, err := a.runtimeDisk(ctx); err != nil || total <= 0 {
+			t.Fatalf("with an older base image %s: %d %v", img, total, err)
+		}
 	}
 	if _, err := dk.EnsureImage(ctx, img, nil); err != nil {
 		t.Fatal(err)
