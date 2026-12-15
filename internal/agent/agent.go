@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -136,6 +137,11 @@ type Agent struct {
 	done      chan struct{}
 
 	lastPrune time.Time // last volume prune (guarded by mu)
+	// diskLow: the disk jobs fill has less free than min_free_disk, by the last sample the server
+	// took (guarded by mu); the volume prune then runs more often. remeasure asks the next host
+	// sample to measure the runtime's disk again (after such a prune).
+	diskLow   bool
+	remeasure atomic.Bool
 	// srvBudget is the budget set on the server for this machine (machine.stats), which
 	// hasCapacity counts by instead of the config's; zero when none (guarded by mu). Lease polls
 	// still report the config's budget, the machine's own, for a reset to go back to.
@@ -317,8 +323,13 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 	for ctx.Err() == nil {
 		// Volumes are pruned only while nothing runs: this loop is what starts jobs, so none
 		// can start meanwhile.
-		if now := time.Now(); a.runningCount() == 0 && a.pruneDue(now) {
-			a.pruneVolumes(ctx, now)
+		if now := time.Now(); a.runningCount() == 0 {
+			if due, low := a.pruneDue(now); due {
+				a.pruneVolumes(ctx, now)
+				if low {
+					a.diskPruned()
+				}
+			}
 		}
 		if !a.hasCapacity() {
 			select {

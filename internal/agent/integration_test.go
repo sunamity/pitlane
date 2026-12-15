@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 	"io"
@@ -742,8 +743,9 @@ echo survived`
 		t.Errorf("job directories left: %d", len(ents))
 	}
 
-	// Volume retention: 15 days later the mirror and cache volumes (unused for more than the
-	// default 14 days) go; another install's volume with the same agent name and labels stays.
+	// Volume retention: the mirror and cache volumes stay for the default 14 days, but on a disk
+	// below min_free_disk they go after a day; another install's volume with the same agent name
+	// and labels stays.
 	foreign, _ := docker.Select(map[string]string{LabelAgent: name, LabelInstall: "other-" + suffix})
 	foreignVol := "pitlane-git-foreign-" + suffix
 	fl := foreign.With(LabelMirror, "1").Labels()
@@ -756,9 +758,17 @@ echo survived`
 	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 2 {
 		t.Errorf("volumes pruned too early: %d left", len(vs))
 	}
-	a.pruneVolumes(ctx, time.Now().Add(15*24*time.Hour))
+	a.pruneVolumes(ctx, time.Now().Add(2*24*time.Hour)) // within volume_retention (14 days)
+	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 2 {
+		t.Errorf("volumes pruned within volume_retention: %d left", len(vs))
+	}
+	// Below min_free_disk, a day unused is enough.
+	a.mu.Lock()
+	a.diskLow = true
+	a.mu.Unlock()
+	a.pruneVolumes(ctx, time.Now().Add(2*24*time.Hour))
 	if _, _, vs := leftovers(ctx, dk, mine); len(vs) != 0 {
-		t.Errorf("unused mirror/cache volumes kept: %+v", vs)
+		t.Errorf("unused mirror/cache volumes kept on a low disk: %+v", vs)
 	}
 	if vs, _ := dk.VolumeList(ctx, foreign); len(vs) != 1 {
 		t.Errorf("another install's volume was touched: %+v", vs)
@@ -1059,6 +1069,50 @@ func TestCheckHelperImageWarnsOnce(t *testing.T) {
 	}
 	if cs, _ := dk.ContainerList(ctx, a.owned()); len(cs) != 0 {
 		t.Errorf("the check left %d container(s)", len(cs))
+	}
+}
+
+// The disk of the container runtime, measured from a small container of the base image: it
+// matches the runtime's data root on this host's engine and leaves nothing behind.
+func TestRuntimeDisk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	dk, err := docker.New(dockertest.Host(t))
+	if err != nil || dk.Ping(ctx) != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	const img = "alpine:3.20"
+	suffix := randHex(4)
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "pt-disk-" + suffix, Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		HelperImage: "pitlane-base:absent-" + suffix, WorkDir: t.TempDir(), InstallID: "inst-" + suffix})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.extra = map[string]string{testLabel: "1"}
+	// Without this version's base image, another pitlane-base already there is used (as after
+	// an upgrade); with none, nothing is measured (and nothing pulled).
+	if others, err := dk.ImageRefs(ctx, api.BaseImageRepo); err != nil {
+		t.Fatal(err)
+	} else if img, err := a.diskImage(ctx); len(others) == 0 && !errors.Is(err, errNoBaseImage) || len(others) > 0 && (err != nil || img != others[0]) {
+		t.Fatalf("without this version's base image (others %q): %q %v", others, img, err)
+	} else if len(others) > 0 {
+		if total, _, err := a.runtimeDisk(ctx); err != nil || total <= 0 {
+			t.Fatalf("with an older base image %s: %d %v", img, total, err)
+		}
+	}
+	if _, err := dk.EnsureImage(ctx, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.HelperImage = img
+	total, free, err := a.runtimeDisk(ctx)
+	if err != nil || total <= 0 || free < 0 || free > total {
+		t.Fatalf("runtime disk: %d %d %v", total, free, err)
+	}
+	if cs, _ := dk.ContainerList(ctx, a.owned()); len(cs) != 0 {
+		t.Errorf("the measurement left %d container(s)", len(cs))
 	}
 }
 

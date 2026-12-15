@@ -214,6 +214,7 @@ private struct NotificationsSection: View {
             toggle("A pull request merged", \.notifyPRMerged)
             toggle("A release was published", \.notifyReleasePublished)
             toggle("This Mac stopped taking jobs (its agent went offline)", \.notifyMachineStopped)
+            toggle("This Mac is low on disk (it takes no new jobs until there is room)", \.notifyDiskLow)
             Text("Clicking a notification opens its page in the web UI. An approval's notification opens that approval, where you decide as yourself.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } header: {

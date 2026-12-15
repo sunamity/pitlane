@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -73,7 +74,10 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		if av := m.Host; av != nil && av.Availability != nil {
 			state += " (owner: " + strings.ReplaceAll(av.Availability.State, "_", " ") + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, state, online, hostSummary(m.Host),
+		if m.DiskState == api.DiskCritical {
+			state += " (disk full: no new jobs)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, state, online, hostSummary(m.Host, m.DiskState),
 			budgetText(m.Budget), free, dash(strings.Join(m.Labels, ",")),
 			len(m.Jobs), dash(m.Platform), dash(m.Version+upgradeText(m.Upgrade)), ago(m.LastSeen))
 	}
@@ -81,9 +85,10 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 	return 0
 }
 
-// hostSummary is the whole machine's use by its latest sample, e.g. "63% cpu, 41.2GiB/57GiB"; on
-// macOS with the VM jobs run in ("vm 8GiB"). "stale" when the agent stopped reporting.
-func hostSummary(h *api.HostStats) string {
+// hostSummary is the whole machine's use by its latest sample, e.g. "63% cpu, 41.2GiB/57GiB,
+// disk 29/926GiB free"; on macOS with the VM jobs run in ("vm 8GiB", its disk first, then the
+// Mac's: "disk 4/60GiB free (low), host 29/926GiB free"). "stale" when the agent stopped reporting.
+func hostSummary(h *api.HostStats, diskState string) string {
 	if h == nil {
 		return "-"
 	}
@@ -100,7 +105,27 @@ func hostSummary(h *api.HostStats) string {
 	if h.RuntimeMemTotal > 0 {
 		parts = append(parts, "vm "+api.FormatMem(h.RuntimeMemTotal))
 	}
+	if d := diskText(h.DiskTotal, h.DiskFree); d != "" {
+		if diskState != "" {
+			d += " (" + diskState + ")"
+		}
+		parts = append(parts, "disk "+d)
+	}
+	if d := diskText(h.HostDiskTotal, h.HostDiskFree); d != "" {
+		parts = append(parts, strings.ToLower(cmp.Or(h.HostDiskName, "host"))+" "+d)
+	}
 	return dash(strings.Join(parts, ", "))
+}
+
+// diskText is "29/926GiB free" (whole GiB), "" when unknown.
+func diskText(total int64, free *int64) string {
+	if free == nil || total <= 0 {
+		return ""
+	}
+	if total < 1<<30 {
+		return api.FormatMem(*free) + "/" + api.FormatMem(total) + " free"
+	}
+	return fmt.Sprintf("%d/%dGiB free", *free>>30, total>>30)
 }
 
 const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | budget NAME [--cpus N --memory 8GiB] [--jobs N]|--reset | remove NAME"

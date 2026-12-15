@@ -29,6 +29,7 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "join_requests", help: "Machines without a join code may ask to join; an admin approves them on the Machines page.", placeholder: "on", off: "off: invites only" },
       { key: "agent_upgrades", help: "Machines upgrade to the server's release (pitlane upgrade) one by one: each downloads the new binary while it still takes jobs, then finishes its running ones and restarts on it.", placeholder: "on", off: "off: cancels upgrades not yet installing; starts none" },
       { key: "upgrade_parallel", help: "Machines that may upgrade at the same time.", placeholder: "1", number: true },
+      { key: "min_free_disk", help: "Free disk a machine keeps for jobs (on macOS and Windows its container runtime's VM disk). Below it the machine takes no new jobs and prunes its unused volumes and images early; running jobs go on.", placeholder: "15GiB", off: "0: off" },
     ],
   },
   {

@@ -470,10 +470,14 @@ private struct ThisMacRow: View {
         let m = machine
         var parts = [m.online ? m.state : "offline"]
         if let h = m.host, h.stale != true {
+            let disks = Format.disks(h, state: m.diskState)
+            // A disk running out comes first: the line is cut at the menu's width.
+            if m.diskState != nil, let d = disks { parts.append(d) }
             if let c = h.cpuPercent { parts.append(String(format: "cpu %.0f%%", c)) }
             if let used = h.memUsed, let total = h.memTotal, total > 0 {
                 parts.append(String(format: "mem %.1f/%.0f GiB", Double(used) / 1_073_741_824, Double(total) / 1_073_741_824))
             }
+            if m.diskState == nil, let d = disks { parts.append(d) }
         } else {
             parts.append(Format.budget(m.budget))
         }

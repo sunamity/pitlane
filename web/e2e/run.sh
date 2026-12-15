@@ -150,6 +150,7 @@ wait_for "server" 30 curl -fsS "$URL/healthz" -o /dev/null 2>/dev/null
 wait_for "admin token" 10 test -s "$DATA/admin.token"
 ADMIN=$(cat "$DATA/admin.token")
 pl login --server "$URL" --token "$ADMIN" >/dev/null
+pl settings set --min-free-disk 0 >/dev/null # a CI runner's disk may have less free than the default floor
 
 log "project and machine"
 sed -e "s|__IMAGE__|$PROJECT_IMAGE|" -e "s|^project: web-e2e$|project: $PROJECT|" "$FIXTURE/project.yaml" >"$TMP/project.yaml"

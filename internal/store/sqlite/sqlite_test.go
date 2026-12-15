@@ -322,3 +322,50 @@ func TestReopenWithdrawnApproval(t *testing.T) {
 		t.Fatalf("reopened: %+v %v", a, err)
 	}
 }
+
+// A machine low on disk is told once: a restart of the server does not tell it again.
+func TestDiskLowSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateInvite(ctx, "default", "code", time.Now().Add(time.Hour), nil, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Join(ctx, "default", "code", api.JoinRequest{Name: "mac", Budget: api.Budget{CPUs: 4, Memory: "8GiB"},
+		Platform: "darwin/arm64", Version: "test"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := int64(2 << 30)
+	low := api.HostStats{DiskTotal: 60 << 30, DiskFree: &free}
+	count := func(s *Store) int {
+		evs, err := s.Events(ctx, "default", store.EventQuery{Types: []string{api.EvMachineDiskLow}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(evs)
+	}
+	for range 2 {
+		if err := s.SetHostStats(ctx, "default", m.Name, low); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(s); n != 1 {
+		t.Fatalf("%d disk_low events", n)
+	}
+	s.Close()
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetHostStats(ctx, "default", m.Name, low); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(s); n != 1 {
+		t.Fatalf("after a restart: %d disk_low events", n)
+	}
+}

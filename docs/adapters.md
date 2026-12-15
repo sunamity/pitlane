@@ -86,6 +86,8 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `machine.joined` | a machine joined | `budget`, `labels`, `platform`, `version` |
 | `machine.state` | drain, pause or resume | `state` (`active`, `draining`, `paused`) |
 | `machine.budget` | an admin set a machine's budget on the server, or reset it to the machine's own | `budget` (or `reset: true`), `machine_budget` |
+| `machine.disk_low` | the disk a machine's jobs fill went below `min_free_disk`: it takes no new jobs | `disk_free`, `disk_total` (bytes), `min_free_disk` |
+| `machine.disk_ok` | that disk has room again (the floor plus 1 GiB), or the floor was turned off | `disk_free`, `disk_total`, `min_free_disk` |
 | `machine.removed` | a machine was forgotten | |
 | `project.applied` | a new project version | `version` |
 | `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` and the scheduling knobs (architecture §3) |

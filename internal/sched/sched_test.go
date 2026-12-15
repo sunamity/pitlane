@@ -689,6 +689,21 @@ func TestExplain(t *testing.T) {
 	if r := state(plain, []Machine{off}, qj("a", 0, 1, res(1, 1))).Explain()["a"].Reason; r != "no machine online" {
 		t.Errorf("offline: %q", r)
 	}
+	// Low on disk: offline to the scheduler, and named when the job has nowhere else to go.
+	mac := mach("mac", 8, 8, "mac")
+	mac.Online, mac.DiskShort = false, &DiskShort{Free: 4 << 30, Floor: 15 << 30}
+	const why = "mac has 4GiB free disk, needs 15GiB"
+	if r := state(plain, []Machine{mac}, qj("a", 0, 1, res(1, 1))).Explain()["a"].Reason; r != why {
+		t.Errorf("only machine low on disk: %q", r)
+	}
+	onMac := qj("b", 0, 1, res(1, 1))
+	onMac.Requires = []string{"mac"}
+	if r := state(plain, []Machine{mac, mach("m1", 8, 8)}, onMac).Explain()["b"].Reason; r != why {
+		t.Errorf("the only machine with the label low on disk: %q", r)
+	}
+	if r := state(plain, []Machine{mac, mach("m1", 8, 8)}, qj("c", 0, 1, res(1, 1))).Explain()["c"].Reason; r != "starting" {
+		t.Errorf("another machine takes it: %q", r)
+	}
 }
 
 func TestLearn(t *testing.T) {

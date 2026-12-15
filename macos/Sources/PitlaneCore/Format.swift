@@ -28,6 +28,27 @@ public enum Format {
         return "\(cpus) cpu / \(memory(b.memory))"
     }
 
+    /// Bytes in GiB with no unit: whole from 10 GiB, one decimal below ("4.3", "29", "926").
+    public static func gib(_ bytes: Int64) -> String {
+        let v = Double(bytes) / 1_073_741_824
+        if v >= 10 { return String(Int(v.rounded())) }
+        let tenths = Int((v * 10).rounded())
+        return tenths % 10 == 0 ? String(tenths / 10) : "\(tenths / 10).\(tenths % 10)"
+    }
+
+    /// A host's disks for the menu: the one jobs fill ("disk 4.3 GiB free", "disk full: …" or
+    /// "disk low: …" by the machine's disk state), then the Mac's own when it is another ("Mac 29
+    /// GiB free"; on a Windows PC "Windows 29 GiB free"). Nil when neither is known.
+    public static func disks(_ h: HostStats, state: String?) -> String? {
+        var parts = [String]()
+        if let free = h.diskFree {
+            let label = state == DiskState.critical ? "disk full:" : state == DiskState.low ? "disk low:" : "disk"
+            parts.append("\(label) \(gib(free)) GiB free")
+        }
+        if let free = h.hostDiskFree { parts.append("\(h.hostDiskName ?? "Mac") \(gib(free)) GiB free") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     /// A size string as the server writes it ("8GiB", "512MiB") with a space: "8 GiB".
     public static func memory(_ s: String) -> String {
         guard let i = s.firstIndex(where: { !($0.isNumber || $0 == ".") }), i != s.startIndex else { return s }

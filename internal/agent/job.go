@@ -994,6 +994,9 @@ func (j *job) cleanup(ctx context.Context) {
 	j.a.removeDir(ctx, j.dir)
 }
 
+// captureKillWait is how long runCapture, given up on, waits for the killed container to stop.
+const captureKillWait = 10 * time.Second
+
 // runCapture runs a short-lived container to completion and returns its stdout+stderr and exit code.
 func (a *Agent) runCapture(ctx context.Context, cfg docker.ContainerConfig) (string, int, error) {
 	id, err := a.createContainer(ctx, "", cfg)
@@ -1001,7 +1004,13 @@ func (a *Agent) runCapture(ctx context.Context, cfg docker.ContainerConfig) (str
 		return "", -1, err
 	}
 	bg := context.WithoutCancel(ctx)
-	defer a.dk.ContainerRemove(bg, a.owned(), id)
+	defer func() {
+		if ctx.Err() != nil { // given up on: the removal must not hold the caller either
+			go a.dk.ContainerRemove(bg, a.owned(), id)
+			return
+		}
+		a.dk.ContainerRemove(bg, a.owned(), id)
+	}()
 	if err := a.dk.ContainerStart(ctx, id); err != nil {
 		return "", -1, err
 	}
@@ -1016,7 +1025,10 @@ func (a *Agent) runCapture(ctx context.Context, cfg docker.ContainerConfig) (str
 	case r = <-ch:
 	case <-ctx.Done():
 		a.dk.ContainerKill(bg, id, "KILL")
-		<-ch
+		select { // a daemon that hangs does not hold the caller: the removal goes on in the background
+		case <-ch:
+		case <-time.After(captureKillWait):
+		}
 		return "", -1, context.Cause(ctx)
 	}
 	if r.err != nil {

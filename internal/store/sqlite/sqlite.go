@@ -44,6 +44,7 @@ type Store struct {
 	gen   uint64                              // scheduling changes so far; cached snapshots are valid for one
 	cache map[string]*schedCache              // per org
 	host  map[string]map[string]api.HostStats // org -> machine -> latest host sample (host.go)
+	low   map[string]map[string]bool          // org -> machine -> its disk_low column, once read (host.go)
 }
 
 var _ store.Store = (*Store)(nil)
@@ -188,7 +189,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		o.Waiting = func(string) []string { return nil }
 	}
 	s := &Store{db: db, logDir: o.LogDir, now: o.Now, waiting: o.Waiting, notify: store.NewNotifier(),
-		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]map[string]api.HostStats{}}
+		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]map[string]api.HostStats{}, low: map[string]map[string]bool{}}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -289,6 +290,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"approval_entries", "reason", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "fingerprint", "TEXT NOT NULL DEFAULT ''", ""},
 	{"jobs", "cached_from", "TEXT NOT NULL DEFAULT ''", ""},
+	// 1: the machine's disk for jobs is low (machine.disk_low was the last of its disk events),
+	// so a server restart does not tell it again.
+	{"machines", "disk_low", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

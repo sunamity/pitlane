@@ -28,7 +28,7 @@ import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
 import { jobTotal, parseSize, type HostStats, type Job, type Machine, type MachineUpgrade } from "@/lib/api/types"
-import { budgetText, formatAgo, formatBytes, formatCpus, formatDateTime, formatDuration, formatGiB } from "@/lib/format"
+import { budgetText, formatAgo, formatBytes, formatCpus, formatDateTime, formatDiskGiB, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
 import { jobLabel } from "@/components/job-name"
 import { toastError } from "@/lib/errors"
@@ -53,8 +53,8 @@ type Segment = { id: string; value: number; title: string }
 const gib = (bytes: number) => bytes / 1024 ** 3
 const pct = (p: number) => `${Math.round(p)}%`
 
-/** One thin bar with its label and value: a single fill, or one segment per running job (2px apart). Calm colour even when full. */
-function Bar({ label, aria, value, total, children, segments }: { label: string; aria: string; value: number; total: number; children: React.ReactNode; segments?: Segment[] }) {
+/** One thin bar with its label and value: a single fill, or one segment per running job (2px apart). Calm colour even when full; a tone only for a disk running out. */
+function Bar({ label, aria, value, total, children, segments, tone, title }: { label: string; aria: string; value: number; total: number; children: React.ReactNode; segments?: Segment[]; tone?: Machine["disk_state"]; title?: string }) {
   const width = (v: number) => `${total > 0 ? Math.min(100, Math.max(0, (v / total) * 100)) : 0}%`
   return (
     <div className="grid grid-cols-[3.25rem_minmax(0,1fr)_auto] items-center gap-x-2.5 text-xs">
@@ -70,10 +70,12 @@ function Bar({ label, aria, value, total, children, segments }: { label: string;
             </Tooltip>
           ))
         ) : (
-          <span className="h-full rounded-full bg-meter" style={{ width: width(value) }} />
+          <span className={cn("h-full rounded-full", tone === "critical" ? "bg-st-failed" : tone === "low" ? "bg-st-lost" : "bg-meter")} style={{ width: width(value) }} />
         )}
       </div>
-      <span className="min-w-[5.5rem] text-right tabular text-muted-foreground">{children}</span>
+      <span className="min-w-[5.5rem] text-right tabular text-muted-foreground" title={title}>
+        {children}
+      </span>
     </div>
   )
 }
@@ -137,6 +139,29 @@ function HostPanel({ m, now, className }: { m: Machine; now: number; className?:
           "–"
         )}
       </Bar>
+      {h.disk_total && h.disk_free != null ? (
+        <Bar
+          label={h.host_disk_total ? "Docker" : "Disk"}
+          aria={`${m.name} disk for jobs`}
+          value={gib(h.disk_total - h.disk_free)}
+          total={gib(h.disk_total)}
+          tone={m.disk_state}
+          title={`The disk jobs fill${h.host_disk_total ? " (the container runtime's VM)" : ""}: ${formatDiskGiB(h.disk_free)} of ${formatDiskGiB(h.disk_total)} GiB free`}
+        >
+          <span className={cn(m.disk_state === "critical" ? "text-st-failed" : m.disk_state === "low" ? "text-st-lost" : "text-foreground")}>{formatDiskGiB(h.disk_free)}</span> GiB free
+        </Bar>
+      ) : null}
+      {h.host_disk_total && h.host_disk_free != null ? (
+        <Bar
+          label={h.host_disk_name ?? hostDiskLabel(m.platform)}
+          aria={`${m.name} host disk`}
+          value={gib(h.host_disk_total - h.host_disk_free)}
+          total={gib(h.host_disk_total)}
+          title={`${h.host_disk_name === "Windows" ? "The Windows drive WSL keeps its disk on (it caps the disk jobs fill)" : "This machine's own disk"}: ${formatDiskGiB(h.host_disk_free)} of ${formatDiskGiB(h.host_disk_total)} GiB free`}
+        >
+          <span className="text-foreground">{formatDiskGiB(h.host_disk_free)}</span> GiB free
+        </Bar>
+      ) : null}
       {h.runtime_mem_total ? (
         <p className="text-2xs text-muted-foreground tabular" data-host-vm>
           Jobs run in a VM: {h.runtime_cpus ? `${h.runtime_cpus} CPU · ` : ""}
@@ -144,6 +169,25 @@ function HostPanel({ m, now, className }: { m: Machine; now: number; className?:
         </p>
       ) : null}
     </Panel>
+  )
+}
+
+/** The host's own disk, beside the disk of the VM jobs run in. */
+const hostDiskLabel = (platform: string) => (platform.startsWith("darwin") ? "Mac" : platform.startsWith("windows") ? "PC" : "Host")
+
+/** The disk jobs fill running out (Settings: min_free_disk): a line under the name, like the owner's. */
+function DiskLine({ m }: { m: Machine }) {
+  const free = m.host?.disk_free
+  if (!m.online || !m.disk_state || free == null || !m.min_free_disk) return null
+  const critical = m.disk_state === "critical"
+  return (
+    <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-disk={m.disk_state}>
+      <span className={cn("size-1.5 shrink-0 rounded-full", critical ? "bg-st-failed" : "bg-st-lost")} />
+      <span>
+        {critical ? "Disk full for jobs" : "Disk low for jobs"}: <span className="text-foreground tabular">{formatDiskGiB(free)} GiB</span> free
+        {critical ? `, needs ${formatDiskGiB(m.min_free_disk)} GiB; no new jobs` : `; no new jobs below ${formatDiskGiB(m.min_free_disk)} GiB`}
+      </span>
+    </div>
   )
 }
 
@@ -324,6 +368,7 @@ function MachineCard({ m, jobs, held, now }: { m: Machine; jobs: Job[]; held?: s
               </span>
             </div>
           )}
+          <DiskLine m={m} />
           {busy && (
             <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted-foreground" data-busy-outside>
               <span className="size-1.5 shrink-0 rounded-full bg-st-lost" />

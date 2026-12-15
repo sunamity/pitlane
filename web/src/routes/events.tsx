@@ -11,14 +11,14 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
 import type { BudgetOverride, PitlaneEvent } from "@/lib/api/types"
-import { budgetText, formatAgo, formatDateTime } from "@/lib/format"
+import { budgetText, formatAgo, formatDateTime, formatDiskGiB } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 // Groups of event types for the filter; each is a `types` query.
 const GROUPS: { key: string; label: string; types: string[] }[] = [
   { key: "jobs", label: "Jobs", types: ["job.queued", "job.started", "job.requeued", "job.finished", "job.cancel_requested", "job.prioritized", "job.preempted"] },
   { key: "finished", label: "Finished", types: ["job.finished"] },
-  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.budget", "machine.removed"] },
+  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.budget", "machine.disk_low", "machine.disk_ok", "machine.removed"] },
   { key: "config", label: "Projects & settings", types: ["project.applied", "settings.changed"] },
   { key: "tokens", label: "Tokens", types: ["token.created", "token.revoked"] },
 ]
@@ -61,6 +61,10 @@ function describe(e: PitlaneEvent) {
         <>set the budget of <b className="font-medium">{e.machine}</b> to {b && budgetText(b)}</>
       )
     }
+    case "machine.disk_low":
+      return <><b className="font-medium">{e.machine}</b> is low on disk{typeof d.disk_free === "number" ? `: ${formatDiskGiB(d.disk_free)} GiB free` : ""}{typeof d.min_free_disk === "number" ? `, below ${formatDiskGiB(d.min_free_disk)} GiB` : ""}; takes no new jobs</>
+    case "machine.disk_ok":
+      return <><b className="font-medium">{e.machine}</b> has disk space again{typeof d.disk_free === "number" ? `: ${formatDiskGiB(d.disk_free)} GiB free` : ""}</>
     case "machine.joined":
       return <><b className="font-medium">{e.machine}</b> joined{d.platform ? ` (${String(d.platform)})` : ""}</>
     case "machine.invited":

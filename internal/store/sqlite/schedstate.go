@@ -134,13 +134,17 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 		return nil, nil, time.Time{}, err
 	}
 	h := hostInput{away: t.s.ownerAway(org, t.now)}
+	// A disk sample going stale lets its machine take jobs again.
+	h.disk, hostStale = t.s.diskShort(org, t.now, b.set.MinFreeDisk)
 	if b.set.HostMemory {
-		if h.avail, hostStale = t.s.hostMem(org, t.now); len(h.avail) > 0 {
+		var memStale time.Time
+		if h.avail, memStale = t.s.hostMem(org, t.now); len(h.avail) > 0 {
 			// Heartbeats change it without a scheduling change, so the cached inputs have it old.
 			if h.memNow, err = runningMemNow(ctx, t, org); err != nil {
 				return nil, nil, time.Time{}, err
 			}
 		}
+		hostStale = earliest(hostStale, memStale)
 	}
 	return b.state(t.now, seen, t.s.waiting(org), h), b, hostStale, nil
 }
@@ -150,14 +154,18 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 type hostInput struct {
 	avail  map[string]int64
 	memNow map[string]int64
-	away   map[string]bool // the owner does not let it take jobs now
+	away   map[string]bool            // the owner does not let it take jobs now
+	disk   map[string]sched.DiskShort // its disk for jobs is below min_free_disk
 }
 
 // apply sets m's host memory and its running jobs' current memory, and takes it offline while
-// its owner does not let it work.
+// its owner does not let it work or its disk is below the floor.
 func (h hostInput) apply(m *sched.Machine) {
 	if h.away[m.Name] {
 		m.Online = false
+	}
+	if d, ok := h.disk[m.Name]; ok && m.Online {
+		m.Online, m.DiskShort = false, &d
 	}
 	avail, ok := h.avail[m.Name]
 	if !ok {

@@ -126,6 +126,7 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(s.jobScope, .mine)
         XCTAssertTrue(s.notifyApprovalRequested)
         XCTAssertFalse(s.notifyMachineStopped)
+        XCTAssertTrue(s.notifyDiskLow)
         let round = try JSONDecoder().decode(AppSettings.self, from: try JSONEncoder().encode(s))
         XCTAssertEqual(round, s)
         XCTAssertEqual(AppSettings.parseNames("ci, laptop  CI\nagent-1,"), ["ci", "laptop", "agent-1"])

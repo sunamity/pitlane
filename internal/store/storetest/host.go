@@ -179,3 +179,120 @@ func testOwnerAvailability(t *testing.T, e *env) {
 		t.Fatalf("cancel wins: %s", got.State)
 	}
 }
+
+// diskSample is a host sample whose disk for jobs has freeGiB free of 60 GiB.
+func diskSample(freeGiB float64) api.HostStats {
+	h := hostSample(64, 8)
+	free := int64(freeGiB * gib)
+	h.DiskTotal, h.DiskFree = 60*gib, &free
+	return h
+}
+
+func (e *env) machineNamed(name string) api.Machine {
+	e.t.Helper()
+	ms, err := e.s.Machines(e.ctx, org)
+	e.must(err)
+	for _, m := range ms {
+		if m.Name == name {
+			return m
+		}
+	}
+	e.t.Fatalf("no machine %s", name)
+	return api.Machine{}
+}
+
+// Disk: a machine whose fresh sample shows less free disk for jobs than min_free_disk takes no
+// new jobs (if_idle does not count it either), and a job only it could run says why. It is told
+// once when it drops below the floor and once when it has room again, the floor plus a margin
+// later; a stale or missing measurement, or no floor, never holds it back.
+func testHostDisk(t *testing.T, e *env) {
+	e.project()
+	m := e.join("mac", 8, "32GiB")
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(4)))
+	j := e.submit("unit")
+	if l := e.claim(m); l != nil {
+		t.Fatalf("claimed %s with 4 GiB free disk", l.JobID)
+	}
+	if got := e.shown(j.ID).WaitReason; got != m+" has 4GiB free disk, needs 15GiB" {
+		t.Fatalf("wait reason: %q", got)
+	}
+	if got := e.machineNamed(m); got.DiskState != api.DiskCritical || got.MinFreeDisk != 15*gib {
+		t.Fatalf("machine: %q %d", got.DiskState, got.MinFreeDisk)
+	}
+	e.setWaiting(m)
+	if _, err := e.submitErr("unit", handoff, ifIdle); !api.IsCode(err, api.CodeNoIdleMachine) {
+		t.Fatalf("if_idle on a machine low on disk: %v", err)
+	}
+	e.setWaiting()
+	low := e.events(api.EvMachineDiskLow)
+	if len(low) != 1 || low[0].Machine != m || low[0].Data["min_free_disk"] == nil || low[0].Data["disk_free"] == nil {
+		t.Fatalf("disk_low events: %+v", low)
+	}
+
+	// Above the floor it takes jobs again, but has room only past the margin: no event yet,
+	// and none for dipping below again meanwhile.
+	ch := e.s.SchedChanges()
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(15.5)))
+	if !fired(ch) {
+		t.Fatal("room on the disk is no scheduling change")
+	}
+	if got := e.machineNamed(m); got.DiskState != api.DiskLow {
+		t.Fatalf("below twice the floor: %q", got.DiskState)
+	}
+	if l := e.claim(m); l == nil || l.JobID != j.ID {
+		t.Fatalf("claim above the floor: %+v", l)
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(14.5)))
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(15.5)))
+	if n, ok := len(e.events(api.EvMachineDiskLow)), len(e.events(api.EvMachineDiskOK)); n != 1 || ok != 0 {
+		t.Fatalf("within the margin: %d disk_low, %d disk_ok", n, ok)
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(16.5)))
+	if okEvs := e.events(api.EvMachineDiskOK); len(okEvs) != 1 || okEvs[0].Machine != m {
+		t.Fatalf("disk_ok events: %+v", okEvs)
+	}
+	if got := e.machineNamed(m); got.DiskState != api.DiskLow {
+		t.Fatalf("16.5 GiB: %q", got.DiskState)
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(40)))
+	if got := e.machineNamed(m); got.DiskState != "" {
+		t.Fatalf("room: %q", got.DiskState)
+	}
+
+	// A stale sample holds nothing back, nor one without a disk measurement.
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(1)))
+	if n := len(e.events(api.EvMachineDiskLow)); n != 2 {
+		t.Fatalf("dropped again: %d disk_low events", n)
+	}
+	j2 := e.submit("unit")
+	if l := e.claim(m); l != nil {
+		t.Fatalf("claimed %s with 1 GiB free disk", l.JobID)
+	}
+	e.clock.Advance(api.HostStatsStale)
+	if got := e.machineNamed(m); got.DiskState != "" {
+		t.Fatalf("stale: %q", got.DiskState)
+	}
+	if l := e.claim(m); l == nil || l.JobID != j2.ID {
+		t.Fatalf("claim with a stale sample: %+v", l)
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, m, hostSample(64, 8)))
+	j3 := e.submit("unit")
+	if l := e.claim(m); l == nil || l.JobID != j3.ID {
+		t.Fatalf("claim without a disk measurement: %+v", l)
+	}
+
+	// No floor: nothing is low, and a machine that was has room.
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(1)))
+	e.settings(func(s *api.Settings) { s.MinFreeDisk = "0" })
+	e.must(e.s.SetHostStats(e.ctx, org, m, diskSample(1)))
+	if n := len(e.events(api.EvMachineDiskOK)); n != 2 {
+		t.Fatalf("floor off: %d disk_ok events", n)
+	}
+	j4 := e.submit("unit")
+	if l := e.claim(m); l == nil || l.JobID != j4.ID {
+		t.Fatalf("claim without a floor: %+v", l)
+	}
+	if got := e.machineNamed(m); got.DiskState != "" || got.MinFreeDisk != 0 {
+		t.Fatalf("no floor: %q %d", got.DiskState, got.MinFreeDisk)
+	}
+}

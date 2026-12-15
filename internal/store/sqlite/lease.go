@@ -35,6 +35,11 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if err != nil {
 			return err
 		}
+		if short, _ := t.s.diskShort(org, t.now, b.set.MinFreeDisk); short != nil {
+			if _, ok := short[machine]; ok {
+				return nil // too little disk: it waits for a sample with room (SetHostStats)
+			}
+		}
 		d := st.Pick(machine)
 		// A host sample going stale stops holding jobs back; a new one that leaves more room is
 		// a scheduling change of its own (SetHostStats).

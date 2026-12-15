@@ -25,12 +25,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var notifyPRMerged = true
     public var notifyReleasePublished = true
     public var notifyMachineStopped = false
+    public var notifyDiskLow = true
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case server, webURL, jobScope, extraNames
         case notifyApprovalRequested, notifyJobFailed, notifyJobPassed, notifyPRMerged, notifyReleasePublished, notifyMachineStopped
+        case notifyDiskLow
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +48,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         notifyPRMerged = try c.decodeIfPresent(Bool.self, forKey: .notifyPRMerged) ?? d.notifyPRMerged
         notifyReleasePublished = try c.decodeIfPresent(Bool.self, forKey: .notifyReleasePublished) ?? d.notifyReleasePublished
         notifyMachineStopped = try c.decodeIfPresent(Bool.self, forKey: .notifyMachineStopped) ?? d.notifyMachineStopped
+        notifyDiskLow = try c.decodeIfPresent(Bool.self, forKey: .notifyDiskLow) ?? d.notifyDiskLow
     }
 
     /// The extra names as typed in Settings: comma- or space-separated.

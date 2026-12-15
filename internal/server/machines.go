@@ -466,17 +466,25 @@ func (s *Server) machineStats(c *call) (any, error) {
 	if err := s.store.SetHostStats(c.r.Context(), c.org(), c.p.Machine, host); err != nil {
 		return nil, err
 	}
-	// The budget set on the server, for the agent to poll by, and an upgrade to the server's
-	// release when it is this machine's turn (a 204 when neither).
+	// The budget set on the server, for the agent to poll by, an upgrade to the server's release
+	// when it is this machine's turn, and the free disk to keep (a 204 when none of them).
 	up := s.upgradeFor(c.r.Context(), c.org(), c.p.Machine, h)
 	b, err := s.store.BudgetOverride(c.r.Context(), c.org(), c.p.Machine)
 	if api.IsCode(err, api.CodeNotFound) {
 		err = nil // removed meanwhile: a 404 would read as an older server
 	}
-	if err != nil || (b == nil && up == nil) {
+	if err != nil {
 		return nil, err
 	}
-	return api.StatsReply{Budget: b, Upgrade: up}, nil
+	set, err := s.store.Settings(c.r.Context(), c.org())
+	if err != nil {
+		return nil, err
+	}
+	floor := store.MinFreeDisk(set)
+	if b == nil && up == nil && floor == 0 {
+		return nil, nil
+	}
+	return api.StatsReply{Budget: b, Upgrade: up, MinFreeDisk: floor}, nil
 }
 
 // checkHostStats refuses negative numbers and brings the rest within bounds: CPU to 0-100 %,
@@ -487,9 +495,15 @@ func checkHostStats(h *api.HostStats) error {
 			return api.E(api.CodeBadRequest, "", "host stats: %g is negative", *f)
 		}
 	}
-	if h.CPUs < 0 || h.MemTotal < 0 || h.DiskTotal < 0 || h.RuntimeCPUs < 0 || h.RuntimeMemTotal < 0 ||
-		h.MemUsed != nil && *h.MemUsed < 0 || h.DiskFree != nil && *h.DiskFree < 0 {
+	if h.CPUs < 0 || h.MemTotal < 0 || h.DiskTotal < 0 || h.HostDiskTotal < 0 || h.RuntimeCPUs < 0 || h.RuntimeMemTotal < 0 ||
+		h.MemUsed != nil && *h.MemUsed < 0 || h.DiskFree != nil && *h.DiskFree < 0 || h.HostDiskFree != nil && *h.HostDiskFree < 0 {
 		return api.E(api.CodeBadRequest, "", "host stats: sizes and counts must not be negative")
+	}
+	if len(h.HostDiskName) > 32 || strings.ContainsFunc(h.HostDiskName, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return api.E(api.CodeBadRequest, "", "host stats: host_disk_name must be at most 32 printable characters")
+	}
+	if h.HostDiskFree != nil && h.HostDiskTotal > 0 {
+		*h.HostDiskFree = min(*h.HostDiskFree, h.HostDiskTotal)
 	}
 	if h.CPUPercent != nil {
 		*h.CPUPercent = min(*h.CPUPercent, 100)

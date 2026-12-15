@@ -77,6 +77,27 @@ final class NotificationTests: XCTestCase {
         XCTAssertNil(NotificationRules.machineStopped(before: up, after: up, settings: s, links: links, now: t0))
     }
 
+    func testDiskLow() {
+        var s = AppSettings()
+        let data: [String: JSONValue] = ["disk_free": .number(4_617_089_843), "min_free_disk": .number(16_106_127_360)]
+        let low = Event(seq: 25, type: EventType.machineDiskLow, at: t0, machine: "studio-mac", data: data)
+        let n = NotificationRules.diskLow(low, thisMachine: "studio-mac", settings: s, links: links) // on by default
+        XCTAssertEqual(n?.kind, .diskLow)
+        XCTAssertEqual(n?.id, "disk:studio-mac:25")
+        XCTAssertEqual(n?.title, "This Mac is low on disk (studio-mac)")
+        XCTAssertEqual(n?.body, "4.3 GiB free for jobs, needs 15 GiB. No new jobs run here until there is room; running ones go on.")
+        XCTAssertEqual(n?.url?.absoluteString, "http://pitlane.example.ts.net:7420/machines")
+        XCTAssertNil(NotificationRules.diskLow(low, thisMachine: "other-mac", settings: s, links: links))
+        XCTAssertNil(NotificationRules.diskLow(low, thisMachine: nil, settings: s, links: links))
+        let ok = Event(seq: 26, type: EventType.machineDiskOK, at: t0, machine: "studio-mac", data: data)
+        XCTAssertNil(NotificationRules.diskLow(ok, thisMachine: "studio-mac", settings: s, links: links))
+        let bare = Event(seq: 27, type: EventType.machineDiskLow, at: t0, machine: "studio-mac")
+        XCTAssertEqual(NotificationRules.diskLow(bare, thisMachine: "studio-mac", settings: s, links: links)?.body,
+                       "No new jobs run here until there is room; running ones go on.")
+        s.notifyDiskLow = false
+        XCTAssertNil(NotificationRules.diskLow(low, thisMachine: "studio-mac", settings: s, links: links))
+    }
+
     func testWorkChanges() throws {
         let fixtureWork = try decodeFixture(Work.self, "work.json")
         let now = try XCTUnwrap(fixtureWork.items.first { $0.key == "pr:6" }?.mergedAt).addingTimeInterval(60)

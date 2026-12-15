@@ -49,6 +49,12 @@ export function formatGiB(n: number): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
+/** Disk space with no unit, in GiB: whole from 10 GiB, one decimal below ("4.3", "29", "926"). */
+export function formatDiskGiB(n: number): string {
+  const v = n / 1024 ** 3
+  return v >= 10 ? String(Math.round(v)) : String(Math.round(v * 10) / 10)
+}
+
 /** CPUs: 2, 1.5, 0.25, "<0.01" for a measured trickle. */
 export function formatCpus(n: number): string {
   if (Number.isInteger(n)) return String(n)

@@ -110,6 +110,11 @@ public enum JSONValue: Codable, Equatable, Sendable {
         return nil
     }
 
+    public var number: Double? {
+        if case .number(let n) = self { return n }
+        return nil
+    }
+
     public var int: Int? {
         if case .number(let n) = self, n.rounded() == n { return Int(n) }
         return nil

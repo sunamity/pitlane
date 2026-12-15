@@ -122,16 +122,20 @@ func (s *Store) Machines(ctx context.Context, org string) ([]api.Machine, error)
 	if err != nil {
 		return nil, err
 	}
-	now := s.now()
+	set, err := settings(ctx, s.db, org)
+	if err != nil {
+		return nil, err
+	}
+	now, floor := s.now(), store.MinFreeDisk(set)
 	out := make([]api.Machine, 0, len(views))
 	for _, v := range views {
-		out = append(out, s.export(org, v, now))
+		out = append(out, s.export(org, v, now, floor))
 	}
 	slices.SortFunc(out, func(a, b api.Machine) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
-func (s *Store) export(org string, v *machineView, now time.Time) api.Machine {
+func (s *Store) export(org string, v *machineView, now time.Time, floor int64) api.Machine {
 	m := v.api
 	free := v.sched.Free()
 	m.FreeCPUs, m.FreeMem = free.CPUs, free.Mem
@@ -140,6 +144,7 @@ func (s *Store) export(org string, v *machineView, now time.Time) api.Machine {
 	}
 	m.Online = now.Sub(m.LastSeen) < store.OnlineWindow
 	m.Host = s.hostStats(org, m.Name, now)
+	m.MinFreeDisk, m.DiskState = floor, api.DiskStateOf(m.Host, floor)
 	return m
 }
 
@@ -152,7 +157,11 @@ func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.M
 	if !ok {
 		return api.Machine{}, notFound("machine", name, "machines.list")
 	}
-	return s.export(org, v, s.now()), nil
+	set, err := settings(ctx, q, org)
+	if err != nil {
+		return api.Machine{}, err
+	}
+	return s.export(org, v, s.now(), store.MinFreeDisk(set)), nil
 }
 
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
