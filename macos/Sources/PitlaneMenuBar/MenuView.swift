@@ -417,7 +417,20 @@ private struct ThisMacRow: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            // The server's pause, next to the owner's: an admin's hold for everyone, which only
+            // a person with the operate scope lifts. Without that scope there is nothing to press.
+            if model.state.capabilities?.canOperateMachines == true {
+                if model.busy.contains("machine") {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(m.isPaused ? "Resume on server" : "Pause on server") { model.setThisMachinePaused(!m.isPaused) }
+                        .help(m.isPaused
+                            ? "Lift the server's pause: the scheduler gives this Mac jobs again (the owner's pause above still applies)."
+                            : "Pause this Mac on the server: no new jobs until someone with the operate scope resumes it here, in the web UI or with pitlane machine resume. Running jobs finish.")
+                }
+            } else {
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            }
         }
     }
 

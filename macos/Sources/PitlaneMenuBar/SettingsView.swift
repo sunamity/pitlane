@@ -132,6 +132,7 @@ private struct Scopes: View {
                     why: "These need the project's vcs.expose scope, operate unless the project sets it lower.")
                 Can(ok: Scope.allows(caps.scopes, .operate), text: "Cancel any job",
                     why: "Cancelling needs the operate scope; this token has \(Capabilities.describe(caps.scopes)).")
+                Can(ok: caps.canOperateMachines, text: "Pause and resume this Mac on the server", why: caps.machinesBlocked)
                 Text("Approvals open in the web UI, where you decide as yourself.")
                     .font(.caption).foregroundStyle(.secondary)
             }
