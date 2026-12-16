@@ -647,4 +647,40 @@ func TestImageBuildOnKeptRelease(t *testing.T) {
 	// A development build (not a release) still waits for a builder, as before.
 	dev := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.1.0+abc", Version: "v1.1.0+abc", BaseID: v0.id}
 	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, dev, api.CodeBuildRefused)
+
+	// The machine answered base_mismatch reports an infrastructure error (agents of every version
+	// do): the job goes to another machine, and the machine is not struck toward quarantine.
+	h.call("POST", "/v1/jobs/"+keyedNew.JobID+"/attempt/report?lease="+keyedNew.LeaseID, tokB,
+		api.Report{State: api.StateError, Reason: "image x: base_mismatch", Infra: true}, nil)
+	var j api.Job
+	h.call("GET", "/v1/jobs/"+keyedNew.JobID, h.admin, nil, &j)
+	if j.State != api.StateQueued || !slices.Contains(j.InfraExcluded, "b") {
+		t.Fatalf("job after base_mismatch: %s %v", j.State, j.InfraExcluded)
+	}
+	var ms []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	for _, m := range ms {
+		if m.Name == "b" && m.InfraErrors != 0 {
+			t.Fatalf("machine b struck: %+v", m)
+		}
+	}
+}
+
+// A release fetched but not yet run by the server (upgrade --no-restart) keys no image: jobs
+// stay keyed for the server's own release, whose machines can build them, until it restarts.
+func TestBaseImagesFollowTheServersRelease(t *testing.T) {
+	h := newHarness(t)
+	dir := h.srv.opts.DownloadsDir
+	file := api.BaseImageFile("linux/arm64")
+	for v, at := range map[string]string{"v1.0.0": filepath.Join(dir, "v1.0.0"), "v1.1.0": dir} {
+		os.MkdirAll(at, 0o755)
+		os.WriteFile(filepath.Join(at, "SHA256SUMS"), []byte(strings.Repeat(v[3:4], 64)+"  "+file+"\n"), 0o644)
+	}
+	os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.1.0\n"), 0o644)
+	for server, want := range map[string]string{"v1.0.0": "0", "v1.1.0": "1", "v1.2.0": "1"} {
+		h.srv.opts.Version = server
+		if got := h.srv.baseImages()["linux/arm64"]; got != "sha256:"+strings.Repeat(want, 64) {
+			t.Errorf("server %s: %s", server, got)
+		}
+	}
 }

@@ -590,7 +590,11 @@ func (s *Server) machineReport(c *call) (any, error) {
 	if err := decode(c, &rep, maxReport); err != nil {
 		return nil, err
 	}
-	return nil, s.store.Report(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), c.r.URL.Query().Get("lease"), rep)
+	lease := c.r.URL.Query().Get("lease")
+	// A machine whose release may not build the job's image (base_mismatch) is healthy: the
+	// job goes elsewhere, without a strike toward its quarantine. Agents of every version.
+	rep.NoStrike = s.mismatchedLease(lease) && rep.State == api.StateError && rep.Infra
+	return nil, s.store.Report(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), lease, rep)
 }
 
 var machineStates = map[string]string{

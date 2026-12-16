@@ -610,6 +610,7 @@ func TestAgentDuringRollout(t *testing.T) {
 	a.releaseKey = k.pub
 	a.Grace = 5 * time.Second
 	a.noBuilderWaitFor = time.Hour // were it to wait for a builder, the test would time out
+	a.offerWait = time.Second      // agent_upgrades is off: no upgrade comes
 	actx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); a.Run(actx) }()
@@ -630,7 +631,8 @@ func TestAgentDuringRollout(t *testing.T) {
 	if jobNext.State != api.StateError || !strings.Contains(jobNext.Reason, "may not build it") || !strings.Contains(jobNext.Reason, "no other machine can run it") {
 		t.Fatalf("job keyed for the server's newer release: %s %q\n%s", jobNext.State, jobNext.Reason, logNext)
 	}
-	if !strings.Contains(logNext, "an infrastructure error") || strings.Contains(logNext, "waiting for another machine") {
+	if !strings.Contains(logNext, "an infrastructure error") || !strings.Contains(logNext, "waiting up to 1s for this machine's upgrade") ||
+		strings.Contains(logNext, "waiting for another machine") {
 		t.Errorf("log of the job keyed for the newer release:\n%s", logNext)
 	}
 	if d := time.Since(start); d > 5*time.Minute {

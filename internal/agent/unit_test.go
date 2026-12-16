@@ -991,39 +991,39 @@ func TestBaseLoaderWhileRuntimeArrives(t *testing.T) {
 	}
 }
 
-// A job whose image this machine's release may not build waits while the machine downloads an
-// upgrade and goes back to the queue once it drains; without an upgrade under way it does not wait.
+// A job whose image this machine's release may not build waits a while for the server to ask
+// for an upgrade, then while the machine downloads it, and goes back to the queue once it drains;
+// without an upgrade it stops waiting.
 func TestAwaitDrain(t *testing.T) {
 	a := &Agent{}
 	ctx := context.Background()
-	if a.awaitDrain(ctx) {
-		t.Fatal("no upgrade: no drain")
+	start := time.Now()
+	if a.awaitDrain(ctx, 50*time.Millisecond) || time.Since(start) < 50*time.Millisecond {
+		t.Fatal("no upgrade: no drain, after the wait for an offer")
+	}
+	set := func(after time.Duration, u *api.UpgradeStatus) {
+		go func() {
+			time.Sleep(after)
+			a.mu.Lock()
+			a.upgrade = u
+			a.mu.Unlock()
+		}()
+	}
+	// The mismatch first, the server's upgrade offer after it.
+	set(100*time.Millisecond, &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeDownloading})
+	set(200*time.Millisecond, &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeDraining})
+	if !a.awaitDrain(ctx, time.Minute) {
+		t.Fatal("offered, downloading, then draining: drains")
 	}
 	a.upgrade = &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeDownloading}
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		a.mu.Lock()
-		a.upgrade.State = api.UpgradeDraining
-		a.mu.Unlock()
-	}()
-	start := time.Now()
-	if !a.awaitDrain(ctx) || time.Since(start) < 100*time.Millisecond {
-		t.Fatal("downloading, then draining: drains")
-	}
-	a.upgrade.State = api.UpgradeDownloading
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		a.mu.Lock()
-		a.upgrade = nil // failed or cancelled
-		a.mu.Unlock()
-	}()
-	if a.awaitDrain(ctx) {
-		t.Fatal("an upgrade that ends without a drain")
+	set(100*time.Millisecond, &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeFailed})
+	if a.awaitDrain(ctx, time.Minute) {
+		t.Fatal("an upgrade that fails without a drain")
 	}
 	a.upgrade = &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeDownloading}
 	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
-	if a.awaitDrain(cctx) {
+	if a.awaitDrain(cctx, time.Minute) {
 		t.Fatal("cancelled")
 	}
 }

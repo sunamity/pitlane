@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -68,10 +69,13 @@ func (e errUpgrading) Error() string {
 	return e.why + "; this machine is upgrading, so the job goes back to the queue (another machine, or this one once upgraded, runs it)"
 }
 
-// awaitDrain waits while this agent downloads an upgrade, and reports whether it drains for one
-// (or installs it) at the end: a job that cannot run before the upgrade goes back to the queue
-// then, instead of holding the drain. False at once when no upgrade is under way.
-func (a *Agent) awaitDrain(ctx context.Context) bool {
+// awaitDrain waits up to offer for the server to ask for an upgrade (it does at the agent's next
+// host report, when agent_upgrades is on and it is this machine's turn), then while the agent
+// downloads it, and reports whether it drains for one (or installs it) at the end: a job that
+// cannot run before the upgrade goes back to the queue then, instead of holding the drain. False
+// when no upgrade came within offer, or one ended without a drain.
+func (a *Agent) awaitDrain(ctx context.Context, offer time.Duration) bool {
+	deadline := time.Now().Add(offer)
 	for {
 		a.mu.Lock()
 		state := ""
@@ -83,6 +87,10 @@ func (a *Agent) awaitDrain(ctx context.Context) bool {
 		case api.UpgradeDraining, api.UpgradeInstalling:
 			return true
 		case api.UpgradeDownloading:
+		case "":
+			if time.Now().After(deadline) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -92,6 +100,15 @@ func (a *Agent) awaitDrain(ctx context.Context) bool {
 		case <-time.After(upgradeCheck / 4):
 		}
 	}
+}
+
+// upgradeOfferWait is how long a job this machine's release cannot run waits for the server to
+// ask for an upgrade: two host reports.
+func (a *Agent) upgradeOfferWait() time.Duration {
+	if a.offerWait > 0 {
+		return a.offerWait
+	}
+	return 2 * cmp.Or(a.hostEvery, api.HostStatsInterval)
 }
 
 // beginLease marks a lease poll open, unless the agent drains for an upgrade; endLease closes

@@ -149,11 +149,13 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 			return j.buildImage(ctx, b, key, tag, wsVol, lease)
 		case isCode(err, api.CodeBaseMismatch):
 			// The image is keyed for another release's base: no machine on this one may build it,
-			// so no builder is worth waiting for. While this machine upgrades the job goes back
-			// to the queue; otherwise it fails as an infrastructure error, which the server
-			// retries on another machine.
+			// so no builder is worth waiting for. When this machine upgrades (the server asks at
+			// its next host report, if agent_upgrades is on and it is its turn) the job goes back
+			// to the queue once it drains; otherwise it fails as an infrastructure error, which the
+			// server retries on another machine (no strike toward quarantine).
 			e, _ := asAPIError(err)
-			if a.awaitDrain(ctx) {
+			j.logf("%s; waiting up to %s for this machine's upgrade", e.Message, a.upgradeOfferWait())
+			if a.awaitDrain(ctx, a.upgradeOfferWait()) {
 				return nil, errUpgrading{fmt.Sprintf("image %s is not built, and this machine's release may not build it (%s)", tag, e.Message)}
 			}
 			if ctx.Err() == nil {

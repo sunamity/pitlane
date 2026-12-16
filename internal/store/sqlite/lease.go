@@ -233,7 +233,7 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			r = api.Report{State: api.StateFailed, ExitCode: &code, Reason: "out of memory", Usage: r.Usage}
 		}
 		if r.State == api.StateError && r.Infra {
-			return t.infraError(ctx, l.job, machine, r.Reason)
+			return t.infraError(ctx, l.job, machine, r.Reason, !r.NoStrike)
 		}
 		if r.State == api.StatePassed || r.State == api.StateFailed { // its command ran there
 			if err := t.infraReset(ctx, org, machine, "", "job "+id+"'s command ran there"); err != nil {

@@ -205,18 +205,20 @@ func (t *txn) infraReset(ctx context.Context, org, machine, actor, why string) e
 }
 
 // infraError ends an attempt that failed with an infrastructure error on machine (Report.Infra):
-// it counts toward the machine's quarantine, and the job runs again on a machine that has not
+// it counts toward the machine's quarantine (with strike), and the job runs again on a machine that has not
 // failed it so, up to infra_retries times. The attempt stays in the job's history (its log
 // marker and job.requeued). When it may not run again, or no other machine could ever run it, it
 // ends in error with the reason; a cancel wins.
-func (t *txn) infraError(ctx context.Context, j api.Job, machine, reason string) error {
+func (t *txn) infraError(ctx context.Context, j api.Job, machine, reason string, strike bool) error {
 	actor := store.MachineTokenPrefix + machine
 	claimed := t.now
 	if j.StartedAt != nil {
 		claimed = *j.StartedAt
 	}
-	if err := t.infraStrike(ctx, j.Org, machine, reason, claimed); err != nil {
-		return err
+	if strike {
+		if err := t.infraStrike(ctx, j.Org, machine, reason, claimed); err != nil {
+			return err
+		}
 	}
 	if j.CancelReq {
 		return t.finish(ctx, j, api.StateCancelled, nil, j.Reason, actor)

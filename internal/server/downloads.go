@@ -102,21 +102,29 @@ func (s *Server) downloadsGetRelease(c *call) (any, error) {
 }
 
 // openRelease opens a file of a release the downloads dir keeps: downloads_dir/<version>/<name>,
-// else the current release's own file when version is the current one (VERSION), as `release
-// fetch` before kept releases left it.
+// else the current release's own file when version may be the current one (current releases).
 func (s *Server) openRelease(version, name string) (*os.File, os.FileInfo, error) {
 	f, st, err := openRegular(filepath.Join(s.opts.DownloadsDir, version, name))
-	if errors.Is(err, fs.ErrNotExist) && version == s.downloadsVersion() {
+	if errors.Is(err, fs.ErrNotExist) && s.currentRelease(version) {
 		return s.openDownload(name)
 	}
 	return f, st, err
+}
+
+// currentRelease reports whether the files in the downloads dir itself may be those of version:
+// VERSION says so, or there is no VERSION (files copied in by hand, as release fetch before
+// kept releases left them too). The signed checksums and the tag inside a base image tar still
+// tell the agent whether it got its own release.
+func (s *Server) currentRelease(version string) bool {
+	cur := s.downloadsVersion()
+	return cur == "" || cur == version
 }
 
 // releaseFile is the path of a file of a kept release (as openRelease finds it), "" when it
 // has none.
 func (s *Server) releaseFile(version, name string) string {
 	paths := []string{filepath.Join(s.opts.DownloadsDir, version, name)}
-	if version == s.downloadsVersion() {
+	if s.currentRelease(version) {
 		paths = append(paths, filepath.Join(s.opts.DownloadsDir, name))
 	}
 	for _, p := range paths {

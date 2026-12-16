@@ -272,6 +272,12 @@ func TestDownloadsOfKeptReleases(t *testing.T) {
 	}
 	os.Remove(filepath.Join(dir, "v1.0.0", base))
 	h.fail("GET", "/dl/v1.0.0/"+base, "", nil, api.CodeNotFound)
+	// Without VERSION (files copied in by hand) the files in the dir itself stand for any release:
+	// the agent's checks of the signature and of the tar's tag decide.
+	os.Remove(filepath.Join(dir, api.VersionFile))
+	if resp, body := h.do("GET", "/dl/v0.9.0/"+base, "", nil); resp.StatusCode != 200 || string(body) != "v1.1.0 "+base {
+		t.Fatalf("without VERSION: %d %q", resp.StatusCode, body)
+	}
 	// Only release tags and the listed names: no other file, no listing, no way out.
 	for _, p := range []string{
 		"/dl/v1.0.0/secret.txt", "/dl/v1.0.0/", "/dl/v1.0.0", "/dl/v1.0.0/x/SHA256SUMS", "/dl/latest/SHA256SUMS",

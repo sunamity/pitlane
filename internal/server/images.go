@@ -84,9 +84,17 @@ func (s *Server) submitInputs(ctx context.Context, org string, p api.Project, sc
 // baseImages identifies the base image of each platform: the sha256 of the release's base image
 // tar in the downloads dir (from its SHA256SUMS, which `release fetch` verified against the
 // release signature), or this server's version when it has none. Machines load that very tar,
-// so a new release keys, and so rebuilds, every project image.
+// so a new release keys, and so rebuilds, every project image. A release fetched but not yet run
+// by the server (pitlane upgrade restarts it last; --no-restart) keys nothing: until then jobs
+// are keyed for the server's own release, kept in its directory, which its machines still run.
 func (s *Server) baseImages() map[string]string {
-	b, _ := os.ReadFile(filepath.Join(s.opts.DownloadsDir, "SHA256SUMS")) // none: no sums
+	sumsFile := filepath.Join(s.opts.DownloadsDir, "SHA256SUMS")
+	if cur := s.downloadsVersion(); cur != "" && s.releaseVersion() == "" && api.IsReleaseVersion(s.opts.Version) {
+		if own := s.releaseFile(s.opts.Version, "SHA256SUMS"); own != "" {
+			sumsFile = own
+		}
+	}
+	b, _ := os.ReadFile(sumsFile) // none: no sums
 	sums := build.ParseSums(b)
 	out := map[string]string{}
 	for _, p := range api.ImagePlatforms {
@@ -221,6 +229,9 @@ func (s *Server) machineImageLease(c *call) (any, error) {
 		return nil, err
 	}
 	if err := s.mayBuild(ctx, org, c.p.Machine, ir.platform, ir.build.Bases[ir.platform], req, st); err != nil {
+		if e, ok := err.(*api.Error); ok && e.Code == api.CodeBaseMismatch {
+			s.markMismatched(c.r.URL.Query().Get("lease"))
+		}
 		return nil, err
 	}
 	if err := s.store.LeaseImage(ctx, org, ir.key, ir.platform, c.p.Machine, ir.job.ID, c.r.URL.Query().Get("lease")); err != nil {
@@ -289,6 +300,29 @@ func (s *Server) mayBuild(ctx context.Context, org, machine, platform, keyed str
 			"%s runs %s, and this image is keyed for the base image of another release (the server's is %s): it may not build it, and no builder is worth waiting for", machine, req.Version, cur)
 	}
 	return refuse("the base image of %s (%s, %s) is not the release's base image the server serves (%s): upgrade it, or the server's release files", machine, req.BaseRef, req.BaseID, file)
+}
+
+// markMismatched records that a job lease was answered base_mismatch, for machineReport; entries
+// older than a day (leases never reported) go.
+func (s *Server) markMismatched(lease string) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for l, at := range s.mismatched {
+		if now.Sub(at) > 24*time.Hour {
+			delete(s.mismatched, l)
+		}
+	}
+	s.mismatched[lease] = now
+}
+
+// mismatchedLease reports whether the lease was answered base_mismatch, and forgets it.
+func (s *Server) mismatchedLease(lease string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.mismatched[lease]
+	delete(s.mismatched, lease)
+	return ok
 }
 
 // releaseSum is file's checksum in the SHA256SUMS of a kept release, "" when it has none. `release
