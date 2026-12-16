@@ -652,10 +652,10 @@ func TestImageBuildOnKeptRelease(t *testing.T) {
 	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, dev, api.CodeBuildRefused)
 
 	// The machine answered base_mismatch hands the job back (an agent from before YieldRelease
-	// reports an infrastructure error). An upgrade of it is coming (the server holds v1.1.0,
+	// reports an error, which v0.9.5 does not flag infrastructure: a 409 is the job's fault to it). An upgrade of it is coming (the server holds v1.1.0,
 	// agent_upgrades is on): requeued, not excluded, no infra retry, no strike.
 	h.call("POST", "/v1/jobs/"+keyedNew.JobID+"/attempt/report?lease="+keyedNew.LeaseID, tokB,
-		api.Report{State: api.StateError, Reason: "image x: base_mismatch", Infra: true}, nil)
+		api.Report{State: api.StateError, Reason: "image x: base_mismatch"}, nil)
 	var j api.Job
 	h.call("GET", "/v1/jobs/"+keyedNew.JobID, h.admin, nil, &j)
 	if j.State != api.StateQueued || len(j.InfraExcluded) != 0 || j.InfraRetries != 0 {
@@ -723,10 +723,11 @@ func TestRolloutSoleOldMachine(t *testing.T) {
 		return &l
 	}
 	old := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.0.0", Version: "v1.0.0", BaseID: "sha256:" + strings.Repeat("1", 64)}
-	jobs := []string{submit(), submit()}
+	jobs := []string{submit(), submit(), submit()}
 	for i, rep := range []api.Report{
 		{State: api.StateYielded, Reason: api.YieldRelease},                  // an agent that knows base_mismatch
 		{State: api.StateError, Reason: "image: base_mismatch", Infra: true}, // one from before
+		{State: api.StateError, Reason: "image: base_mismatch"},              // v0.9.5: not flagged infrastructure
 	} {
 		l := lease("v1.0.0", 2000)
 		if l == nil || l.JobID != jobs[i] {
