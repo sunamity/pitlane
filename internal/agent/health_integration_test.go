@@ -196,3 +196,42 @@ func TestBrokenMachineJobRunsElsewhere(t *testing.T) {
 		t.Errorf("health events: %+v", evs)
 	}
 }
+
+// The file-sharing probe passes on a runtime that sees the work dir (forced on here: on Linux
+// bind mounts are local paths, so the agent does not probe), and leaves nothing behind.
+func TestFileSharingProbePasses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	dk, err := docker.New(dockertest.Host(t))
+	if err != nil || dk.Ping(ctx) != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	const img = "alpine:3.20"
+	if _, err := dk.EnsureImage(ctx, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	suffix := randHex(4)
+	work := t.TempDir()
+	a, err := New(&Config{Server: "http://x", Token: "t", Name: "pt-share-" + suffix, Budget: api.Budget{CPUs: 1, Memory: "1GiB"},
+		DockerHost: dockertest.Host(t), HelperImage: img, WorkDir: work, InstallID: "inst-" + suffix})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.extra = map[string]string{testLabel: "1"}
+	a.shareProbe = a.probeFileSharing
+	if err := a.probeFileSharing(ctx); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if why := a.checkRuntime(ctx, false); why != "" || a.runtimeSickness() != "" {
+		t.Fatalf("check: %q", why)
+	}
+	if ents, _ := os.ReadDir(filepath.Join(work, "probe")); len(ents) != 0 {
+		t.Errorf("the probe left %d dir(s)", len(ents))
+	}
+	if cs, _ := dk.ContainerList(ctx, a.owned()); len(cs) != 0 {
+		t.Errorf("the probe left %d container(s)", len(cs))
+	}
+}

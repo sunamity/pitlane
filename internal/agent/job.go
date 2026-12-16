@@ -148,6 +148,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 
 	rep := j.execute(ctx)
 	rep.Image = j.image
+	a.noteInfra(rep)
 	j.pushCaches(ctx, rep)
 	// Why the job ended is decided now: a shutdown that starts during cleanup must not drop a
 	// result that is already complete.
@@ -278,12 +279,17 @@ func bundleRefused(err error) bool {
 
 // badRequest marks a 400 from the daemon on creating or starting a container as the job's own:
 // Docker answers it for what the job's spec decides (a command the image does not have, such as
-// sh, or a limit it refuses), the same on every machine. Except more CPUs than this runtime has
-// ("Range of CPUs is from 0.01 to 4.00"): a machine with a bigger runtime can run it, so it stays
-// an infrastructure error, and says so.
+// sh, or a limit it refuses), the same on every machine. Except a bind mount's missing source,
+// and more CPUs than this runtime has ("Range of CPUs is from 0.01 to 4.00"): another machine can
+// run the job, so these stay infrastructure errors; the second says so.
 func badRequest(err error) error {
 	var de *docker.Error
 	if !errors.As(err, &de) || de.Status != http.StatusBadRequest {
+		return err
+	}
+	if strings.Contains(de.Message, "bind source path does not exist") {
+		// Every bind mount's source is a directory the agent just made: the runtime does not see
+		// it (stale file sharing), which is this machine's fault.
 		return err
 	}
 	if strings.Contains(de.Message, "Range of CPUs") {

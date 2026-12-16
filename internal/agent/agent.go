@@ -147,6 +147,20 @@ type Agent struct {
 	runtimeFails int
 	runtimeSince time.Time
 	runtimeSick  string
+	lastCheck    time.Time // the last runtime check, wall clock (noteCheck)
+	// File sharing (health.go): shareProbe checks that the runtime sees files under the work dir;
+	// nil where bind mounts are local paths. shareMu is held while a probe runs, so two checks do
+	// not probe at once; shareState guards the last probe's outcome: shareErr (why it failed),
+	// shareDefinite (file sharing is broken) and shareAt (when it ran). shareAgain asks the next
+	// check to probe. clock is the wall clock (nil: now; tests).
+	shareProbe    func(context.Context) error
+	shareMu       sync.Mutex
+	shareState    sync.Mutex
+	shareErr      string
+	shareDefinite bool
+	shareAt       time.Time
+	shareAgain    atomic.Bool
+	clock         func() time.Time
 	// diskLow: the disk jobs fill has less free than min_free_disk, by the last sample the server
 	// took (guarded by mu); the volume prune then runs more often. remeasure asks the next host
 	// sample to measure the runtime's disk again (after such a prune).
@@ -204,7 +218,7 @@ func New(cfg *Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{
+	a := &Agent{
 		Grace:     2 * time.Minute,
 		cfg:       cfg,
 		dk:        dk,
@@ -217,7 +231,12 @@ func New(cfg *Config) (*Agent, error) {
 		projLock:  map[string]*sync.Mutex{},
 		imgLock:   map[string]*sync.Mutex{},
 		done:      make(chan struct{}),
-	}, nil
+	}
+	if runtime.GOOS != "linux" {
+		// Docker Desktop shares host paths with its VM (macOS, Windows); on Linux they are local.
+		a.shareProbe = a.probeFileSharing
+	}
+	return a, nil
 }
 
 func (a *Agent) logf(format string, args ...any) { a.logger.Printf(format, args...) }

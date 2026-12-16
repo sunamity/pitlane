@@ -826,6 +826,8 @@ func TestFailMarksInfra(t *testing.T) {
 		// The image has no sh: Docker refuses the start the same way on every machine.
 		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 400, Message: `exec: "sh": executable file not found in $PATH`})), false},
 		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 500, Message: "no space left on device"})), true},
+		// The runtime does not see the agent's own directory (stale file sharing after a sleep).
+		{badRequest(fmt.Errorf("create job container: %w", &docker.Error{Status: 400, Message: `invalid mount config for type "bind": bind source path does not exist: /host_mnt/Users/bob/.pitlane/agent/jobs/j1/out`})), true},
 		// More CPUs than this runtime has: another machine may have them.
 		{badRequest(fmt.Errorf("create job container: %w", &docker.Error{Status: 400, Message: "Range of CPUs is from 0.01 to 4.00, as there are only 4 CPUs available"})), true},
 	} {
@@ -884,22 +886,22 @@ func TestRuntimeHealthNeedsLastingFailures(t *testing.T) {
 	t0 := time.Now()
 	const why = "Docker not responding: timeout"
 	for i := 1; i < runtimeSickAfter; i++ {
-		if got, sick, changed := a.noteRuntime(why, t0.Add(time.Duration(i)*time.Second)); got != why || sick != "" || changed {
+		if got, sick, changed := a.noteRuntime(why, false, t0.Add(time.Duration(i)*time.Second)); got != why || sick != "" || changed {
 			t.Fatalf("failure %d: %q %q %v", i, got, sick, changed)
 		}
 	}
-	if _, sick, changed := a.noteRuntime(why+" (3)", t0.Add(3*time.Second)); sick != why+" (3)" || !changed {
+	if _, sick, changed := a.noteRuntime(why+" (3)", false, t0.Add(3*time.Second)); sick != why+" (3)" || !changed {
 		t.Fatalf("failure %d: %q %v", runtimeSickAfter, sick, changed)
 	}
-	if _, sick, changed := a.noteRuntime(why+" (4)", t0.Add(4*time.Second)); sick != why+" (4)" || changed {
+	if _, sick, changed := a.noteRuntime(why+" (4)", false, t0.Add(4*time.Second)); sick != why+" (4)" || changed {
 		t.Fatalf("still failing: %q %v", sick, changed)
 	}
-	if got, sick, changed := a.noteRuntime("", t0.Add(5*time.Second)); got != "" || sick != "" || !changed {
+	if got, sick, changed := a.noteRuntime("", false, t0.Add(5*time.Second)); got != "" || sick != "" || !changed {
 		t.Fatalf("passed: %q %q %v", got, sick, changed)
 	}
 	// Two failures far apart in time are enough.
-	a.noteRuntime(why, t0)
-	if _, sick, changed := a.noteRuntime(why, t0.Add(runtimeSickFor)); sick != why || !changed {
+	a.noteRuntime(why, false, t0)
+	if _, sick, changed := a.noteRuntime(why, false, t0.Add(runtimeSickFor)); sick != why || !changed {
 		t.Fatalf("failures for %s: %q %v", runtimeSickFor, sick, changed)
 	}
 
@@ -924,6 +926,104 @@ func TestRuntimeHealthNeedsLastingFailures(t *testing.T) {
 	if why := b.checkRuntime(context.Background(), true); why != "" || pings.Load() != 2 {
 		t.Fatalf("a ping that timed out once: %q after %d pings", why, pings.Load())
 	}
+}
+
+// Where the runtime shares files through a VM, the check probes file sharing: at the first
+// check, every shareProbeEvery, after a sleep and after a job failed on a bind mount's source. A
+// failed probe makes the machine unhealthy at once and is probed again at every check; the first
+// one that passes clears it. Where there is no probe (Linux), nothing changes.
+func TestFileSharingProbe(t *testing.T) {
+	rt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("OK")) }))
+	defer rt.Close()
+	dk, err := docker.New("tcp://" + strings.TrimPrefix(rt.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	var probes int
+	var probeErr error
+	a := &Agent{cfg: &Config{WorkDir: "/Users/bob/.pitlane/agent"}, dk: dk, logger: log.New(io.Discard, "", 0),
+		statsWake: make(chan struct{}, 1), clock: func() time.Time { return now }}
+	if why := a.checkRuntime(context.Background(), true); why != "" {
+		t.Fatalf("no probe: %q", why)
+	}
+	a.shareProbe = func(context.Context) error { probes++; return probeErr }
+	check := func(after time.Duration) string {
+		t.Helper()
+		now = now.Add(after)
+		return a.checkRuntime(context.Background(), true)
+	}
+
+	if why := check(time.Second); why != "" || probes != 1 {
+		t.Fatalf("first check: %q after %d probes", why, probes)
+	}
+	probeErr = sharingLostError{errors.New("a container read \"\" from a file holding \"x\" (exit 1)")}
+	for elapsed := 15 * time.Second; elapsed < shareProbeEvery; elapsed += 15 * time.Second {
+		if why := check(15 * time.Second); why != "" || probes != 1 {
+			t.Fatalf("at %s: %q after %d probes", elapsed, why, probes)
+		}
+	}
+	why := check(15 * time.Second)
+	if probes != 2 || !strings.HasPrefix(why, "Docker cannot see files in /Users/bob/.pitlane/agent (file sharing; restart Docker Desktop): a container read") {
+		t.Fatalf("after %s: %q after %d probes", shareProbeEvery, why, probes)
+	}
+	if sick := a.runtimeSickness(); sick != why {
+		t.Fatalf("one failed probe is unhealthy at once: host reports say %q", sick)
+	}
+	if why := check(healthRetryDefault); why == "" || probes != 3 {
+		t.Fatalf("failing: probed again at the next check: %q after %d probes", why, probes)
+	}
+	probeErr = nil
+	if why := check(healthRetryDefault); why != "" || probes != 4 || a.runtimeSickness() != "" {
+		t.Fatalf("passed: %q after %d probes, host reports say %q", why, probes, a.runtimeSickness())
+	}
+	if check(15 * time.Second); probes != 4 {
+		t.Fatalf("not due: %d probes", probes)
+	}
+
+	// The machine slept: the next check, long after the previous one, probes.
+	if check(wakeGap + time.Second); probes != 5 {
+		t.Fatalf("after a sleep: %d probes", probes)
+	}
+	// A job failed on a bind mount's source under the work dir (the incident's error): the next
+	// check probes. Another job's mount error, outside the work dir, is no sign.
+	const msg = `create job container: docker: 400: invalid mount config for type "bind": bind source path does not exist: /host_mnt/Users/bob/.pitlane/agent/jobs/j1/in`
+	if !sharingLost(msg, a.cfg.WorkDir) || sharingLost(strings.ReplaceAll(msg, "/Users/bob/.pitlane/agent", "/srv/data"), a.cfg.WorkDir) ||
+		sharingLost("create job container: no space left on device /Users/bob/.pitlane/agent", a.cfg.WorkDir) {
+		t.Fatal("sharingLost")
+	}
+	j := &job{log: &logBuffer{}}
+	j.phase.Store(api.PhaseSetup)
+	rep := j.fail(context.Background(), badRequest(fmt.Errorf("create job container: %w",
+		&docker.Error{Status: 400, Message: strings.TrimPrefix(msg, "create job container: docker: 400: ")})))
+	if !rep.Infra {
+		t.Fatalf("a bind mount's missing source is the machine's: %+v", rep)
+	}
+	a.noteInfra(rep)
+	if check(time.Second); probes != 6 {
+		t.Fatalf("after a job's bind mount error: %d probes", probes)
+	}
+
+	// A probe that fails for another reason (a slow daemon, the probe timed out) keeps jobs off
+	// like a failed ping, but only lasting failures make the machine unhealthy.
+	probeErr = context.DeadlineExceeded
+	a.shareAgain.Store(true)
+	if why := check(time.Second); why == "" || probes != 7 || a.runtimeSickness() != "" {
+		t.Fatalf("slow probe: %q after %d probes, host reports say %q", why, probes, a.runtimeSickness())
+	}
+	probeErr = nil
+	if why := check(healthRetryDefault); why != "" || probes != 8 {
+		t.Fatalf("slow probe passed: %q after %d probes", why, probes)
+	}
+
+	// A check that comes while a probe runs (the host report's, during the poll loop's) does not
+	// wait for it: it takes the last outcome.
+	a.shareMu.Lock()
+	a.shareAgain.Store(true)
+	if why := check(time.Second); why != "" || probes != 8 {
+		t.Fatalf("during a probe: %q after %d probes", why, probes)
+	}
+	a.shareMu.Unlock()
 }
 
 // An agent that starts (or restarts after an upgrade) while its runtime is down reports it
