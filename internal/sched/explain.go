@@ -111,6 +111,16 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		if r := s.heldBack(j); r != "" {
 			return r
 		}
+		// The machines it waits to upgrade: online, with its labels, not failed it otherwise.
+		var held []string
+		for _, m := range online {
+			if hasLabels(m.Labels, j.Requires) && slices.Contains(j.Held, m.Name) && !slices.Contains(j.Exclude, m.Name) {
+				held = append(held, m.Name)
+			}
+		}
+		if len(held) > 0 {
+			return "waiting for " + strings.Join(held, ", ") + " to upgrade: its release may not build the job's image"
+		}
 		if slices.ContainsFunc(online, func(m *Machine) bool { return hasLabels(m.Labels, j.Requires) }) {
 			return "failed on " + strings.Join(j.Exclude, ", ") + " with an infrastructure error; waiting for another machine"
 		}

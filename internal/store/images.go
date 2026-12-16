@@ -134,6 +134,11 @@ func freezeBuild(org, project string, spec api.ImageBuildSpec, in ImageInputs, c
 	for _, p := range api.ImagePlatforms {
 		b.Keys[p] = ImageKey(*b, ctx.Hash, blob, p, in.Bases[p])
 	}
+	// Recorded with the keys, so the server knows which release's base a machine must build on
+	// even after the next release is fetched (machine.image_lease).
+	if len(in.Bases) > 0 {
+		b.Bases = maps.Clone(in.Bases)
+	}
 	return b, nil
 }
 

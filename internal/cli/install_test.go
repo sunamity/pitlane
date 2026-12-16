@@ -601,13 +601,18 @@ func (k releaseKey) sign(content string) string {
 // releaseFiles are the files of a release signed with k; corrupt names a file that is changed
 // after signing, and without names files the release does not have (no line in SHA256SUMS).
 func releaseFiles(k releaseKey, corrupt string, without ...string) map[string]string {
+	return releaseFilesOf(k, "", corrupt, without...)
+}
+
+// releaseFilesOf is releaseFiles whose contents name version, so releases differ.
+func releaseFilesOf(k releaseKey, version, corrupt string, without ...string) map[string]string {
 	files := map[string]string{}
 	var sums strings.Builder
 	for _, n := range api.DownloadFiles {
 		if n == "SHA256SUMS" || n == "SHA256SUMS.sig" || slices.Contains(without, n) {
 			continue
 		}
-		files[n] = "binary " + n
+		files[n] = strings.TrimSpace("binary " + n + " " + version)
 		sum := sha256.Sum256([]byte(files[n]))
 		fmt.Fprintf(&sums, "%s  %s\n", hex.EncodeToString(sum[:]), n)
 		if n == corrupt {
@@ -644,7 +649,7 @@ func TestReleaseFetch(t *testing.T) {
 	}
 	dl := server.DefaultDownloadsDir(dir)
 	ents, _ := os.ReadDir(dl)
-	if len(ents) != len(api.DownloadFiles)+1 {
+	if len(ents) != len(api.DownloadFiles)+2 { // and VERSION, and the release's own directory v1.2.3/
 		t.Fatalf("downloads dir: %v", ents)
 	}
 	if v, _ := os.ReadFile(filepath.Join(dl, api.VersionFile)); string(v) != "v1.2.3\n" {
@@ -671,8 +676,11 @@ func TestReleaseFetch(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dl, api.MacAppFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a stale %s stayed: %v", api.MacAppFile, err)
 	}
-	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles) {
+	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles)+2 { // no app; VERSION, v1.2.3/ and v1.0.0/
 		t.Fatalf("downloads dir: %v", ents)
+	}
+	if _, err := os.Stat(filepath.Join(dl, "v1.0.0", api.MacAppFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the release without the app has one in its directory: %v", err)
 	}
 	// Without --version: the latest release, by its tag.
 	latest := newTestApp(t, nil)
@@ -733,6 +741,106 @@ func TestReleaseFetch(t *testing.T) {
 	os.WriteFile(plain, []byte("data_dir: "+dir+"\n"), 0o644)
 	if code := none.run("release", "fetch", "--config", plain); code != ExitUsage || !strings.Contains(none.errb.String(), "--repo") {
 		t.Fatalf("no repo: %d %s", code, none.errb.String())
+	}
+}
+
+// release fetch keeps the releases before the one it installs in downloads_dir/<version>/ (also
+// the one a downloads dir from before kept releases has only in the dir itself), so machines not
+// yet upgraded still get their own base image, and removes all but the newest release_keep.
+func TestReleaseFetchKeepsReleases(t *testing.T) {
+	k := newReleaseKey(t)
+	dir := filepath.Join(t.TempDir(), "data")
+	cfgPath := filepath.Join(t.TempDir(), "serve.yaml")
+	os.WriteFile(cfgPath, []byte("data_dir: "+dir+"\nrelease_repo: example-org/pitlane\n"), 0o644)
+	dl := server.DefaultDownloadsDir(dir)
+	fetch := func(version string, args ...string) *testApp {
+		t.Helper()
+		ta := newTestApp(t, nil)
+		ta.ReleaseKey = k.pub
+		fakeRelease(t, ta, releaseFilesOf(k, version, ""))
+		if code := ta.run(append([]string{"release", "fetch", "--config", cfgPath, "--version", version}, args...)...); code != 0 {
+			t.Fatalf("fetch %s: %s", version, ta.errb.String())
+		}
+		return ta
+	}
+	base := api.BaseImageFile("linux/arm64")
+	content := func(p string) string {
+		b, _ := os.ReadFile(p)
+		return string(b)
+	}
+	kept := func(want ...string) {
+		t.Helper()
+		if got := keptReleases(dl); !slices.Equal(got, want) {
+			t.Fatalf("kept releases %v, want %v", got, want)
+		}
+		for _, v := range want {
+			if c := content(filepath.Join(dl, v, base)); c != "binary "+base+" "+v {
+				t.Fatalf("%s/%s: %q", v, base, c)
+			}
+		}
+	}
+	current := func(v string) {
+		t.Helper()
+		if c := content(filepath.Join(dl, api.VersionFile)); c != v+"\n" {
+			t.Fatalf("VERSION %q, want %s", c, v)
+		}
+		for _, n := range api.DownloadFiles {
+			top, _ := os.Stat(filepath.Join(dl, n))
+			own, _ := os.Stat(filepath.Join(dl, v, n))
+			if top == nil || own == nil || !os.SameFile(top, own) || top.Mode().Perm() != 0o644 {
+				t.Fatalf("%s is not %s's file: %v %v", n, v, top, own)
+			}
+		}
+	}
+
+	// A downloads dir as release fetch left it before: v1.0.0's files in the dir itself.
+	os.MkdirAll(dl, 0o755)
+	for n, c := range releaseFilesOf(k, "v1.0.0", "") {
+		os.WriteFile(filepath.Join(dl, n), []byte(c), 0o644)
+	}
+	os.WriteFile(filepath.Join(dl, api.VersionFile), []byte("v1.0.0\n"), 0o644)
+	fetch("v1.1.0")
+	kept("v1.1.0", "v1.0.0")
+	current("v1.1.0")
+	if c := content(filepath.Join(dl, "v1.0.0", "SHA256SUMS")); !strings.Contains(c, "  "+base) {
+		t.Fatalf("v1.0.0 lost its SHA256SUMS: %q", c)
+	}
+
+	// Default: the newest 3, the current one always.
+	fetch("v1.2.0")
+	ta := fetch("v1.3.0")
+	kept("v1.3.0", "v1.2.0", "v1.1.0")
+	current("v1.3.0")
+	if out := ta.out.String(); !strings.Contains(out, "Releases kept for machines not yet upgraded: v1.3.0, v1.2.0, v1.1.0.") || !strings.Contains(out, "Removed older releases: v1.0.0.") {
+		t.Fatalf("output: %s", out)
+	}
+	// serve.yaml release_keep. The release the server runs is never removed: here several
+	// fetches without a restart, the server (this binary) still on v1.1.0.
+	os.WriteFile(cfgPath, []byte("data_dir: "+dir+"\nrelease_repo: example-org/pitlane\nrelease_keep: 2\n"), 0o644)
+	oldVersion := Version
+	Version = "v1.1.0"
+	fetch("v1.4.0")
+	Version = oldVersion
+	kept("v1.4.0", "v1.3.0", "v1.1.0")
+	current("v1.4.0")
+	// An older release fetched again becomes current; the one current until then stays.
+	fetch("v1.3.0")
+	kept("v1.4.0", "v1.3.0")
+	current("v1.3.0")
+	// The same release again replaces its files.
+	fetch("v1.3.0")
+	kept("v1.4.0", "v1.3.0")
+	current("v1.3.0")
+	// Fewer than 2 (the current release and the one before it) is refused.
+	one := newTestApp(t, nil)
+	one.ReleaseKey = k.pub
+	fakeRelease(t, one, releaseFilesOf(k, "v1.5.0", ""))
+	if code := one.run("release", "fetch", "--config", cfgPath, "--version", "v1.5.0", "--keep", "1"); code != ExitUsage || !strings.Contains(one.errb.String(), "at least 2") {
+		t.Fatalf("--keep 1: %d %s", code, one.errb.String())
+	}
+	kept("v1.4.0", "v1.3.0")
+	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles)+3 {
+		t.Fatalf("left behind: %v", ents)
 	}
 }
 

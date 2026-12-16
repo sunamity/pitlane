@@ -74,7 +74,10 @@ type Server struct {
 	mu      sync.Mutex
 	waiting map[string]int     // "org/machine" -> open lease polls
 	rollout rollout            // machines upgrading to the server's release (upgrade.go)
-	baseIDs map[string]baseIDs // platform -> the served base image's IDs (baseImageIDs)
+	baseIDs map[string]baseIDs // base image tar path -> its image IDs (baseImageIDs)
+	// mismatched holds the job leases answered base_mismatch (lease ID -> the machine's version
+	// and when), for machineReport.
+	mismatched map[string]mismatch
 
 	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
 	gitSlots   chan struct{}
@@ -155,7 +158,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if opts.DownloadsDir == "" {
 		opts.DownloadsDir = DefaultDownloadsDir(opts.DataDir)
 	}
-	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, gitSlots: make(chan struct{}, gitConcurrency),
+	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, mismatched: map[string]mismatch{}, gitSlots: make(chan struct{}, gitConcurrency),
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls),
 		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{},
@@ -173,6 +176,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		LogDir:  filepath.Join(opts.DataDir, "logs"),
 		Now:     opts.Now,
 		Waiting: s.waitingMachines,
+		// Release holds last while the machine's upgrade is coming.
+		UpgradeComing: s.upgradeComingFor,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening the database: %w", err)

@@ -7,6 +7,7 @@ import (
 	"debug/elf"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -79,18 +80,18 @@ func (b BaseLoader) get(ctx context.Context, ref string, dryRun bool) (string, e
 	switch {
 	case repo == api.BaseImageRepo && api.IsReleaseVersion(tag):
 		if dryRun {
-			file, _, err := b.release(ctx)
+			path, _, err := b.release(ctx, tag)
 			if err != nil {
 				return "", err
 			}
-			resp, err := b.open(ctx, "HEAD", file)
+			resp, err := b.open(ctx, "HEAD", path)
 			if err != nil {
 				return "", err
 			}
 			resp.Body.Close()
-			return "not loaded yet; the server serves " + file + " (the agent loads it for the first job)", nil
+			return "not loaded yet; the server serves " + path + " (the agent loads it for the first job)", nil
 		}
-		return "loaded", b.load(ctx, ref)
+		return "loaded", b.load(ctx, ref, tag)
 	case repo == api.BaseImageRepo:
 		if dryRun {
 			return "not built yet; this development build builds it for the first job", nil
@@ -107,29 +108,45 @@ func (b BaseLoader) get(ctx context.Context, ref string, dryRun bool) (string, e
 	return "pulled", err
 }
 
-// release reads the server's SHA256SUMS, checks its signature with the release key and
-// returns this platform's base image file and its checksum.
-func (b BaseLoader) release(ctx context.Context) (file, sum string, err error) {
-	file = api.BaseImageFile(b.platform())
-	sum, err = b.verifiedSum(ctx, file)
+// release returns where the server serves this platform's base image tar of release version,
+// and its checksum from that release's signed SHA256SUMS (releaseFile).
+func (b BaseLoader) release(ctx context.Context, version string) (path, sum string, err error) {
+	file := api.BaseImageFile(b.platform())
+	path, sum, err = b.releaseFile(ctx, version, file)
 	if err == nil && sum == "" {
 		err = fmt.Errorf("the server's release has no %s (it predates base image downloads); upgrade the server's release files: pitlane release fetch", file)
 	}
-	return file, sum, err
+	return path, sum, err
 }
 
-// verifiedSum reads the server's SHA256SUMS, checks its signature with the release key and
-// returns file's checksum ("" when the release has no line for it).
-func (b BaseLoader) verifiedSum(ctx context.Context, file string) (string, error) {
+// releaseFile reads the SHA256SUMS of release version from the server, checks its signature
+// with the release key and returns where the server serves file of that release, and its
+// checksum ("" when the release has no line for it). A server that keeps earlier releases serves
+// each under /dl/<version>/, so a machine still on the previous release during a rollout gets
+// its own base image; one from before that serves only its current release, under /dl/.
+func (b BaseLoader) releaseFile(ctx context.Context, version, file string) (path, sum string, err error) {
+	dir := version + "/"
+	sums, err := b.read(ctx, dir+"SHA256SUMS")
+	var de *downloadErr
+	if errors.As(err, &de) && de.status == http.StatusNotFound && !de.api {
+		dir = "" // a server from before kept releases: its current one is all it has
+		sums, err = b.read(ctx, "SHA256SUMS")
+	}
+	if err != nil {
+		return "", "", err
+	}
+	sum, err = b.verifiedSum(ctx, dir, file, sums)
+	return dir + file, sum, err
+}
+
+// verifiedSum checks the signature of sums (dir's SHA256SUMS) with the release key and returns
+// file's checksum ("" when the release has no line for it).
+func (b BaseLoader) verifiedSum(ctx context.Context, dir, file string, sums []byte) (string, error) {
 	key := b.ReleaseKey
 	if key == "" {
 		key = build.ReleaseSigningKey
 	}
-	sums, err := b.read(ctx, "SHA256SUMS")
-	if err != nil {
-		return "", err
-	}
-	sig, err := b.read(ctx, "SHA256SUMS.sig")
+	sig, err := b.read(ctx, dir+"SHA256SUMS.sig")
 	if err != nil {
 		return "", err
 	}
@@ -140,10 +157,10 @@ func (b BaseLoader) verifiedSum(ctx context.Context, file string) (string, error
 	return verified[file], nil
 }
 
-// load downloads the release's base image tar for this runtime's platform from the server,
-// verifies it, and loads it.
-func (b BaseLoader) load(ctx context.Context, ref string) error {
-	file, want, err := b.release(ctx)
+// load downloads the base image tar of release version for this runtime's platform from the
+// server, verifies it, and loads it.
+func (b BaseLoader) load(ctx context.Context, ref, version string) error {
+	file, want, err := b.release(ctx, version)
 	if err != nil {
 		return err
 	}
@@ -196,9 +213,33 @@ func (b BaseLoader) open(ctx context.Context, method, name string) (*http.Respon
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		resp.Body.Close()
-		return nil, fmt.Errorf("download %s from the server: %s: %s (on the server: pitlane release fetch)", name, resp.Status, strings.TrimSpace(string(body)))
+		de := &downloadErr{name: name, status: resp.StatusCode, msg: resp.Status + ": " + strings.TrimSpace(string(body))}
+		var e api.Error
+		if json.Unmarshal(body, &e) == nil && e.Code != "" {
+			de.api, de.msg = true, e.Message
+			if e.Next != "" {
+				de.msg += " (" + e.Next + ")"
+			}
+		}
+		return nil, de
 	}
 	return resp, nil
+}
+
+// downloadErr is a download the server did not serve. api: the server answered with an API
+// error (a server that knows the path), not a bare 404 (a server from before it).
+type downloadErr struct {
+	name   string
+	status int
+	api    bool
+	msg    string
+}
+
+func (e *downloadErr) Error() string {
+	if e.api {
+		return fmt.Sprintf("download %s from the server: %s", e.name, e.msg)
+	}
+	return fmt.Sprintf("download %s from the server: %s (on the server: pitlane release fetch)", e.name, e.msg)
 }
 
 func (b BaseLoader) read(ctx context.Context, name string) ([]byte, error) {

@@ -886,6 +886,11 @@ type Report struct {
 	// service that never gets ready). The server runs such a job again on another machine
 	// (infra_retries) and counts it toward the machine's quarantine. Only with state error.
 	Infra bool `json:"infra,omitempty"`
+	// NoStrike is set by the server, never sent: an infrastructure error that says nothing about
+	// the machine's health (the server answered base_mismatch for this lease: the machine's
+	// release may not build the job's image). The job goes to another machine all the same; the
+	// machine's quarantine count is left alone.
+	NoStrike bool `json:"-"`
 }
 
 // ---- tokens ----

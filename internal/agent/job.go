@@ -228,6 +228,16 @@ func (j *job) fail(ctx context.Context, err error) *api.Report {
 	if ctx.Err() != nil { // stale lease or shutdown: no report is sent
 		return &api.Report{State: api.StateError, Reason: context.Cause(ctx).Error()}
 	}
+	var up errUpgrading
+	if errors.As(err, &up) && j.phase.Load() != api.PhaseRunning {
+		j.logf("%v", err)
+		return &api.Report{State: api.StateYielded, Reason: api.YieldUpgrade}
+	}
+	var rel errRelease
+	if errors.As(err, &rel) && j.phase.Load() != api.PhaseRunning {
+		j.logf("%v", err)
+		return &api.Report{State: api.StateYielded, Reason: api.YieldRelease}
+	}
 	j.logf("error: %v", err)
 	rep := &api.Report{State: api.StateError, Reason: err.Error()}
 	if j.phase.Load() != api.PhaseRunning && !isJobFault(err) {

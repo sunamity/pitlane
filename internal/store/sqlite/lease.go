@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -210,7 +211,18 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			if l.job.CancelReq { // a cancel wins
 				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
 			}
-			return t.yielded(ctx, l.job, machine)
+			if r.Reason == api.YieldRelease {
+				// A hold that ran out (store.ReleaseHoldMax) and its machine still cannot build the
+				// image: an infrastructure error, which tries another machine or ends the job.
+				version, err := t.expiredHold(ctx, l.job, machine)
+				if err != nil {
+					return err
+				}
+				if version != "" {
+					return t.infraError(ctx, l.job, machine, fmt.Sprintf("this machine's release (%s) may not build the job's image, which is keyed for another release's base, and it did not upgrade within %s", version, store.ReleaseHoldMax), false)
+				}
+			}
+			return t.yielded(ctx, l.job, machine, r.Reason)
 		}
 		if r.State == api.StatePreempted {
 			switch {
@@ -233,7 +245,7 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			r = api.Report{State: api.StateFailed, ExitCode: &code, Reason: "out of memory", Usage: r.Usage}
 		}
 		if r.State == api.StateError && r.Infra {
-			return t.infraError(ctx, l.job, machine, r.Reason)
+			return t.infraError(ctx, l.job, machine, r.Reason, !r.NoStrike)
 		}
 		if r.State == api.StatePassed || r.State == api.StateFailed { // its command ran there
 			if err := t.infraReset(ctx, org, machine, "", "job "+id+"'s command ran there"); err != nil {
@@ -411,19 +423,61 @@ func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error
 	return t.emit(ctx, jobEvent(api.EvJobPreempted, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
 }
 
+// expiredHold returns the machine's version when the job has a release hold on it for that
+// version older than store.ReleaseHoldMax, else "".
+func (t *txn) expiredHold(ctx context.Context, j api.Job, machine string) (string, error) {
+	var version, holds string
+	if err := t.QueryRowContext(ctx, `SELECT m.version, j.release_holds FROM machines m, jobs j WHERE m.org = ? AND m.name = ? AND j.id = ?`,
+		j.Org, machine, j.ID).Scan(&version, &holds); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	h, ok := fromJSON[map[string]store.ReleaseHold](holds)[machine]
+	if !ok || h.Version != version || t.now.Sub(fromMs(h.Since)) < store.ReleaseHoldMax {
+		return "", nil
+	}
+	return version, nil
+}
+
 // yielded requeues a job its machine stopped for the machine's owner (a pause or the end of a
 // schedule window). Like a preemption, the attempt does not count against max_attempts.
-func (t *txn) yielded(ctx context.Context, j api.Job, machine string) error {
+func (t *txn) yielded(ctx context.Context, j api.Job, machine, reason string) error {
 	if err := t.toQueue(ctx, j.ID); err != nil {
 		return err
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET preemptions = preemptions + 1 WHERE id = ?`, j.ID); err != nil {
 		return err
 	}
-	if err := t.marker(ctx, j.Org, j.ID, "stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count", machine); err != nil {
+	why, marker := "its machine's owner", fmt.Sprintf("stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count", machine)
+	switch reason {
+	case api.YieldUpgrade:
+		why, marker = "its machine upgrades", fmt.Sprintf("handed back by %s before its command ran: the machine is upgrading and cannot run it on its current release; requeued, the attempt does not count", machine)
+	case api.YieldRelease:
+		// Not offered to this machine again until it runs another release (schedstate: Held).
+		var version, holds string
+		if err := t.QueryRowContext(ctx, `SELECT m.version, j.release_holds FROM machines m, jobs j WHERE m.org = ? AND m.name = ? AND j.id = ?`,
+			j.Org, machine, j.ID).Scan(&version, &holds); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		held := fromJSON[map[string]store.ReleaseHold](holds)
+		if held == nil {
+			held = map[string]store.ReleaseHold{}
+		}
+		if h, ok := held[machine]; !ok || h.Version != version { // a hold's age counts from its first hand-back
+			held[machine] = store.ReleaseHold{Version: version, Since: ms(t.now)}
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET release_holds = ? WHERE id = ?`, toJSON(held), j.ID); err != nil {
+			return err
+		}
+		why = "its machine's release cannot build its image"
+		marker = fmt.Sprintf("handed back by %s before its command ran: its release (%s) may not build the job's image; requeued for another machine, or for %s once it upgrades; the attempt does not count", machine, version, machine)
+	}
+	if err := t.marker(ctx, j.Org, j.ID, "%s", marker); err != nil {
 		return err
 	}
-	return t.emit(ctx, jobEvent(api.EvJobRequeued, store.MachineTokenPrefix+machine, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": "its machine's owner"}))
+	return t.emit(ctx, jobEvent(api.EvJobRequeued, store.MachineTokenPrefix+machine, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
 }
 
 // minUsageSamples is how many stats samples a run needs to feed its profile.

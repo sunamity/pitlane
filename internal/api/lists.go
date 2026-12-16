@@ -19,7 +19,7 @@ var ErrorCodes = []string{
 	CodeBadRequest, CodeUnauthorized, CodeForbidden, CodeNotFound, CodeUnknownProject, CodeUnknownScope,
 	CodeCommandRefused, CodeCommitMissing, CodeNoIdleMachine, CodeNoCapacity, CodeStaleLease, CodeNotQueued,
 	CodeNotWithdrawable, CodeInvalidSpec, CodeInviteInvalid, CodeConflict, CodeBusy, CodeInternal,
-	CodeJoinRequestsOff, CodeJoinRejected, CodeJoinExpired, CodeSuperseded, CodeImageBuilding, CodeTooLarge, CodeBuildRefused,
+	CodeJoinRequestsOff, CodeJoinRejected, CodeJoinExpired, CodeSuperseded, CodeImageBuilding, CodeTooLarge, CodeBuildRefused, CodeBaseMismatch,
 	CodeUnsupportedType, CodePersonRequired,
 }
 

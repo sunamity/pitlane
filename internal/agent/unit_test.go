@@ -845,6 +845,14 @@ func TestFailMarksInfra(t *testing.T) {
 	if bundleRefused(errors.New("fetch bundle: connection refused")) {
 		t.Error("a network error is no refusal")
 	}
+	// A machine that upgrades hands a job it cannot run on its release back: yielded, not infra.
+	if r := j.fail(ctx, fmt.Errorf("service db: %w", errUpgrading{"image x is not built"})); r.State != api.StateYielded || r.Reason != api.YieldUpgrade || r.Infra {
+		t.Errorf("upgrading: %+v", r)
+	}
+	// Its release may not build the job's image (base_mismatch): handed back, for the server to decide.
+	if r := j.fail(ctx, fmt.Errorf("service db: %w", errRelease{"image x is not built"})); r.State != api.StateYielded || r.Reason != api.YieldRelease || r.Infra {
+		t.Errorf("release: %+v", r)
+	}
 	cctx, cancel := context.WithCancelCause(ctx)
 	cancel(errCancelled)
 	if r := j.fail(cctx, errors.New("x")); r.Infra || r.State != api.StateCancelled {

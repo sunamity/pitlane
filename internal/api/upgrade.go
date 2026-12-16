@@ -22,6 +22,14 @@ const UpgradeRetry = time.Hour
 // VersionFile names the release version in downloads_dir, written by `pitlane release fetch`.
 const VersionFile = "VERSION"
 
+// Release files of earlier versions. `pitlane release fetch` keeps each release it fetched in
+// downloads_dir/<version>/ and links the current one's files into downloads_dir itself (the
+// names GET /dl/{file} serves, unchanged for the installer and for agents of every version);
+// GET /dl/{version}/{file} serves a kept release's file, so an agent still on an earlier release
+// during a rollout gets its own base image. It keeps the newest ReleaseKeepDefault releases
+// (serve.yaml release_keep), the current one always.
+const ReleaseKeepDefault = 3
+
 // BinaryFile is the pitlane binary for an OS and architecture (Go names) in a release.
 func BinaryFile(goos, goarch string) string { return "pitlane-" + goos + "-" + goarch }
 

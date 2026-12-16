@@ -7,9 +7,24 @@ package api
 const StatePreempted = "preempted"
 
 // StateYielded is a report state, never a job state: a machine reports it after stopping a job
-// because its owner paused it or its schedule window ended (availability.yaml). The server puts
+// because its owner paused it or its schedule window ended (availability.yaml), or before the
+// command ran because it upgrades (YieldUpgrade) or its release cannot build the job's image
+// (YieldRelease). The server puts
 // the job back in the queue at once, and the attempt does not count against max_attempts.
 const StateYielded = "yielded"
+
+// YieldUpgrade is the reason of a yielded report from a machine that upgrades and cannot run the
+// job before it does (its release may not build the job's image): requeued the same way. Any
+// other reason is its owner's.
+const YieldUpgrade = "upgrade"
+
+// YieldRelease is the reason of a yielded report from a machine whose release may not build the
+// job's image (the server answered base_mismatch). When an upgrade of the machine is coming, the
+// server requeues the job and does not offer it to that machine again until it runs another
+// release (the attempt does not count); otherwise it ends the attempt as an infrastructure error
+// (another machine runs it, no quarantine strike). The server treats an infrastructure error
+// report after base_mismatch (agents from before YieldRelease) the same way.
+const YieldRelease = "release"
 
 // EvJobPreempted is emitted when a preempted job is put back in the queue.
 const EvJobPreempted = "job.preempted"

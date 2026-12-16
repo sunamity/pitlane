@@ -58,6 +58,26 @@ func (a *Agent) draining() bool {
 	return a.upgrade != nil && (a.upgrade.State == api.UpgradeDraining || a.upgrade.State == api.UpgradeInstalling)
 }
 
+// errUpgrading hands a job back before its command ran because this machine is upgrading and
+// cannot get what the job needs on its current release (the base image its image key names):
+// the job reports yielded, goes back to the queue without counting as an attempt, and runs on
+// another machine, or on this one once it runs the new release.
+type errUpgrading struct{ why string }
+
+func (e errUpgrading) Error() string {
+	return e.why + "; this machine is upgrading, so the job goes back to the queue (another machine, or this one once upgraded, runs it)"
+}
+
+// errRelease hands a job back before its command ran because this machine's release may not
+// build the job's image (base_mismatch): the job reports yielded (api.YieldRelease). The server
+// requeues it and offers it to this machine again only once it runs another release, when an
+// upgrade of this machine is coming; otherwise it ends the attempt as an infrastructure error.
+type errRelease struct{ why string }
+
+func (e errRelease) Error() string {
+	return e.why + "; handing the job back: this machine's release may not build its image (another machine, or this one once upgraded, runs it)"
+}
+
 // beginLease marks a lease poll open, unless the agent drains for an upgrade; endLease closes
 // it once a job it handed out is registered in running. An upgrade restarts only while no poll
 // is open and nothing runs, so no job is handed out just before the restart.
@@ -227,14 +247,14 @@ func (a *Agent) stageRelease(ctx context.Context, version string) (exe, staged s
 	defer tmp.Close()
 	file := api.BinaryFile(runtime.GOOS, runtime.GOARCH)
 	bl := a.baseLoader(a.logf)
-	want, err := bl.verifiedSum(ctx, file)
+	path, want, err := bl.releaseFile(ctx, version, file)
 	if err != nil {
 		return exe, staged, err
 	}
 	if want == "" {
 		return exe, staged, fmt.Errorf("the server's release has no %s", file)
 	}
-	resp, err := bl.open(ctx, "GET", file)
+	resp, err := bl.open(ctx, "GET", path)
 	if err != nil {
 		return exe, staged, err
 	}

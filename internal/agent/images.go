@@ -123,7 +123,14 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 		switch {
 		case refusal != "":
 			// Another machine has to build it: wait while one does; give up when none has
-			// started within noBuilderWait.
+			// started within noBuilderWait. A draining machine does not hold the job (and its
+			// upgrade) meanwhile: the job goes back to the queue.
+			a.mu.Lock()
+			draining := a.draining()
+			a.mu.Unlock()
+			if draining && info.State != api.ImageBuilding {
+				return nil, errUpgrading{fmt.Sprintf("image %s is not built, and this machine may not build it (%s)", tag, refusal)}
+			}
 			if info.State == api.ImageBuilding || refusedSince.IsZero() {
 				refusedSince = time.Now()
 			}
@@ -140,6 +147,13 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 			}
 		case err == nil:
 			return j.buildImage(ctx, b, key, tag, wsVol, lease)
+		case isCode(err, api.CodeBaseMismatch):
+			// The image is keyed for another release's base: no machine on this one may build it,
+			// so no builder is worth waiting for. The job goes back to the server, which holds it
+			// from this machine until it upgrades (or, with no upgrade coming, ends the attempt
+			// as an infrastructure error and runs it elsewhere).
+			e, _ := asAPIError(err)
+			return nil, errRelease{fmt.Sprintf("image %s is not built: %s", tag, e.Message)}
 		case isCode(err, api.CodeImageBuilding):
 			if e, _ := asAPIError(err); waiting != e.Message {
 				waiting = e.Message
