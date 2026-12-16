@@ -22,8 +22,8 @@ const YieldUpgrade = "upgrade"
 // job's image (the server answered base_mismatch). When an upgrade of the machine is coming, the
 // server requeues the job and does not offer it to that machine again until it runs another
 // release (the attempt does not count); otherwise it ends the attempt as an infrastructure error
-// (another machine runs it, no quarantine strike). The server treats an infrastructure error
-// report after base_mismatch (agents from before YieldRelease) the same way.
+// (another machine runs it, no quarantine strike). The server treats an error report after
+// base_mismatch (agents from before YieldRelease, flagged infrastructure or not) the same way.
 const YieldRelease = "release"
 
 // EvJobPreempted is emitted when a preempted job is put back in the queue.

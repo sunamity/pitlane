@@ -597,15 +597,15 @@ func (s *Server) machineReport(c *call) (any, error) {
 
 // releaseHandBack decides what becomes of a job its machine hands back because its release may
 // not build the job's image: a yield with api.YieldRelease (agents that know base_mismatch), or
-// an infrastructure error after the server answered base_mismatch for the lease (agents from
-// before). When an upgrade of the machine is coming, the job is requeued as a yield and held from
+// an error after the server answered base_mismatch for the lease (agents from before: they
+// report it as an error, flagged infrastructure or not, as v0.9.5 sees a 409 as the job's fault). When an upgrade of the machine is coming, the job is requeued as a yield and held from
 // the machine until it runs another release (no exclusion, no infra retry, no attempt); otherwise
 // the attempt ends as an infrastructure error, which runs the job elsewhere, without a strike
 // toward the machine's quarantine.
 func (s *Server) releaseHandBack(ctx context.Context, org, machine, lease string, rep api.Report) api.Report {
 	version, mismatched := s.mismatchedLease(lease)
 	release := rep.State == api.StateYielded && rep.Reason == api.YieldRelease
-	if !release && !(mismatched && rep.State == api.StateError && rep.Infra) {
+	if !release && !(mismatched && rep.State == api.StateError) {
 		return rep
 	}
 	if version == "" { // e.g. a server restart since base_mismatch: the version it last reported
