@@ -77,11 +77,31 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 		if m.DiskState == api.DiskCritical {
 			state += " (disk full: no new jobs)"
 		}
+		if m.Unhealthy != "" {
+			state += " (unhealthy: no jobs)"
+		}
+		if q := m.Quarantine; q != nil {
+			if q.Trial {
+				state += " (quarantined: next job is a trial)"
+			} else {
+				state += " (quarantined for " + api.FormatWait(time.Until(q.Until)) + ")"
+			}
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, state, online, hostSummary(m.Host, m.DiskState),
 			budgetText(m.Budget), free, dash(strings.Join(m.Labels, ",")),
 			len(m.Jobs), dash(m.Platform), dash(m.Version+upgradeText(m.Upgrade)), ago(m.LastSeen))
 	}
 	tw.Flush()
+	// Why a machine takes no jobs, at full length.
+	for _, m := range ms {
+		if m.Unhealthy != "" {
+			fmt.Fprintf(a.Stdout, "%s is unhealthy: %s\n", m.Name, m.Unhealthy)
+		}
+		if q := m.Quarantine; q != nil {
+			fmt.Fprintf(a.Stdout, "%s is quarantined after infrastructure errors in a row (last: %s); `pitlane machine resume %s` lifts it now\n",
+				m.Name, q.Reason, m.Name)
+		}
+	}
 	return 0
 }
 

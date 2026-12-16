@@ -434,3 +434,50 @@ func TestMigrateFillsP95(t *testing.T) {
 		t.Fatalf("samples carry p95: %+v", s2)
 	}
 }
+
+// A machine whose container runtime broke is told once: a restart of the server does not tell
+// it again.
+func TestUnhealthySurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateInvite(ctx, "default", "code", time.Now().Add(time.Hour), nil, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Join(ctx, "default", "code", api.JoinRequest{Name: "mac", Budget: api.Budget{CPUs: 4, Memory: "8GiB"},
+		Platform: "darwin/arm64", Version: "test"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sick := api.HostStats{RuntimeError: "Docker not responding: 503"}
+	count := func(s *Store) int {
+		evs, err := s.Events(ctx, "default", store.EventQuery{Types: []string{api.EvMachineUnhealthy}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(evs)
+	}
+	for range 2 {
+		if err := s.SetHostStats(ctx, "default", m.Name, sick); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(s); n != 1 {
+		t.Fatalf("%d unhealthy events", n)
+	}
+	s.Close()
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetHostStats(ctx, "default", m.Name, sick); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(s); n != 1 {
+		t.Fatalf("after a restart: %d unhealthy events", n)
+	}
+}

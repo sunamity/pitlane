@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -121,6 +122,8 @@ type Agent struct {
 	extra            map[string]string // extra labels on everything created (tests)
 	heartbeat        time.Duration     // overrides the lease's heartbeat_ms when > 0 (tests)
 	statsEvery       time.Duration     // container stats interval (0: statsEvery; tests shorten it)
+	hostEvery        time.Duration     // host report interval (0: api.HostStatsInterval; tests shorten it)
+	healthEvery      time.Duration     // runtime check interval while it does not answer (0: healthRetryDefault; tests)
 	releaseKey       string            // verifies the base image download (default build.ReleaseSigningKey; tests)
 	noBuilderWaitFor time.Duration     // overrides noBuilderWaitDefault when > 0 (tests)
 	vmBuildWarning   sync.Once         // the warning that builds in a VM are bounded by the VM only
@@ -137,6 +140,13 @@ type Agent struct {
 	done      chan struct{}
 
 	lastPrune time.Time // last volume prune (guarded by mu)
+	// The container runtime's health (guarded by mu; health.go): runtimeErr is why it did not
+	// answer its last check ("" when it did), runtimeFails the checks in a row it failed since
+	// runtimeSince, and runtimeSick what the host reports say (set once failures last).
+	runtimeErr   string
+	runtimeFails int
+	runtimeSince time.Time
+	runtimeSick  string
 	// diskLow: the disk jobs fill has less free than min_free_disk, by the last sample the server
 	// took (guarded by mu); the volume prune then runs more often. remeasure asks the next host
 	// sample to measure the runtime's disk again (after such a prune).
@@ -214,8 +224,21 @@ func (a *Agent) logf(format string, args ...any) { a.logger.Printf(format, args.
 
 // baseLoader loads or builds the base (helper) image, logging to logf.
 func (a *Agent) baseLoader(logf func(string, ...any)) BaseLoader {
-	return BaseLoader{Docker: a.dk, Server: a.cfg.Server, Arch: a.arch, ReleaseKey: a.releaseKey, TmpDir: a.cfg.WorkDir,
+	a.mu.Lock()
+	arch := a.arch // set by Run once the runtime answers; an upgrade may come before
+	a.mu.Unlock()
+	return BaseLoader{Docker: a.dk, Server: a.cfg.Server, Arch: arch, ReleaseKey: a.releaseKey, TmpDir: a.cfg.WorkDir,
 		HTTP: a.mc.hc, Labels: a.baseLabels(), Logf: logf}
+}
+
+// setRuntime records the runtime's architecture, and the platform and labels it gives. An
+// upgrade started while Run waited for the runtime reads arch meanwhile (baseLoader).
+func (a *Agent) setRuntime(info docker.Info) {
+	a.mu.Lock()
+	a.arch = docker.GoArch(info.Architecture)
+	a.mu.Unlock()
+	a.platform = "linux/" + a.arch
+	a.labels = machineLabels(a.cfg.Labels, a.arch)
 }
 
 // StopJobs stops every running job now (without reporting them).
@@ -232,21 +255,16 @@ func (a *Agent) StopJobs() {
 // after running jobs finished (or were stopped after Grace).
 func (a *Agent) Run(ctx context.Context) error {
 	defer close(a.done)
-	if err := a.dk.Ping(ctx); err != nil {
-		return fmt.Errorf("container runtime: %w", err)
+	if a.exe == "" {
+		a.exe = executable() // an upgrade may come while it waits for the runtime
 	}
-	info, err := a.dk.Info(ctx)
+	info, err := a.awaitRuntime(ctx)
 	if err != nil {
-		return fmt.Errorf("container runtime: %w", err)
+		return nil // stopped before the runtime answered
 	}
-	a.arch = docker.GoArch(info.Architecture)
-	a.platform = "linux/" + a.arch
-	a.labels = machineLabels(a.cfg.Labels, a.arch)
+	a.setRuntime(info)
 	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
 		return err
-	}
-	if a.exe == "" {
-		a.exe = executable()
 	}
 	a.sweep(ctx)
 	a.pruneVolumes(ctx, time.Now()) // no job runs yet
@@ -260,7 +278,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.logf("%s ready: budget %g cpus / %s, job limit %s, labels %v, runtime %s (%s %s)", a.cfg.Name,
 		a.cfg.Budget.CPUs, a.cfg.Budget.Memory, jobLimitText(a.cfg.Budget.Jobs), a.labels, a.dk.Host(), info.OSType, info.Architecture)
 	a.checkAvailability() // before the first host report and lease poll
-	go a.reportHost(ctx, api.HostStatsInterval)
+	go a.reportHost(ctx, cmp.Or(a.hostEvery, api.HostStatsInterval))
 	go a.watchAvailability(ctx)
 
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
@@ -334,6 +352,14 @@ func (a *Agent) poll(ctx context.Context, start func(*api.Lease)) error {
 		if !a.hasCapacity() {
 			select {
 			case <-a.wake:
+			case <-ctx.Done():
+			}
+			continue
+		}
+		if a.checkRuntime(ctx, true) != "" {
+			// A runtime that does not answer would fail every job at once: take none.
+			select {
+			case <-time.After(a.healthRetry()):
 			case <-ctx.Done():
 			}
 			continue

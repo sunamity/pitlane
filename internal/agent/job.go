@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -228,7 +229,57 @@ func (j *job) fail(ctx context.Context, err error) *api.Report {
 		return &api.Report{State: api.StateError, Reason: context.Cause(ctx).Error()}
 	}
 	j.logf("error: %v", err)
-	return &api.Report{State: api.StateError, Reason: err.Error()}
+	rep := &api.Report{State: api.StateError, Reason: err.Error()}
+	if j.phase.Load() != api.PhaseRunning && !isJobFault(err) {
+		// Before the command started, and not the job's own doing: this machine's.
+		rep.Infra = true
+		j.logf("the job's command did not start: an infrastructure error, so the server may run the job on another machine")
+	}
+	return rep
+}
+
+// jobFault marks an error before the command as the job's own (an image that does not exist, a
+// failing build, a service that never gets ready), not its machine's: the job would fail the
+// same way anywhere, so it is no infrastructure error (Report.Infra).
+type jobFault struct{ error }
+
+func (e jobFault) Unwrap() error { return e.error }
+
+func isJobFault(err error) bool {
+	var f jobFault
+	var nr errServices // services that exited or never got ready
+	return errors.As(err, &f) || errors.As(err, &nr)
+}
+
+// bundleRefused is whether the server refused the job's bundle (a 4xx): no other machine gets
+// it either. A 5xx (a proxy while the server restarts), a timeout (408) or too many requests
+// (429) that outlasted the client's retries is no answer about the job.
+func bundleRefused(err error) bool {
+	var ae *api.Error
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.Status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return ae.Status >= 400 && ae.Status < 500
+}
+
+// badRequest marks a 400 from the daemon on creating or starting a container as the job's own:
+// Docker answers it for what the job's spec decides (a command the image does not have, such as
+// sh, or a limit it refuses), the same on every machine. Except more CPUs than this runtime has
+// ("Range of CPUs is from 0.01 to 4.00"): a machine with a bigger runtime can run it, so it stays
+// an infrastructure error, and says so.
+func badRequest(err error) error {
+	var de *docker.Error
+	if !errors.As(err, &de) || de.Status != http.StatusBadRequest {
+		return err
+	}
+	if strings.Contains(de.Message, "Range of CPUs") {
+		return fmt.Errorf("%w (the job's CPUs exceed this machine's container runtime; another machine may have more)", err)
+	}
+	return jobFault{err}
 }
 
 func (j *job) execute(ctx context.Context) *api.Report {
@@ -356,7 +407,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 
 	memory, err := api.ParseSize(spec.Cost.Memory)
 	if err != nil {
-		return j.fail(ctx, fmt.Errorf("cost.memory: %w", err))
+		return j.fail(ctx, jobFault{fmt.Errorf("cost.memory: %w", err)})
 	}
 	init := true
 	hard := j.hardMem(memory)
@@ -378,7 +429,7 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	}
 	id, err := a.createContainer(ctx, "pitlane-"+sanitize(l.JobID), cfg)
 	if err != nil {
-		return j.fail(ctx, fmt.Errorf("create job container: %w", err))
+		return j.fail(ctx, badRequest(fmt.Errorf("create job container: %w", err)))
 	}
 	j.limits = append([]memLimit{{id: id, hard: hard, declared: memory}}, j.limits...)
 	return j.runCommand(ctx, id, outDir)
@@ -399,7 +450,7 @@ func (j *job) runCommand(ctx context.Context, id, outDir string) *api.Report {
 	a, spec := j.a, j.l.Spec
 	bg := context.WithoutCancel(ctx)
 	if err := a.dk.ContainerStart(ctx, id); err != nil {
-		return j.fail(ctx, fmt.Errorf("start job container: %w", err))
+		return j.fail(ctx, badRequest(fmt.Errorf("start job container: %w", err)))
 	}
 	j.phase.Store(api.PhaseRunning)
 	started := time.Now()
@@ -635,7 +686,11 @@ func (j *job) ensureImage(ctx context.Context, ref string) error {
 	_, err = j.a.dk.EnsureImage(ctx, ref, progress)
 	progress.Flush()
 	if err != nil {
-		return fmt.Errorf("pull image %s: %w", ref, err)
+		err = fmt.Errorf("pull image %s: %w", ref, err)
+		if docker.IsMissingImage(err) {
+			err = jobFault{err}
+		}
+		return err
 	}
 	j.logf("pulled %s in %s", ref, time.Since(t).Round(100*time.Millisecond))
 	return nil
@@ -745,7 +800,11 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 			j.cancel(errStale)
 			return errStale
 		}
-		return fmt.Errorf("fetch bundle: %w", err)
+		err = fmt.Errorf("fetch bundle: %w", err)
+		if bundleRefused(err) {
+			return jobFault{err}
+		}
+		return err
 	}
 	if cerr != nil {
 		return cerr
@@ -857,7 +916,7 @@ func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 		cost := svc.EffectiveCost()
 		mem, err := api.ParseSize(cost.Memory)
 		if err != nil {
-			return fmt.Errorf("service %s: cost.memory: %w", name, err)
+			return jobFault{fmt.Errorf("service %s: cost.memory: %w", name, err)}
 		}
 		hard := j.hardMem(mem)
 		id, err := a.createContainer(ctx, "pitlane-"+sanitize(j.l.JobID)+"-"+sanitize(name), docker.ContainerConfig{
@@ -872,10 +931,10 @@ func (j *job) startServices(ctx context.Context, network, wsVol string) error {
 			}},
 		})
 		if err != nil {
-			return fmt.Errorf("service %s: %w", name, err)
+			return badRequest(fmt.Errorf("service %s: %w", name, err))
 		}
 		if err := a.dk.ContainerStart(ctx, id); err != nil {
-			return fmt.Errorf("service %s: %w", name, err)
+			return badRequest(fmt.Errorf("service %s: %w", name, err))
 		}
 		if j.services == nil {
 			j.services = map[string]string{}

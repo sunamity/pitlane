@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -803,5 +804,185 @@ func TestBuildRefusal(t *testing.T) {
 		if got := a.buildRefusal() != ""; got != c.want {
 			t.Errorf("%+v: refused %v, want %v", c.cfg, got, c.want)
 		}
+	}
+}
+
+// An error before the command starts is the machine's (an infrastructure error, which the
+// server runs again elsewhere) unless the job causes it itself; one after it started, a cancel
+// and one the job causes never are.
+func TestFailMarksInfra(t *testing.T) {
+	j := &job{log: &logBuffer{}}
+	j.phase.Store(api.PhaseSetup)
+	ctx := context.Background()
+	for _, c := range []struct {
+		err   error
+		infra bool
+	}{
+		{fmt.Errorf("helper image pitlane-base:v1: %w", &docker.Error{Status: 503, Message: "Docker Desktop is unable to start"}), true},
+		{errors.New("create job container: dial unix /var/run/docker.sock: connect: no such file or directory"), true},
+		{jobFault{errors.New("image build failed: exit 3")}, false},
+		{fmt.Errorf("service db: %w", errServices{&errNotReady{service: "db", timeout: "30s"}}), false},
+		{jobFault{fmt.Errorf("pull image nope:1: %w", &docker.Error{Status: 404, Message: "manifest unknown"})}, false},
+		// The image has no sh: Docker refuses the start the same way on every machine.
+		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 400, Message: `exec: "sh": executable file not found in $PATH`})), false},
+		{badRequest(fmt.Errorf("start job container: %w", &docker.Error{Status: 500, Message: "no space left on device"})), true},
+		// More CPUs than this runtime has: another machine may have them.
+		{badRequest(fmt.Errorf("create job container: %w", &docker.Error{Status: 400, Message: "Range of CPUs is from 0.01 to 4.00, as there are only 4 CPUs available"})), true},
+	} {
+		if r := j.fail(ctx, c.err); r.State != api.StateError || r.Infra != c.infra {
+			t.Errorf("%v: %+v, want infra %v", c.err, r, c.infra)
+		}
+	}
+	for _, c := range []struct {
+		status  int
+		refused bool
+	}{{404, true}, {400, true}, {408, false}, {429, false}, {502, false}, {503, false}} {
+		err := fmt.Errorf("fetch bundle: %w", &api.Error{Code: "x", Message: "x", Status: c.status})
+		if got := bundleRefused(err); got != c.refused {
+			t.Errorf("bundle %d: refused %v", c.status, got)
+		}
+	}
+	if bundleRefused(errors.New("fetch bundle: connection refused")) {
+		t.Error("a network error is no refusal")
+	}
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(errCancelled)
+	if r := j.fail(cctx, errors.New("x")); r.Infra || r.State != api.StateCancelled {
+		t.Errorf("cancelled: %+v", r)
+	}
+	j.phase.Store(api.PhaseRunning)
+	if r := j.fail(ctx, errors.New("wait for job container: EOF")); r.Infra {
+		t.Errorf("after the command started: %+v", r)
+	}
+	for _, c := range []struct {
+		err     error
+		missing bool
+	}{
+		{&docker.Error{Status: 404, Message: "pull access denied for nope, repository does not exist"}, true},
+		{errors.New("docker: 500: manifest unknown: manifest unknown"), true},
+		{errors.New("Get https://registry-1.docker.io/v2/: dial tcp: i/o timeout"), false},
+	} {
+		if got := docker.IsMissingImage(c.err); got != c.missing {
+			t.Errorf("IsMissingImage(%v) = %v", c.err, got)
+		}
+	}
+}
+
+// One failed ping stops lease polls but does not make the machine unhealthy for the server:
+// runtimeSickAfter failures in a row, or failures for runtimeSickFor, do. A passed ping clears
+// both. A ping that times out is tried once more before it counts.
+func TestRuntimeHealthNeedsLastingFailures(t *testing.T) {
+	a := &Agent{logger: log.New(io.Discard, "", 0)}
+	t0 := time.Now()
+	const why = "Docker not responding: timeout"
+	for i := 1; i < runtimeSickAfter; i++ {
+		if got, sick, changed := a.noteRuntime(why, t0.Add(time.Duration(i)*time.Second)); got != why || sick != "" || changed {
+			t.Fatalf("failure %d: %q %q %v", i, got, sick, changed)
+		}
+	}
+	if _, sick, changed := a.noteRuntime(why+" (3)", t0.Add(3*time.Second)); sick != why+" (3)" || !changed {
+		t.Fatalf("failure %d: %q %v", runtimeSickAfter, sick, changed)
+	}
+	if _, sick, changed := a.noteRuntime(why+" (4)", t0.Add(4*time.Second)); sick != why+" (4)" || changed {
+		t.Fatalf("still failing: %q %v", sick, changed)
+	}
+	if got, sick, changed := a.noteRuntime("", t0.Add(5*time.Second)); got != "" || sick != "" || !changed {
+		t.Fatalf("passed: %q %q %v", got, sick, changed)
+	}
+	// Two failures far apart in time are enough.
+	a.noteRuntime(why, t0)
+	if _, sick, changed := a.noteRuntime(why, t0.Add(runtimeSickFor)); sick != why || !changed {
+		t.Fatalf("failures for %s: %q %v", runtimeSickFor, sick, changed)
+	}
+
+	// A ping that hangs once (a slow VM) is retried: the check passes.
+	var pings atomic.Int32
+	rt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/_ping") && pings.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * runtimeCheckTimeout):
+			}
+			return
+		}
+		w.Write([]byte("OK"))
+	}))
+	defer rt.Close()
+	dk, err := docker.New("tcp://" + strings.TrimPrefix(rt.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Agent{dk: dk, logger: log.New(io.Discard, "", 0), statsWake: make(chan struct{}, 1)}
+	if why := b.checkRuntime(context.Background(), true); why != "" || pings.Load() != 2 {
+		t.Fatalf("a ping that timed out once: %q after %d pings", why, pings.Load())
+	}
+}
+
+// An agent that starts (or restarts after an upgrade) while its runtime is down reports it
+// unhealthy from its first report: there is no slow ping to ride out. The upgrade's own report
+// says so too, so the server never takes the machine for healthy in between.
+func TestStartWithRuntimeDownReportsAtOnce(t *testing.T) {
+	var mu sync.Mutex
+	var got []api.HostStats
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var h api.HostStats
+		json.NewDecoder(r.Body).Decode(&h)
+		mu.Lock()
+		got = append(got, h)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	bd := &brokenDocker{arch: "amd64"}
+	bd.down.Store(true)
+	rt := httptest.NewServer(bd)
+	defer rt.Close()
+	dk, err := docker.New("tcp://" + strings.TrimPrefix(rt.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, dk: dk, mc: newMachineClient(srv.URL, "tok"),
+		logger: log.New(io.Discard, "", 0), healthEvery: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.awaitRuntime(ctx) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no report while waiting for the runtime")
+		}
+	}
+	cancel()
+	<-done
+	mu.Lock()
+	first := got[0]
+	mu.Unlock()
+	if !strings.Contains(first.RuntimeError, desktopDown) {
+		t.Fatalf("first report: runtime error %q", first.RuntimeError)
+	}
+	a.reportUpgrade(context.Background())
+	mu.Lock()
+	last := got[len(got)-1]
+	mu.Unlock()
+	if !strings.Contains(last.RuntimeError, desktopDown) {
+		t.Fatalf("the upgrade's report: runtime error %q", last.RuntimeError)
+	}
+}
+
+// An upgrade that starts while Run waits for the runtime builds its base loader while Run
+// learns the runtime's architecture (go test -race).
+func TestBaseLoaderWhileRuntimeArrives(t *testing.T) {
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, mc: newMachineClient("http://127.0.0.1:1", "tok"), logger: log.New(io.Discard, "", 0)}
+	done := make(chan struct{})
+	go func() { defer close(done); a.setRuntime(docker.Info{Architecture: "aarch64"}) }()
+	a.baseLoader(a.logf)
+	<-done
+	if bl := a.baseLoader(a.logf); bl.Arch != "arm64" {
+		t.Fatalf("arch %q", bl.Arch)
 	}
 }

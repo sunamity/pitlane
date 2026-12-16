@@ -600,6 +600,15 @@ func settingSizes(s *api.Settings) []sizeSetting {
 	}
 }
 
+// InfraRetries is the infra_retries setting: how many more times a job that hit an
+// infrastructure error runs, on other machines (0: off).
+func InfraRetries(s api.Settings) int {
+	if n := valid(s).InfraRetries; n != nil {
+		return *n
+	}
+	return api.DefaultInfraRetries
+}
+
 // MinFreeDisk is the min_free_disk setting in bytes (0: off).
 func MinFreeDisk(s api.Settings) int64 {
 	n, _ := api.ParseSize(valid(s).MinFreeDisk)
@@ -685,6 +694,12 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 		s.MemoryLimitFactor = &f
 	} else if f := *s.MemoryLimitFactor; f != 0 && (f < 1 || f > 10) {
 		errs = append(errs, fmt.Sprintf("memory_limit_factor %g must be 0 (declared limits) or between 1 and 10", f))
+	}
+	if s.InfraRetries == nil { // absent takes the default; 0 is a value (off)
+		n := api.DefaultInfraRetries
+		s.InfraRetries = &n
+	} else if n := *s.InfraRetries; n < 0 || n > 10 {
+		errs = append(errs, fmt.Sprintf("infra_retries %d must be 0 (off) to 10", n))
 	}
 	for _, d := range settingDurations(&s) {
 		if *d.v == "" {

@@ -56,6 +56,16 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(m.minFreeDisk, 15 * 1_073_741_824)
         XCTAssertEqual(m.diskState, DiskState.critical)
         XCTAssertEqual(Format.disks(h, state: m.diskState), "disk full: 4.3 GiB free · Mac 29 GiB free")
+        // The app's token paused and resumed it last; it is healthy and not quarantined.
+        XCTAssertEqual(m.stateBy, "menubar")
+        XCTAssertNotNil(m.stateAt)
+        XCTAssertNil(m.unhealthy)
+        XCTAssertNil(m.quarantine)
+        let sick = try JSONDecoder().decode(Machine.self, from: Data(#"{"name":"m","budget":{"cpus":1,"memory":"1GiB"},"state":"active","online":true,"unhealthy":"Docker not responding: connection refused","infra_errors":3,"quarantine":{"reason":"image pull: timeout","wait":"15m","trial":true}}"#.utf8))
+        XCTAssertEqual(sick.unhealthy, "Docker not responding: connection refused")
+        XCTAssertEqual(sick.infraErrors, 3)
+        XCTAssertEqual(sick.quarantine?.trial, true)
+        XCTAssertEqual(sick.quarantine?.wait, "15m")
         // An older server's machine has none of it.
         let old = try JSONDecoder().decode(Machine.self, from: Data(#"{"name":"m","budget":{"cpus":1,"memory":"1GiB"},"state":"active","online":true,"host":{"cpus":4}}"#.utf8))
         XCTAssertNil(old.diskState)

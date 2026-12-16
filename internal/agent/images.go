@@ -66,7 +66,7 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 	a, platform := j.a, j.a.platform
 	key, tag := b.Keys[platform], b.Tag(platform)
 	if key == "" {
-		return nil, fmt.Errorf("the job's build has no image key for this machine's platform %s", platform)
+		return nil, jobFault{fmt.Errorf("the job's build has no image key for this machine's platform %s", platform)}
 	}
 	mu := a.lockFor(a.imgLock, tag)
 	mu.Lock()
@@ -132,7 +132,7 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 				j.logf("%s; waiting for another machine to build %s", refusal, tag)
 			}
 			if time.Since(refusedSince) > a.noBuilderWait() {
-				return nil, fmt.Errorf("image %s is not built, and no machine that may build it did within %s (%s)", tag, a.noBuilderWait(), refusal)
+				return nil, jobFault{fmt.Errorf("image %s is not built, and no machine that may build it did within %s (%s)", tag, a.noBuilderWait(), refusal)}
 			}
 			select {
 			case <-ctx.Done():
@@ -378,12 +378,12 @@ func (j *job) buildImage(ctx context.Context, b *api.ImageBuild, key, tag, wsVol
 		case ctx.Err() != nil:
 			return nil, context.Cause(ctx)
 		case bctx.Err() != nil:
-			return nil, fmt.Errorf("image build failed: build_timeout of %s reached", timeout)
+			return nil, jobFault{fmt.Errorf("image build failed: build_timeout of %s reached", timeout)}
 		}
 		var de *docker.Error
 		if errors.As(err, &de) {
 			j.logf("image build failed after %s: %s", took, de.Message)
-			return nil, fmt.Errorf("image build failed: %s", de.Message)
+			return nil, jobFault{fmt.Errorf("image build failed: %s", de.Message)}
 		}
 		return nil, fmt.Errorf("build image %s: %w", tag, err)
 	}
@@ -447,7 +447,11 @@ func (j *job) withBuildContext(ctx context.Context, b *api.ImageBuild, wsVol str
 	}
 	src, err := a.dk.ContainerArchive(ctx, id, path.Join(pathWorkspace, b.Context)+"/.")
 	if err != nil {
-		return fmt.Errorf("build context %s: %w", b.Context, err)
+		err = fmt.Errorf("build context %s: %w", b.Context, err)
+		if docker.IsNotFound(err) { // no such directory in the repository
+			err = jobFault{err}
+		}
+		return err
 	}
 	defer src.Close()
 	var dockerfile []byte
@@ -468,13 +472,17 @@ func (j *job) withBuildContext(ctx context.Context, b *api.ImageBuild, wsVol str
 func (j *job) readWorkspaceFile(ctx context.Context, id, file string) ([]byte, error) {
 	rc, err := j.a.dk.ContainerArchive(ctx, id, path.Join(pathWorkspace, file))
 	if err != nil {
-		return nil, fmt.Errorf("dockerfile %s: %w", file, err)
+		err = fmt.Errorf("dockerfile %s: %w", file, err)
+		if docker.IsNotFound(err) {
+			err = jobFault{err}
+		}
+		return nil, err
 	}
 	defer rc.Close()
 	tr := tar.NewReader(rc)
 	h, err := tr.Next()
 	if err != nil || h.Typeflag != tar.TypeReg {
-		return nil, fmt.Errorf("dockerfile %s: not a regular file in the workspace", file)
+		return nil, jobFault{fmt.Errorf("dockerfile %s: not a regular file in the workspace", file)}
 	}
 	return io.ReadAll(io.LimitReader(tr, 1<<20))
 }

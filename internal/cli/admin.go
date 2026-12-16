@@ -275,13 +275,14 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	upgradeParallel := cf.Int("upgrade-parallel", 0, "machines that may upgrade at once (at least 1)")
 	cacheTTL := cf.String("cache-ttl", "", "how long a passed job answers later jobs with the same inputs, e.g. 7d (0 = no cache hits)")
 	minFreeDisk := cf.String("min-free-disk", "", "free disk a machine keeps for jobs; below it, it takes no new jobs, e.g. 15GiB (0 = off)")
+	infraRetries := cf.Int("infra-retries", -1, "run a job that hit an infrastructure error again on another machine up to N times (0 = off)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
 	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
 		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" || *respectHost != "" ||
 		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *cacheSyncMax != "" || *cacheEntryMax != "" || *buildLabels != "" ||
-		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != "" || *cacheTTL != "" || *minFreeDisk != ""
+		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != "" || *cacheTTL != "" || *minFreeDisk != "" || *infraRetries >= 0
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "" || *joinRequests != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
@@ -358,6 +359,9 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		if *overcommit != 0 {
 			s.CPUOvercommit = *overcommit
 		}
+		if *infraRetries >= 0 {
+			s.InfraRetries = infraRetries // the server validates
+		}
 		if err := c.Do(ctx, "settings.put", nil, nil, s, &s); err != nil {
 			return a.fail(cf.c, err)
 		}
@@ -383,6 +387,11 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stdout, "starve_after:  %s\nprofile_window: %d\nmemory_headroom: %g\nmemory_limit_factor: %s\ncpu_overcommit: %g\npack_window:   %d\nhold_max:      %s\nfair_halflife: %s\npreempt_after: %s\nbackfill:      %s\nrespect_host_memory: %s\njoin_requests: %s\nagent_upgrades: %s\nupgrade_parallel: %d\nmin_free_disk: %s\n",
 		dash(s.StarveAfter), s.ProfileWindow, s.MemoryHeadroom, limit, s.CPUOvercommit, s.PackWindow, dash(s.HoldMax), dash(s.FairHalflife), dash(s.PreemptAfter), dash(s.Backfill), dash(s.RespectHostMemory), dash(s.JoinRequests), dash(s.AgentUpgrades), s.UpgradeParallel, dash(s.MinFreeDisk))
+	retries := "-"
+	if n := s.InfraRetries; n != nil {
+		retries = strconv.Itoa(*n)
+	}
+	fmt.Fprintf(a.Stdout, "infra_retries: %s\n", retries)
 	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
 		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
 	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\ncache_ttl:     %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax), dash(s.CacheTTL))

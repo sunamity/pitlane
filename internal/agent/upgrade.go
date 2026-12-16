@@ -200,7 +200,11 @@ func (a *Agent) failUpgrade(version string, err error) {
 func (a *Agent) reportUpgrade(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if _, err := a.mc.Stats(ctx, api.HostStats{AgentVersion: Version, Upgrade: a.upgradeStatus()}); err != nil {
+	// What the regular reports say too: without it the server would take the machine for
+	// healthy and available until the next one.
+	h := api.HostStats{AgentVersion: Version, Upgrade: a.upgradeStatus(), Availability: a.availabilityStatus(),
+		RuntimeError: a.runtimeSickness()}
+	if _, err := a.mc.Stats(ctx, h); err != nil {
 		a.logf("upgrade: telling the server: %v", err)
 	}
 }

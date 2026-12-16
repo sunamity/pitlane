@@ -423,6 +423,7 @@ function eventText(e: PitlaneEvent): { title: React.ReactNode; note?: string; to
     case "job.started":
       return { title: <>Attempt {String(d.attempt)} started on <b className="font-medium">{e.machine}</b></>, tone: "live" }
     case "job.requeued":
+      if (d.infra) return { title: <>Infrastructure error on {e.machine}; retried on another machine</>, note: String(d.reason ?? ""), tone: "bad" }
       return { title: <>Requeued from {e.machine}</>, note: String(d.reason ?? ""), tone: "warn" }
     case "job.cancel_requested":
       return { title: <>Cancel requested{e.actor && <> by {e.actor}</>}</>, tone: "muted" }

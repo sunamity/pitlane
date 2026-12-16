@@ -15,21 +15,22 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from`
+	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from, infra_retries, infra_excluded`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
-	var spec, labels, stop, usage, image string
+	var spec, labels, stop, usage, image, excluded string
 	var exit, started, finished sql.NullInt64
 	var created, schedMem int64
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom, &j.InfraRetries, &excluded)
 	if err != nil {
 		return j, err
 	}
 	j.CancelReq, j.PreemptReq = stop == sched.StopCancel, stop == sched.StopPreempt
+	j.InfraExcluded = fromJSON[[]string](excluded)
 	if schedCPUs > 0 {
 		j.SchedCost = &api.Resources{CPUs: schedCPUs, Memory: schedMem}
 	}
@@ -381,13 +382,16 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec,
 	cpus, mem := spec.Total()
 	j := sched.Job{Need: sched.SchedCost(sched.Resources{CPUs: cpus, Mem: mem}, est[key]), Class: spec.Cost.Class, Requires: spec.Requires}
 	st := &sched.State{Policy: set.Policy}
-	host := hostInput{away: t.s.ownerAway(org, t.now)} // the views are fresh: their jobs' current memory too
+	host := hostInput{away: t.s.ownerAway(org, t.now), sick: t.s.unhealthy(org, t.now)} // the views are fresh: their jobs' current memory too
 	host.disk, _ = t.s.diskShort(org, t.now, set.MinFreeDisk)
 	if set.HostMemory {
 		host.avail, _ = t.s.hostMem(org, t.now)
 	}
 	for _, name := range waiting {
-		if _, short := host.disk[name]; short {
+		if _, short := host.disk[name]; short || host.sick[name] != "" {
+			continue
+		}
+		if v, ok := views[name]; ok && v.quar.holds(t.now) {
 			continue
 		}
 		if v, ok := views[name]; ok && !host.away[name] {
@@ -396,6 +400,7 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec,
 				m.Running = append(m.Running, row.run)
 			}
 			host.apply(&m)
+			v.quar.apply(&m, t.now)
 			st.Machines = append(st.Machines, m)
 		}
 	}

@@ -96,20 +96,23 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		}
 	}
 	if len(online) == 0 {
-		if r := s.diskShort(j); r != "" {
+		if r := s.heldBack(j); r != "" {
 			return r
 		}
 		return "no machine online"
 	}
 	var labelled []*Machine
 	for _, m := range online {
-		if hasLabels(m.Labels, j.Requires) {
+		if j.May(m) {
 			labelled = append(labelled, m)
 		}
 	}
 	if len(labelled) == 0 {
-		if r := s.diskShort(j); r != "" {
+		if r := s.heldBack(j); r != "" {
 			return r
+		}
+		if slices.ContainsFunc(online, func(m *Machine) bool { return hasLabels(m.Labels, j.Requires) }) {
+			return "failed on " + strings.Join(j.Exclude, ", ") + " with an infrastructure error; waiting for another machine"
 		}
 		for _, l := range j.Requires {
 			if !slices.ContainsFunc(online, func(m *Machine) bool { return slices.Contains(m.Labels, l) }) {
@@ -126,7 +129,7 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		ever = ever || fitsIn(c, j.Need)
 	}
 	if !ever {
-		if r := s.diskShort(j); r != "" {
+		if r := s.heldBack(j); r != "" {
 			return r
 		}
 		if j.Need.CPUs > biggest.CPUs+cpuEpsilon {
@@ -183,13 +186,20 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 	return ""
 }
 
-// diskShort names a machine that could run j but for its low disk, "" if none: the reason j
-// waits when no machine that is online could run it.
-func (s *State) diskShort(j Job) string {
+// heldBack names a machine that could run j but for its low disk, its broken container runtime or
+// its quarantine (Machine.Held), "" if none: the reason j waits when no machine that is online
+// could run it.
+func (s *State) heldBack(j Job) string {
 	for k := range s.Machines {
 		m := &s.Machines[k]
-		if d := m.DiskShort; d != nil && m.State == Active && hasLabels(m.Labels, j.Requires) && fitsIn(s.capacity(m), j.Need) {
+		if m.State != Active || !j.May(m) || !fitsIn(s.capacity(m), j.Need) {
+			continue
+		}
+		if d := m.DiskShort; d != nil {
 			return fmt.Sprintf("%s has %s free disk, needs %s", m.Name, api.FormatMem(max(d.Free, 0)), api.FormatMem(d.Floor))
+		}
+		if m.Held != "" {
+			return m.Held
 		}
 	}
 	return ""

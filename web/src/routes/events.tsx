@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils"
 const GROUPS: { key: string; label: string; types: string[] }[] = [
   { key: "jobs", label: "Jobs", types: ["job.queued", "job.started", "job.requeued", "job.finished", "job.cancel_requested", "job.prioritized", "job.preempted"] },
   { key: "finished", label: "Finished", types: ["job.finished"] },
-  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.budget", "machine.disk_low", "machine.disk_ok", "machine.removed"] },
+  { key: "machines", label: "Machines", types: ["machine.joined", "machine.invited", "machine.requested", "machine.approved", "machine.rejected", "machine.state", "machine.budget", "machine.disk_low", "machine.disk_ok", "machine.unhealthy", "machine.healthy", "machine.quarantined", "machine.unquarantined", "machine.removed"] },
   { key: "config", label: "Projects & settings", types: ["project.applied", "settings.changed"] },
   { key: "tokens", label: "Tokens", types: ["token.created", "token.revoked"] },
 ]
@@ -65,6 +65,14 @@ function describe(e: PitlaneEvent) {
       return <><b className="font-medium">{e.machine}</b> is low on disk{typeof d.disk_free === "number" ? `: ${formatDiskGiB(d.disk_free)} GiB free` : ""}{typeof d.min_free_disk === "number" ? `, below ${formatDiskGiB(d.min_free_disk)} GiB` : ""}; takes no new jobs</>
     case "machine.disk_ok":
       return <><b className="font-medium">{e.machine}</b> has disk space again{typeof d.disk_free === "number" ? `: ${formatDiskGiB(d.disk_free)} GiB free` : ""}</>
+    case "machine.unhealthy":
+      return <><b className="font-medium">{e.machine}</b> is unhealthy{d.reason ? `: ${String(d.reason)}` : ""}; takes no jobs</>
+    case "machine.healthy":
+      return <><b className="font-medium">{e.machine}</b> is healthy again</>
+    case "machine.quarantined":
+      return <>quarantined <b className="font-medium">{e.machine}</b> for {String(d.wait ?? "")} after {String(d.errors ?? "")} infrastructure errors in a row{d.reason ? `: ${String(d.reason)}` : ""}</>
+    case "machine.unquarantined":
+      return <>lifted the quarantine of <b className="font-medium">{e.machine}</b>{d.reason ? ` (${String(d.reason)})` : ""}</>
     case "machine.joined":
       return <><b className="font-medium">{e.machine}</b> joined{d.platform ? ` (${String(d.platform)})` : ""}</>
     case "machine.invited":

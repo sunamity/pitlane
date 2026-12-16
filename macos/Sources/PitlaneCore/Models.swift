@@ -182,6 +182,15 @@ public struct Machine: Codable, Equatable, Identifiable, Sendable {
     /// from older servers, when the floor is off, and while there is room.
     public var minFreeDisk: Int64?
     public var diskState: String?
+    /// Why the machine takes no jobs while its container runtime does not answer ("Docker not
+    /// responding: …"). Absent while healthy and from older servers.
+    public var unhealthy: String?
+    /// Infrastructure errors in a row, and the quarantine they put the machine in.
+    public var infraErrors: Int?
+    public var quarantine: Quarantine?
+    /// Who last paused, drained or resumed the machine, and when.
+    public var stateBy: String?
+    public var stateAt: Date?
 
     public var id: String { name }
 
@@ -192,6 +201,10 @@ public struct Machine: Codable, Equatable, Identifiable, Sendable {
         case lastSeen = "last_seen"
         case minFreeDisk = "min_free_disk"
         case diskState = "disk_state"
+        case unhealthy, quarantine
+        case infraErrors = "infra_errors"
+        case stateBy = "state_by"
+        case stateAt = "state_at"
     }
 
     public init(name: String, budget: Budget, state: String, online: Bool, jobs: [String]? = nil) {
@@ -204,6 +217,22 @@ public struct Machine: Codable, Equatable, Identifiable, Sendable {
 
     /// Takes no new jobs: paused or draining.
     public var isPaused: Bool { state == MachineState.paused || state == MachineState.draining }
+}
+
+/// A machine held back after infrastructure errors in a row. Until it, the machine takes no
+/// jobs; after it, one trial job (trial), which lifts the quarantine once its command starts.
+public struct Quarantine: Codable, Equatable, Sendable {
+    public var reason: String?
+    public var since: Date?
+    public var until: Date?
+    public var wait: String?
+    public var trial: Bool?
+
+    public init(reason: String? = nil, until: Date? = nil, trial: Bool? = nil) {
+        self.reason = reason
+        self.until = until
+        self.trial = trial
+    }
 }
 
 public struct WorkAgent: Codable, Equatable, Sendable {
@@ -354,6 +383,10 @@ public enum EventType {
     public static let machineBudget = "machine.budget"
     public static let machineDiskLow = "machine.disk_low"
     public static let machineDiskOK = "machine.disk_ok"
+    public static let machineUnhealthy = "machine.unhealthy"
+    public static let machineHealthy = "machine.healthy"
+    public static let machineQuarantined = "machine.quarantined"
+    public static let machineUnquarantined = "machine.unquarantined"
     public static let approvalRequested = "approval.requested"
     public static let approvalWithdrawn = "approval.withdrawn"
     public static let approvalDecided = "approval.decided"
@@ -366,6 +399,7 @@ public enum EventType {
     public static let followed = [
         jobQueued, jobStarted, jobRequeued, jobFinished, jobCancelRequested, jobPreempted,
         machineJoined, machineState, machineRemoved, machineBudget, machineDiskLow, machineDiskOK,
+        machineUnhealthy, machineHealthy, machineQuarantined, machineUnquarantined,
         approvalRequested, approvalWithdrawn, approvalDecided, attachmentAdded, attachmentDeleted,
         workUpdated, tokenRevoked,
     ]

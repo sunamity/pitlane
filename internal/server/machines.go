@@ -499,6 +499,15 @@ func checkHostStats(h *api.HostStats) error {
 		h.MemUsed != nil && *h.MemUsed < 0 || h.DiskFree != nil && *h.DiskFree < 0 || h.HostDiskFree != nil && *h.HostDiskFree < 0 {
 		return api.E(api.CodeBadRequest, "", "host stats: sizes and counts must not be negative")
 	}
+	if len(h.RuntimeError) > api.RuntimeErrorMax {
+		h.RuntimeError = strings.ToValidUTF8(h.RuntimeError[:api.RuntimeErrorMax], "")
+	}
+	h.RuntimeError = strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, h.RuntimeError)
 	if len(h.HostDiskName) > 32 || strings.ContainsFunc(h.HostDiskName, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return api.E(api.CodeBadRequest, "", "host stats: host_disk_name must be at most 32 printable characters")
 	}

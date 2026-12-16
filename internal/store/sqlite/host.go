@@ -42,16 +42,47 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	// the floor or rose above it.
 	owner := (had && prev.Availability != nil) != (h.Availability != nil)
 	disk := (had && diskShortOf(prev, floor, now) != nil) != (diskShortOf(h, floor, now) != nil)
-	wake := owner || disk || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
-	if owner || disk {
+	// Its container runtime stopped working or works again.
+	sick := (had && sickOf(prev, now) != "") != (h.RuntimeError != "")
+	wake := owner || disk || sick || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	if owner || disk || sick {
 		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
 	}
 	was, known := s.low[org][name]
+	wasSick, knownSick := s.sick[org][name]
 	s.mu.Unlock()
 	if wake {
 		s.schedNotify.Broadcast()
 	}
-	return s.latchDisk(ctx, org, name, h, floor, was, known)
+	if h.RuntimeError != "" {
+		if err := s.reported(ctx, org, name); err != nil {
+			return err
+		}
+	}
+	if err := s.latchDisk(ctx, org, name, h, floor, was, known); err != nil {
+		return err
+	}
+	return s.latchHealth(ctx, org, name, h, wasSick, knownSick)
+}
+
+// reported counts a report of an unhealthy machine as a call from it: its agent asks for no
+// jobs while its runtime is down, but reports every HostStatsInterval, so it stays online, held
+// back and shown as unhealthy, not gone. Only then: the server holds such a machine anyway, while
+// a healthy one that reports but does not poll (its polls fail) must go offline for the
+// scheduler. Back online is a scheduling change, as for a lease poll (TouchMachine).
+func (s *Store) reported(ctx context.Context, org, name string) error {
+	return s.tx(ctx, func(t *txn) error {
+		var last int64
+		err := t.QueryRowContext(ctx, `SELECT last_seen FROM machines WHERE org = ? AND name = ?`, org, name).Scan(&last)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // removed meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		t.sched = t.now.Sub(fromMs(last)) >= store.OnlineWindow
+		return t.seen(ctx, org, name)
+	})
 }
 
 // diskLatch is whether a machine's disk counts as low after a sample with free bytes free (nil:
@@ -239,5 +270,6 @@ func (s *Store) forgetHost(org, name string) {
 	s.mu.Lock()
 	delete(s.host[org], name)
 	delete(s.low[org], name)
+	delete(s.sick[org], name)
 	s.mu.Unlock()
 }

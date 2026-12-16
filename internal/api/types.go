@@ -370,7 +370,15 @@ type Settings struct {
 	// its latest host sample) it takes no new jobs, and its agent prunes its unused volumes and
 	// images early. Default "15GiB"; "0" turns it off.
 	MinFreeDisk string `json:"min_free_disk"`
+	// InfraRetries is how many more times a job that hit an infrastructure error (its machine's
+	// container runtime, image or service start failed before its command ran; Report.Infra) is
+	// run again automatically, each time on a machine that has not failed it so. Absent: 2; 0
+	// turns it off. Such retries do not count against max_attempts.
+	InfraRetries *int `json:"infra_retries"`
 }
+
+// DefaultInfraRetries is the infra_retries setting when absent.
+const DefaultInfraRetries = 2
 
 // ---- jobs ----
 
@@ -491,6 +499,11 @@ type Job struct {
 	// requeued (not counted against max_attempts). From then on it is scheduled at its declared
 	// memory.
 	OOMRetries int `json:"oom_retries,omitempty"`
+	// InfraRetries is how many times it was run again after an infrastructure error (not counted
+	// against max_attempts); InfraExcluded the machines that failed it so, which it no longer
+	// goes to.
+	InfraRetries  int      `json:"infra_retries,omitempty"`
+	InfraExcluded []string `json:"infra_excluded,omitempty"`
 	// WaitReason says why a queued job has not started, e.g. "needs 5 CPU", "held for #3".
 	WaitReason string `json:"wait_reason,omitempty"`
 	// EstimatedStart is when a queued job is predicted to start, if the running jobs' durations
@@ -660,7 +673,41 @@ type Machine struct {
 	// Absent while there is room or nothing fresh to compare.
 	MinFreeDisk int64  `json:"min_free_disk,omitempty"`
 	DiskState   string `json:"disk_state,omitempty"`
+	// Unhealthy says why the machine's container runtime does not work (e.g. "Docker not
+	// responding: ..."), by its latest fresh host sample: it takes no jobs until a check passes.
+	// Absent while healthy, or with no fresh sample.
+	Unhealthy string `json:"unhealthy,omitempty"`
+	// InfraErrors counts its infrastructure errors in a row (Report.Infra), any jobs; a command
+	// that starts resets it. Absent at 0.
+	InfraErrors int `json:"infra_errors,omitempty"`
+	// Quarantine is set after QuarantineAfter infrastructure errors in a row: it takes no jobs
+	// until Quarantine.Until, then one trial job (Quarantine.Trial). Absent when not quarantined.
+	Quarantine *Quarantine `json:"quarantine,omitempty"`
+	// StateBy and StateAt are who last set its state (paused, resumed, drained) and when; absent
+	// when nobody has since it joined.
+	StateBy string     `json:"state_by,omitempty"`
+	StateAt *time.Time `json:"state_at,omitempty"`
 }
+
+// Quarantine is a machine kept from jobs after infrastructure errors in a row.
+type Quarantine struct {
+	Reason string    `json:"reason"` // the last infrastructure error
+	Since  time.Time `json:"since"`
+	// Until is when it gets one trial job: if that job's command starts, the quarantine lifts;
+	// another infrastructure error doubles the wait (QuarantineFirst, at most QuarantineMax).
+	Until time.Time `json:"until"`
+	Wait  string    `json:"wait"` // the current wait, e.g. "15m"
+	// Trial is set once Until has passed: its next job is the trial (taken while it runs no job).
+	Trial bool `json:"trial,omitempty"`
+}
+
+// Quarantine thresholds: QuarantineAfter infrastructure errors in a row quarantine a machine for
+// QuarantineFirst; each failed trial doubles that, up to QuarantineMax.
+const (
+	QuarantineAfter = 3
+	QuarantineFirst = 15 * time.Minute
+	QuarantineMax   = 2 * time.Hour
+)
 
 // The disk states of a machine (Machine.DiskState).
 const (
@@ -736,7 +783,13 @@ type HostStats struct {
 	// Availability is set while the machine's owner keeps it from taking jobs (a pause, or
 	// outside their schedule: availability.yaml on the machine).
 	Availability *Availability `json:"availability,omitempty"`
+	// RuntimeError is set while the agent's check of its container runtime fails (it then polls
+	// for no jobs), e.g. "Docker not responding: ...". At most RuntimeErrorMax bytes.
+	RuntimeError string `json:"runtime_error,omitempty"`
 }
+
+// RuntimeErrorMax bounds HostStats.RuntimeError.
+const RuntimeErrorMax = 512
 
 // Availability is why a machine takes no jobs by its owner's choice.
 type Availability struct {
@@ -827,6 +880,12 @@ type Report struct {
 	Outputs  map[string][]byte `json:"outputs,omitempty"`
 	Usage    *JobUsage         `json:"usage,omitempty"` // measured usage of this attempt
 	Image    *JobImage         `json:"image,omitempty"` // where the built image came from
+	// Infra marks an error as the machine's, not the job's: it happened before the job's command
+	// started (the container runtime, the helper or job image, the checkout, starting services)
+	// and is not one the job causes itself (an image that does not exist, a failing build, a
+	// service that never gets ready). The server runs such a job again on another machine
+	// (infra_retries) and counts it toward the machine's quarantine. Only with state error.
+	Infra bool `json:"infra,omitempty"`
 }
 
 // ---- tokens ----
@@ -861,13 +920,22 @@ const (
 	EvMachineBudget      = "machine.budget" // a budget was set on the server or reset (machines.set_budget)
 	// A machine's disk for jobs fell below min_free_disk, and later had room again (above the
 	// floor by DiskRecoverMargin, so a disk hovering at the floor does not flap).
-	EvMachineDiskLow  = "machine.disk_low"
-	EvMachineDiskOK   = "machine.disk_ok"
-	EvProjectApplied  = "project.applied"
-	EvSettingsChanged = "settings.changed"
-	EvSavingsChanged  = "savings.changed" // savings.config_put
-	EvTokenCreated    = "token.created"
-	EvTokenRevoked    = "token.revoked"
+	EvMachineDiskLow = "machine.disk_low"
+	EvMachineDiskOK  = "machine.disk_ok"
+	// A machine's container runtime stopped answering its agent's check, and answered again
+	// (HostStats.RuntimeError; told once per change, kept across server restarts).
+	EvMachineUnhealthy = "machine.unhealthy"
+	EvMachineHealthy   = "machine.healthy"
+	// A machine was quarantined after infrastructure errors in a row (again, with a longer wait,
+	// when its trial job failed so too), and the quarantine lifted (a command started there, or
+	// someone resumed it).
+	EvMachineQuarantined   = "machine.quarantined"
+	EvMachineUnquarantined = "machine.unquarantined"
+	EvProjectApplied       = "project.applied"
+	EvSettingsChanged      = "settings.changed"
+	EvSavingsChanged       = "savings.changed" // savings.config_put
+	EvTokenCreated         = "token.created"
+	EvTokenRevoked         = "token.revoked"
 )
 
 // Event is one line of the stream (SSE `GET /v1/events?since=`; `id:` is Seq) and of the audit log.
