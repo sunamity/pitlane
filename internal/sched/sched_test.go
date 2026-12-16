@@ -723,6 +723,24 @@ func TestExplain(t *testing.T) {
 	if d := state(plain, []Machine{mach("m1", 8, 8), mach("m2", 8, 8)}, ex).Pick("m2"); !d.OK || d.Job.ID != "x" {
 		t.Errorf("another machine: %+v", d)
 	}
+	// Held for its release: never placed there; the reason names only the held machines that
+	// are online and could run it.
+	hj := qj("h", 0, 1, res(1, 1))
+	hj.Held = []string{"m1", "gone", "linuxonly"}
+	lin := mach("linuxonly", 8, 8)
+	lin.Labels = []string{"linux"}
+	hj.Requires = []string{"mac"}
+	mac1 := mach("m1", 8, 8)
+	mac1.Labels = []string{"mac"}
+	gone := mach("gone", 8, 8)
+	gone.Labels, gone.Online = []string{"mac"}, false
+	st = state(plain, []Machine{mac1, gone, lin}, hj)
+	if d := st.Pick("m1"); d.OK {
+		t.Errorf("picked on a held machine: %+v", d)
+	}
+	if r := st.Explain()["h"].Reason; r != "waiting for m1 to upgrade: its release may not build the job's image" {
+		t.Errorf("held: %q", r)
+	}
 }
 
 func TestLearn(t *testing.T) {

@@ -64,9 +64,10 @@ type base struct {
 	queue    []sched.Job
 	declared map[string]sched.Resources // queued job -> declared cost
 	est      map[string]*sched.Estimate
-	warm     map[string]map[string]time.Time // machine -> project -> last finished (within warmWindow of loading)
-	running  []sched.Use                     // running jobs, for fair share
-	ended    map[string]fairRow              // decayed usage of ended attempts
+	warm     map[string]map[string]time.Time         // machine -> project -> last finished (within warmWindow of loading)
+	running  []sched.Use                             // running jobs, for fair share
+	ended    map[string]fairRow                      // decayed usage of ended attempts
+	holds    map[string]map[string]store.ReleaseHold // queued job -> machine -> release hold
 }
 
 type fairRow struct {
@@ -147,7 +148,33 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 		}
 		hostStale = earliest(hostStale, memStale)
 	}
-	return b.state(t.now, seen, t.s.waiting(org), h), b, hostStale, nil
+	st = b.state(t.now, seen, t.s.waiting(org), h)
+	for i := range st.Queue { // the clone's jobs: the cached ones stay as loaded
+		if hs := b.holds[st.Queue[i].ID]; len(hs) > 0 {
+			st.Queue[i].Held = t.s.activeHolds(org, hs, b.views, b.settings, t.now)
+		}
+	}
+	return st, b, hostStale, nil
+}
+
+// activeHolds is the machines a job is held from now (store.ReleaseHold): each still runs the
+// version it handed the job back on, the hold is younger than store.ReleaseHoldMax, and an upgrade
+// of it is still coming (agent_upgrades on, and UpgradeComing). Any other hold is over: the job
+// may go to that machine again, and ends as an infrastructure error there if it still mismatches.
+// Evaluated for every decision, so a change of the server's release or of a machine's rollout
+// needs no scheduling change.
+func (s *Store) activeHolds(org string, holds map[string]store.ReleaseHold, views map[string]*machineView, set api.Settings, now time.Time) []string {
+	var out []string
+	for _, m := range slices.Sorted(maps.Keys(holds)) {
+		h, v := holds[m], views[m]
+		switch {
+		case v == nil, v.api.Version != h.Version, now.Sub(fromMs(h.Since)) >= store.ReleaseHoldMax,
+			set.AgentUpgrades == "off", s.coming != nil && !s.coming(org, m, h.Version):
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // hostInput is what the hosts' samples add to a decision: per machine with a fresh sample, the
@@ -290,12 +317,11 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 		}
 		j.Queued, j.Requires, j.Timeout = fromMs(queued), fromJSON[[]string](requires), time.Duration(timeout)*time.Second
 		j.Exclude = fromJSON[[]string](excluded)
-		// Held from a machine that handed it back for its release until it runs another one.
-		held := fromJSON[map[string]string](holds)
-		for _, m := range slices.Sorted(maps.Keys(held)) {
-			if v := views[m]; v != nil && v.api.Version == held[m] {
-				j.Held = append(j.Held, m)
+		if h := fromJSON[map[string]store.ReleaseHold](holds); len(h) > 0 {
+			if b.holds == nil {
+				b.holds = map[string]map[string]store.ReleaseHold{}
 			}
+			b.holds[j.ID] = h
 		}
 		b.queue = append(b.queue, j)
 		b.declared[j.ID], keyOf[j.ID], atDeclared[j.ID] = j.Need, key, oom

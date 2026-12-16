@@ -176,6 +176,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		LogDir:  filepath.Join(opts.DataDir, "logs"),
 		Now:     opts.Now,
 		Waiting: s.waitingMachines,
+		// Release holds last while the machine's upgrade is coming.
+		UpgradeComing: s.upgradeComingFor,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening the database: %w", err)

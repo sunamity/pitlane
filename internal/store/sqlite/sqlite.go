@@ -28,6 +28,9 @@ type Options struct {
 	LogDir  string            // job logs: <LogDir>/<org>/<job>.log
 	Now     func() time.Time  // clock; tests inject a fake one
 	Waiting store.WaitingFunc // machines with an open lease poll (nil: none)
+	// UpgradeComing says whether a machine's upgrade is coming, for release holds (nil: while
+	// agent_upgrades is on).
+	UpgradeComing store.UpgradeComingFunc
 }
 
 type Store struct {
@@ -35,6 +38,7 @@ type Store struct {
 	logDir      string
 	now         func() time.Time
 	waiting     store.WaitingFunc
+	coming      store.UpgradeComingFunc
 	notify      *store.Notifier // every change
 	schedNotify *store.Notifier // scheduling changes
 
@@ -189,7 +193,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	if o.Waiting == nil {
 		o.Waiting = func(string) []string { return nil }
 	}
-	s := &Store{db: db, logDir: o.LogDir, now: o.Now, waiting: o.Waiting, notify: store.NewNotifier(),
+	s := &Store{db: db, logDir: o.LogDir, now: o.Now, waiting: o.Waiting, coming: o.UpgradeComing, notify: store.NewNotifier(),
 		schedNotify: store.NewNotifier(), cache: map[string]*schedCache{}, host: map[string]map[string]api.HostStats{}, low: map[string]map[string]bool{},
 		sick: map[string]map[string]bool{}}
 	if err := s.init(ctx); err != nil {
@@ -316,8 +320,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Retries after infrastructure errors, and the machines that failed the job so (JSON list).
 	{"jobs", "infra_retries", "INTEGER NOT NULL DEFAULT 0", ""},
 	{"jobs", "infra_excluded", "TEXT NOT NULL DEFAULT ''", ""},
-	// Machines the job is held from until they run another release (JSON: machine -> the version
-	// it ran when it handed the job back, api.YieldRelease).
+	// Machines the job is held from until they run another release (JSON: machine ->
+	// store.ReleaseHold, api.YieldRelease).
 	{"jobs", "release_holds", "TEXT NOT NULL DEFAULT ''", ""},
 }
 

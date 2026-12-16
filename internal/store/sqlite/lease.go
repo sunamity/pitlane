@@ -211,6 +211,17 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			if l.job.CancelReq { // a cancel wins
 				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
 			}
+			if r.Reason == api.YieldRelease {
+				// A hold that ran out (store.ReleaseHoldMax) and its machine still cannot build the
+				// image: an infrastructure error, which tries another machine or ends the job.
+				version, err := t.expiredHold(ctx, l.job, machine)
+				if err != nil {
+					return err
+				}
+				if version != "" {
+					return t.infraError(ctx, l.job, machine, fmt.Sprintf("this machine's release (%s) may not build the job's image, which is keyed for another release's base, and it did not upgrade within %s", version, store.ReleaseHoldMax), false)
+				}
+			}
 			return t.yielded(ctx, l.job, machine, r.Reason)
 		}
 		if r.State == api.StatePreempted {
@@ -412,6 +423,24 @@ func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error
 	return t.emit(ctx, jobEvent(api.EvJobPreempted, actor, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
 }
 
+// expiredHold returns the machine's version when the job has a release hold on it for that
+// version older than store.ReleaseHoldMax, else "".
+func (t *txn) expiredHold(ctx context.Context, j api.Job, machine string) (string, error) {
+	var version, holds string
+	if err := t.QueryRowContext(ctx, `SELECT m.version, j.release_holds FROM machines m, jobs j WHERE m.org = ? AND m.name = ? AND j.id = ?`,
+		j.Org, machine, j.ID).Scan(&version, &holds); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	h, ok := fromJSON[map[string]store.ReleaseHold](holds)[machine]
+	if !ok || h.Version != version || t.now.Sub(fromMs(h.Since)) < store.ReleaseHoldMax {
+		return "", nil
+	}
+	return version, nil
+}
+
 // yielded requeues a job its machine stopped for the machine's owner (a pause or the end of a
 // schedule window). Like a preemption, the attempt does not count against max_attempts.
 func (t *txn) yielded(ctx context.Context, j api.Job, machine, reason string) error {
@@ -432,11 +461,13 @@ func (t *txn) yielded(ctx context.Context, j api.Job, machine, reason string) er
 			j.Org, machine, j.ID).Scan(&version, &holds); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		held := fromJSON[map[string]string](holds)
+		held := fromJSON[map[string]store.ReleaseHold](holds)
 		if held == nil {
-			held = map[string]string{}
+			held = map[string]store.ReleaseHold{}
 		}
-		held[machine] = version
+		if h, ok := held[machine]; !ok || h.Version != version { // a hold's age counts from its first hand-back
+			held[machine] = store.ReleaseHold{Version: version, Since: ms(t.now)}
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET release_holds = ? WHERE id = ?`, toJSON(held), j.ID); err != nil {
 			return err
 		}

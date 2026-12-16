@@ -40,6 +40,25 @@ type Submission struct {
 // submissions need one.
 type WaitingFunc func(org string) []string
 
+// UpgradeComingFunc reports whether a machine of an org that runs version will be upgraded to
+// the server's release: the release is known, newer than version and runnable by the server, and
+// the machine's upgrade to it has not failed. agent_upgrades is the store's own (settings). A
+// store asks it for every decision about a job held from the machine (ReleaseHold), so it must
+// not call the store.
+type UpgradeComingFunc func(org, machine, version string) bool
+
+// ReleaseHold is a machine a job waits to upgrade: its release may not build the job's image
+// (api.YieldRelease). The scheduler does not offer the job to that machine while it still runs
+// Version, an upgrade of it is coming and the hold is younger than ReleaseHoldMax.
+type ReleaseHold struct {
+	Version string `json:"version"`
+	Since   int64  `json:"since"` // ms
+}
+
+// ReleaseHoldMax bounds a release hold: past it the job may go to the machine again (and ends
+// as an infrastructure error there if its release still may not build the image).
+const ReleaseHoldMax = 3 * api.UpgradeRetry
+
 // Store is the persistent state of one server.
 type Store interface {
 	// Tokens. Only hashes are stored; the caller generates secrets.

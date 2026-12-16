@@ -958,12 +958,19 @@ echo "service cache: $(cat /svc-data/from-svc) $(cat /svc-shared/from-svc)"`,
 		}
 	}
 
+	// The hog allocates 160 MiB in a child, so the kernel kills dd, not the shell. Docker sets a
+	// container's OOMKilled flag from an event that can come after a container that exits at once
+	// is already gone (a CI flake: G2 then read "exited before it was ready (exit 137)"); the
+	// shell lingers a second before it exits with dd's status, as a real service's supervisor
+	// would, so the flag is recorded.
+	hogScript := "dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || { s=$?; sleep 1; exit $s; }; exec sleep 3600"
+
 	// G: scheduled at 64 MiB of its declared memory with memory_limit_factor 1.5, the service is
 	// limited to 96 MiB. It allocates 160 MiB before it listens: the kernel kills it, and the
 	// job is reported oom (the server runs it again at its declared memory), not error.
 	jobG := h.fs.add("job-g", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
 		Services: map[string]api.Service{"hog": {Image: "alpine:3.20",
-			Command: []string{"sh", "-c", "dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || exit $?; exec sleep 3600"},
+			Command: []string{"sh", "-c", hogScript},
 			Cost:    &api.Cost{CPUs: 0.25, Memory: "256MiB"},
 			Ready:   &api.Ready{TCP: 8080, Timeout: "60s", Interval: "200ms"}}},
 		Cost: small, TimeoutSec: 120}, h.commit, func(j *fakeJob) {
@@ -980,7 +987,7 @@ echo "service cache: $(cat /svc-data/from-svc) $(cat /svc-shared/from-svc)"`,
 	// out of memory.
 	jobG2 := h.fs.add("job-g2", api.JobSpec{Image: "alpine:3.20", Command: "echo should-not-run",
 		Services: map[string]api.Service{"hog": {Image: "alpine:3.20",
-			Command: []string{"sh", "-c", "dd if=/dev/zero of=/dev/null bs=160M count=1 2>/dev/null || exit $?; exec sleep 3600"},
+			Command: []string{"sh", "-c", hogScript},
 			Cost:    &api.Cost{CPUs: 0.25, Memory: "64MiB"},
 			Ready:   &api.Ready{TCP: 8080, Timeout: "60s", Interval: "200ms"}}},
 		Cost: small, TimeoutSec: 120}, h.commit, nil)

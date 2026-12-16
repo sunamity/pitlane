@@ -617,7 +617,7 @@ func (s *Server) releaseHandBack(ctx context.Context, org, machine, lease string
 			}
 		}
 	}
-	if s.upgradeComing(ctx, org, version) {
+	if s.upgradeComing(ctx, org, machine, version) {
 		return api.Report{State: api.StateYielded, Reason: api.YieldRelease}
 	}
 	reason := rep.Reason

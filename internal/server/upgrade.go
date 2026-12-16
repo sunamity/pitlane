@@ -17,6 +17,10 @@ const upgradeStale = 4 * api.HostStatsInterval
 type rollout struct {
 	mu sync.Mutex
 	m  map[string]*rolloutEntry // "org/machine"
+	// failed is "org/machine" -> the release its upgrade to failed (UpgradeFailed), apart from
+	// mu: the store asks upgradeComingFor while it holds the database, and upgradeFor holds mu
+	// while it calls the store.
+	failed sync.Map
 }
 
 type rolloutEntry struct {
@@ -40,14 +44,28 @@ func (s *Server) releaseVersion() string {
 }
 
 // upgradeComing reports whether a machine on version will be upgraded to the server's release:
-// one is known and newer, and agent_upgrades is on (it may still wait for its turn, or retry).
-func (s *Server) upgradeComing(ctx context.Context, org, version string) bool {
-	target := s.releaseVersion()
-	if c, ok := api.CompareVersions(target, version); target == "" || !ok || c <= 0 {
+// upgradeComingFor, and agent_upgrades is on (it may still wait for its turn).
+func (s *Server) upgradeComing(ctx context.Context, org, machine, version string) bool {
+	if !s.upgradeComingFor(org, machine, version) {
 		return false
 	}
 	set, err := s.store.Settings(ctx, org)
 	return err == nil && set.AgentUpgrades == "on"
+}
+
+// upgradeComingFor is the store's UpgradeComingFunc: a release is known that the server runs
+// (releaseVersion: none while the fetched one is newer than the server), it is newer than
+// version, and the machine's upgrade to it has not failed (it would be tried again only after
+// api.UpgradeRetry, and may fail again). It never calls the store.
+func (s *Server) upgradeComingFor(org, machine, version string) bool {
+	target := s.releaseVersion()
+	if c, ok := api.CompareVersions(target, version); target == "" || !ok || c <= 0 {
+		return false
+	}
+	if v, ok := s.rollout.failed.Load(org + "/" + machine); ok && v == target {
+		return false
+	}
+	return true
 }
 
 // upgradeFor decides whether the reporting machine upgrades now, given its report, and records
@@ -67,8 +85,16 @@ func (s *Server) upgradeFor(ctx context.Context, org, machine string, h api.Host
 	cmp, ok := api.CompareVersions(target, h.AgentVersion)
 	if target == "" || !ok || cmp <= 0 {
 		delete(r.m, key) // up to date, a development build, or no release known
+		r.failed.Delete(key)
 		return nil
 	}
+	defer func() { // what upgradeComingFor reads
+		if e := r.m[key]; e != nil && e.State == api.UpgradeFailed {
+			r.failed.Store(key, e.Version)
+		} else {
+			r.failed.Delete(key)
+		}
+	}()
 	set, err := s.store.Settings(ctx, org)
 	e := r.m[key]
 	if e == nil || e.Version != target {

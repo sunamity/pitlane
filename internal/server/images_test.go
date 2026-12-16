@@ -16,12 +16,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/gitrelay/gittest"
 	"github.com/sunamity/pitlane/internal/imagetar/imagetartest"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // imageTar builds a docker-save style tar of one image (imagetartest.Tar).
@@ -783,3 +785,126 @@ func TestBaseImagesFollowTheServersRelease(t *testing.T) {
 		}
 	}
 }
+
+// A release hold lasts only while the machine's upgrade is still coming: agent_upgrades turned
+// off, the machine's upgrade failing, the server not running the fetched release, or the hold's
+// age past store.ReleaseHoldMax each end it. The job then goes to the machine again, and ends as
+// an infrastructure error there if its release still may not build the image (so a job never
+// waits forever, also when the held machine was the "other machine" of an infrastructure error).
+func TestReleaseHoldEnds(t *testing.T) {
+	setup := func(t *testing.T, now func() time.Time) (h *harness, held func() string, lease func(machine, version string) *api.Lease, toks map[string]string) {
+		h = newHarnessAt(t, now)
+		commit := h.buildProject()
+		h.srv.opts.Version = "v1.1.0"
+		dir := h.srv.opts.DownloadsDir
+		file := api.BaseImageFile("linux/amd64")
+		tar, _ := imagetartest.Tar([]string{"pitlane-base:v1.1.0"}, "", 10)
+		sum := sha256.Sum256(tar)
+		os.MkdirAll(dir, 0o755)
+		os.WriteFile(filepath.Join(dir, file), tar, 0o644)
+		os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(hex.EncodeToString(sum[:])+"  "+file+"\n"), 0o644)
+		os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.1.0\n"), 0o644)
+		toks = map[string]string{}
+		_, toks["mac"] = h.joinMachine("mac")
+		lease = func(machine, version string) *api.Lease {
+			var l api.Lease
+			resp, body := h.do("POST", "/v1/machine/lease", toks[machine], api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: 300,
+				Running: []string{}, Version: version})
+			if resp.StatusCode == http.StatusNoContent {
+				return nil
+			}
+			if err := json.Unmarshal(body, &l); err != nil || l.JobID == "" {
+				t.Fatalf("lease: %d %s", resp.StatusCode, body)
+			}
+			return &l
+		}
+		never := ""
+		var res api.SubmitResult
+		h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "app", Scope: "unit", Commit: commit, DedupeKey: &never}, &res)
+		l := lease("mac", "v1.0.0")
+		if l == nil {
+			t.Fatal("no lease")
+		}
+		h.fail("POST", imagePath(*l, "/lease"), toks["mac"], rolloutOld, api.CodeBaseMismatch)
+		h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, toks["mac"], api.Report{State: api.StateYielded, Reason: api.YieldRelease}, nil)
+		if l := lease("mac", "v1.0.0"); l != nil {
+			t.Fatalf("held job offered: %+v", l)
+		}
+		return h, func() string { return res.Job.ID }, lease, toks
+	}
+	// offeredAndFails: the hold is over; the machine gets the job, still mismatches, and the
+	// attempt ends as an infrastructure error (no other machine: the job ends in error).
+	offeredAndFails := func(t *testing.T, h *harness, id string, lease func(string, string) *api.Lease, tok string) {
+		t.Helper()
+		l := lease("mac", "v1.0.0")
+		if l == nil || l.JobID != id {
+			t.Fatalf("not offered once the hold is over: %+v", l)
+		}
+		h.fail("POST", imagePath(*l, "/lease"), tok, rolloutOld, api.CodeBaseMismatch)
+		h.call("POST", "/v1/jobs/"+id+"/attempt/report?lease="+l.LeaseID, tok, api.Report{State: api.StateYielded, Reason: api.YieldRelease}, nil)
+		var j api.Job
+		h.call("GET", "/v1/jobs/"+id, h.admin, nil, &j)
+		if j.State != api.StateError || !strings.Contains(j.Reason, "no upgrade of it is coming") {
+			t.Fatalf("after the hold: %s %q", j.State, j.Reason)
+		}
+	}
+	t.Run("agent_upgrades off", func(t *testing.T) {
+		h, id, lease, toks := setup(t, nil)
+		h.call("PUT", "/v1/settings", h.admin, api.Settings{AgentUpgrades: "off"}, &api.Settings{})
+		offeredAndFails(t, h, id(), lease, toks["mac"])
+	})
+	t.Run("upgrade failed", func(t *testing.T) {
+		h, id, lease, toks := setup(t, nil)
+		var reply api.StatsReply
+		h.call("POST", "/v1/machine/stats", toks["mac"], api.HostStats{AgentVersion: "v1.0.0",
+			Upgrade: &api.UpgradeStatus{Version: "v1.1.0", State: api.UpgradeFailed, Error: "cannot write the binary"}}, &reply)
+		offeredAndFails(t, h, id(), lease, toks["mac"])
+	})
+	t.Run("server not on the fetched release", func(t *testing.T) {
+		h, id, lease, toks := setup(t, nil)
+		h.srv.opts.Version = "v1.0.5" // v1.1.0 fetched with --no-restart: no machine upgrades to it yet
+		offeredAndFails(t, h, id(), lease, toks["mac"])
+	})
+	t.Run("expired", func(t *testing.T) {
+		var skew atomic.Int64
+		h, id, lease, toks := setup(t, func() time.Time { return time.Now().Add(time.Duration(skew.Load())) })
+		skew.Store(int64(store.ReleaseHoldMax - time.Minute))
+		if l := lease("mac", "v1.0.0"); l != nil {
+			t.Fatalf("offered before the hold expired: %+v", l)
+		}
+		skew.Store(int64(store.ReleaseHoldMax + time.Minute))
+		l := lease("mac", "v1.0.0")
+		if l == nil || l.JobID != id() {
+			t.Fatalf("not offered after the hold expired: %+v", l)
+		}
+		h.fail("POST", imagePath(*l, "/lease"), toks["mac"], rolloutOld, api.CodeBaseMismatch)
+		h.call("POST", "/v1/jobs/"+id()+"/attempt/report?lease="+l.LeaseID, toks["mac"], api.Report{State: api.StateYielded, Reason: api.YieldRelease}, nil)
+		var j api.Job
+		h.call("GET", "/v1/jobs/"+id(), h.admin, nil, &j)
+		if j.State != api.StateError || !strings.Contains(j.Reason, "did not upgrade within") {
+			t.Fatalf("after the expired hold: %s %q", j.State, j.Reason)
+		}
+	})
+	t.Run("held machine as the other machine", func(t *testing.T) {
+		// Another machine fails the job with an infrastructure error while mac is held with its
+		// upgrade coming: the job waits for mac (it can run it once upgraded) rather than failing;
+		// once mac's upgrade is no longer coming, mac gets it and the job ends.
+		h, id, lease, toks := setup(t, nil)
+		_, toks["b"] = h.joinMachine("b")
+		l := lease("b", "v1.1.0")
+		if l == nil || l.JobID != id() {
+			t.Fatalf("b: %+v", l)
+		}
+		h.call("POST", "/v1/jobs/"+id()+"/attempt/report?lease="+l.LeaseID, toks["b"], api.Report{State: api.StateError, Reason: "docker down", Infra: true}, nil)
+		var j api.Job
+		h.call("GET", "/v1/jobs/"+id(), h.admin, nil, &j)
+		if j.State != api.StateQueued || !strings.Contains(j.WaitReason, "waiting for mac to upgrade") {
+			t.Fatalf("after b failed it: %s %q", j.State, j.WaitReason)
+		}
+		h.call("PUT", "/v1/settings", h.admin, api.Settings{AgentUpgrades: "off"}, &api.Settings{})
+		offeredAndFails(t, h, id(), lease, toks["mac"])
+	})
+}
+
+// rolloutOld is a lease request of a machine on v1.0.0, whose base the server does not keep.
+var rolloutOld = api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.0.0", Version: "v1.0.0", BaseID: "sha256:" + strings.Repeat("1", 64)}
