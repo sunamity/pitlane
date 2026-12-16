@@ -408,6 +408,7 @@ func (j *job) buildImage(ctx context.Context, b *api.ImageBuild, key, tag, wsVol
 	// Upload it for the other machines. A failed upload does not fail the job: it runs with
 	// the image built here, and other machines build it themselves.
 	t = time.Now()
+	j.logf("uploading %s to the server for the other machines (the job starts when it is done)", tag)
 	im, err := j.uploadImage(bctx, key, tag)
 	if err != nil {
 		if ctx.Err() != nil {

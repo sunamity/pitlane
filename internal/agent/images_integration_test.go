@@ -393,7 +393,7 @@ USER builder
 		other.Image.Source != api.ImageSourceLocal {
 		t.Fatalf("image origins: %+v / %+v", builder.Image, other.Image)
 	}
-	for _, want := range []string{"helper image " + base + " loaded", "[pitlane] build: Step 1/", "built " + tag + " in", "uploaded " + tag,
+	for _, want := range []string{"helper image " + base + " loaded", "[pitlane] build: Step 1/", "built " + tag + " in", "uploading " + tag + " to the server", "uploaded " + tag,
 		"hello from the context", "base=" + base + " greeting=hi", "1234\n", "ws-writable"} {
 		if !strings.Contains(log1+log2, want) {
 			t.Errorf("logs lack %q:\n--- builder:\n%s\n--- other:\n%s", want, blog, olog)
