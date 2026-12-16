@@ -136,6 +136,7 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 | `unsupported_type` | 415 | An approval attachment that is not png, jpeg, webp, gif, mp4 or webm (by its bytes). |
 | `person_required` | 403 | A people operation (`approvals.decide`) with a bearer token, or with a token-login session where Cloudflare Access is configured: a person decides in the web UI. |
 | `build_refused` | 403 | Machine protocol only: this machine may not build the image (not on the key's base, `build_labels`); it loads the image once another machine built it. |
+| `base_mismatch` | 409 | Machine protocol only: this machine runs another release than the server's, and the image is keyed for another release's base. Waiting for a builder does not help: hand the job back (while upgrading) or fail it as an infrastructure error, which the server retries elsewhere. |
 | `busy` | 429 | `git.upload`: the server already runs its maximum of concurrent uploads and bundle builds (4). Retry after a few seconds (`next: retry`); the CLI does. `machines.request`: this address asked too often (3 at once, then 5 an hour), has 2 requests pending, or 20 are pending overall; `machines.request_status`: 100 join request polls are open. `next` says what to do. |
 | `internal` | 500 | Server bug; retry with the same `request_id`, then report. |
 

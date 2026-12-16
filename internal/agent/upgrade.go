@@ -58,6 +58,42 @@ func (a *Agent) draining() bool {
 	return a.upgrade != nil && (a.upgrade.State == api.UpgradeDraining || a.upgrade.State == api.UpgradeInstalling)
 }
 
+// errUpgrading hands a job back before its command ran because this machine is upgrading and
+// cannot get what the job needs on its current release (the base image its image key names):
+// the job reports yielded, goes back to the queue without counting as an attempt, and runs on
+// another machine, or on this one once it runs the new release.
+type errUpgrading struct{ why string }
+
+func (e errUpgrading) Error() string {
+	return e.why + "; this machine is upgrading, so the job goes back to the queue (another machine, or this one once upgraded, runs it)"
+}
+
+// awaitDrain waits while this agent downloads an upgrade, and reports whether it drains for one
+// (or installs it) at the end: a job that cannot run before the upgrade goes back to the queue
+// then, instead of holding the drain. False at once when no upgrade is under way.
+func (a *Agent) awaitDrain(ctx context.Context) bool {
+	for {
+		a.mu.Lock()
+		state := ""
+		if a.upgrade != nil {
+			state = a.upgrade.State
+		}
+		a.mu.Unlock()
+		switch state {
+		case api.UpgradeDraining, api.UpgradeInstalling:
+			return true
+		case api.UpgradeDownloading:
+		default:
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(upgradeCheck / 4):
+		}
+	}
+}
+
 // beginLease marks a lease poll open, unless the agent drains for an upgrade; endLease closes
 // it once a job it handed out is registered in running. An upgrade restarts only while no poll
 // is open and nothing runs, so no job is handed out just before the restart.
@@ -227,14 +263,14 @@ func (a *Agent) stageRelease(ctx context.Context, version string) (exe, staged s
 	defer tmp.Close()
 	file := api.BinaryFile(runtime.GOOS, runtime.GOARCH)
 	bl := a.baseLoader(a.logf)
-	want, err := bl.verifiedSum(ctx, file)
+	path, want, err := bl.releaseFile(ctx, version, file)
 	if err != nil {
 		return exe, staged, err
 	}
 	if want == "" {
 		return exe, staged, fmt.Errorf("the server's release has no %s", file)
 	}
-	resp, err := bl.open(ctx, "GET", file)
+	resp, err := bl.open(ctx, "GET", path)
 	if err != nil {
 		return exe, staged, err
 	}

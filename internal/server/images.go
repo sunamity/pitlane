@@ -103,6 +103,7 @@ func (s *Server) baseImages() map[string]string {
 type imageRequest struct {
 	key, platform, tag string
 	job                api.Job
+	build              *api.ImageBuild // the job's build with that key
 }
 
 // imageRequest checks the path and the lease: the key must be the image of one of the leased
@@ -120,7 +121,7 @@ func (s *Server) imageRequest(c *call) (imageRequest, error) {
 	r.job = j
 	for _, b := range j.Spec.Builds() {
 		if b.Keys[r.platform] == r.key {
-			r.tag = b.Tag(r.platform)
+			r.tag, r.build = b.Tag(r.platform), b
 			return r, nil
 		}
 	}
@@ -219,7 +220,7 @@ func (s *Server) machineImageLease(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.mayBuild(ctx, org, c.p.Machine, ir.platform, req, st); err != nil {
+	if err := s.mayBuild(ctx, org, c.p.Machine, ir.platform, ir.build.Bases[ir.platform], req, st); err != nil {
 		return nil, err
 	}
 	if err := s.store.LeaseImage(ctx, org, ir.key, ir.platform, c.p.Machine, ir.job.ID, c.r.URL.Query().Get("lease")); err != nil {
@@ -229,12 +230,16 @@ func (s *Server) machineImageLease(c *call) (any, error) {
 }
 
 // mayBuild decides whether machine may build images for platform: it must carry every label of
-// build_labels, and build on the base the image keys were computed for (baseImages): the
-// default helper image of its release, which is the release's base image tar the server serves
-// (its ID), or, when the server serves none, the server's own version. A machine with another
-// base (an older or newer release, its own helper_image) would build an image the key does not
-// describe; it loads what others build.
-func (s *Server) mayBuild(ctx context.Context, org, machine, platform string, req api.ImageLeaseRequest, st api.Settings) error {
+// build_labels, and build on the base the image key was computed for (keyed, recorded at submit
+// from baseImages): the default helper image of its release, which is that release's base image
+// tar the downloads dir keeps (its ID). A job from before the base was recorded, or keyed for a
+// base no machine still runs, is built on the base the server serves now, as it always was; when
+// the server serves none, machines on the server's own version build. A machine with another base
+// (an older or newer release, its own helper_image) would build an image the key does not
+// describe; it loads what others build. One on another release than the server's gets
+// base_mismatch rather than build_refused: no builder it could wait for is coming, so it hands
+// the job on (to another machine, or to itself once upgraded).
+func (s *Server) mayBuild(ctx context.Context, org, machine, platform, keyed string, req api.ImageLeaseRequest, st api.Settings) error {
 	refuse := func(format string, a ...any) error {
 		return api.E(api.CodeBuildRefused, "machine.image_get with wait_ms: it loads the image once another machine built it", format, a...)
 	}
@@ -257,22 +262,49 @@ func (s *Server) mayBuild(ctx context.Context, org, machine, platform string, re
 	if want := api.BaseImageRepo + ":" + req.Version; req.Version == "" || req.BaseRef != want {
 		return refuse("%s builds on %q, not on the default base image of its release (%s): it may only load images", machine, req.BaseRef, want)
 	}
-	ids, err := s.baseImageIDs(platform)
+	file := api.BaseImageFile(platform)
+	// On the release whose base the key names: its own release's tar, kept after a newer one came.
+	if sum, ok := strings.CutPrefix(keyed, "sha256:"); ok && api.IsReleaseVersion(req.Version) {
+		if tar := s.releaseFile(req.Version, file); tar != "" && s.releaseSum(req.Version, file) == sum {
+			ids, err := s.baseImageIDs(tar)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(ids, req.BaseID) {
+				return nil
+			}
+		}
+	}
+	ids, err := s.baseImageIDs(filepath.Join(s.opts.DownloadsDir, file))
 	switch {
 	case err != nil:
 		return err
 	case ids == nil && req.Version != s.opts.Version:
 		return refuse("%s runs %s and the server %s, which keys images by its own version (it serves no base image tar): upgrade one of them", machine, req.Version, s.opts.Version)
-	case ids != nil && !slices.Contains(ids, req.BaseID):
-		return refuse("the base image of %s (%s, %s) is not the release's base image the server serves (%s): upgrade it, or the server's release files", machine, req.BaseRef, req.BaseID, api.BaseImageFile(platform))
+	case ids == nil, slices.Contains(ids, req.BaseID):
+		return nil
 	}
-	return nil
+	if cur := s.downloadsVersion(); cur != "" && api.IsReleaseVersion(req.Version) && req.Version != cur {
+		return api.E(api.CodeBaseMismatch, "the machine hands the job on; it builds again once it runs "+cur+" (agent_upgrades)",
+			"%s runs %s, and this image is keyed for the base image of another release (the server's is %s): it may not build it, and no builder is worth waiting for", machine, req.Version, cur)
+	}
+	return refuse("the base image of %s (%s, %s) is not the release's base image the server serves (%s): upgrade it, or the server's release files", machine, req.BaseRef, req.BaseID, file)
 }
 
-// baseImageIDs is the image IDs of the release's base image tar for platform in the downloads
-// dir, nil when there is none. It is read once per version of the file.
-func (s *Server) baseImageIDs(platform string) ([]string, error) {
-	file := filepath.Join(s.opts.DownloadsDir, api.BaseImageFile(platform))
+// releaseSum is file's checksum in the SHA256SUMS of a kept release, "" when it has none. `release
+// fetch` verified that file against the release signature when it put it there.
+func (s *Server) releaseSum(version, file string) string {
+	p := s.releaseFile(version, "SHA256SUMS")
+	if p == "" {
+		return ""
+	}
+	b, _ := os.ReadFile(p)
+	return build.ParseSums(b)[file]
+}
+
+// baseImageIDs is the image IDs of a base image tar of the downloads dir, nil when there is
+// none. It is read once per version of the file.
+func (s *Server) baseImageIDs(file string) ([]string, error) {
 	st, err := os.Stat(file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -282,7 +314,7 @@ func (s *Server) baseImageIDs(platform string) ([]string, error) {
 	}
 	stamp := fmt.Sprintf("%d/%d", st.Size(), st.ModTime().UnixNano())
 	s.mu.Lock()
-	c, ok := s.baseIDs[platform]
+	c, ok := s.baseIDs[file]
 	s.mu.Unlock()
 	if ok && c.stamp == stamp {
 		return c.ids, nil
@@ -297,7 +329,7 @@ func (s *Server) baseImageIDs(platform string) ([]string, error) {
 		return nil, fmt.Errorf("the base image %s in the downloads dir: %w", file, err)
 	}
 	s.mu.Lock()
-	s.baseIDs[platform] = baseIDs{stamp: stamp, ids: info.IDs}
+	s.baseIDs[file] = baseIDs{stamp: stamp, ids: info.IDs}
 	s.mu.Unlock()
 	return info.IDs, nil
 }

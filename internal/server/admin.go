@@ -15,6 +15,7 @@ func (s *Server) handlers() map[string]handler {
 		"health":                  s.health,
 		"install.script":          s.installScript,
 		"downloads.get":           s.downloadsGet,
+		"downloads.get_release":   s.downloadsGetRelease,
 		"join.page":               s.joinPage,
 		"join.file":               s.joinFile,
 		"join.tailnet_key":        s.joinTailnetKey,

@@ -576,3 +576,75 @@ func TestImageStalePutMidUpload(t *testing.T) {
 		t.Fatalf("files: %v", ents)
 	}
 }
+
+// During a rollout the downloads dir holds the new release and keeps the previous one. A machine
+// still on the previous release builds the images keyed for its base (jobs submitted before the
+// fetch); an image keyed for the new base gets base_mismatch at once, not build_refused (which
+// would have it wait for a builder), so the job goes elsewhere or waits for its upgrade.
+func TestImageBuildOnKeptRelease(t *testing.T) {
+	h := newHarness(t)
+	commit := h.buildProject()
+	dir := h.srv.opts.DownloadsDir
+	file := api.BaseImageFile("linux/amd64")
+	type rel struct {
+		tar, sums []byte
+		sum, id   string
+	}
+	mk := func(version string) rel {
+		tar, id := imagetartest.Tar([]string{"pitlane-base:" + version}, "", 10)
+		s := sha256.Sum256(tar)
+		sum := hex.EncodeToString(s[:])
+		return rel{tar, []byte(sum + "  " + file + "\n"), sum, id}
+	}
+	put := func(at string, r rel) {
+		os.MkdirAll(at, 0o755)
+		os.WriteFile(filepath.Join(at, file), r.tar, 0o644)
+		os.WriteFile(filepath.Join(at, "SHA256SUMS"), r.sums, 0o644)
+	}
+	v0, v1 := mk("v1.0.0"), mk("v1.1.0")
+	// v1.0.0 is current, as release fetch left it before kept releases: in the dir itself.
+	put(dir, v0)
+	os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.0.0\n"), 0o644)
+	_, tokA := h.joinMachine("a")
+	keyedOld := h.leasedBuildJob(commit, tokA)
+	if b := keyedOld.Spec.ImageBuild.Bases["linux/amd64"]; b != "sha256:"+v0.sum {
+		t.Fatalf("recorded base %q, want sha256:%s", b, v0.sum)
+	}
+	onOld := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.0.0", Version: "v1.0.0", BaseID: v0.id}
+	onNew := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.1.0", Version: "v1.1.0", BaseID: v1.id}
+	release := func(l api.Lease) { h.call("DELETE", imagePath(l, "/lease"), tokA, nil, nil) }
+
+	// v1.1.0 is fetched; v1.0.0 keeps its files in its own directory.
+	put(filepath.Join(dir, "v1.0.0"), v0)
+	put(dir, v1)
+	os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.1.0\n"), 0o644)
+	_, tokB := h.joinMachine("b")
+	keyedNew := h.leasedBuildJob(commit, tokB)
+	if keyedNew.Spec.ImageBuild.Keys["linux/amd64"] == keyedOld.Spec.ImageBuild.Keys["linux/amd64"] {
+		t.Fatal("a new release did not change the image key")
+	}
+
+	// The machine on v1.0.0 builds the image keyed for v1.0.0's base, on its own base.
+	h.call("POST", imagePath(keyedOld, "/lease"), tokA, onOld, &api.ImageLease{})
+	release(keyedOld)
+	// The image keyed for v1.1.0's base: base_mismatch, saying so, for a machine on v1.0.0.
+	e, _ := h.fail("POST", imagePath(keyedNew, "/lease"), tokB, onOld, api.CodeBaseMismatch)
+	if !strings.Contains(e.Message, "runs v1.0.0") || !strings.Contains(e.Message, "the server's is v1.1.0") {
+		t.Fatalf("base_mismatch: %+v", e)
+	}
+	h.call("POST", imagePath(keyedNew, "/lease"), tokB, onNew, &api.ImageLease{})
+	// A machine already on v1.1.0 still builds a job keyed for v1.0.0 (queued before the fetch),
+	// on the base the server serves now, as before: such a job never waits for an old machine.
+	h.call("POST", imagePath(keyedOld, "/lease"), tokA, onNew, &api.ImageLease{})
+	release(keyedOld)
+	// A local base that is not its release's tar: refused, not built.
+	bad := onOld
+	bad.BaseID = "sha256:" + strings.Repeat("0", 64)
+	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, bad, api.CodeBaseMismatch)
+	// v1.0.0 no longer kept (pruned): its machines build nothing, and hand the job on.
+	os.RemoveAll(filepath.Join(dir, "v1.0.0"))
+	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, onOld, api.CodeBaseMismatch)
+	// A development build (not a release) still waits for a builder, as before.
+	dev := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.1.0+abc", Version: "v1.1.0+abc", BaseID: v0.id}
+	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, dev, api.CodeBuildRefused)
+}

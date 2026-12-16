@@ -44,6 +44,7 @@ const (
 	CodeImageBuilding   = "image_building"   // another machine builds this image; wait for it (GET with wait_ms)
 	CodeTooLarge        = "too_large"        // the upload is over its size limit
 	CodeBuildRefused    = "build_refused"    // this machine may not build the image (its base, build_labels); it loads it once built
+	CodeBaseMismatch    = "base_mismatch"    // the machine's release is not the one whose base the image key names: no build there, no point waiting
 	CodeUnsupportedType = "unsupported_type" // an attachment that is not png, jpeg, webp, gif, mp4 or webm
 	CodePersonRequired  = "person_required"  // a people operation (approvals.decide) from a bearer token, or from a token-login session where Access is configured
 	// Approve-on-join.
@@ -60,7 +61,7 @@ var statusOf = map[string]int{
 	CodeForbidden: 403, CodePersonRequired: 403, CodeJoinRequestsOff: 403, CodeJoinRejected: 403, CodeBuildRefused: 403,
 	CodeNotFound: 404, CodeUnknownProject: 404,
 	CodeStaleLease: 409, CodeNotQueued: 409, CodeNotWithdrawable: 409, CodeConflict: 409, CodeNoIdleMachine: 409, CodeSuperseded: 409,
-	CodeImageBuilding: 409,
+	CodeImageBuilding: 409, CodeBaseMismatch: 409,
 	CodeJoinExpired:   410,
 	CodeCommitMissing: 412, CodeTooLarge: 413, CodeUnsupportedType: 415, CodeNoCapacity: 422, CodeBusy: 429,
 	CodeInternal: 500,

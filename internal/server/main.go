@@ -24,6 +24,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/vcs"
 )
@@ -42,6 +43,9 @@ type Config struct {
 	PublicURL    string `yaml:"public_url"`
 	DownloadsDir string `yaml:"downloads_dir"` // installer binaries; default <data_dir>/downloads
 	ReleaseRepo  string `yaml:"release_repo"`  // owner/name of the GitHub releases; default: the build's
+	// ReleaseKeep is how many releases `pitlane release fetch` keeps in downloads_dir/<version>/,
+	// the current one included; default api.ReleaseKeepDefault.
+	ReleaseKeep int `yaml:"release_keep"`
 	// UIListen is a loopback IP:PORT that serves only the web UI and /v1, for a tunnel
 	// (e.g. Cloudflare Tunnel) to point at. Empty: none.
 	UIListen string     `yaml:"ui_listen"`
@@ -83,6 +87,14 @@ func (c Config) Downloads() string {
 
 // DefaultDownloadsDir is the downloads dir when none is configured: <data_dir>/downloads.
 func DefaultDownloadsDir(dataDir string) string { return filepath.Join(dataDir, "downloads") }
+
+// ReleasesKept is release_keep, or its default.
+func (c Config) ReleasesKept() int {
+	if c.ReleaseKeep > 0 {
+		return c.ReleaseKeep
+	}
+	return api.ReleaseKeepDefault
+}
 
 // ReleaseRepoOr is the GitHub repository (owner/name) of the releases: flag, then serve.yaml
 // release_repo, then the build's.

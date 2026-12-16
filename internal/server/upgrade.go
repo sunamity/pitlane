@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -29,15 +27,8 @@ type rolloutEntry struct {
 // releaseVersion is the version of the release files in downloads_dir, "" when unknown or newer
 // than the server's own.
 func (s *Server) releaseVersion() string {
-	if s.opts.DownloadsDir == "" {
-		return ""
-	}
-	b, err := os.ReadFile(filepath.Join(s.opts.DownloadsDir, api.VersionFile))
-	if err != nil {
-		return ""
-	}
-	v := strings.TrimSpace(string(b))
-	if !api.IsReleaseVersion(v) {
+	v := s.downloadsVersion()
+	if v == "" {
 		return ""
 	}
 	// Machines never run ahead of the server: files fetched before the server itself was

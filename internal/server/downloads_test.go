@@ -234,3 +234,53 @@ func TestShellQuote(t *testing.T) {
 		}
 	}
 }
+
+// GET /dl/{version}/{file} serves a release the downloads dir keeps (downloads_dir/<version>/,
+// or the current release's own files), by the names /dl/{file} serves; the top-level names stay
+// the current release's.
+func TestDownloadsOfKeptReleases(t *testing.T) {
+	h := newHarness(t)
+	dir := h.srv.opts.DownloadsDir
+	os.MkdirAll(filepath.Join(dir, "v1.0.0"), 0o755)
+	for _, name := range api.DownloadFiles {
+		os.WriteFile(filepath.Join(dir, name), []byte("v1.1.0 "+name), 0o644)
+		os.WriteFile(filepath.Join(dir, "v1.0.0", name), []byte("v1.0.0 "+name), 0o644)
+	}
+	os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.1.0\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "v1.0.0", "secret.txt"), []byte("no"), 0o644)
+	base := api.BaseImageFile("linux/arm64")
+	for path, want := range map[string]string{
+		"/dl/" + base:                    "v1.1.0 " + base,
+		"/dl/SHA256SUMS":                 "v1.1.0 SHA256SUMS",
+		"/dl/v1.0.0/" + base:             "v1.0.0 " + base,
+		"/dl/v1.0.0/SHA256SUMS.sig":      "v1.0.0 SHA256SUMS.sig",
+		"/dl/v1.1.0/" + base:             "v1.1.0 " + base, // the current release, from before it had a directory
+		"/dl/v1.1.0/pitlane-linux-arm64": "v1.1.0 pitlane-linux-arm64",
+	} {
+		resp, body := h.do("GET", path, "", nil)
+		if resp.StatusCode != 200 || string(body) != want {
+			t.Errorf("%s: %d %q, want %q", path, resp.StatusCode, body, want)
+		}
+	}
+	if resp, _ := h.do("GET", "/dl/v1.0.0/"+base, "", nil); resp.Header.Get("Content-Type") != "application/x-tar" {
+		t.Errorf("content type %q", resp.Header.Get("Content-Type"))
+	}
+	// A release it does not keep: not_found that says which one it serves.
+	e, _ := h.fail("GET", "/dl/v0.9.0/SHA256SUMS", "", nil, api.CodeNotFound)
+	if !strings.Contains(e.Message, "keeps no SHA256SUMS of release v0.9.0 (it serves v1.1.0)") {
+		t.Fatalf("missing release: %+v", e)
+	}
+	os.Remove(filepath.Join(dir, "v1.0.0", base))
+	h.fail("GET", "/dl/v1.0.0/"+base, "", nil, api.CodeNotFound)
+	// Only release tags and the listed names: no other file, no listing, no way out.
+	for _, p := range []string{
+		"/dl/v1.0.0/secret.txt", "/dl/v1.0.0/", "/dl/v1.0.0", "/dl/v1.0.0/x/SHA256SUMS", "/dl/latest/SHA256SUMS",
+		"/dl/../SHA256SUMS", "/dl/..%2fv1.0.0/SHA256SUMS", "/dl/v1.0.0/..%2fsecret.txt", "/dl/v1.0.0/../admin.token",
+		"/dl/%2e%2e/SHA256SUMS", "/dl/v1.0.0%2f..%2f/SHA256SUMS",
+	} {
+		status, body := rawGet(t, h.ts.URL, p)
+		if status == 200 || strings.Contains(body, "v1.0.0 ") || strings.Contains(body, h.admin) {
+			t.Errorf("%s: %d %q", p, status, body)
+		}
+	}
+}

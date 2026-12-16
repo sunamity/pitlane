@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -18,7 +19,7 @@ import (
 )
 
 func (a *App) cmdRelease(ctx context.Context, args []string) int {
-	const usage = "Usage: pitlane release next [--project P]\n       pitlane release fetch [--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]"
+	const usage = "Usage: pitlane release next [--project P]\n       pitlane release fetch [--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR] [--keep N]"
 	if len(args) == 0 {
 		fmt.Fprintln(a.Stderr, usage)
 		return ExitUsage
@@ -39,16 +40,19 @@ func (a *App) cmdRelease(ctx context.Context, args []string) int {
 // releaseFetch downloads the release binaries, install.sh, SHA256SUMS and SHA256SUMS.sig with
 // the gh CLI (its existing login reaches a private repository), verifies the signature of
 // SHA256SUMS with the release key built into this binary and each file against SHA256SUMS, and
-// only then moves them into the server's downloads_dir, where GET /dl/{file} serves them and GET
-// /install.sh serves the release's installer. An optional file (the macOS app) that the release
-// lacks is skipped, and an older copy of it in downloads_dir is removed, so the directory never
-// holds a file the new SHA256SUMS does not vouch for.
+// only then moves them into downloads_dir/<version>/ and links each into downloads_dir itself,
+// where GET /dl/{file} serves them and GET /install.sh serves the release's installer. An optional
+// file (the macOS app) that the release lacks is skipped, and an older copy of it in downloads_dir
+// is removed, so the directory never holds a file the new SHA256SUMS does not vouch for. The
+// releases before it stay in their own directories (GET /dl/{version}/{file}: machines still on
+// one load their own base image during the rollout), the newest release_keep of them.
 func (a *App) releaseFetch(ctx context.Context, args []string) int {
-	cf := a.newFlags("release fetch", "[--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR]")
+	cf := a.newFlags("release fetch", "[--version vX.Y.Z] [--repo owner/name] [--config serve.yaml] [--dir DIR] [--keep N]")
 	version := cf.String("version", "", "release tag (default: this binary's version, or the latest release for a development build)")
 	repo := cf.String("repo", "", "GitHub repository owner/name (default: serve.yaml release_repo, then the build's)")
 	configPath := cf.String("config", server.DefaultConfigPath, "serve.yaml, for downloads_dir and release_repo")
 	dir := cf.String("dir", "", "put the files here instead of the server's downloads_dir")
+	keep := cf.Int("keep", 0, "releases to keep in the downloads dir, this one included (default: serve.yaml release_keep, else 3)")
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
@@ -62,6 +66,12 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 		*dir = cfg.Downloads()
 	}
 	*repo = cfg.ReleaseRepoOr(*repo, ReleaseRepo)
+	if *keep < 0 {
+		return a.usageErr(cf, "--keep %d: want at least 1", *keep)
+	}
+	if *keep == 0 {
+		*keep = cfg.ReleasesKept()
+	}
 	if *repo == "" {
 		return a.usageErr(cf, "no release repository known: pass --repo owner/name (or set release_repo in serve.yaml)")
 	}
@@ -112,38 +122,57 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	if err := verifyRelease(tmp, key); err != nil {
 		return a.fail(cf.c, err)
 	}
-	// The signature and SHA256SUMS go last: a reader that sees the new checksums also finds the
-	// new files.
+	// The release that is current until now keeps its files, in its own directory (a downloads
+	// dir from before kept releases has them only in the dir itself).
+	if err := keepCurrentRelease(*dir); err != nil {
+		return a.fail(cf.c, err)
+	}
 	files := []string{}
 	var skipped []string
 	for _, name := range api.DownloadFiles {
 		src := filepath.Join(tmp, name)
 		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) && api.OptionalDownload(name) {
 			skipped = append(skipped, name)
-			if err := os.Remove(filepath.Join(*dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return a.fail(cf.c, err)
-			}
 			continue
 		}
 		if err := os.Chmod(src, 0o644); err != nil {
 			return a.fail(cf.c, err)
 		}
-		if err := os.Rename(src, filepath.Join(*dir, name)); err != nil {
-			return a.fail(cf.c, err)
-		}
 		files = append(files, name)
 	}
-	// The version goes last of all: machines upgrade to it (agent_upgrades) once it is there.
-	if err := os.WriteFile(filepath.Join(tmp, api.VersionFile), []byte(*version+"\n"), 0o644); err != nil {
+	rel := filepath.Join(*dir, *version)
+	if err := replaceDir(tmp, rel); err != nil {
 		return a.fail(cf.c, err)
 	}
-	if err := os.Rename(filepath.Join(tmp, api.VersionFile), filepath.Join(*dir, api.VersionFile)); err != nil {
+	// Then each file into the dir itself, the signature and SHA256SUMS last: a reader that sees
+	// the new checksums also finds the new files.
+	for _, name := range api.DownloadFiles {
+		dst := filepath.Join(*dir, name)
+		if !slices.Contains(files, name) {
+			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return a.fail(cf.c, err)
+			}
+			continue
+		}
+		if err := linkInto(filepath.Join(rel, name), dst); err != nil {
+			return a.fail(cf.c, err)
+		}
+	}
+	// The version goes last of all: machines upgrade to it (agent_upgrades) once it is there.
+	if err := writeFileAtomic(filepath.Join(*dir, api.VersionFile), []byte(*version+"\n")); err != nil {
+		return a.fail(cf.c, err)
+	}
+	pruned, err := pruneReleases(*dir, *version, *keep)
+	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	if cf.c.json {
-		out := map[string]any{"dir": *dir, "repo": *repo, "version": *version, "files": files}
+		out := map[string]any{"dir": *dir, "repo": *repo, "version": *version, "files": files, "kept": keptReleases(*dir)}
 		if len(skipped) > 0 {
 			out["skipped"] = skipped
+		}
+		if len(pruned) > 0 {
+			out["pruned"] = pruned
 		}
 		a.printJSON(out)
 		return 0
@@ -151,6 +180,10 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	fmt.Fprintf(a.Stdout, "Verified and installed %s into %s.\n", strings.Join(files, ", "), *dir)
 	if len(skipped) > 0 {
 		fmt.Fprintf(a.Stdout, "Not in this release (optional): %s.\n", strings.Join(skipped, ", "))
+	}
+	fmt.Fprintf(a.Stdout, "Releases kept for machines not yet upgraded: %s.\n", strings.Join(keptReleases(*dir), ", "))
+	if len(pruned) > 0 {
+		fmt.Fprintf(a.Stdout, "Removed older releases: %s.\n", strings.Join(pruned, ", "))
 	}
 	fmt.Fprintln(a.Stdout, "Machines can now run the installer: pitlane machine invite")
 	return 0
@@ -214,4 +247,140 @@ func sha256File(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// keepCurrentRelease makes sure the release now current in dir (VERSION) has its own directory,
+// dir/<version>/, holding (hard links to) its files: a downloads dir from before kept releases
+// has them only in dir itself.
+func keepCurrentRelease(dir string) error {
+	b, err := os.ReadFile(filepath.Join(dir, api.VersionFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cur := strings.TrimSpace(string(b))
+	if !api.IsReleaseVersion(cur) {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, cur)); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.MkdirTemp(dir, ".keep-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	for _, name := range api.DownloadFiles {
+		src := filepath.Join(dir, name)
+		if st, err := os.Lstat(src); err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if err := linkInto(src, filepath.Join(tmp, name)); err != nil {
+			return err
+		}
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, cur))
+}
+
+// replaceDir puts directory src (made by os.MkdirTemp: 0700) in place of dst, readable by all.
+func replaceDir(src, dst string) error {
+	if err := os.Chmod(src, 0o755); err != nil {
+		return err
+	}
+	old := ""
+	if _, err := os.Stat(dst); err == nil {
+		// The same release fetched again: its old directory goes once the new one is in place.
+		if old, err = os.MkdirTemp(filepath.Dir(dst), ".old-"); err != nil {
+			return err
+		}
+		defer os.RemoveAll(old)
+		if err := os.Rename(dst, filepath.Join(old, "release")); err != nil {
+			return err
+		}
+	}
+	return os.Rename(src, dst)
+}
+
+// linkInto puts (a hard link to) src at dst, replacing what is there in one rename: the
+// release's file is never half-written there. A file system without hard links gets a copy.
+func linkInto(src, dst string) error {
+	tmp := filepath.Join(filepath.Dir(dst), ".link-"+filepath.Base(dst))
+	os.Remove(tmp)
+	if err := os.Link(src, tmp); err != nil {
+		if err := copyFile(src, tmp); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func writeFileAtomic(path string, b []byte) error {
+	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".new")
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// keptReleases lists the release directories of dir, newest first.
+func keptReleases(dir string) []string {
+	ents, _ := os.ReadDir(dir)
+	var out []string
+	for _, e := range ents {
+		if e.IsDir() && api.IsReleaseVersion(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		c, _ := api.CompareVersions(b, a)
+		return c
+	})
+	return out
+}
+
+// pruneReleases removes the release directories of dir beyond the newest keep, never current's.
+func pruneReleases(dir, current string, keep int) ([]string, error) {
+	var pruned []string
+	n := 1 // current
+	for _, v := range keptReleases(dir) {
+		if v == current {
+			continue
+		}
+		if n < keep {
+			n++
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, v)); err != nil {
+			return pruned, err
+		}
+		pruned = append(pruned, v)
+	}
+	return pruned, nil
 }

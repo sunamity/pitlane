@@ -23,6 +23,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/docker"
+	"github.com/sunamity/pitlane/internal/imagetar/imagetartest"
 	"github.com/sunamity/pitlane/internal/server"
 	"github.com/sunamity/pitlane/internal/testutil/dockertest"
 )
@@ -31,14 +32,34 @@ import (
 // dir, as the release workflow does, and returns the public key.
 func testRelease(t *testing.T, dir string, files map[string][]byte) string {
 	t.Helper()
+	k := newTestKey(t)
+	k.sign(dir, files)
+	return k.pub
+}
+
+// testKey is a throwaway ssh-keygen key standing in for the release key.
+type testKey struct {
+	t        *testing.T
+	key, pub string
+}
+
+func newTestKey(t *testing.T) testKey {
+	t.Helper()
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
 		t.Skip("ssh-keygen not found")
 	}
-	keyDir := t.TempDir()
-	key := filepath.Join(keyDir, "key")
+	key := filepath.Join(t.TempDir(), "key")
 	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key).CombinedOutput(); err != nil {
 		t.Fatalf("ssh-keygen: %v: %s", err, out)
 	}
+	pub, _ := os.ReadFile(key + ".pub")
+	return testKey{t: t, key: key, pub: strings.TrimSpace(string(pub))}
+}
+
+// sign writes files into dir with a SHA256SUMS of them and its signature.
+func (k testKey) sign(dir string, files map[string][]byte) {
+	k.t.Helper()
+	os.MkdirAll(dir, 0o755)
 	var sums strings.Builder
 	for name, b := range files {
 		os.WriteFile(filepath.Join(dir, name), b, 0o644)
@@ -46,11 +67,34 @@ func testRelease(t *testing.T, dir string, files map[string][]byte) string {
 		fmt.Fprintf(&sums, "%s  %s\n", hex.EncodeToString(sum[:]), name)
 	}
 	os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(sums.String()), 0o644)
-	if out, err := exec.Command("ssh-keygen", "-Y", "sign", "-q", "-f", key, "-n", build.ReleaseNamespace, filepath.Join(dir, "SHA256SUMS")).CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen -Y sign: %v: %s", err, out)
+	os.Remove(filepath.Join(dir, "SHA256SUMS.sig"))
+	if out, err := exec.Command("ssh-keygen", "-Y", "sign", "-q", "-f", k.key, "-n", build.ReleaseNamespace, filepath.Join(dir, "SHA256SUMS")).CombinedOutput(); err != nil {
+		k.t.Fatalf("ssh-keygen -Y sign: %v: %s", err, out)
 	}
-	pub, _ := os.ReadFile(key + ".pub")
-	return strings.TrimSpace(string(pub))
+}
+
+// A server that keeps earlier releases serves each under /dl/<version>/: the agent takes its own
+// release's files from there, and does not fall back to another release when the server keeps
+// none of its own (TestBaseLoaderVerifies: a server from before serves only /dl/).
+func TestBaseLoaderKeptReleases(t *testing.T) {
+	ps := newPitlaneServer(t)
+	k := newTestKey(t)
+	file := api.BaseImageFile("linux/amd64")
+	k.sign(filepath.Join(ps.dlDir, "v1.0.0"), map[string][]byte{file: []byte("tar of v1.0.0")})
+	k.sign(ps.dlDir, map[string][]byte{file: []byte("tar of v1.1.0")})
+	os.WriteFile(filepath.Join(ps.dlDir, api.VersionFile), []byte("v1.1.0\n"), 0o644)
+	b := BaseLoader{Server: ps.url, Arch: "amd64", ReleaseKey: k.pub}
+	ctx := context.Background()
+	for v, want := range map[string]string{"v1.0.0": "tar of v1.0.0", "v1.1.0": "tar of v1.1.0"} {
+		path, sum, err := b.release(ctx, v)
+		got := sha256.Sum256([]byte(want))
+		if err != nil || path != v+"/"+file || sum != hex.EncodeToString(got[:]) {
+			t.Fatalf("%s: %q %q %v", v, path, sum, err)
+		}
+	}
+	if _, _, err := b.release(ctx, "v0.9.0"); err == nil || !strings.Contains(err.Error(), "keeps no SHA256SUMS of release v0.9.0 (it serves v1.1.0)") {
+		t.Fatalf("a release the server does not keep: %v", err)
+	}
 }
 
 // The base image comes from the server's /dl/ only when the release signature and checksum
@@ -64,15 +108,15 @@ func TestBaseLoaderVerifies(t *testing.T) {
 	b := BaseLoader{Server: srv.URL, Arch: "amd64", TmpDir: t.TempDir()} // no Docker: never reached
 
 	other := testRelease(t, t.TempDir(), map[string][]byte{"x": nil})
-	if err := (BaseLoader{Server: srv.URL, Arch: "amd64", ReleaseKey: other}).load(context.Background(), "pitlane-base:v1.0.0"); err == nil || !strings.Contains(err.Error(), "another key") {
+	if err := (BaseLoader{Server: srv.URL, Arch: "amd64", ReleaseKey: other}).load(context.Background(), "pitlane-base:v1.0.0", "v1.0.0"); err == nil || !strings.Contains(err.Error(), "another key") {
 		t.Fatalf("a signature by another key: %v", err)
 	}
 	b.ReleaseKey = pub
 	os.WriteFile(filepath.Join(dir, file), []byte("a tampered tar"), 0o644)
-	if err := b.load(context.Background(), "pitlane-base:v1.0.0"); err == nil || !strings.Contains(err.Error(), "does not match the release's SHA256SUMS") {
+	if err := b.load(context.Background(), "pitlane-base:v1.0.0", "v1.0.0"); err == nil || !strings.Contains(err.Error(), "does not match the release's SHA256SUMS") {
 		t.Fatalf("a tampered tar: %v", err)
 	}
-	if err := (BaseLoader{Server: srv.URL, Arch: "arm64", ReleaseKey: pub}).load(context.Background(), "pitlane-base:v1.0.0"); err == nil || !strings.Contains(err.Error(), "has no pitlane-base-linux-arm64.tar") {
+	if err := (BaseLoader{Server: srv.URL, Arch: "arm64", ReleaseKey: pub}).load(context.Background(), "pitlane-base:v1.0.0", "v1.0.0"); err == nil || !strings.Contains(err.Error(), "has no pitlane-base-linux-arm64.tar") {
 		t.Fatalf("a release without the platform's tar: %v", err)
 	}
 }
@@ -451,6 +495,146 @@ USER builder
 	job8, log8 := ps.wait(ps.submit("lonely", commit))
 	if job8.State != api.StateError || !strings.Contains(job8.Reason, "no machine that may build it did") || !strings.Contains(log8, "builds no images without cgroup_parent") {
 		t.Fatalf("job on a machine that may not build: %s %q\n%s", job8.State, job8.Reason, log8)
+	}
+}
+
+// A rolling upgrade: the server holds release N+1 and keeps N. A machine still on N loads its
+// own base image (N's, from /dl/<N>/) and builds and runs a job keyed for N's base (submitted
+// before the fetch). A job keyed for N+1's base fails at once as an infrastructure error (the
+// server would run it on another machine), not after a 10-minute wait for a builder.
+func TestAgentDuringRollout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: skipping the Docker integration test")
+	}
+	for _, tool := range []string{"git", "docker"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s CLI not installed", tool)
+		}
+	}
+	dk, err := docker.New(dockertest.Host(t))
+	if err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if err := dk.Ping(ctx); err != nil {
+		t.Skipf("no Docker: %v", err)
+	}
+	info, err := dk.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch := docker.GoArch(info.Architecture)
+	platform := "linux/" + arch
+	suffix := randHex(4)
+	sel, _ := docker.Select(map[string]string{LabelAgent: "pr-" + suffix, LabelInstall: "inst-pr-" + suffix})
+	t.Cleanup(func() {
+		bg := context.Background()
+		cs, ns, vs := leftovers(bg, dk, sel)
+		for _, c := range cs {
+			dk.ContainerRemove(bg, sel, c.ID)
+		}
+		for _, n := range ns {
+			dk.NetworkRemove(bg, sel, n.ID)
+		}
+		for _, v := range vs {
+			removeVolume(bg, dk, sel, v.Name)
+		}
+	})
+	helperImg, _ := buildImages(t, dk, sel, arch, suffix)
+	oldVersion := Version
+	Version = "v0.0.1-t" + suffix // N: this machine's release
+	t.Cleanup(func() { Version = oldVersion })
+	next := "v0.0.2-t" + suffix // N+1: the server's release
+	base := DefaultHelperImage()
+	run(t, ".", "docker", "tag", helperImg, base)
+	t.Cleanup(func() {
+		for _, ref := range []string{base, api.BaseImageRepo + ":latest"} {
+			dk.ImageRemove(context.Background(), sel, ref)
+		}
+	})
+	ps := newPitlaneServer(t)
+	var set api.Settings
+	ps.call("GET", "/v1/settings", nil, &set)
+	set.AgentUpgrades = "off" // this test's agent cannot upgrade: no binaries on the server
+	ps.call("PUT", "/v1/settings", set, nil)
+	k := newTestKey(t)
+	saved := filepath.Join(t.TempDir(), "base.tar")
+	run(t, ".", "docker", "save", "-o", saved, base)
+	tarball, _ := os.ReadFile(saved)
+	file := api.BaseImageFile(platform)
+	// Release N is current, in the downloads dir itself (as release fetch left it before kept
+	// releases); the machine lacks its base image.
+	k.sign(ps.dlDir, map[string][]byte{file: tarball})
+	os.WriteFile(filepath.Join(ps.dlDir, api.VersionFile), []byte(Version+"\n"), 0o644)
+	if err := dk.ImageRemove(ctx, sel, base); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := t.TempDir()
+	run(t, repo, "git", "init", "-q")
+	os.MkdirAll(filepath.Join(repo, "ci"), 0o755)
+	os.WriteFile(filepath.Join(repo, "ci", "Dockerfile"), []byte("FROM pitlane-base\nARG PITLANE_BASE\nRUN echo \"base=$PITLANE_BASE\" > /built.txt\n"), 0o644)
+	run(t, repo, "git", "add", ".")
+	run(t, repo, "git", "commit", "-q", "-m", "init")
+	commit := run(t, repo, "git", "rev-parse", "HEAD")
+	ps.call("POST", "/v1/projects/imgs/apply", api.ApplyRequest{Spec: api.ProjectSpec{
+		Build:  &api.ImageBuildSpec{Context: "ci"},
+		Scopes: map[string]api.ScopeSpec{"unit": {Command: "cat /built.txt", Cost: api.Cost{CPUs: 0.5, Memory: "512MiB"}}},
+	}}, nil)
+	bundle := filepath.Join(t.TempDir(), "b.bundle")
+	run(t, repo, "git", "bundle", "create", "-q", bundle, "HEAD")
+	b, _ := os.ReadFile(bundle)
+	ps.call("POST", "/v1/projects/imgs/git/upload", b, nil)
+
+	keyedN := ps.submit("unit", commit) // before the fetch: keyed for N's base
+	// `pitlane release fetch` of N+1: N's files stay in their own directory.
+	os.MkdirAll(filepath.Join(ps.dlDir, Version), 0o755)
+	for _, n := range []string{file, "SHA256SUMS", "SHA256SUMS.sig"} {
+		if err := os.Rename(filepath.Join(ps.dlDir, n), filepath.Join(ps.dlDir, Version, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nextTar, _ := imagetartest.Tar([]string{api.BaseImageRepo + ":" + next}, "", 10) // never loaded here
+	k.sign(ps.dlDir, map[string][]byte{file: nextTar})
+	os.WriteFile(filepath.Join(ps.dlDir, api.VersionFile), []byte(next+"\n"), 0o644)
+	keyedNext := ps.submit("unit", commit)
+
+	a, err := New(&Config{Server: ps.url, Token: ps.join(sel.Labels()[LabelAgent]), Name: sel.Labels()[LabelAgent], Budget: api.Budget{CPUs: 8, Memory: "8GiB"},
+		WorkDir: t.TempDir(), InstallID: sel.Labels()[LabelInstall], AllowUnboundedBuilds: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.extra = map[string]string{testLabel: "1"}
+	a.heartbeat = 300 * time.Millisecond
+	a.releaseKey = k.pub
+	a.Grace = 5 * time.Second
+	a.noBuilderWaitFor = time.Hour // were it to wait for a builder, the test would time out
+	actx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run(actx) }()
+	defer func() { stop(); <-done }()
+
+	start := time.Now()
+	jobN, logN := ps.wait(keyedN)
+	if jobN.State != api.StatePassed || jobN.Image == nil || jobN.Image.Source != api.ImageSourceBuilt {
+		t.Fatalf("job keyed for the machine's release: %s %q %+v\n%s", jobN.State, jobN.Reason, jobN.Image, logN)
+	}
+	t.Cleanup(func() { dk.ImageUntag(context.Background(), sel, jobN.Spec.ImageBuild.Tag(platform)) })
+	for _, want := range []string{"downloading " + Version + "/" + file, "helper image " + base + " loaded", "base=" + base} {
+		if !strings.Contains(logN, want) {
+			t.Errorf("log lacks %q:\n%s", want, logN)
+		}
+	}
+	jobNext, logNext := ps.wait(keyedNext)
+	if jobNext.State != api.StateError || !strings.Contains(jobNext.Reason, "may not build it") || !strings.Contains(jobNext.Reason, "no other machine can run it") {
+		t.Fatalf("job keyed for the server's newer release: %s %q\n%s", jobNext.State, jobNext.Reason, logNext)
+	}
+	if !strings.Contains(logNext, "an infrastructure error") || strings.Contains(logNext, "waiting for another machine") {
+		t.Errorf("log of the job keyed for the newer release:\n%s", logNext)
+	}
+	if d := time.Since(start); d > 5*time.Minute {
+		t.Errorf("took %s", d)
 	}
 }
 

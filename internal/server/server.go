@@ -74,7 +74,7 @@ type Server struct {
 	mu      sync.Mutex
 	waiting map[string]int     // "org/machine" -> open lease polls
 	rollout rollout            // machines upgrading to the server's release (upgrade.go)
-	baseIDs map[string]baseIDs // platform -> the served base image's IDs (baseImageIDs)
+	baseIDs map[string]baseIDs // base image tar path -> its image IDs (baseImageIDs)
 
 	// gitSlots bounds concurrent git uploads and bundle builds, server-wide (disk, CPU).
 	gitSlots   chan struct{}

@@ -150,6 +150,12 @@ func testOwnerAvailability(t *testing.T, e *env) {
 	if !strings.Contains(e.log(j.ID), "for its owner") {
 		t.Fatalf("log: %s", e.log(j.ID))
 	}
+	// An upgrading machine that cannot run the job on its release hands it back the same way.
+	l0 := e.claim(m)
+	e.must(e.s.Report(e.ctx, org, m, j.ID, l0.LeaseID, api.Report{State: api.StateYielded, Reason: api.YieldUpgrade}))
+	if got := e.job(j.ID); got.State != api.StateQueued || !strings.Contains(e.log(j.ID), "the machine is upgrading") {
+		t.Fatalf("upgrade yield: %s\n%s", got.State, e.log(j.ID))
+	}
 
 	// Away: offline to the scheduler.
 	away := hostSample(16, 4)

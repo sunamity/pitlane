@@ -34,6 +34,10 @@ type ImageBuild struct {
 	Dockerfile string            `json:"dockerfile"` // path in the repository
 	Args       map[string]string `json:"args,omitempty"`
 	Keys       map[string]string `json:"keys"` // platform (linux/amd64) -> image key
+	// Bases is the base image each key names, per platform: "sha256:<sum of the release's
+	// pitlane-base tar>" or "version:<server version>" (store.ImageInputs.Bases). Jobs submitted
+	// before it was recorded have none.
+	Bases map[string]string `json:"bases,omitempty"`
 }
 
 // Tag is the image's local tag on platform ("" when the build has no key for it).

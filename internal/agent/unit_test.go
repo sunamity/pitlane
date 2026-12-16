@@ -845,6 +845,10 @@ func TestFailMarksInfra(t *testing.T) {
 	if bundleRefused(errors.New("fetch bundle: connection refused")) {
 		t.Error("a network error is no refusal")
 	}
+	// A machine that upgrades hands a job it cannot run on its release back: yielded, not infra.
+	if r := j.fail(ctx, fmt.Errorf("service db: %w", errUpgrading{"image x is not built"})); r.State != api.StateYielded || r.Reason != api.YieldUpgrade || r.Infra {
+		t.Errorf("upgrading: %+v", r)
+	}
 	cctx, cancel := context.WithCancelCause(ctx)
 	cancel(errCancelled)
 	if r := j.fail(cctx, errors.New("x")); r.Infra || r.State != api.StateCancelled {
@@ -984,5 +988,42 @@ func TestBaseLoaderWhileRuntimeArrives(t *testing.T) {
 	<-done
 	if bl := a.baseLoader(a.logf); bl.Arch != "arm64" {
 		t.Fatalf("arch %q", bl.Arch)
+	}
+}
+
+// A job whose image this machine's release may not build waits while the machine downloads an
+// upgrade and goes back to the queue once it drains; without an upgrade under way it does not wait.
+func TestAwaitDrain(t *testing.T) {
+	a := &Agent{}
+	ctx := context.Background()
+	if a.awaitDrain(ctx) {
+		t.Fatal("no upgrade: no drain")
+	}
+	a.upgrade = &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeDownloading}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		a.mu.Lock()
+		a.upgrade.State = api.UpgradeDraining
+		a.mu.Unlock()
+	}()
+	start := time.Now()
+	if !a.awaitDrain(ctx) || time.Since(start) < 100*time.Millisecond {
+		t.Fatal("downloading, then draining: drains")
+	}
+	a.upgrade.State = api.UpgradeDownloading
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		a.mu.Lock()
+		a.upgrade = nil // failed or cancelled
+		a.mu.Unlock()
+	}()
+	if a.awaitDrain(ctx) {
+		t.Fatal("an upgrade that ends without a drain")
+	}
+	a.upgrade = &api.UpgradeStatus{Version: "v2.0.0", State: api.UpgradeDownloading}
+	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if a.awaitDrain(cctx) {
+		t.Fatal("cancelled")
 	}
 }

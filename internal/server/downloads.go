@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -37,7 +38,12 @@ func (s *Server) installScript(c *call) (any, error) {
 
 // openDownload opens a regular file of the downloads dir.
 func (s *Server) openDownload(name string) (*os.File, os.FileInfo, error) {
-	f, err := os.Open(filepath.Join(s.opts.DownloadsDir, name))
+	return openRegular(filepath.Join(s.opts.DownloadsDir, name))
+}
+
+// openRegular opens a regular file (a symlink to one counts).
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -70,6 +76,74 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 		return nil, err
 	}
 	defer f.Close()
+	serveDownload(c, name, f, st)
+	return written, nil
+}
+
+// downloadsGetRelease serves a file of a release the downloads dir keeps (downloads_dir/<version>/,
+// or the current release's files when version is the current one), by the names of
+// downloadsGet: an agent on an earlier release gets its own base image during a rollout.
+func (s *Server) downloadsGetRelease(c *call) (any, error) {
+	version, name := c.r.PathValue("version"), c.r.PathValue("file")
+	if !api.IsReleaseVersion(version) || !slices.Contains(api.DownloadFiles, name) {
+		return nil, api.E(api.CodeNotFound, "GET /dl/SHA256SUMS lists the files", "no download %q of %q", name, version)
+	}
+	f, st, err := s.openRelease(version, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, api.E(api.CodeNotFound, "upgrade the machine to the server's release, or on the server: pitlane release fetch --version "+version,
+			"the server keeps no %s of release %s (it serves %s)", name, version, cmp.Or(s.downloadsVersion(), "no release"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	serveDownload(c, name, f, st)
+	return written, nil
+}
+
+// openRelease opens a file of a release the downloads dir keeps: downloads_dir/<version>/<name>,
+// else the current release's own file when version is the current one (VERSION), as `release
+// fetch` before kept releases left it.
+func (s *Server) openRelease(version, name string) (*os.File, os.FileInfo, error) {
+	f, st, err := openRegular(filepath.Join(s.opts.DownloadsDir, version, name))
+	if errors.Is(err, fs.ErrNotExist) && version == s.downloadsVersion() {
+		return s.openDownload(name)
+	}
+	return f, st, err
+}
+
+// releaseFile is the path of a file of a kept release (as openRelease finds it), "" when it
+// has none.
+func (s *Server) releaseFile(version, name string) string {
+	paths := []string{filepath.Join(s.opts.DownloadsDir, version, name)}
+	if version == s.downloadsVersion() {
+		paths = append(paths, filepath.Join(s.opts.DownloadsDir, name))
+	}
+	for _, p := range paths {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			return p
+		}
+	}
+	return ""
+}
+
+// downloadsVersion is the version of the current release files (VERSION), "" when unknown.
+// Unlike releaseVersion it may be newer than the server.
+func (s *Server) downloadsVersion() string {
+	if s.opts.DownloadsDir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(s.opts.DownloadsDir, api.VersionFile))
+	if err != nil {
+		return ""
+	}
+	if v := strings.TrimSpace(string(b)); api.IsReleaseVersion(v) {
+		return v
+	}
+	return ""
+}
+
+func serveDownload(c *call, name string, f *os.File, st os.FileInfo) {
 	ctype := "application/octet-stream"
 	switch {
 	case name == "SHA256SUMS" || name == "SHA256SUMS.sig" || name == "install.sh":
@@ -82,7 +156,6 @@ func (s *Server) downloadsGet(c *call) (any, error) {
 	c.w.Header().Set("Content-Type", ctype)
 	c.w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(c.w, c.r, name, st.ModTime(), f)
-	return written, nil
 }
 
 // downloadsState reports which download files are missing from the downloads dir. An optional

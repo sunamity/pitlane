@@ -210,7 +210,7 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			if l.job.CancelReq { // a cancel wins
 				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
 			}
-			return t.yielded(ctx, l.job, machine)
+			return t.yielded(ctx, l.job, machine, r.Reason)
 		}
 		if r.State == api.StatePreempted {
 			switch {
@@ -413,17 +413,21 @@ func (t *txn) preempted(ctx context.Context, j api.Job, why, actor string) error
 
 // yielded requeues a job its machine stopped for the machine's owner (a pause or the end of a
 // schedule window). Like a preemption, the attempt does not count against max_attempts.
-func (t *txn) yielded(ctx context.Context, j api.Job, machine string) error {
+func (t *txn) yielded(ctx context.Context, j api.Job, machine, reason string) error {
 	if err := t.toQueue(ctx, j.ID); err != nil {
 		return err
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET preemptions = preemptions + 1 WHERE id = ?`, j.ID); err != nil {
 		return err
 	}
-	if err := t.marker(ctx, j.Org, j.ID, "stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count", machine); err != nil {
+	why, marker := "its machine's owner", "stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count"
+	if reason == api.YieldUpgrade {
+		why, marker = "its machine upgrades", "handed back by %s before its command ran: the machine is upgrading and cannot run it on its current release; requeued, the attempt does not count"
+	}
+	if err := t.marker(ctx, j.Org, j.ID, marker, machine); err != nil {
 		return err
 	}
-	return t.emit(ctx, jobEvent(api.EvJobRequeued, store.MachineTokenPrefix+machine, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": "its machine's owner"}))
+	return t.emit(ctx, jobEvent(api.EvJobRequeued, store.MachineTokenPrefix+machine, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))
 }
 
 // minUsageSamples is how many stats samples a run needs to feed its profile.
