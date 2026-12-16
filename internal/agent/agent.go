@@ -224,8 +224,21 @@ func (a *Agent) logf(format string, args ...any) { a.logger.Printf(format, args.
 
 // baseLoader loads or builds the base (helper) image, logging to logf.
 func (a *Agent) baseLoader(logf func(string, ...any)) BaseLoader {
-	return BaseLoader{Docker: a.dk, Server: a.cfg.Server, Arch: a.arch, ReleaseKey: a.releaseKey, TmpDir: a.cfg.WorkDir,
+	a.mu.Lock()
+	arch := a.arch // set by Run once the runtime answers; an upgrade may come before
+	a.mu.Unlock()
+	return BaseLoader{Docker: a.dk, Server: a.cfg.Server, Arch: arch, ReleaseKey: a.releaseKey, TmpDir: a.cfg.WorkDir,
 		HTTP: a.mc.hc, Labels: a.baseLabels(), Logf: logf}
+}
+
+// setRuntime records the runtime's architecture, and the platform and labels it gives. An
+// upgrade started while Run waited for the runtime reads arch meanwhile (baseLoader).
+func (a *Agent) setRuntime(info docker.Info) {
+	a.mu.Lock()
+	a.arch = docker.GoArch(info.Architecture)
+	a.mu.Unlock()
+	a.platform = "linux/" + a.arch
+	a.labels = machineLabels(a.cfg.Labels, a.arch)
 }
 
 // StopJobs stops every running job now (without reporting them).
@@ -249,9 +262,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err != nil {
 		return nil // stopped before the runtime answered
 	}
-	a.arch = docker.GoArch(info.Architecture)
-	a.platform = "linux/" + a.arch
-	a.labels = machineLabels(a.cfg.Labels, a.arch)
+	a.setRuntime(info)
 	if err := os.MkdirAll(filepath.Join(a.cfg.WorkDir, "jobs"), 0o700); err != nil {
 		return err
 	}

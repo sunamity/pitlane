@@ -126,6 +126,21 @@ func testHealth(t *testing.T, e *env) {
 	if l := e.claim(d); l == nil || l.JobID != j3.ID {
 		t.Fatalf("claim once healthy: %+v", l)
 	}
+
+	// A healthy machine's reports are no calls: one whose lease polls fail goes offline for the
+	// scheduler, however often it reports.
+	h := e.join("polls-fail", 8, "32GiB", "arm64")
+	j4 := e.submit("arm")
+	for i := 0; i < 4; i++ {
+		e.clock.Advance(store.OnlineWindow / 2)
+		e.must(e.s.SetHostStats(e.ctx, org, h, hostSample(64, 8)))
+	}
+	if got := e.machineNamed(h); got.Online {
+		t.Fatal("a healthy machine that only reports stays online")
+	}
+	if got := e.shown(j4.ID).WaitReason; got != "no machine online" {
+		t.Fatalf("wait reason with no machine polling: %q", got)
+	}
 }
 
 // Infrastructure errors: the job runs again on a machine that has not failed it so, up to

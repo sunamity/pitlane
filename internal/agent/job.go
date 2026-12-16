@@ -251,6 +251,21 @@ func isJobFault(err error) bool {
 	return errors.As(err, &f) || errors.As(err, &nr)
 }
 
+// bundleRefused is whether the server refused the job's bundle (a 4xx): no other machine gets
+// it either. A 5xx (a proxy while the server restarts), a timeout (408) or too many requests
+// (429) that outlasted the client's retries is no answer about the job.
+func bundleRefused(err error) bool {
+	var ae *api.Error
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.Status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return ae.Status >= 400 && ae.Status < 500
+}
+
 // badRequest marks a 400 from the daemon on creating or starting a container as the job's own:
 // Docker answers it for what the job's spec decides (a command the image does not have, such as
 // sh, or a limit it refuses), the same on every machine. Except more CPUs than this runtime has
@@ -786,9 +801,7 @@ func (j *job) checkout(ctx context.Context, mirrorVol, wsVol, uid string) error 
 			return errStale
 		}
 		err = fmt.Errorf("fetch bundle: %w", err)
-		// The server refused it (4xx): no other machine gets it either. A 5xx (a proxy while
-		// the server restarts) is no answer about the job.
-		if apiErr := (*api.Error)(nil); errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
+		if bundleRefused(err) {
 			return jobFault{err}
 		}
 		return err

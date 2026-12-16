@@ -54,8 +54,10 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	if wake {
 		s.schedNotify.Broadcast()
 	}
-	if err := s.reported(ctx, org, name); err != nil {
-		return err
+	if h.RuntimeError != "" {
+		if err := s.reported(ctx, org, name); err != nil {
+			return err
+		}
 	}
 	if err := s.latchDisk(ctx, org, name, h, floor, was, known); err != nil {
 		return err
@@ -63,10 +65,11 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	return s.latchHealth(ctx, org, name, h, wasSick, knownSick)
 }
 
-// reported counts a host report as a call from the machine: an agent that asks for no jobs (its
-// runtime is down, it waits for room or drains for an upgrade) still reports every
-// HostStatsInterval, so it stays online, and an unhealthy machine shows as unhealthy, not gone.
-// Back online is a scheduling change, as for a lease poll (TouchMachine).
+// reported counts a report of an unhealthy machine as a call from it: its agent asks for no
+// jobs while its runtime is down, but reports every HostStatsInterval, so it stays online, held
+// back and shown as unhealthy, not gone. Only then: the server holds such a machine anyway, while
+// a healthy one that reports but does not poll (its polls fail) must go offline for the
+// scheduler. Back online is a scheduling change, as for a lease poll (TouchMachine).
 func (s *Store) reported(ctx context.Context, org, name string) error {
 	return s.tx(ctx, func(t *txn) error {
 		var last int64

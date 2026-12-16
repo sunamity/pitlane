@@ -98,6 +98,14 @@ func (a *Agent) noteRuntime(why string, now time.Time) (string, string, bool) {
 	return why, a.runtimeSick, (was == "") != (a.runtimeSick == "")
 }
 
+// markSick makes the host reports say why at once, without waiting for failures to last.
+func (a *Agent) markSick(why string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.runtimeSick = why
+	return why
+}
+
 // runtimeSickness is what the host reports say about the runtime ("" while it works, or its
 // failures have not lasted yet).
 func (a *Agent) runtimeSickness() string {
@@ -153,7 +161,10 @@ func (a *Agent) awaitRuntime(ctx context.Context) (docker.Info, error) {
 			a.logf("container runtime: %s; waiting for it (this machine shows as unhealthy meanwhile)", why)
 			logged = why
 		}
-		_, sick, _ := a.noteRuntime(why, time.Now())
+		// Never reached since the start: no slow ping to ride out, so it reports at once (a
+		// restart while the runtime is down does not look healthy first).
+		a.noteRuntime(why, time.Now())
+		sick := a.markSick(why)
 		if hs == nil {
 			hs = newHostSampler()
 		}

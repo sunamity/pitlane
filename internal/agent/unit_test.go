@@ -833,6 +833,18 @@ func TestFailMarksInfra(t *testing.T) {
 			t.Errorf("%v: %+v, want infra %v", c.err, r, c.infra)
 		}
 	}
+	for _, c := range []struct {
+		status  int
+		refused bool
+	}{{404, true}, {400, true}, {408, false}, {429, false}, {502, false}, {503, false}} {
+		err := fmt.Errorf("fetch bundle: %w", &api.Error{Code: "x", Message: "x", Status: c.status})
+		if got := bundleRefused(err); got != c.refused {
+			t.Errorf("bundle %d: refused %v", c.status, got)
+		}
+	}
+	if bundleRefused(errors.New("fetch bundle: connection refused")) {
+		t.Error("a network error is no refusal")
+	}
 	cctx, cancel := context.WithCancelCause(ctx)
 	cancel(errCancelled)
 	if r := j.fail(cctx, errors.New("x")); r.Infra || r.State != api.StateCancelled {
@@ -903,5 +915,74 @@ func TestRuntimeHealthNeedsLastingFailures(t *testing.T) {
 	b := &Agent{dk: dk, logger: log.New(io.Discard, "", 0), statsWake: make(chan struct{}, 1)}
 	if why := b.checkRuntime(context.Background(), true); why != "" || pings.Load() != 2 {
 		t.Fatalf("a ping that timed out once: %q after %d pings", why, pings.Load())
+	}
+}
+
+// An agent that starts (or restarts after an upgrade) while its runtime is down reports it
+// unhealthy from its first report: there is no slow ping to ride out. The upgrade's own report
+// says so too, so the server never takes the machine for healthy in between.
+func TestStartWithRuntimeDownReportsAtOnce(t *testing.T) {
+	var mu sync.Mutex
+	var got []api.HostStats
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var h api.HostStats
+		json.NewDecoder(r.Body).Decode(&h)
+		mu.Lock()
+		got = append(got, h)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	bd := &brokenDocker{arch: "amd64"}
+	bd.down.Store(true)
+	rt := httptest.NewServer(bd)
+	defer rt.Close()
+	dk, err := docker.New("tcp://" + strings.TrimPrefix(rt.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, dk: dk, mc: newMachineClient(srv.URL, "tok"),
+		logger: log.New(io.Discard, "", 0), healthEvery: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.awaitRuntime(ctx) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no report while waiting for the runtime")
+		}
+	}
+	cancel()
+	<-done
+	mu.Lock()
+	first := got[0]
+	mu.Unlock()
+	if !strings.Contains(first.RuntimeError, desktopDown) {
+		t.Fatalf("first report: runtime error %q", first.RuntimeError)
+	}
+	a.reportUpgrade(context.Background())
+	mu.Lock()
+	last := got[len(got)-1]
+	mu.Unlock()
+	if !strings.Contains(last.RuntimeError, desktopDown) {
+		t.Fatalf("the upgrade's report: runtime error %q", last.RuntimeError)
+	}
+}
+
+// An upgrade that starts while Run waits for the runtime builds its base loader while Run
+// learns the runtime's architecture (go test -race).
+func TestBaseLoaderWhileRuntimeArrives(t *testing.T) {
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, mc: newMachineClient("http://127.0.0.1:1", "tok"), logger: log.New(io.Discard, "", 0)}
+	done := make(chan struct{})
+	go func() { defer close(done); a.setRuntime(docker.Info{Architecture: "aarch64"}) }()
+	a.baseLoader(a.logf)
+	<-done
+	if bl := a.baseLoader(a.logf); bl.Arch != "arm64" {
+		t.Fatalf("arch %q", bl.Arch)
 	}
 }
