@@ -957,7 +957,7 @@ func TestFileSharingProbe(t *testing.T) {
 	if why := check(time.Second); why != "" || probes != 1 {
 		t.Fatalf("first check: %q after %d probes", why, probes)
 	}
-	probeErr = errors.New("a container read \"\" from a file holding \"x\" (exit 1)")
+	probeErr = sharingLostError{errors.New("a container read \"\" from a file holding \"x\" (exit 1)")}
 	for elapsed := 15 * time.Second; elapsed < shareProbeEvery; elapsed += 15 * time.Second {
 		if why := check(15 * time.Second); why != "" || probes != 1 {
 			t.Fatalf("at %s: %q after %d probes", elapsed, why, probes)
@@ -1003,6 +1003,27 @@ func TestFileSharingProbe(t *testing.T) {
 	if check(time.Second); probes != 6 {
 		t.Fatalf("after a job's bind mount error: %d probes", probes)
 	}
+
+	// A probe that fails for another reason (a slow daemon, the probe timed out) keeps jobs off
+	// like a failed ping, but only lasting failures make the machine unhealthy.
+	probeErr = context.DeadlineExceeded
+	a.shareAgain.Store(true)
+	if why := check(time.Second); why == "" || probes != 7 || a.runtimeSickness() != "" {
+		t.Fatalf("slow probe: %q after %d probes, host reports say %q", why, probes, a.runtimeSickness())
+	}
+	probeErr = nil
+	if why := check(healthRetryDefault); why != "" || probes != 8 {
+		t.Fatalf("slow probe passed: %q after %d probes", why, probes)
+	}
+
+	// A check that comes while a probe runs (the host report's, during the poll loop's) does not
+	// wait for it: it takes the last outcome.
+	a.shareMu.Lock()
+	a.shareAgain.Store(true)
+	if why := check(time.Second); why != "" || probes != 8 {
+		t.Fatalf("during a probe: %q after %d probes", why, probes)
+	}
+	a.shareMu.Unlock()
 }
 
 // An agent that starts (or restarts after an upgrade) while its runtime is down reports it

@@ -88,8 +88,7 @@ func (a *Agent) checkRuntime(ctx context.Context, report bool) string {
 	}
 	why, definite := runtimeProblem(err), false
 	if err == nil {
-		why = a.checkFileSharing(ctx, now)
-		definite = why != ""
+		why, definite = a.checkFileSharing(ctx, now)
 	}
 	why, sick, changed := a.noteRuntime(why, definite, now)
 	if !changed {
@@ -177,28 +176,51 @@ func (a *Agent) noteCheck(now time.Time) {
 }
 
 // checkFileSharing probes file sharing when due (see the top of this file) and returns why it
-// fails ("" when it works, or where nothing shares files through a VM). A check that comes while
-// a probe is under way waits for it and uses its outcome.
-func (a *Agent) checkFileSharing(ctx context.Context, now time.Time) string {
+// fails ("" when it works, or where nothing shares files through a VM), and whether that is
+// definite: a container ran and did not see the file (errSharingLost). Any other failure of the
+// probe (a slow or briefly failing daemon) counts like a failed ping, so a busy Mac is not made
+// unhealthy by one. A check that comes while a probe is under way does not wait for it (host
+// reports must not stall): it uses the last outcome.
+func (a *Agent) checkFileSharing(ctx context.Context, now time.Time) (string, bool) {
 	if a.shareProbe == nil {
-		return ""
+		return "", false
 	}
-	a.shareMu.Lock()
+	if !a.shareMu.TryLock() {
+		a.shareState.Lock()
+		defer a.shareState.Unlock()
+		return a.shareErr, a.shareDefinite
+	}
 	defer a.shareMu.Unlock()
+	a.shareState.Lock()
+	why, definite, at := a.shareErr, a.shareDefinite, a.shareAt
+	a.shareState.Unlock()
 	again := a.shareAgain.Swap(false)
-	if !again && a.shareErr == "" && !a.shareAt.IsZero() && now.Sub(a.shareAt) < shareProbeEvery {
-		return ""
+	if !again && why == "" && !at.IsZero() && now.Sub(at) < shareProbeEvery {
+		return "", false
 	}
 	err := a.shareProbe(ctx)
 	if ctx.Err() != nil { // shutting down: no news
 		if again {
 			a.shareAgain.Store(true)
 		}
-		return a.shareErr
+		return why, definite
 	}
-	a.shareAt, a.shareErr = now, shareProblem(a.cfg.WorkDir, err)
-	return a.shareErr
+	why, definite = shareProblem(a.cfg.WorkDir, err), errors.Is(err, errSharingLost)
+	a.shareState.Lock()
+	a.shareAt, a.shareErr, a.shareDefinite = now, why, definite
+	a.shareState.Unlock()
+	return why, definite
 }
+
+// sharingLostError marks a probe whose container ran (or was refused its bind mount) but did not
+// see the file: file sharing is broken, not just slow. errors.Is(err, errSharingLost) finds it;
+// its text is the cause's.
+type sharingLostError struct{ error }
+
+func (sharingLostError) Is(target error) bool { return target == errSharingLost }
+func (e sharingLostError) Unwrap() error      { return e.error }
+
+var errSharingLost = errors.New("file sharing lost")
 
 // probeFileSharing checks that the runtime sees what the agent writes under its work dir, as jobs
 // need for their bind mounts: a helper container reads a fresh file there, mounted read-only.
@@ -232,10 +254,12 @@ func (a *Agent) probeFileSharing(ctx context.Context) error {
 		},
 	})
 	switch {
+	case err != nil && sharingLost(err.Error(), dir):
+		return sharingLostError{err}
 	case err != nil:
 		return err
 	case code != 0 || strings.TrimSpace(out) != token:
-		return fmt.Errorf("a container read %q from a file holding %q (exit %d)", oneLine(out), token, code)
+		return sharingLostError{fmt.Errorf("a container read %q from a file holding %q (exit %d)", oneLine(out), token, code)}
 	}
 	return nil
 }
