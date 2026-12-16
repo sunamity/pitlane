@@ -126,7 +126,6 @@ type Agent struct {
 	healthEvery      time.Duration     // runtime check interval while it does not answer (0: healthRetryDefault; tests)
 	releaseKey       string            // verifies the base image download (default build.ReleaseSigningKey; tests)
 	noBuilderWaitFor time.Duration     // overrides noBuilderWaitDefault when > 0 (tests)
-	offerWait        time.Duration     // overrides upgradeOfferWait when > 0 (tests)
 	vmBuildWarning   sync.Once         // the warning that builds in a VM are bounded by the VM only
 	arch             string            // the container runtime's architecture (Go name), set by Run
 	platform         string            // linux/<arch>: the platform of the images this machine runs

@@ -147,6 +147,9 @@ type Job struct {
 	// Exclude is the machines it no longer goes to: they failed it with an infrastructure
 	// error.
 	Exclude []string
+	// Held is the machines it waits to upgrade: their release may not build its image
+	// (api.YieldRelease), so it goes to them again only once they run another release.
+	Held    []string
 	Queued  time.Time // when it (last) entered the queue
 	Project string
 	Fair    string        // fairness key: the requester label, else the submitting token
@@ -660,10 +663,10 @@ func HeartbeatInterval(ttl time.Duration) time.Duration {
 	return min(3*time.Second, ttl/6)
 }
 
-// May reports whether j may run on m at all: m has its labels and did not fail it with an
-// infrastructure error.
+// May reports whether j may run on m at all: m has its labels, did not fail it with an
+// infrastructure error and does not have to upgrade for it first.
 func (j Job) May(m *Machine) bool {
-	return hasLabels(m.Labels, j.Requires) && !slices.Contains(j.Exclude, m.Name)
+	return hasLabels(m.Labels, j.Requires) && !slices.Contains(j.Exclude, m.Name) && !slices.Contains(j.Held, m.Name)
 }
 
 func hasLabels(have, need []string) bool {

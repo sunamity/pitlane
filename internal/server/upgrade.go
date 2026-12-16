@@ -39,6 +39,17 @@ func (s *Server) releaseVersion() string {
 	return v
 }
 
+// upgradeComing reports whether a machine on version will be upgraded to the server's release:
+// one is known and newer, and agent_upgrades is on (it may still wait for its turn, or retry).
+func (s *Server) upgradeComing(ctx context.Context, org, version string) bool {
+	target := s.releaseVersion()
+	if c, ok := api.CompareVersions(target, version); target == "" || !ok || c <= 0 {
+		return false
+	}
+	set, err := s.store.Settings(ctx, org)
+	return err == nil && set.AgentUpgrades == "on"
+}
+
 // upgradeFor decides whether the reporting machine upgrades now, given its report, and records
 // where it is. At most upgrade_parallel machines download, drain or install at once; a machine
 // that failed is not asked again for the same version within api.UpgradeRetry, and one that

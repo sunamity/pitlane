@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -420,11 +421,29 @@ func (t *txn) yielded(ctx context.Context, j api.Job, machine, reason string) er
 	if _, err := t.ExecContext(ctx, `UPDATE jobs SET preemptions = preemptions + 1 WHERE id = ?`, j.ID); err != nil {
 		return err
 	}
-	why, marker := "its machine's owner", "stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count"
-	if reason == api.YieldUpgrade {
-		why, marker = "its machine upgrades", "handed back by %s before its command ran: the machine is upgrading and cannot run it on its current release; requeued, the attempt does not count"
+	why, marker := "its machine's owner", fmt.Sprintf("stopped on %s for its owner (paused or off schedule); requeued, the attempt does not count", machine)
+	switch reason {
+	case api.YieldUpgrade:
+		why, marker = "its machine upgrades", fmt.Sprintf("handed back by %s before its command ran: the machine is upgrading and cannot run it on its current release; requeued, the attempt does not count", machine)
+	case api.YieldRelease:
+		// Not offered to this machine again until it runs another release (schedstate: Held).
+		var version, holds string
+		if err := t.QueryRowContext(ctx, `SELECT m.version, j.release_holds FROM machines m, jobs j WHERE m.org = ? AND m.name = ? AND j.id = ?`,
+			j.Org, machine, j.ID).Scan(&version, &holds); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		held := fromJSON[map[string]string](holds)
+		if held == nil {
+			held = map[string]string{}
+		}
+		held[machine] = version
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET release_holds = ? WHERE id = ?`, toJSON(held), j.ID); err != nil {
+			return err
+		}
+		why = "its machine's release cannot build its image"
+		marker = fmt.Sprintf("handed back by %s before its command ran: its release (%s) may not build the job's image; requeued for another machine, or for %s once it upgrades; the attempt does not count", machine, version, machine)
 	}
-	if err := t.marker(ctx, j.Org, j.ID, marker, machine); err != nil {
+	if err := t.marker(ctx, j.Org, j.ID, "%s", marker); err != nil {
 		return err
 	}
 	return t.emit(ctx, jobEvent(api.EvJobRequeued, store.MachineTokenPrefix+machine, j, map[string]any{"state": api.StateQueued, "attempt": j.Attempt, "reason": why}))

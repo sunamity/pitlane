@@ -814,19 +814,32 @@ func TestReleaseFetchKeepsReleases(t *testing.T) {
 	if out := ta.out.String(); !strings.Contains(out, "Releases kept for machines not yet upgraded: v1.3.0, v1.2.0, v1.1.0.") || !strings.Contains(out, "Removed older releases: v1.0.0.") {
 		t.Fatalf("output: %s", out)
 	}
-	// serve.yaml release_keep.
+	// serve.yaml release_keep. The release the server runs is never removed: here several
+	// fetches without a restart, the server (this binary) still on v1.1.0.
 	os.WriteFile(cfgPath, []byte("data_dir: "+dir+"\nrelease_repo: example-org/pitlane\nrelease_keep: 2\n"), 0o644)
+	oldVersion := Version
+	Version = "v1.1.0"
 	fetch("v1.4.0")
+	Version = oldVersion
+	kept("v1.4.0", "v1.3.0", "v1.1.0")
+	current("v1.4.0")
+	// An older release fetched again becomes current; the one current until then stays.
+	fetch("v1.3.0")
 	kept("v1.4.0", "v1.3.0")
-	// An older release fetched again becomes current, and is never the one removed; --keep wins.
-	fetch("v1.3.0", "--keep", "1")
-	kept("v1.3.0")
 	current("v1.3.0")
 	// The same release again replaces its files.
 	fetch("v1.3.0")
-	kept("v1.3.0")
+	kept("v1.4.0", "v1.3.0")
 	current("v1.3.0")
-	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles)+2 {
+	// Fewer than 2 (the current release and the one before it) is refused.
+	one := newTestApp(t, nil)
+	one.ReleaseKey = k.pub
+	fakeRelease(t, one, releaseFilesOf(k, "v1.5.0", ""))
+	if code := one.run("release", "fetch", "--config", cfgPath, "--version", "v1.5.0", "--keep", "1"); code != ExitUsage || !strings.Contains(one.errb.String(), "at least 2") {
+		t.Fatalf("--keep 1: %d %s", code, one.errb.String())
+	}
+	kept("v1.4.0", "v1.3.0")
+	if ents, _ := os.ReadDir(dl); len(ents) != len(api.DownloadFiles)+3 {
 		t.Fatalf("left behind: %v", ents)
 	}
 }

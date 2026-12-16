@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -648,20 +649,118 @@ func TestImageBuildOnKeptRelease(t *testing.T) {
 	dev := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.1.0+abc", Version: "v1.1.0+abc", BaseID: v0.id}
 	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, dev, api.CodeBuildRefused)
 
-	// The machine answered base_mismatch reports an infrastructure error (agents of every version
-	// do): the job goes to another machine, and the machine is not struck toward quarantine.
+	// The machine answered base_mismatch hands the job back (an agent from before YieldRelease
+	// reports an infrastructure error). An upgrade of it is coming (the server holds v1.1.0,
+	// agent_upgrades is on): requeued, not excluded, no infra retry, no strike.
 	h.call("POST", "/v1/jobs/"+keyedNew.JobID+"/attempt/report?lease="+keyedNew.LeaseID, tokB,
 		api.Report{State: api.StateError, Reason: "image x: base_mismatch", Infra: true}, nil)
 	var j api.Job
 	h.call("GET", "/v1/jobs/"+keyedNew.JobID, h.admin, nil, &j)
-	if j.State != api.StateQueued || !slices.Contains(j.InfraExcluded, "b") {
-		t.Fatalf("job after base_mismatch: %s %v", j.State, j.InfraExcluded)
+	if j.State != api.StateQueued || len(j.InfraExcluded) != 0 || j.InfraRetries != 0 {
+		t.Fatalf("job after base_mismatch: %s %v %d", j.State, j.InfraExcluded, j.InfraRetries)
 	}
 	var ms []api.Machine
 	h.call("GET", "/v1/machines", h.admin, nil, &ms)
 	for _, m := range ms {
-		if m.Name == "b" && m.InfraErrors != 0 {
-			t.Fatalf("machine b struck: %+v", m)
+		if m.InfraErrors != 0 {
+			t.Fatalf("machine struck: %+v", m)
+		}
+	}
+	// No upgrade coming (agent_upgrades off): the attempt ends as an infrastructure error, so
+	// another machine runs the job; still no strike.
+	h.call("PUT", "/v1/settings", h.admin, api.Settings{AgentUpgrades: "off"}, &api.Settings{})
+	h.fail("POST", imagePath(keyedOld, "/lease"), tokA, onOld, api.CodeBaseMismatch)
+	h.call("POST", "/v1/jobs/"+keyedOld.JobID+"/attempt/report?lease="+keyedOld.LeaseID, tokA,
+		api.Report{State: api.StateYielded, Reason: api.YieldRelease}, nil)
+	h.call("GET", "/v1/jobs/"+keyedOld.JobID, h.admin, nil, &j)
+	if !slices.Contains(j.InfraExcluded, "a") || j.InfraRetries != 1 {
+		t.Fatalf("job without an upgrade coming: %s %v %d", j.State, j.InfraExcluded, j.InfraRetries)
+	}
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	for _, m := range ms {
+		if m.InfraErrors != 0 {
+			t.Fatalf("machine struck: %+v", m)
+		}
+	}
+}
+
+// The issue's case: the only machine of a platform still runs the previous release when a job
+// keyed for the new release's base reaches it. It hands the job back (a new agent with
+// YieldRelease, an older one with an infrastructure error after base_mismatch); the job is not
+// offered to it again until it runs another release, so it neither loops nor holds its drain, and
+// once the machine upgrades it builds and runs the job.
+func TestRolloutSoleOldMachine(t *testing.T) {
+	h := newHarness(t)
+	commit := h.buildProject()
+	h.srv.opts.Version = "v1.1.0"
+	dir := h.srv.opts.DownloadsDir
+	file := api.BaseImageFile("linux/amd64")
+	tar, id := imagetartest.Tar([]string{"pitlane-base:v1.1.0"}, "", 10)
+	sum := sha256.Sum256(tar)
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, file), tar, 0o644)
+	os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(hex.EncodeToString(sum[:])+"  "+file+"\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, api.VersionFile), []byte("v1.1.0\n"), 0o644)
+	_, tok := h.joinMachine("mac")
+	never := ""
+	submit := func() string {
+		var res api.SubmitResult
+		h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "app", Scope: "unit", Commit: commit, DedupeKey: &never}, &res)
+		return res.Job.ID
+	}
+	lease := func(version string, wait int64) *api.Lease {
+		var l api.Lease
+		resp, body := h.do("POST", "/v1/machine/lease", tok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "8GiB"}, WaitMs: wait,
+			Running: []string{}, Version: version})
+		if resp.StatusCode == http.StatusNoContent {
+			return nil
+		}
+		if err := json.Unmarshal(body, &l); err != nil || l.JobID == "" {
+			t.Fatalf("lease: %d %s", resp.StatusCode, body)
+		}
+		return &l
+	}
+	old := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.0.0", Version: "v1.0.0", BaseID: "sha256:" + strings.Repeat("1", 64)}
+	jobs := []string{submit(), submit()}
+	for i, rep := range []api.Report{
+		{State: api.StateYielded, Reason: api.YieldRelease},                  // an agent that knows base_mismatch
+		{State: api.StateError, Reason: "image: base_mismatch", Infra: true}, // one from before
+	} {
+		l := lease("v1.0.0", 2000)
+		if l == nil || l.JobID != jobs[i] {
+			t.Fatalf("lease %d: %+v", i, l)
+		}
+		h.fail("POST", imagePath(*l, "/lease"), tok, old, api.CodeBaseMismatch)
+		h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, tok, rep, nil)
+	}
+	// Still on v1.0.0: nothing for it, so no lease loop.
+	if l := lease("v1.0.0", 300); l != nil {
+		t.Fatalf("offered %s again before its upgrade", l.JobID)
+	}
+	for _, id := range jobs {
+		var j api.Job
+		h.call("GET", "/v1/jobs/"+id, h.admin, nil, &j)
+		if j.State != api.StateQueued || len(j.InfraExcluded) != 0 || !strings.Contains(j.WaitReason, "waiting for mac to upgrade") {
+			t.Fatalf("held job: %s %v %q", j.State, j.InfraExcluded, j.WaitReason)
+		}
+	}
+	// Upgraded to v1.1.0: it builds and runs both.
+	onNew := api.ImageLeaseRequest{BaseRef: "pitlane-base:v1.1.0", Version: "v1.1.0", BaseID: id}
+	for range jobs {
+		l := lease("v1.1.0", 2000)
+		if l == nil {
+			t.Fatal("no job after the upgrade")
+		}
+		h.call("POST", imagePath(*l, "/lease"), tok, onNew, &api.ImageLease{})
+		h.call("DELETE", imagePath(*l, "/lease"), tok, nil, nil)
+		code := 0
+		h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, tok, api.Report{State: api.StatePassed, ExitCode: &code}, nil)
+	}
+	for _, id := range jobs {
+		var j api.Job
+		h.call("GET", "/v1/jobs/"+id, h.admin, nil, &j)
+		if j.State != api.StatePassed || j.Attempt != 2 || j.Preemptions != 1 {
+			t.Fatalf("job after the upgrade: %s attempt %d preemptions %d", j.State, j.Attempt, j.Preemptions)
 		}
 	}
 }

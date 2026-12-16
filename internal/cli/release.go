@@ -66,11 +66,12 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 		*dir = cfg.Downloads()
 	}
 	*repo = cfg.ReleaseRepoOr(*repo, ReleaseRepo)
-	if *keep < 0 {
-		return a.usageErr(cf, "--keep %d: want at least 1", *keep)
-	}
 	if *keep == 0 {
 		*keep = cfg.ReleasesKept()
+	}
+	if *keep < 2 {
+		// The current release and the one before: the machines not yet upgraded run that one.
+		return a.usageErr(cf, "--keep %d (or serve.yaml release_keep): want at least 2", *keep)
 	}
 	if *repo == "" {
 		return a.usageErr(cf, "no release repository known: pass --repo owner/name (or set release_repo in serve.yaml)")
@@ -124,6 +125,16 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	}
 	// The release that is current until now keeps its files, in its own directory (a downloads
 	// dir from before kept releases has them only in the dir itself).
+	// The release the server runs is never pruned: the one current until now (VERSION) and this
+	// binary's (on the server host, the server's own, or the one it is about to run), whatever
+	// their age; image keys follow it until the server restarts on a newer one.
+	protect := []string{*version}
+	if b, err := os.ReadFile(filepath.Join(*dir, api.VersionFile)); err == nil && api.IsReleaseVersion(strings.TrimSpace(string(b))) {
+		protect = append(protect, strings.TrimSpace(string(b)))
+	}
+	if api.IsReleaseVersion(Version) {
+		protect = append(protect, Version)
+	}
 	if err := keepCurrentRelease(*dir); err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -162,7 +173,7 @@ func (a *App) releaseFetch(ctx context.Context, args []string) int {
 	if err := writeFileAtomic(filepath.Join(*dir, api.VersionFile), []byte(*version+"\n")); err != nil {
 		return a.fail(cf.c, err)
 	}
-	pruned, err := pruneReleases(*dir, *version, *keep)
+	pruned, err := pruneReleases(*dir, protect, *keep)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
@@ -365,12 +376,19 @@ func keptReleases(dir string) []string {
 	return out
 }
 
-// pruneReleases removes the release directories of dir beyond the newest keep, never current's.
-func pruneReleases(dir, current string, keep int) ([]string, error) {
+// pruneReleases removes the release directories of dir beyond the newest keep, never one of
+// protect (the new current release, the one before it, the server's own), which count first.
+func pruneReleases(dir string, protect []string, keep int) ([]string, error) {
+	kept := keptReleases(dir)
+	n := 0
+	for _, v := range kept {
+		if slices.Contains(protect, v) {
+			n++
+		}
+	}
 	var pruned []string
-	n := 1 // current
-	for _, v := range keptReleases(dir) {
-		if v == current {
+	for _, v := range kept {
+		if slices.Contains(protect, v) {
 			continue
 		}
 		if n < keep {

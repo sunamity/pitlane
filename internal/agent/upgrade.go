@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,46 +68,14 @@ func (e errUpgrading) Error() string {
 	return e.why + "; this machine is upgrading, so the job goes back to the queue (another machine, or this one once upgraded, runs it)"
 }
 
-// awaitDrain waits up to offer for the server to ask for an upgrade (it does at the agent's next
-// host report, when agent_upgrades is on and it is this machine's turn), then while the agent
-// downloads it, and reports whether it drains for one (or installs it) at the end: a job that
-// cannot run before the upgrade goes back to the queue then, instead of holding the drain. False
-// when no upgrade came within offer, or one ended without a drain.
-func (a *Agent) awaitDrain(ctx context.Context, offer time.Duration) bool {
-	deadline := time.Now().Add(offer)
-	for {
-		a.mu.Lock()
-		state := ""
-		if a.upgrade != nil {
-			state = a.upgrade.State
-		}
-		a.mu.Unlock()
-		switch state {
-		case api.UpgradeDraining, api.UpgradeInstalling:
-			return true
-		case api.UpgradeDownloading:
-		case "":
-			if time.Now().After(deadline) {
-				return false
-			}
-		default:
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(upgradeCheck / 4):
-		}
-	}
-}
+// errRelease hands a job back before its command ran because this machine's release may not
+// build the job's image (base_mismatch): the job reports yielded (api.YieldRelease). The server
+// requeues it and offers it to this machine again only once it runs another release, when an
+// upgrade of this machine is coming; otherwise it ends the attempt as an infrastructure error.
+type errRelease struct{ why string }
 
-// upgradeOfferWait is how long a job this machine's release cannot run waits for the server to
-// ask for an upgrade: two host reports.
-func (a *Agent) upgradeOfferWait() time.Duration {
-	if a.offerWait > 0 {
-		return a.offerWait
-	}
-	return 2 * cmp.Or(a.hostEvery, api.HostStatsInterval)
+func (e errRelease) Error() string {
+	return e.why + "; handing the job back: this machine's release may not build its image (another machine, or this one once upgraded, runs it)"
 }
 
 // beginLease marks a lease poll open, unless the agent drains for an upgrade; endLease closes

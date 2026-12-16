@@ -111,6 +111,10 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		if r := s.heldBack(j); r != "" {
 			return r
 		}
+		held := slices.DeleteFunc(slices.Clone(j.Held), func(name string) bool { return slices.Contains(j.Exclude, name) })
+		if slices.ContainsFunc(online, func(m *Machine) bool { return hasLabels(m.Labels, j.Requires) && slices.Contains(held, m.Name) }) {
+			return "waiting for " + strings.Join(held, ", ") + " to upgrade: its release may not build the job's image"
+		}
 		if slices.ContainsFunc(online, func(m *Machine) bool { return hasLabels(m.Labels, j.Requires) }) {
 			return "failed on " + strings.Join(j.Exclude, ", ") + " with an infrastructure error; waiting for another machine"
 		}

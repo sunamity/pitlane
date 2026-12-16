@@ -316,6 +316,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Retries after infrastructure errors, and the machines that failed the job so (JSON list).
 	{"jobs", "infra_retries", "INTEGER NOT NULL DEFAULT 0", ""},
 	{"jobs", "infra_excluded", "TEXT NOT NULL DEFAULT ''", ""},
+	// Machines the job is held from until they run another release (JSON: machine -> the version
+	// it ran when it handed the job back, api.YieldRelease).
+	{"jobs", "release_holds", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

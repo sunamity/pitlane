@@ -230,7 +230,7 @@ func (s *Server) machineImageLease(c *call) (any, error) {
 	}
 	if err := s.mayBuild(ctx, org, c.p.Machine, ir.platform, ir.build.Bases[ir.platform], req, st); err != nil {
 		if e, ok := err.(*api.Error); ok && e.Code == api.CodeBaseMismatch {
-			s.markMismatched(c.r.URL.Query().Get("lease"))
+			s.markMismatched(c.r.URL.Query().Get("lease"), req.Version)
 		}
 		return nil, err
 	}
@@ -302,27 +302,33 @@ func (s *Server) mayBuild(ctx context.Context, org, machine, platform, keyed str
 	return refuse("the base image of %s (%s, %s) is not the release's base image the server serves (%s): upgrade it, or the server's release files", machine, req.BaseRef, req.BaseID, file)
 }
 
+// mismatch is a job lease answered base_mismatch: the machine's version, and when.
+type mismatch struct {
+	version string
+	at      time.Time
+}
+
 // markMismatched records that a job lease was answered base_mismatch, for machineReport; entries
 // older than a day (leases never reported) go.
-func (s *Server) markMismatched(lease string) {
+func (s *Server) markMismatched(lease, version string) {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for l, at := range s.mismatched {
-		if now.Sub(at) > 24*time.Hour {
+	for l, m := range s.mismatched {
+		if now.Sub(m.at) > 24*time.Hour {
 			delete(s.mismatched, l)
 		}
 	}
-	s.mismatched[lease] = now
+	s.mismatched[lease] = mismatch{version: version, at: now}
 }
 
-// mismatchedLease reports whether the lease was answered base_mismatch, and forgets it.
-func (s *Server) mismatchedLease(lease string) bool {
+// mismatchedLease is the machine version a lease was answered base_mismatch for, and forgets it.
+func (s *Server) mismatchedLease(lease string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.mismatched[lease]
+	m, ok := s.mismatched[lease]
 	delete(s.mismatched, lease)
-	return ok
+	return m.version, ok
 }
 
 // releaseSum is file's checksum in the SHA256SUMS of a kept release, "" when it has none. `release

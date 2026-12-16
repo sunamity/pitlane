@@ -500,8 +500,10 @@ USER builder
 
 // A rolling upgrade: the server holds release N+1 and keeps N. A machine still on N loads its
 // own base image (N's, from /dl/<N>/) and builds and runs a job keyed for N's base (submitted
-// before the fetch). A job keyed for N+1's base fails at once as an infrastructure error (the
-// server would run it on another machine), not after a 10-minute wait for a builder.
+// before the fetch). A job keyed for N+1's base is handed back at once, not after a 10-minute
+// wait for a builder; with no upgrade coming (agent_upgrades off) the server ends the attempt as
+// an infrastructure error, to run it on another machine (TestRolloutSoleOldMachine: with an
+// upgrade coming, it waits for this one).
 func TestAgentDuringRollout(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short: skipping the Docker integration test")
@@ -610,7 +612,6 @@ func TestAgentDuringRollout(t *testing.T) {
 	a.releaseKey = k.pub
 	a.Grace = 5 * time.Second
 	a.noBuilderWaitFor = time.Hour // were it to wait for a builder, the test would time out
-	a.offerWait = time.Second      // agent_upgrades is off: no upgrade comes
 	actx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); a.Run(actx) }()
@@ -628,11 +629,11 @@ func TestAgentDuringRollout(t *testing.T) {
 		}
 	}
 	jobNext, logNext := ps.wait(keyedNext)
-	if jobNext.State != api.StateError || !strings.Contains(jobNext.Reason, "may not build it") || !strings.Contains(jobNext.Reason, "no other machine can run it") {
+	if jobNext.State != api.StateError || !strings.Contains(jobNext.Reason, "may not build the job's image") || !strings.Contains(jobNext.Reason, "no upgrade of it is coming") ||
+		!strings.Contains(jobNext.Reason, "no other machine can run it") {
 		t.Fatalf("job keyed for the server's newer release: %s %q\n%s", jobNext.State, jobNext.Reason, logNext)
 	}
-	if !strings.Contains(logNext, "an infrastructure error") || !strings.Contains(logNext, "waiting up to 1s for this machine's upgrade") ||
-		strings.Contains(logNext, "waiting for another machine") {
+	if !strings.Contains(logNext, "handing the job back") || strings.Contains(logNext, "waiting for another machine") {
 		t.Errorf("log of the job keyed for the newer release:\n%s", logNext)
 	}
 	if d := time.Since(start); d > 5*time.Minute {
