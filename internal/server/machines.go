@@ -107,14 +107,14 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		args += " --pin " + shellQuote(pin)
 		fetch = "curl -fsSLk --pinnedpubkey " + shellQuote(pin) + " "
 	}
-	direct := strings.HasPrefix(server, "https://")
+	direct := s.direct(server)
 	if req.CPUs > 0 {
 		args += " --cpus " + strconv.FormatFloat(req.CPUs, 'f', -1, 64)
 	}
 	if req.Memory != "" {
 		args += " --memory " + shellQuote(req.Memory)
 	}
-	res := api.InviteResult{Invite: inv, Server: server, ServerPin: pin,
+	res := api.InviteResult{Invite: inv, Server: server, ServerPin: pin, PublicTLS: direct,
 		InstallCommand: fetch + shellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
 		JoinCommand:    code + " pitlane machine join" + args,
 	}

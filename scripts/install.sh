@@ -289,10 +289,20 @@ detect_platform() {
 
 server_ok() { scurl -fsS --max-time 5 -o /dev/null "$SERVER/healthz" </dev/null 2>/dev/null; }
 
+# public_tls: the server is an https address outside a tailnet (its public TLS listener). An
+# https *.ts.net address (tailscale serve) still needs the tailnet.
+public_tls() {
+	[ -n "$PIN" ] && return 0
+	case $SERVER in
+	https://*.ts.net | https://*.ts.net:* | https://*.ts.net/*) return 1 ;;
+	https://*) return 0 ;;
+	esac
+	return 1
+}
+
 server_help() {
 	say "The server $SERVER does not answer."
-	case $SERVER in
-	https://*)
+	if public_tls; then
 		# Over the internet: no network to join first.
 		scurl -sS --max-time 10 -o /dev/null "$SERVER/healthz" </dev/null 2>"$TMPD/healthz.err"
 		[ -s "$TMPD/healthz.err" ] && say "    $(cat "$TMPD/healthz.err")"
@@ -306,8 +316,7 @@ server_help() {
 		say "  - Check that this machine can open outgoing connections to $SERVER (a firewall or proxy?)."
 		say "  - Check the address: \`pitlane machine invite\` prints the server's URL (serve.yaml public_url)."
 		return 0
-		;;
-	esac
+	fi
 	say "  - Your own Tailscale account (another tailnet than the server's): ask the server's admin for"
 	say "    a Tailscale share link to the server machine, open it, accept, then re-run this command"
 	say "    (or pass --share-link URL and this script opens it for you)."
@@ -952,11 +961,8 @@ main() {
 	if server_ok; then
 		REACHABLE=1
 		step "Server $SERVER answers already; Tailscale setup is not needed"
-	else
-		case $SERVER in
-		# An https server is reached over the internet: Tailscale would not help.
-		https://*) REACHABLE=1 ;;
-		esac
+	elif public_tls; then
+		REACHABLE=1 # reached over the internet: Tailscale would not help
 	fi
 	install_prerequisites
 	if [ "$REACHABLE" = 0 ]; then

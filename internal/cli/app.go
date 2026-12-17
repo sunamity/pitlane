@@ -72,14 +72,14 @@ type App struct {
 	// EnsureImage makes sure the helper image ref is present on the Docker daemon at host (""
 	// = discover) the way the agent does (agent.BaseLoader: loaded from server's downloads,
 	// built for a development build, else pulled), and says how.
-	EnsureImage func(ctx context.Context, host, server, ref string) (how string, err error)
+	EnsureImage func(ctx context.Context, host, server, pin, ref string) (how string, err error)
 	// ReleaseKey is the public key release signatures must verify with (default
 	// build.ReleaseSigningKey).
 	ReleaseKey string
 	// ImageAccess reports whether the helper image ref is present on the Docker daemon at host
 	// ("present"), and if it is not, how the agent would get it, without getting it; an error
 	// when it could not.
-	ImageAccess func(ctx context.Context, host, server, ref string) (string, error)
+	ImageAccess func(ctx context.Context, host, server, pin, ref string) (string, error)
 
 	RaceInterval time.Duration // --race-cmd period (2s)
 	QueuedPoll   time.Duration // log long-poll while queued (2s)

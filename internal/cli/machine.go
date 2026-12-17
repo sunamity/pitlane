@@ -716,7 +716,7 @@ func (a *App) pullHelper(ctx context.Context, c common, cfg *agent.Config) map[s
 	}
 	pctx, cancel := context.WithTimeout(ctx, helperPullTimeout)
 	defer cancel()
-	how, err := a.EnsureImage(pctx, cfg.DockerHost, cfg.Server, ref)
+	how, err := a.EnsureImage(pctx, cfg.DockerHost, cfg.Server, cfg.ServerPin, ref)
 	if err == nil {
 		return map[string]any{"image": ref, "ok": true, "how": how}
 	}

@@ -348,18 +348,20 @@ func (s *Server) publicAdmin(r *http.Request, op api.Op) error {
 		"admin operations are not served on the public address to %s", sourceAddr(r))
 }
 
-// publicAuthAllowed reports whether a source still has tries for a token on the public listener;
-// publicAuthFailed spends one when the server refused its token.
-func (s *Server) publicAuthAllowed(r *http.Request) bool {
-	return s.publicAuth.peek(bucketKey(sourceAddr(r)), s.now())
-}
-
-func (s *Server) publicAuthFailed(r *http.Request) {
-	s.publicAuth.take(bucketKey(sourceAddr(r)), s.now())
+// publicAuthFailed spends one of a source's tries after the public listener refused its token,
+// reporting false when it had none left.
+func (s *Server) publicAuthFailed(r *http.Request) bool {
+	return s.publicAuth.take(bucketKey(sourceAddr(r)), s.now())
 }
 
 // ServerPin is the pin of the public listener's key that invites carry ("" without one).
 func (s *Server) ServerPin() string { return s.opts.ServerPin }
+
+// direct reports whether machines reach the server at serverURL over the public TLS listener,
+// with no tailnet (an https URL on a tailnet, e.g. `tailscale serve`, is not that).
+func (s *Server) direct(serverURL string) bool {
+	return s.opts.PublicTLS && strings.HasPrefix(serverURL, "https://")
+}
 
 // pinFor is the pin invites carry for a server URL: the public listener's, for an https URL.
 func (s *Server) pinFor(serverURL string) string {

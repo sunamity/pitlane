@@ -126,14 +126,13 @@ func (s *Server) endpoint(op api.Op, h handler) http.Handler {
 			}
 		}
 		if op.Scope != api.ScopeNone {
-			if public && !s.publicAuthAllowed(r) {
-				writeError(w, api.E(api.CodeBusy, "check the token, then retry in a minute", "too many refused tokens from %s", sourceAddr(r)))
-				return
-			}
 			wh, err := s.authenticate(w, r, op)
 			if err != nil {
-				if public && api.IsCode(err, api.CodeUnauthorized) && r.Header.Get("Authorization") != "" {
-					s.publicAuthFailed(r)
+				// A token that authenticates is always served: many machines may share one
+				// address (NAT). Refused tokens spend the address's tries; without tries left
+				// the answer is busy, which slows guessing.
+				if public && api.IsCode(err, api.CodeUnauthorized) && r.Header.Get("Authorization") != "" && !s.publicAuthFailed(r) {
+					err = api.E(api.CodeBusy, "check the token, then retry in a minute", "too many refused tokens from %s", sourceAddr(r))
 				}
 				writeError(w, err)
 				return

@@ -79,14 +79,6 @@ func (bs *buckets) take(key string, now time.Time) bool {
 	return true
 }
 
-// peek reports whether key has a token at now, without taking it.
-func (bs *buckets) peek(key string, now time.Time) bool {
-	bs.mu.Lock()
-	defer bs.mu.Unlock()
-	b, ok := bs.m[key]
-	return !ok || bs.level(b, now) >= 1
-}
-
 // purge forgets the buckets that are full again (a new one starts full) and returns how many
 // remain.
 func (bs *buckets) purge(now time.Time) int {

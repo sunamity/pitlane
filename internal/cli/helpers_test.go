@@ -97,7 +97,7 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 		},
 		LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
 		SystemUnitDir: t.TempDir(), DockerSockets: []string{"/nonexistent/docker.sock"},
-		EnsureImage: func(ctx context.Context, host, server, ref string) (string, error) {
+		EnsureImage: func(ctx context.Context, host, server, pin, ref string) (string, error) {
 			ta.mu.Lock()
 			ta.pulls = append(ta.pulls, ref)
 			ta.pullsAt = append(ta.pullsAt, len(ta.system))
@@ -105,7 +105,7 @@ func newTestApp(t *testing.T, f *clienttest.Fake) *testApp {
 			ta.mu.Unlock()
 			return "loaded", err
 		},
-		ImageAccess: func(ctx context.Context, host, server, ref string) (string, error) {
+		ImageAccess: func(ctx context.Context, host, server, pin, ref string) (string, error) {
 			ta.mu.Lock()
 			defer ta.mu.Unlock()
 			ta.imageHosts = append(ta.imageHosts, host)

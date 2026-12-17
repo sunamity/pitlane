@@ -107,16 +107,17 @@ func leaf(t *testing.T, c *tls.Certificate) *x509.Certificate {
 
 func TestTLSConfigValidation(t *testing.T) {
 	for yml, want := range map[string]string{
-		"public_url: https://p\ntls: {self_signed: true}\n":                                            "",
-		"tls: {self_signed: true}\n":                                                                   "public_url",
-		"public_url: https://p\ntls: {}\n":                                                             "exactly one",
-		"public_url: https://p\ntls: {self_signed: true, acme: {domains: [p]}}\n":                      "exactly one",
-		"public_url: https://p\ntls: {cert_file: /c}\n":                                                "go together",
-		"public_url: https://p\ntls: {acme: {}}\n":                                                     "domains",
-		"public_url: https://p\ntls: {self_signed: true, listen: nope}\n":                              "listen",
-		"public_url: https://p\ntls: {self_signed: true, admin_from: [10.0.0.0/8, 203.0.113.7]}\n":     "",
-		"public_url: https://p\ntls: {self_signed: true, admin_from: [lan]}\n":                         "admin_from",
-		"public_url: https://p\ntls: {acme: {domains: [pitlane.example.com], email: a@example.com}}\n": "",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {self_signed: true}\n":                                            "",
+		"listen: 127.0.0.1\ntls: {self_signed: true}\n":                                                                   "public_url",
+		"public_url: https://p\ntls: {self_signed: true}\n":                                                               "set listen",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {}\n":                                                             "exactly one",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {self_signed: true, acme: {domains: [p]}}\n":                      "exactly one",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {cert_file: /c}\n":                                                "go together",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {acme: {}}\n":                                                     "domains",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {self_signed: true, listen: nope}\n":                              "listen",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {self_signed: true, admin_from: [10.0.0.0/8, 203.0.113.7]}\n":     "",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {self_signed: true, admin_from: [lan]}\n":                         "admin_from",
+		"listen: 127.0.0.1\npublic_url: https://p\ntls: {acme: {domains: [pitlane.example.com], email: a@example.com}}\n": "",
 	} {
 		path := filepath.Join(t.TempDir(), "serve.yaml")
 		os.WriteFile(path, []byte(yml), 0o600)
@@ -184,14 +185,18 @@ func TestPublicListener(t *testing.T) {
 	if code, body := do("POST", "/v1/machines/requests", "", `{}`); code != 403 || !strings.Contains(body, api.CodeJoinRequestsOff) {
 		t.Fatalf("join request on the public listener: %d %s", code, body)
 	}
-	// Refused tokens run out: then even a good token waits.
+	// Refused tokens run out: further ones are answered busy, but a good token from the same
+	// address (machines behind one NAT) is still served.
 	for i := range publicAuthBurst {
 		if code, _ := do("GET", "/v1/machines", fmt.Sprintf("plt_wrong%d", i), ""); code != 401 {
 			t.Fatalf("wrong token %d: %d", i, code)
 		}
 	}
-	if code, body := do("GET", "/v1/machines", h.admin, ""); code != 429 && !strings.Contains(body, api.CodeBusy) {
+	if code, body := do("GET", "/v1/machines", "plt_wrong_again", ""); !strings.Contains(body, api.CodeBusy) {
 		t.Fatalf("after %d refused tokens: %d %s", publicAuthBurst, code, body)
+	}
+	if code, body := do("GET", "/v1/machines", h.admin, ""); code != 200 {
+		t.Fatalf("a good token after refused ones: %d %s", code, body)
 	}
 	// The main listener knows no such limits.
 	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
@@ -223,10 +228,10 @@ func TestPublicListenerOptions(t *testing.T) {
 
 func TestInviteForTLSServer(t *testing.T) {
 	pin := "sha256//" + strings.Repeat("B", 43) + "="
-	h := newHarnessWith(t, Options{PublicURL: "https://203.0.113.7", ServerPin: pin, JoinURL: "https://pitlane.example.com", ReleaseRepo: "o/r"})
+	h := newHarnessWith(t, Options{PublicURL: "https://203.0.113.7", ServerPin: pin, PublicTLS: true, JoinURL: "https://pitlane.example.com", ReleaseRepo: "o/r"})
 	var inv api.InviteResult
 	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{CPUs: 4}, &inv)
-	if inv.ServerPin != pin {
+	if inv.ServerPin != pin || !inv.PublicTLS {
 		t.Fatalf("server_pin %q", inv.ServerPin)
 	}
 	for what, got := range map[string]string{"install": inv.InstallCommand, "join": inv.JoinCommand, "public install": inv.PublicInstallCommand} {
@@ -251,10 +256,21 @@ func TestInviteForTLSServer(t *testing.T) {
 	}
 
 	// A publicly trusted certificate (no pin): plain curl, no --pin.
-	h2 := newHarnessWith(t, Options{PublicURL: "https://pitlane.example.com"})
+	h2 := newHarnessWith(t, Options{PublicURL: "https://pitlane.example.com", PublicTLS: true})
 	inv = api.InviteResult{}
 	h2.call("POST", "/v1/machines/invites", h2.admin, api.InviteRequest{}, &inv)
 	if inv.ServerPin != "" || strings.Contains(inv.InstallCommand, "--pin") || !strings.HasPrefix(inv.InstallCommand, "curl -fsSL https://pitlane.example.com/install.sh") {
 		t.Fatalf("trusted certificate: %+v", inv)
+	}
+}
+
+// An https public URL on a tailnet (tailscale serve) without the TLS listener keeps the tailnet
+// steps.
+func TestInviteHTTPSOnTailnet(t *testing.T) {
+	h := newHarnessWith(t, Options{PublicURL: "https://pitlane.example.ts.net"})
+	var inv api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+	if inv.PublicTLS || !strings.Contains(strings.Join(inv.Steps, " "), "Tailscale") {
+		t.Fatalf("%+v", inv)
 	}
 }

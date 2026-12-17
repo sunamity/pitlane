@@ -18,7 +18,8 @@ sudo apt-get install -y git
 sudo useradd --system --home-dir /var/lib/pitlane --shell /usr/sbin/nologin pitlane
 sudo mkdir -p /etc/pitlane
 sudo tee /etc/pitlane/serve.yaml >/dev/null <<'EOF'
-port: 7420                   # plain http on loopback (the CLI on this host); listen: tailscale adds the tailnet address
+listen: 127.0.0.1            # plain http on loopback only (the CLI on this host); listen: tailscale keeps the tailnet address too
+port: 7420
 data_dir: /var/lib/pitlane
 public_url: https://pitlane.example.com   # the URL machines use in invites and install commands
 tls:                         # the public listener (§4); leave it out to serve on a tailnet only (listen: tailscale)
@@ -187,9 +188,10 @@ Agents, the CLI and the Mac app only connect out to the server, over HTTPS long-
 
 ### The public TLS listener (recommended)
 
-With serve.yaml `tls`, the server also listens on `tls.listen` (default `0.0.0.0:443`) with TLS, from anywhere. Machines need nothing but outgoing HTTPS: no VPN, no account, no open port. Open that port on the server's firewall; the plain http listener (`listen`) then defaults to loopback, for the CLI on the server host.
+With serve.yaml `tls`, the server also listens on `tls.listen` (default `0.0.0.0:443`) with TLS, from anywhere. Machines need nothing but outgoing HTTPS: no VPN, no account, no open port. Open that port on the server's firewall. With `tls`, `listen` must be set: `127.0.0.1` keeps plain http on loopback only (the CLI on the server host), `tailscale` keeps the tailnet address as well.
 
 ```yaml
+listen: 127.0.0.1                        # or tailscale, while machines still use the tailnet
 public_url: https://203.0.113.7          # what invites tell machines
 tls:
   self_signed: true                      # one of the three below

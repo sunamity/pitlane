@@ -62,6 +62,9 @@ type Options struct {
 	// ServerPin is the pin of the public TLS listener's self-signed key (serve.yaml tls
 	// self_signed): invites and join links for an https public URL carry it.
 	ServerPin string
+	// PublicTLS says the server has the public TLS listener (serve.yaml tls): invites for an
+	// https public URL then need no tailnet.
+	PublicTLS bool
 	// AdminFrom are the addresses whose admin operations the public listener serves
 	// (tls.admin_from); PublicJoinRequests serves join requests there (tls.join_requests).
 	AdminFrom          []netip.Prefix

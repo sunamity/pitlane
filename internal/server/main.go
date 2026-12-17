@@ -66,7 +66,7 @@ type Config struct {
 	// join the tailnet with no sign-in. Needs join_url.
 	Tailscale *TailscaleConfig `yaml:"tailscale"`
 	// TLS is the public listener: machines, the CLI and the Mac app reach the server over it
-	// from anywhere, with no VPN. listen then defaults to loopback.
+	// from anywhere, with no VPN. listen must then be set (loopback, or the tailnet as well).
 	TLS *TLSConfig `yaml:"tls"`
 }
 
@@ -155,7 +155,9 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	def := DefaultConfig()
 	cfg.Port = cmp.Or(cfg.Port, def.Port)
 	if cfg.Listen == "" && cfg.TLS != nil {
-		cfg.Listen = "127.0.0.1" // the public listener is the TLS one; plain http stays on loopback
+		// The default would be the tailnet address: say which, so adding tls never takes a
+		// server off its tailnet unannounced, nor needs Tailscale where there is none.
+		return cfg, fmt.Errorf("%s: with tls, set listen: 127.0.0.1 (plain http on loopback only) or listen: tailscale (keep the tailnet address too)", path)
 	}
 	cfg.Listen = cmp.Or(cfg.Listen, def.Listen)
 	cfg.DataDir = cmp.Or(cfg.DataDir, def.DataDir)
@@ -311,7 +313,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 		if stls, err = newServerTLS(t, cfg.DataDir, []string{hostOf(cfg.PublicURL)}); err != nil {
 			return err
 		}
-		opts.ServerPin = stls.pin
+		opts.ServerPin, opts.PublicTLS = stls.pin, true
 		opts.AdminFrom, _ = t.adminFrom() // validated by LoadConfig
 		opts.PublicJoinRequests = t.JoinRequests
 	}

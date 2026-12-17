@@ -43,7 +43,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   const join = inv?.join_command ?? ""
   const link = inv?.join_link ?? ""
   // The server answers over TLS from anywhere (serve.yaml tls): no tailnet to join first.
-  const direct = (inv?.server ?? "").startsWith("https://")
+  const direct = !!inv?.public_tls
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

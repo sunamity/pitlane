@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/sunamity/pitlane/internal/agent"
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/docker"
+	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
 // helperPullTimeout bounds getting the helper image at `machine join`.
@@ -17,17 +19,18 @@ const helperPullTimeout = 10 * time.Minute
 
 // ensureImage is App.EnsureImage: the agent's own BaseLoader against the daemon at host, so
 // the default helper image is loaded from the server (never a registry).
-func ensureImage(ctx context.Context, host, server, ref string) (string, error) {
-	return withBaseLoader(ctx, host, server, func(b agent.BaseLoader) (string, error) { return b.Ensure(ctx, ref) })
+func ensureImage(ctx context.Context, host, server, pin, ref string) (string, error) {
+	return withBaseLoader(ctx, host, server, pin, func(b agent.BaseLoader) (string, error) { return b.Ensure(ctx, ref) })
 }
 
 // imageAccess is App.ImageAccess: the agent's BaseLoader.Check, which says how the agent would
 // get the helper image without getting it.
-func imageAccess(ctx context.Context, host, server, ref string) (string, error) {
-	return withBaseLoader(ctx, host, server, func(b agent.BaseLoader) (string, error) { return b.Check(ctx, ref) })
+func imageAccess(ctx context.Context, host, server, pin, ref string) (string, error) {
+	return withBaseLoader(ctx, host, server, pin, func(b agent.BaseLoader) (string, error) { return b.Check(ctx, ref) })
 }
 
-func withBaseLoader(ctx context.Context, host, server string, fn func(agent.BaseLoader) (string, error)) (string, error) {
+// The server's files come over the agent's own trust: its pin, else the system's roots.
+func withBaseLoader(ctx context.Context, host, server, pin string, fn func(agent.BaseLoader) (string, error)) (string, error) {
 	dk, err := dockerClient(ctx, host)
 	if err != nil {
 		return "", err
@@ -37,7 +40,7 @@ func withBaseLoader(ctx context.Context, host, server string, fn func(agent.Base
 	if err != nil {
 		return "", err
 	}
-	return fn(agent.BaseLoader{Docker: dk, Server: server, Arch: docker.GoArch(info.Architecture), TmpDir: os.TempDir()})
+	return fn(agent.BaseLoader{Docker: dk, Server: server, HTTP: &http.Client{Transport: tlspin.Transport(pin)}, Arch: docker.GoArch(info.Architecture), TmpDir: os.TempDir()})
 }
 
 func dockerClient(ctx context.Context, host string) (*docker.Client, error) {
@@ -91,7 +94,7 @@ func (a *App) helperCheck(ctx context.Context, host string, cfg *agent.Config) a
 	ck := api.Check{Name: "helper image"}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	state, err := a.ImageAccess(ctx, host, cfg.Server, ref)
+	state, err := a.ImageAccess(ctx, host, cfg.Server, cfg.ServerPin, ref)
 	if err != nil {
 		ck.Detail, ck.Next = fmt.Sprintf("%s is not on this machine and cannot be got: %v", ref, err), pullHint(ref, err)
 		return ck
