@@ -397,7 +397,10 @@ public final class PitlaneMonitor {
             case .appTransportSecurityRequiresSecureConnection:
                 return AppTransport.message(host: u.failingURL?.host)
             case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                if u.failingURL?.scheme == "https" { return "The server does not answer." }
                 return "The server does not answer. Is this Mac on its tailnet?"
+            case .serverCertificateUntrusted, .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .serverCertificateHasBadDate, .secureConnectionFailed:
+                return "The server's TLS certificate is not trusted, or its key is not the one this Mac pinned (server_pin). Join or log in again with the pin from a new invite (--pin)."
             case .notConnectedToInternet, .networkConnectionLost:
                 return "No network connection."
             case .timedOut:

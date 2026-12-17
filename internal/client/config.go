@@ -1,8 +1,10 @@
 package client
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,12 +17,19 @@ import (
 type FileConfig struct {
 	Server string `yaml:"server"`
 	Token  string `yaml:"token"`
+	// ServerPin pins the server's TLS key (sha256//<base64>) for an https server with a
+	// self-signed certificate; `pitlane login --pin` writes it.
+	ServerPin string `yaml:"server_pin,omitempty"`
 }
 
 // Config is a resolved server address and token, with where each came from.
 type Config struct {
 	Server, Token             string
 	ServerSource, TokenSource string // flag | env | file | admin-token
+	// Pin is the server's TLS key pin, from the same place as Server (flag --pin, env
+	// PITLANE_SERVER_PIN, the config file), else from the agent config when it names the same
+	// server. Empty: the system's CA roots decide.
+	Pin string
 }
 
 // Env is everything config resolution reads from the outside world; tests replace it.
@@ -54,7 +63,17 @@ var ErrNoServer = errors.New("no server configured: run `pitlane login --server 
 // admin token) the local server with that token. The local server's admin token and loopback
 // address come from its serve.yaml (data_dir, listen, port), or the serve defaults without one.
 func (e Env) Resolve(flagServer, flagToken string) (Config, error) {
+	return e.ResolvePinned(flagServer, flagToken, "")
+}
+
+// ResolvePinned is Resolve with a --pin flag, which goes with a --server flag. The pin comes
+// from where the server came from, so a pin never applies to another source's server.
+func (e Env) ResolvePinned(flagServer, flagToken, flagPin string) (Config, error) {
 	var c Config
+	envPin := ""
+	if e.Getenv != nil {
+		envPin = strings.TrimSpace(e.Getenv("PITLANE_SERVER_PIN"))
+	}
 	pick := func(dst, src *string, val, from string) {
 		if *dst == "" && val != "" {
 			*dst, *src = val, from
@@ -66,11 +85,21 @@ func (e Env) Resolve(flagServer, flagToken string) (Config, error) {
 		pick(&c.Server, &c.ServerSource, e.Getenv("PITLANE_SERVER"), "env")
 		pick(&c.Token, &c.TokenSource, e.Getenv("PITLANE_TOKEN"), "env")
 	}
+	filePin := ""
 	if fc, err := LoadFile(e.ConfigPath()); err == nil {
 		pick(&c.Server, &c.ServerSource, fc.Server, "file")
 		pick(&c.Token, &c.TokenSource, fc.Token, "file")
+		filePin = fc.ServerPin
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return c, err
+	}
+	switch c.ServerSource {
+	case "flag":
+		c.Pin = cmp.Or(flagPin, envPin)
+	case "env":
+		c.Pin = envPin
+	case "file":
+		c.Pin = filePin
 	}
 	if c.Server == "" && e.ServeConfig != "" {
 		sc, err := server.LoadConfig(e.ServeConfig, false)
@@ -86,7 +115,50 @@ func (e Env) Resolve(flagServer, flagToken string) (Config, error) {
 		return c, ErrNoServer
 	}
 	c.Server = NormalizeServer(c.Server)
+	if c.Pin == "" && strings.HasPrefix(c.Server, "https://") {
+		// The machine's own agent config pins the same server: the CLI on a machine trusts what
+		// its agent trusts.
+		if pin := AgentPin(e.AgentConfigPath(), c.Server); pin != "" {
+			c.Pin = pin
+		}
+	}
 	return c, nil
+}
+
+// AgentPin is the server_pin of the agent config at path when its server is server (same
+// scheme, host and port), else "".
+func AgentPin(path, server string) string {
+	var ac struct {
+		Server    string `yaml:"server"`
+		ServerPin string `yaml:"server_pin"`
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || yaml.Unmarshal(b, &ac) != nil || ac.ServerPin == "" {
+		return ""
+	}
+	if SameServer(ac.Server, server) {
+		return ac.ServerPin
+	}
+	return ""
+}
+
+// SameServer reports whether two server URLs name the same scheme, host and port.
+func SameServer(a, b string) bool {
+	ua, err1 := url.Parse(NormalizeServer(a))
+	ub, err2 := url.Parse(NormalizeServer(b))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return ua.Scheme == ub.Scheme && strings.EqualFold(ua.Hostname(), ub.Hostname()) && port(ua) == port(ub)
 }
 
 // NormalizeServer adds http:// when no scheme is given and drops trailing slashes.

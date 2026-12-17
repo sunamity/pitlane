@@ -48,7 +48,10 @@ Usage: [PITLANE_JOIN_CODE=CODE] install.sh --server URL [options]
                       only works there), optionally tagged, e.g. tag:pitlane-machine. An
                       ephemeral node is removed whenever the machine sleeps or goes offline.
 
-  --server URL        the Pitlane server, e.g. http://pitlane.example.ts.net:7420
+  --server URL        the Pitlane server, e.g. https://pitlane.example.com
+  --pin PIN           the server's TLS key pin from the invite (sha256//...), for a server with
+                      a self-signed certificate: only the server holding that key is trusted
+                      (default: PITLANE_SERVER_PIN)
   --code CODE         the join code as an argument (visible to other processes: prefer
                       PITLANE_JOIN_CODE). --code - reads it from stdin (not when piped to sh)
   --name NAME         machine name (default: the host name)
@@ -164,8 +167,8 @@ need_value() {
 parse_args() {
 	# Secrets from the environment; options below override them. They are unset again so that
 	# nothing this script starts (brew, official installers) inherits them.
-	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-} JOIN_URL=${PITLANE_JOIN_URL:-}
-	unset PITLANE_JOIN_CODE TS_AUTHKEY PITLANE_JOIN_URL
+	CODE=${PITLANE_JOIN_CODE:-} TSKEY=${TS_AUTHKEY:-} JOIN_URL=${PITLANE_JOIN_URL:-} PIN=${PITLANE_SERVER_PIN:-}
+	unset PITLANE_JOIN_CODE TS_AUTHKEY PITLANE_JOIN_URL PITLANE_SERVER_PIN
 	SERVER='' NAME='' CPUS='' MEMORY='' LABELS='' SHARE_LINK='' WAIT=''
 	YES=0 NO_SERVICE=0 WANT_APP=0 DRY_RUN=0 VERIFY_ONLY=0 SKIP_SIG=0
 	while [ $# -gt 0 ]; do
@@ -178,6 +181,7 @@ parse_args() {
 		esac
 		case $1 in
 		--server) need_value "$@" && SERVER=$2 && shift ;;
+		--pin) need_value "$@" && PIN=$2 && shift ;;
 		--code) need_value "$@" && CODE=$2 && shift ;;
 		--name) need_value "$@" && NAME=$2 && shift ;;
 		--cpus) need_value "$@" && CPUS=$2 && shift ;;
@@ -226,6 +230,29 @@ parse_args() {
 	'' | https://*) ;;
 	*) die "--share-link must be an https:// URL" ;;
 	esac
+	case $PIN in
+	'') ;;
+	sha256//*)
+		case $SERVER in
+		https://*) ;;
+		*) die "--pin is for an https:// server" ;;
+		esac
+		case ${PIN#sha256//} in
+		*[!A-Za-z0-9+/=]* | '') die "--pin $PIN is not sha256// followed by base64" ;;
+		esac
+		;;
+	*) die "--pin must look like sha256//<base64> (from the invite)" ;;
+	esac
+}
+
+# scurl is curl to the server. With a pin, curl skips the CA check (-k) and checks the server's
+# key against the pin instead, so only the server holding that key is trusted.
+scurl() {
+	if [ -n "$PIN" ]; then
+		curl -k --pinnedpubkey "$PIN" "$@"
+	else
+		curl "$@"
+	fi
 }
 
 detect_platform() {
@@ -260,10 +287,36 @@ detect_platform() {
 
 # ---- server ----
 
-server_ok() { curl -fsS --max-time 5 -o /dev/null "$SERVER/healthz" </dev/null 2>/dev/null; }
+server_ok() { scurl -fsS --max-time 5 -o /dev/null "$SERVER/healthz" </dev/null 2>/dev/null; }
+
+# public_tls: the server is an https address outside a tailnet (its public TLS listener). An
+# https *.ts.net address (tailscale serve) still needs the tailnet.
+public_tls() {
+	[ -n "$PIN" ] && return 0
+	case $SERVER in
+	https://*.ts.net | https://*.ts.net:* | https://*.ts.net/*) return 1 ;;
+	https://*) return 0 ;;
+	esac
+	return 1
+}
 
 server_help() {
 	say "The server $SERVER does not answer."
+	if public_tls; then
+		# Over the internet: no network to join first.
+		scurl -sS --max-time 10 -o /dev/null "$SERVER/healthz" </dev/null 2>"$TMPD/healthz.err"
+		[ -s "$TMPD/healthz.err" ] && say "    $(cat "$TMPD/healthz.err")"
+		if grep -q 'pinned public key' "$TMPD/healthz.err" 2>/dev/null; then
+			say "  - The server's key is not the one in the invite: another server answers at this address,"
+			say "    or the server changed its key. Ask the server's admin for a new invite."
+		elif grep -qi 'certificate' "$TMPD/healthz.err" 2>/dev/null; then
+			say "  - The server's certificate is not publicly trusted: use the whole command from the invite,"
+			say "    which passes the server's key pin (--pin sha256//...)."
+		fi
+		say "  - Check that this machine can open outgoing connections to $SERVER (a firewall or proxy?)."
+		say "  - Check the address: \`pitlane machine invite\` prints the server's URL (serve.yaml public_url)."
+		return 0
+	fi
 	say "  - Your own Tailscale account (another tailnet than the server's): ask the server's admin for"
 	say "    a Tailscale share link to the server machine, open it, accept, then re-run this command"
 	say "    (or pass --share-link URL and this script opens it for you)."
@@ -617,7 +670,7 @@ sha256_of() {
 	fi
 }
 
-dl() { curl -fsSL --retry 3 -o "$2" "$1" </dev/null; }
+dl() { scurl -fsSL --retry 3 -o "$2" "$1" </dev/null; }
 
 # verify_sig FILE SIG: SIG is a valid signature of FILE by the release key (RELEASE_KEY).
 verify_sig() {
@@ -831,6 +884,7 @@ open_app() {
 
 join() {
 	set -- machine join --server "$SERVER" --skip-if-joined
+	[ -n "$PIN" ] && set -- "$@" --pin "$PIN"
 	[ -n "$NAME" ] && set -- "$@" --name "$NAME"
 	[ -n "$CPUS" ] && set -- "$@" --cpus "$CPUS"
 	[ -n "$MEMORY" ] && set -- "$@" --memory "$MEMORY"
@@ -907,6 +961,8 @@ main() {
 	if server_ok; then
 		REACHABLE=1
 		step "Server $SERVER answers already; Tailscale setup is not needed"
+	elif public_tls; then
+		REACHABLE=1 # reached over the internet: Tailscale would not help
 	fi
 	install_prerequisites
 	if [ "$REACHABLE" = 0 ]; then

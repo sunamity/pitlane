@@ -192,3 +192,51 @@ func TestResolve(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+func TestResolvePin(t *testing.T) {
+	dir := t.TempDir()
+	envs := map[string]string{}
+	e := client.Env{Getenv: func(k string) string { return envs[k] }, Home: dir}
+	const filePin, envPin, flagPin, agentPin = "sha256//file", "sha256//env", "sha256//flag", "sha256//agent"
+	if err := client.SaveFile(e.ConfigPath(), client.FileConfig{Server: "https://a.example", Token: "t", ServerPin: filePin}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what, flagServer, pin, wantServer, wantPin string) {
+		t.Helper()
+		c, err := e.ResolvePinned(flagServer, "", pin)
+		if err != nil || c.Server != wantServer || c.Pin != wantPin {
+			t.Errorf("%s: %+v %v, want %s with pin %q", what, c, err, wantServer, wantPin)
+		}
+	}
+	check("file", "", "", "https://a.example", filePin)
+	// A pin goes with the server from the same place: the file's pin never pins the env's server.
+	envs["PITLANE_SERVER"] = "https://b.example"
+	check("env server, no env pin", "", "", "https://b.example", "")
+	envs["PITLANE_SERVER_PIN"] = envPin
+	check("env", "", "", "https://b.example", envPin)
+	check("flag server, env pin", "https://c.example", "", "https://c.example", envPin)
+	check("flag", "https://c.example", flagPin, "https://c.example", flagPin)
+	delete(envs, "PITLANE_SERVER_PIN")
+	// The agent's pin for the same server (default port spelled out or not).
+	os.WriteFile(e.AgentConfigPath(), []byte("server: https://b.example:443\nserver_pin: "+agentPin+"\ntoken: x\n"), 0o600)
+	check("agent's server", "", "", "https://b.example", agentPin)
+	check("other server than the agent's", "https://c.example", "", "https://c.example", "")
+	check("plain http never takes a pin", "http://b.example:443", "", "http://b.example:443", "")
+}
+
+func TestSameServer(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		same bool
+	}{
+		{"https://x.example", "https://X.example:443/", true},
+		{"x.example:80", "http://x.example", true},
+		{"https://x.example", "http://x.example", false},
+		{"https://x.example:8443", "https://x.example", false},
+		{"https://x.example", "https://y.example", false},
+	} {
+		if got := client.SameServer(c.a, c.b); got != c.same {
+			t.Errorf("SameServer(%q, %q) = %v", c.a, c.b, got)
+		}
+	}
+}

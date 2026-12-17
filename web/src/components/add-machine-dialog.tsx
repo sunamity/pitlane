@@ -42,6 +42,8 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
   const gh = inv?.gh_install_command ?? ""
   const join = inv?.join_command ?? ""
   const link = inv?.join_link ?? ""
+  // The server answers over TLS from anywhere (serve.yaml tls): no tailnet to join first.
+  const direct = !!inv?.public_tls
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -96,7 +98,7 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                     <code className="font-mono text-xs break-all text-foreground">{link}</code>
                     <span className="text-2xs text-pretty text-muted-foreground">
                       For the computer's owner, from anywhere: it shows the one command for Windows, macOS or Linux
-                      {inv.tailnet_keys ? ", and the computer joins the tailnet by itself." : "; they sign in to Tailscale once."} On Windows it keeps running with nobody signed in.
+                      {direct ? "." : inv.tailnet_keys ? ", and the computer joins the tailnet by itself." : "; they sign in to Tailscale once."} On Windows it keeps running with nobody signed in.
                     </span>
                   </div>
                 </Block>
@@ -119,8 +121,8 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                 <div className="mt-2 grid min-w-0 gap-2.5">
                   {[
                     { label: "Windows, in PowerShell as administrator (what the link shows):", cmd: inv.windows_command ?? "", what: "Windows command" },
-                    { label: "macOS or Linux not on the server's tailnet yet (what the link shows):", cmd: inv.public_install_command ?? "", what: "public install command" },
-                    { label: "Not on the server's tailnet yet, with gh signed in (it sets up Tailscale first):", cmd: gh, what: "gh install command" },
+                    { label: direct ? "macOS or Linux (what the link shows):" : "macOS or Linux not on the server's tailnet yet (what the link shows):", cmd: inv.public_install_command ?? "", what: "public install command" },
+                    { label: direct ? "With gh signed in (the installer from the GitHub release):" : "Not on the server's tailnet yet, with gh signed in (it sets up Tailscale first):", cmd: gh, what: "gh install command" },
                     { label: "Pitlane already installed on the machine:", cmd: join, what: "join command" },
                   ]
                     .filter((c) => c.cmd && c.cmd !== command)
@@ -133,14 +135,24 @@ export function AddMachineDialog({ open, onOpenChange }: { open: boolean; onOpen
                         </div>
                       </div>
                     ))}
-                  <p className="text-pretty">
-                    Own Tailscale account: ask the server's admin to share the server machine with you, accept the share link, then run the install command. For a CPU or memory budget, or a share link inside the gh command, create the invite with{" "}
-                    <code className="font-mono break-words">pitlane machine invite --cpus N --memory 8GiB --share-link URL</code>.
-                  </p>
+                  {direct ? (
+                    <p className="text-pretty">
+                      For a CPU or memory budget, create the invite with <code className="font-mono break-words">pitlane machine invite --cpus N --memory 8GiB</code>.
+                    </p>
+                  ) : (
+                    <p className="text-pretty">
+                      Own Tailscale account: ask the server's admin to share the server machine with you, accept the share link, then run the install command. For a CPU or memory budget, or a share link inside the gh command, create the invite with{" "}
+                      <code className="font-mono break-words">pitlane machine invite --cpus N --memory 8GiB --share-link URL</code>.
+                    </p>
+                  )}
                 </div>
               </details>
               <p data-invite-meta className="text-2xs text-pretty text-muted-foreground">
-                Works once · expires {formatDateTime(inv.expires_at)}. The command needs the server's tailnet; the prompt also covers a machine that is not on it yet. Jobs get all CPUs and half the memory; change that on this page later.
+                Works once · expires {formatDateTime(inv.expires_at)}.{" "}
+                {direct
+                  ? `The command reaches the server over the internet${inv.server_pin ? ", trusting only its pinned key" : ""}.`
+                  : "The command needs the server's tailnet; the prompt also covers a machine that is not on it yet."}{" "}
+                Jobs get all CPUs and half the memory; change that on this page later.
               </p>
             </>
           )}

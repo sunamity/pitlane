@@ -26,6 +26,13 @@ const EvMachineInvited = "machine.invited"
 type InviteResult struct {
 	Invite
 	Server string `json:"server"`
+	// ServerPin is the pin of the server's TLS key (sha256//<base64>, curl's --pinnedpubkey
+	// format) when server is https with a self-signed certificate: the commands pass it on, and
+	// the machine trusts only that key. Empty for a publicly trusted certificate or plain http.
+	ServerPin string `json:"server_pin,omitempty"`
+	// PublicTLS says machines reach server over the server's public TLS listener, from
+	// anywhere: no tailnet to join first.
+	PublicTLS bool `json:"public_tls,omitempty"`
 	// InstallCommand installs pitlane and joins, on a machine that already reaches the server:
 	// curl -fsSL <server>/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- --server <server>.
 	InstallCommand string `json:"install_command"`

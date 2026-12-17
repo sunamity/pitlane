@@ -43,7 +43,10 @@ func (s *Server) joinPage(c *call) (any, error) {
 		return nil, err
 	}
 	var b bytes.Buffer
-	err := joinTmpl.Execute(&b, map[string]any{"Server": s.publicURL(c.r), "JoinURL": s.opts.JoinURL, "TailnetKeys": s.tailscale != nil})
+	server := s.publicURL(c.r)
+	direct := s.direct(server)
+	err := joinTmpl.Execute(&b, map[string]any{"Server": server, "JoinURL": s.opts.JoinURL, "TailnetKeys": s.tailscale != nil && !direct,
+		"Direct": direct, "Pin": s.pinFor(server)})
 	if err != nil {
 		return nil, err
 	}

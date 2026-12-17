@@ -390,7 +390,7 @@ func TestReportHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, dk: dk, mc: newMachineClient(srv.URL, "tok"), logger: log.New(io.Discard, "", 0)}
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, dk: dk, mc: newMachineClient(srv.URL, "tok", ""), logger: log.New(io.Discard, "", 0)}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); a.reportHost(ctx, 20*time.Millisecond) }()
@@ -425,7 +425,7 @@ func TestReportHost(t *testing.T) {
 	var logged strings.Builder
 	old := httptest.NewServer(http.NotFoundHandler())
 	defer old.Close()
-	a.mc, a.logger = newMachineClient(old.URL, "tok"), log.New(&logged, "", 0)
+	a.mc, a.logger = newMachineClient(old.URL, "tok", ""), log.New(&logged, "", 0)
 	ctx, cancel = context.WithCancel(context.Background())
 	done = make(chan struct{})
 	go func() { defer close(done); a.reportHost(ctx, 10*time.Millisecond) }()
@@ -495,7 +495,7 @@ func TestServerBudget(t *testing.T) {
 	}
 	own := api.Budget{CPUs: 1, Memory: "2GiB"}
 	var logged syncBuf
-	a := &Agent{cfg: &Config{WorkDir: t.TempDir(), Budget: own}, dk: dk, mc: newMachineClient(srv.URL, "tok"), budgetMem: 2 << 30,
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir(), Budget: own}, dk: dk, mc: newMachineClient(srv.URL, "tok", ""), budgetMem: 2 << 30,
 		logger: log.New(&logged, "", 0), wake: make(chan struct{}, 1),
 		running: map[string]*runningJob{"j1": {lease: &api.Lease{JobID: "j1", SchedCost: &api.Resources{CPUs: 1, Memory: 1 << 30}}}}}
 	if a.hasCapacity() {

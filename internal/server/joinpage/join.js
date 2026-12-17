@@ -3,7 +3,7 @@
 (function () {
   "use strict";
   var d = document.body.dataset;
-  var server = d.server, join = d.join;
+  var server = d.server, join = d.join, pin = d.pin || "";
   var params = new URLSearchParams(location.hash.slice(1));
   var code = params.get("code") || "";
   var tok = /^[A-Za-z0-9._:\/-]+$/;
@@ -12,7 +12,9 @@
     document.getElementById("body").hidden = true;
     return;
   }
-  if (d.keys !== "true") {
+  if (d.direct === "true") {
+    document.getElementById("keys-on").hidden = true;
+  } else if (d.keys !== "true") {
     document.getElementById("keys-on").hidden = true;
     document.getElementById("keys-off").hidden = false;
   }
@@ -28,11 +30,12 @@
   var pq = function (s) { return "'" + s.replace(/'/g, "''") + "'"; };
   var shArgs = args.length ? " " + args.join(" ") : "";
   var sh = "curl -fsSL " + sq(join + "/join/install.sh") + " | PITLANE_JOIN_CODE=" + sq(code) +
-    " PITLANE_JOIN_URL=" + sq(join) + " sh -s -- --server " + sq(server) + shArgs;
+    " PITLANE_JOIN_URL=" + sq(join) + " sh -s -- --server " + sq(server) + (pin ? " --pin " + sq(pin) : "") + shArgs;
   // Windows PowerShell 5.1 may default to TLS 1.0, which tunnels refuse: add TLS 1.2 (3072).
   var ps = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; " +
     "$env:PITLANE_SERVER=" + pq(server) + "; $env:PITLANE_JOIN_URL=" + pq(join) +
     "; $env:PITLANE_JOIN_CODE=" + pq(code) + ";" +
+    (pin ? " $env:PITLANE_SERVER_PIN=" + pq(pin) + ";" : "") +
     (args.length ? " $env:PITLANE_INSTALL_ARGS=" + pq(args.join(" ")) + ";" : "") +
     " irm " + pq(join + "/join/install.ps1") + " | iex";
   document.getElementById("cmd-windows").textContent = ps;

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
 // machineClient speaks the machine protocol (machine.lease, machine.log, machine.bundle,
@@ -24,18 +25,18 @@ type machineClient struct {
 	hc    *http.Client
 }
 
-func newMachineClient(base, token string) *machineClient {
+// newMachineClient talks to the server at base; with pin (an https server with a self-signed
+// certificate), only to the server holding that key.
+func newMachineClient(base, token, pin string) *machineClient {
+	tr := tlspin.Transport(pin)
+	tr.MaxIdleConnsPerHost = 8
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ResponseHeaderTimeout = 0
 	return &machineClient{
 		base:  strings.TrimRight(base, "/"),
 		token: token,
 		// No overall timeout: the lease long-polls and bundles can be large. Calls carry contexts.
-		hc: &http.Client{Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			MaxIdleConnsPerHost:   8,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 0,
-		}},
+		hc: &http.Client{Transport: tr},
 	}
 }
 

@@ -11,17 +11,21 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/tlspin"
 	"gopkg.in/yaml.v3"
 )
 
 // Config is the machine agent's file (default ~/.config/pitlane/agent.yaml), written by
 // `pitlane machine join`.
 type Config struct {
-	Server string     `yaml:"server"`           // server base URL
-	Token  string     `yaml:"token"`            // machine token from machines.join
-	Name   string     `yaml:"name"`             // machine name (unique per server)
-	Budget api.Budget `yaml:"budget"`           // {cpus, memory, jobs?} this machine lends to jobs
-	Labels []string   `yaml:"labels,omitempty"` // extra labels; linux and the arch are added
+	Server string `yaml:"server"` // server base URL
+	// ServerPin is the pin of the server's TLS key (sha256//<base64>) for an https server with
+	// a self-signed certificate: the agent then talks only to the server holding that key.
+	ServerPin string     `yaml:"server_pin,omitempty"`
+	Token     string     `yaml:"token"`            // machine token from machines.join
+	Name      string     `yaml:"name"`             // machine name (unique per server)
+	Budget    api.Budget `yaml:"budget"`           // {cpus, memory, jobs?} this machine lends to jobs
+	Labels    []string   `yaml:"labels,omitempty"` // extra labels; linux and the arch are added
 	// HelperImage fills mirror and workspace volumes, and is the base image builds get as
 	// PITLANE_BASE. Default DefaultHelperImage(), loaded from the server.
 	HelperImage string `yaml:"helper_image,omitempty"`
@@ -155,6 +159,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Token == "" {
 		errs = append(errs, errors.New("token is required"))
+	}
+	if c.ServerPin != "" {
+		if err := tlspin.Valid(c.ServerPin); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if c.Name == "" {
 		errs = append(errs, errors.New("name is required"))

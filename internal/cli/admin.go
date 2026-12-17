@@ -24,6 +24,7 @@ import (
 	"github.com/sunamity/pitlane/internal/jsonschema"
 	"github.com/sunamity/pitlane/internal/sched"
 	"github.com/sunamity/pitlane/internal/store"
+	"github.com/sunamity/pitlane/internal/tlspin"
 	"gopkg.in/yaml.v3"
 )
 
@@ -600,19 +601,28 @@ func (a *App) cmdUsage(ctx context.Context, args []string) int {
 // ---- login, schema ----
 
 func (a *App) cmdLogin(ctx context.Context, args []string) int {
-	cf := a.newFlags("login", "--server URL --token T   (writes ~/.config/pitlane/config.yaml, then checks the server)")
+	cf := a.newFlags("login", "--server URL --token T [--pin sha256//…]   (writes ~/.config/pitlane/config.yaml, then checks the server)")
+	cf.pinFlag()
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
 	if cf.c.server == "" || cf.c.token == "" {
 		return a.usageErr(cf, "--server and --token are required")
 	}
+	pin, err := a.pin(cf)
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
+	}
+	server := client.NormalizeServer(cf.c.server)
+	if pin == "" && strings.HasPrefix(server, "https://") {
+		pin = client.AgentPin(a.Env.AgentConfigPath(), server)
+	}
 	path := a.Env.ConfigPath()
-	fc := client.FileConfig{Server: client.NormalizeServer(cf.c.server), Token: cf.c.token}
+	fc := client.FileConfig{Server: server, Token: cf.c.token, ServerPin: pin}
 	if err := client.SaveFile(path, fc); err != nil {
 		return a.fail(cf.c, err)
 	}
-	c := client.New(client.Config{Server: fc.Server, Token: fc.Token})
+	c := client.New(client.Config{Server: fc.Server, Token: fc.Token, Pin: pin})
 	d, err := c.Doctor(ctx)
 	if err != nil {
 		e := api.AsError(err)
@@ -662,18 +672,17 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	add(api.Check{Name: "version", OK: true, Detail: fmt.Sprintf("pitlane %s %s/%s", Version, runtime.GOOS, runtime.GOARCH)})
 
 	acfg, agentErr := agent.LoadConfig(a.Env.AgentConfigPath())
-	cfg, err := a.Env.Resolve(cf.c.server, cf.c.token)
+	cfg, err := a.Env.ResolvePinned(cf.c.server, cf.c.token, cf.c.pin)
 	switch {
 	case errors.Is(err, client.ErrNoServer) && agentErr == nil:
 		// A machine with only the agent: its token cannot read the server's doctor, so check
 		// that the agent's server answers and still accepts the agent's token.
-		if err := probeHealth(ctx, client.New(client.Config{Server: acfg.Server})); err != nil {
-			add(api.Check{Name: "server", Detail: acfg.Server + ": " + api.AsError(err).Message,
-				Next: "check that this machine reaches the server: tailscale status (in your own tailnet, accept the server's share link)"})
+		if err := probeHealth(ctx, client.New(client.Config{Server: acfg.Server, Pin: acfg.ServerPin})); err != nil {
+			add(api.Check{Name: "server", Detail: acfg.Server + ": " + api.AsError(err).Message, Next: serverNext(acfg.Server, err)})
 			break
 		}
 		add(api.Check{Name: "server", OK: true, Detail: acfg.Server + " is reachable (the server's own checks need `pitlane login`)"})
-		if m, err := machineSelf(ctx, acfg.Server, acfg.Token); err != nil {
+		if m, err := machineSelf(ctx, acfg.Server, acfg.Token, acfg.ServerPin); err != nil {
 			e := api.AsError(err)
 			next := e.Next
 			if e.Code == api.CodeUnauthorized || e.Code == api.CodeForbidden {
@@ -693,7 +702,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		add(api.Check{Name: "config", OK: true, Detail: fmt.Sprintf("server %s (from %s), token from %s", cfg.Server, cfg.ServerSource, dash(cfg.TokenSource))})
 		c := client.New(cfg)
 		if err := probeHealth(ctx, c); err != nil {
-			add(api.Check{Name: "server", Detail: api.AsError(err).Message, Next: "check the address and that `pitlane serve` runs there; on a tailnet: tailscale status"})
+			add(api.Check{Name: "server", Detail: api.AsError(err).Message, Next: serverNext(cfg.Server, err)})
 		} else {
 			add(api.Check{Name: "server", OK: true, Detail: cfg.Server + " is reachable"})
 			dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -769,6 +778,19 @@ func (a *App) dockerSockets(cfg *agent.Config) []string {
 	home := a.Env.Home
 	return append(socks, "/var/run/docker.sock", filepath.Join(home, ".orbstack", "run", "docker.sock"),
 		filepath.Join(home, ".docker", "run", "docker.sock"))
+}
+
+// serverNext is what to check when the server at server does not answer.
+func serverNext(server string, err error) string {
+	switch {
+	case errors.Is(err, tlspin.ErrMismatch) || strings.Contains(err.Error(), tlspin.ErrMismatch.Error()):
+		return "the server's key is not the pinned one: if the server's admin changed it, re-run the installer with a new invite (it carries the new pin)"
+	case strings.Contains(err.Error(), "x509:") || strings.Contains(err.Error(), "certificate"):
+		return "the server's certificate is not publicly trusted: pass the pin from the invite (--pin, or PITLANE_SERVER_PIN)"
+	case strings.HasPrefix(server, "https://"):
+		return "check the address, that `pitlane serve` runs there with serve.yaml tls, and that nothing blocks outgoing connections to it"
+	}
+	return "check the address and that `pitlane serve` runs there; on a tailnet: tailscale status (in your own tailnet, accept the server's share link)"
 }
 
 func pingSocket(ctx context.Context, path string) error {

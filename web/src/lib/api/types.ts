@@ -531,6 +531,10 @@ export interface InviteResult {
   expires_at: string
   labels?: string[] | null
   server: string
+  /** The server's TLS key pin (sha256//…) for a self-signed https server; the commands carry it. */
+  server_pin?: string
+  /** Machines reach the server over its public TLS listener: no tailnet to join first. */
+  public_tls?: boolean
   install_command?: string
   gh_install_command?: string
   join_command?: string

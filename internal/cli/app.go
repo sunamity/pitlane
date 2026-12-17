@@ -24,6 +24,7 @@ import (
 	"github.com/sunamity/pitlane/internal/helper"
 	"github.com/sunamity/pitlane/internal/mcp"
 	"github.com/sunamity/pitlane/internal/server"
+	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
 // Version is set at build time: -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=v0.1.0".
@@ -71,14 +72,14 @@ type App struct {
 	// EnsureImage makes sure the helper image ref is present on the Docker daemon at host (""
 	// = discover) the way the agent does (agent.BaseLoader: loaded from server's downloads,
 	// built for a development build, else pulled), and says how.
-	EnsureImage func(ctx context.Context, host, server, ref string) (how string, err error)
+	EnsureImage func(ctx context.Context, host, server, pin, ref string) (how string, err error)
 	// ReleaseKey is the public key release signatures must verify with (default
 	// build.ReleaseSigningKey).
 	ReleaseKey string
 	// ImageAccess reports whether the helper image ref is present on the Docker daemon at host
 	// ("present"), and if it is not, how the agent would get it, without getting it; an error
 	// when it could not.
-	ImageAccess func(ctx context.Context, host, server, ref string) (string, error)
+	ImageAccess func(ctx context.Context, host, server, pin, ref string) (string, error)
 
 	RaceInterval time.Duration // --race-cmd period (2s)
 	QueuedPoll   time.Duration // log long-poll while queued (2s)
@@ -280,6 +281,7 @@ func (a *App) cmdHelp(ctx context.Context, args []string) int {
 // common are the flags every server-talking command takes.
 type common struct {
 	server, token string
+	pin           string // --pin, on the commands that take it (login, machine join)
 	json          bool
 }
 
@@ -301,6 +303,25 @@ func (a *App) newFlags(name, usage string) *cmdFlags {
 		fs.PrintDefaults()
 	}
 	return cf
+}
+
+// pinFlag adds --pin: the server's TLS key pin, for an https server with a self-signed
+// certificate (invites and join links carry it).
+func (cf *cmdFlags) pinFlag() {
+	cf.StringVar(&cf.c.pin, "pin", "", "the server's TLS key pin (sha256//…) from the invite, for a server with a self-signed certificate (default: PITLANE_SERVER_PIN)")
+}
+
+// pin is --pin, else PITLANE_SERVER_PIN, checked.
+func (a *App) pin(cf *cmdFlags) (string, error) {
+	pin := cf.c.pin
+	if pin == "" && a.Env.Getenv != nil {
+		pin = a.Env.Getenv("PITLANE_SERVER_PIN")
+	}
+	pin = strings.TrimSpace(pin)
+	if pin == "" {
+		return "", nil
+	}
+	return pin, tlspin.Valid(pin)
 }
 
 // parse parses interspersed flags and positionals. Everything after "--" is positional. With
@@ -407,7 +428,7 @@ func (m kv) Set(s string) error {
 // ---- connection and output ----
 
 func (a *App) client(c common) (*client.Client, error) {
-	cfg, err := a.Env.Resolve(c.server, c.token)
+	cfg, err := a.Env.ResolvePinned(c.server, c.token, c.pin)
 	if err != nil {
 		return nil, err
 	}

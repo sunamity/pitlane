@@ -25,7 +25,9 @@
 #   - follows install.log until the machine has joined.
 #
 # Environment (the join page sets these):
-#   PITLANE_SERVER        the server's tailnet URL, e.g. http://pitlane.example.ts.net:7420
+#   PITLANE_SERVER        the server's URL, e.g. https://203.0.113.7 (or a tailnet URL)
+#   PITLANE_SERVER_PIN    optional: the server's TLS key pin (sha256//...) for a self-signed
+#                         certificate; install.sh in the distro trusts only that key
 #   PITLANE_JOIN_URL      the server's public URL; serves /join/install.sh and /join/install.ps1
 #   PITLANE_JOIN_CODE     the one-time join code (secret: never printed, never on a command line)
 #   PITLANE_INSTALL_ARGS  optional: --name NAME, --cpus N, --memory SIZE, --label L for install.sh
@@ -62,6 +64,8 @@ $SidAdministrators = 'S-1-5-32-544'
 $SidUsers = 'S-1-5-32-545'
 # Empty under `irm ... | iex`; the script's path when run as a file.
 $PitlaneSelf = $PSCommandPath
+# The server's TLS key pin (curl's --pinnedpubkey form): sha256// and a base64 SHA-256.
+$PinPattern = '^sha256//[A-Za-z0-9+/]{43}=$'
 
 # ---------------------------------------------------------------------------------------------
 # The runner: C:\ProgramData\Pitlane\pitlane-wsl.ps1, started by the task through
@@ -90,6 +94,8 @@ $ErrorActionPreference = 'Continue'
 Set-StrictMode -Version 2
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# The server's TLS key pin (curl's --pinnedpubkey form), as join.env may carry it.
+$PinPattern = '^sha256//[A-Za-z0-9+/]{43}=$'
 $State = Join-Path $Root 'state'
 $Log = Join-Path $State 'install.log'
 $JoinEnv = Join-Path $State 'join.env'
@@ -420,12 +426,13 @@ function Wait-Systemd {
 function Read-JoinEnv {
     $v = @{}
     foreach ($l in [IO.File]::ReadAllLines($JoinEnv)) {
-        if ($l -match '^(PITLANE_SERVER|PITLANE_JOIN_URL|PITLANE_JOIN_CODE|PITLANE_INSTALL_ARGS)=(.*)$') { $v[$Matches[1]] = $Matches[2] }
+        if ($l -match '^(PITLANE_SERVER|PITLANE_SERVER_PIN|PITLANE_JOIN_URL|PITLANE_JOIN_CODE|PITLANE_INSTALL_ARGS)=(.*)$') { $v[$Matches[1]] = $Matches[2] }
     }
     $url = '^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
     if (-not ($v['PITLANE_SERVER'] -match $url)) { throw 'join.env: PITLANE_SERVER is missing or not an http(s) URL' }
     if (-not ($v['PITLANE_JOIN_URL'] -match $url)) { throw 'join.env: PITLANE_JOIN_URL is missing or not an http(s) URL' }
     if (-not ($v['PITLANE_JOIN_CODE'] -match '^[A-Za-z0-9_.~-]{8,256}$')) { throw 'join.env: PITLANE_JOIN_CODE is missing or malformed' }
+    if ($v['PITLANE_SERVER_PIN'] -and -not ($v['PITLANE_SERVER_PIN'] -cmatch $PinPattern)) { throw 'join.env: PITLANE_SERVER_PIN is malformed' }
     $words = @()
     if ($v['PITLANE_INSTALL_ARGS']) { $words = @($v['PITLANE_INSTALL_ARGS'] -split '\s+' | Where-Object { $_ -ne '' }) }
     if ($words.Count % 2 -ne 0) { throw 'join.env: PITLANE_INSTALL_ARGS must be pairs of an option and a value' }
@@ -462,6 +469,7 @@ function Invoke-Join {
             'exec 2>&1',
             'set -u',
             ': "${PITLANE_SERVER:?is not set}" "${PITLANE_JOIN_URL:?is not set}" "${PITLANE_JOIN_CODE:?is not set}"',
+            '# PITLANE_SERVER_PIN (optional) is read by install.sh itself: the server key it trusts.',
             'need=',
             'for t in curl ssh-keygen; do',
             '  if ! command -v $t >/dev/null 2>&1; then need=1; fi',
@@ -483,10 +491,15 @@ function Invoke-Join {
         $env:PITLANE_SERVER = $v['PITLANE_SERVER']
         $env:PITLANE_JOIN_URL = $v['PITLANE_JOIN_URL']
         $env:PITLANE_JOIN_CODE = $v['PITLANE_JOIN_CODE']
+        $pass = @('PITLANE_SERVER', 'PITLANE_JOIN_URL', 'PITLANE_JOIN_CODE')
+        if ($v['PITLANE_SERVER_PIN']) {
+            $env:PITLANE_SERVER_PIN = $v['PITLANE_SERVER_PIN']
+            $pass += 'PITLANE_SERVER_PIN'
+        }
         try {
-            $code = Invoke-InDistro 'join' $lines $v['Args'] @('PITLANE_SERVER', 'PITLANE_JOIN_URL', 'PITLANE_JOIN_CODE')
+            $code = Invoke-InDistro 'join' $lines $v['Args'] $pass
         } finally {
-            Remove-Item Env:\PITLANE_JOIN_CODE, Env:\PITLANE_JOIN_URL, Env:\PITLANE_SERVER -ErrorAction SilentlyContinue
+            Remove-Item Env:\PITLANE_JOIN_CODE, Env:\PITLANE_JOIN_URL, Env:\PITLANE_SERVER, Env:\PITLANE_SERVER_PIN -ErrorAction SilentlyContinue
         }
         if ($code -eq 0) {
             Remove-Item -LiteralPath $JoinEnv, $Attempts -Force -ErrorAction SilentlyContinue
@@ -1692,6 +1705,7 @@ function Read-InstallEnv {
         Server   = [string]$env:PITLANE_SERVER
         JoinUrl  = [string]$env:PITLANE_JOIN_URL
         JoinCode = [string]$env:PITLANE_JOIN_CODE
+        Pin      = [string]$env:PITLANE_SERVER_PIN
         Args     = @()
     }
     $missing = @()
@@ -1708,6 +1722,11 @@ function Read-InstallEnv {
     if ($s.Server -notmatch $url) { throw ('PITLANE_SERVER is not an http(s) URL: ' + $s.Server) }
     if ($s.JoinUrl -notmatch $url) { throw ('PITLANE_JOIN_URL is not an http(s) URL: ' + $s.JoinUrl) }
     if ($s.JoinCode -notmatch '^[A-Za-z0-9_.~-]{8,256}$') { throw 'PITLANE_JOIN_CODE does not look like a join code (not shown); copy the line from the join page again' }
+    $s.Pin = $s.Pin.Trim()
+    if ($s.Pin) {
+        if ($s.Pin -cnotmatch $PinPattern) { throw ('PITLANE_SERVER_PIN is not sha256// followed by base64: ' + $s.Pin) }
+        if (-not $s.Server.StartsWith('https://')) { throw 'PITLANE_SERVER_PIN is for an https:// server' }
+    }
     $words = @()
     if ($env:PITLANE_INSTALL_ARGS) { $words = @($env:PITLANE_INSTALL_ARGS.Trim() -split '\s+' | Where-Object { $_ -ne '' }) }
     if ($words.Count % 2 -ne 0) { throw 'PITLANE_INSTALL_ARGS must be pairs of an option and a value, e.g. --cpus 8 --memory 16GiB' }
@@ -2303,6 +2322,7 @@ function Invoke-Install {
         $envLines = @(
             '# Written by the Pitlane installer; deleted by pitlane-wsl.ps1 once the machine has joined.',
             ('PITLANE_SERVER=' + $s.Server),
+            ('PITLANE_SERVER_PIN=' + $s.Pin),
             ('PITLANE_JOIN_URL=' + $s.JoinUrl),
             ('PITLANE_JOIN_CODE=' + $s.JoinCode),
             ('PITLANE_INSTALL_ARGS=' + ($s.Args -join ' '))

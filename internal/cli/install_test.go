@@ -2,7 +2,11 @@ package cli
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +28,7 @@ import (
 	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
 	"github.com/sunamity/pitlane/internal/server"
+	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
 func TestMachineInviteOutput(t *testing.T) {
@@ -378,7 +383,7 @@ func TestMachineJoinSkipIfJoinedAndDockerHost(t *testing.T) {
 		t.Fatalf("updated config %+v", cfg)
 	}
 	out := ta.out.String()
-	if !strings.Contains(out, "Already joined") || !strings.Contains(out, "Updated in the agent config: cpus, helper-image, label.") {
+	if !strings.Contains(out, "Already joined") || !strings.Contains(out, "Updated in the agent config: server, cpus, helper-image, label.") {
 		t.Fatalf("out %q", out)
 	}
 	if cmds := strings.Join(ta.commands()[before:], "|"); !strings.Contains(cmds, "systemctl --user restart pitlane-agent.service") {
@@ -900,5 +905,67 @@ func TestUpgrade(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(bin); string(b) != "old" {
 		t.Fatalf("binary replaced: %q", b)
+	}
+}
+
+// A server with a self-signed certificate: join trusts it only with the invite's pin, keeps the
+// pin in the agent config, and a re-run with another server (and pin) moves the agent there.
+func TestMachineJoinPinned(t *testing.T) {
+	f := clienttest.NewTLS()
+	defer f.Close()
+	f.Canned["machines.join"] = api.JoinResult{Machine: api.Machine{Name: "box", Budget: api.Budget{CPUs: 2, Memory: "4GiB"}}, Token: "t"}
+	pin := tlspin.Of(f.Certificate())
+	ta := newTestApp(t, nil)
+	// Without the pin, the self-signed certificate is refused and nothing is written.
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service"); code == 0 {
+		t.Fatal("joined a self-signed server without a pin")
+	}
+	if _, err := os.Stat(ta.Env.AgentConfigPath()); err == nil {
+		t.Fatal("agent config written after a refused certificate")
+	}
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--pin", "sha256//nope", "--no-service"); code != ExitUsage || !strings.Contains(ta.errb.String(), "sha256//") {
+		t.Fatalf("malformed pin: %d %s", code, ta.errb.String())
+	}
+	// A wrong (well-formed) pin: refused.
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service", "--pin", tlspin.OfSPKI(der)); code == 0 {
+		t.Fatal("joined with another key's pin")
+	}
+	// (httptest's TLS servers share one certificate, so this one has the same pin.)
+	other := clienttest.NewTLS()
+	defer other.Close()
+	ta.env["PITLANE_SERVER_PIN"] = pin
+	if code := ta.run("machine", "join", "--server", f.URL, "--code", "c", "--memory", "4GiB", "--no-service"); code != 0 {
+		t.Fatalf("join with PITLANE_SERVER_PIN: %d %s", code, ta.errb.String())
+	}
+	delete(ta.env, "PITLANE_SERVER_PIN")
+	cfg, err := agent.LoadConfig(ta.Env.AgentConfigPath())
+	if err != nil || cfg.ServerPin != pin || cfg.Server != f.URL {
+		t.Fatalf("agent config %+v %v", cfg, err)
+	}
+	// The CLI on the machine trusts what its agent trusts.
+	ta.env["PITLANE_SERVER"], ta.env["PITLANE_TOKEN"] = f.URL, "t"
+	if code := ta.run("machines"); code != 0 {
+		t.Fatalf("machines with the agent's pin: %d %s", code, ta.errb.String())
+	}
+	delete(ta.env, "PITLANE_SERVER")
+	delete(ta.env, "PITLANE_TOKEN")
+
+	// Re-run with no pin for the same server: the agent's pin still holds.
+	f.Token = "t"
+	if code := ta.run("machine", "join", "--server", f.URL, "--skip-if-joined", "--no-service"); code != 0 || !strings.Contains(ta.out.String(), "Already joined") {
+		t.Fatalf("re-run: %d %s", code, ta.errb.String())
+	}
+	// Moving to another server: its own pin, and the token must still be accepted there.
+	other.Token = "t"
+	other.Canned["machine.self"] = api.Machine{Name: "box"}
+	ta.out.b.Reset()
+	if code := ta.run("machine", "join", "--server", other.URL, "--pin", tlspin.Of(other.Certificate()), "--skip-if-joined", "--no-service"); code != 0 {
+		t.Fatalf("move: %d %s", code, ta.errb.String())
+	}
+	cfg, _ = agent.LoadConfig(ta.Env.AgentConfigPath())
+	if cfg.Server != other.URL || cfg.ServerPin != tlspin.Of(other.Certificate()) || !strings.Contains(ta.out.String(), "Updated in the agent config: server") {
+		t.Fatalf("moved config %+v; out %s", cfg, ta.out.String())
 	}
 }

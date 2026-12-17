@@ -23,6 +23,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/build"
 	"github.com/sunamity/pitlane/internal/server"
+	"github.com/sunamity/pitlane/internal/tlspin"
 	"github.com/sunamity/pitlane/scripts"
 )
 
@@ -142,9 +143,16 @@ type env struct {
 	noSig                             atomic.Bool  // no SHA256SUMS.sig on the server
 	binaryGets                        atomic.Int32 // GET /dl/pitlane-*
 	key                               string       // the throwaway release key the served installer trusts
+	pin                               string       // with TLS: the pin of the server's (self-signed) key
 }
 
 func newEnv(t *testing.T, osName, arch string) *env {
+	t.Helper()
+	return newEnvWith(t, osName, arch, false)
+}
+
+// newEnvWith is newEnv; with tls, the server answers over TLS with a self-signed certificate.
+func newEnvWith(t *testing.T, osName, arch string, tls bool) *env {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("POSIX shell test")
@@ -207,7 +215,7 @@ func newEnv(t *testing.T, osName, arch string) *env {
 	e.key = strings.TrimSpace(string(pub))
 	installer := strings.Replace(string(scripts.Install), build.ReleaseSigningKey, e.key, 1)
 	h := srv.Handler()
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" && e.gate.Load() && !e.exists("server-up") {
 			http.Error(w, "unreachable", http.StatusServiceUnavailable)
 			return
@@ -236,6 +244,12 @@ func newEnv(t *testing.T, osName, arch string) *env {
 		}
 		h.ServeHTTP(w, r)
 	}))
+	if tls {
+		ts.StartTLS()
+		e.pin = tlspin.Of(ts.Certificate())
+	} else {
+		ts.Start()
+	}
 	t.Cleanup(func() { ts.Close(); cancel(); srv.Close() })
 	e.url = ts.URL
 
@@ -1142,5 +1156,60 @@ func TestUninstallMacApp(t *testing.T) {
 		"security delete-generic-password -s dev.pitlane.menubar\n", "defaults delete dev.pitlane.menubar\n")
 	if strings.Index(e.calls(), "--unregister-login-item") > strings.Index(e.calls(), "pkill") {
 		t.Fatalf("the login item must go before the app quits:\n%s", e.calls())
+	}
+}
+
+// A server with a self-signed certificate: the installer trusts it only with the invite's pin,
+// which it passes to curl and to join; without it, or with another, it says why and stops.
+// Tailscale never comes into it.
+func TestInstallPinnedTLS(t *testing.T) {
+	for _, sh := range shells(t) {
+		t.Run(filepath.Base(sh), func(t *testing.T) {
+			e := newEnvWith(t, "linux", "amd64", true)
+			e.touch("docker-up")
+			pinned := func(pin string, args ...string) (int, string) {
+				cmd := exec.Command(sh, append([]string{"-c", `p=$1; shift; curl -fsSLk --pinnedpubkey "$p" "$0/install.sh" | ` + sh + ` -s -- "$@"`, e.url, pin}, args...)...)
+				return e.runCmd(cmd)
+			}
+			code, out := pinned(e.pin, "--server", e.url, "--pin", e.pin, "--code", "plj_x", "--no-service")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			mustContain(t, "output", out, "checksum verified", "Pitlane machine ready.")
+			mustContain(t, "calls", e.calls(), "pitlane machine join --server "+e.url+" --skip-if-joined --pin "+e.pin+" --no-service\njoin-code=plj_x\n")
+			if strings.Contains(e.calls(), "tailscale") {
+				t.Fatalf("touched Tailscale:\n%s", e.calls())
+			}
+
+			// The pin from the environment works the same (the Windows installer passes it so).
+			e.vars["PITLANE_SERVER_PIN"] = e.pin
+			if code, out := pinned(e.pin, "--server", e.url, "--code", "plj_y", "--no-service"); code != 0 {
+				t.Fatalf("PITLANE_SERVER_PIN: exit %d:\n%s", code, out)
+			}
+			delete(e.vars, "PITLANE_SERVER_PIN")
+
+			// Another key's pin: the server is not trusted, and the installer says so.
+			wrong := "sha256//" + strings.Repeat("A", 43) + "="
+			code, out = pinned(e.pin, "--server", e.url, "--pin", wrong, "--code", "plj_z", "--no-service")
+			if code == 0 {
+				t.Fatalf("installed with a wrong pin:\n%s", out)
+			}
+			mustContain(t, "wrong pin", out, "is not the one in the invite")
+			// No pin: the certificate is not publicly trusted.
+			code, out = pinned(e.pin, "--server", e.url, "--code", "plj_z", "--no-service")
+			if code == 0 {
+				t.Fatalf("installed without a pin:\n%s", out)
+			}
+			mustContain(t, "no pin", out, "not publicly trusted")
+			if strings.Contains(e.calls(), "tailscale") || strings.Contains(out, "Tailscale") {
+				t.Fatalf("Tailscale came up for an https server:\n%s\n%s", e.calls(), out)
+			}
+			// A malformed pin, or a pin for plain http, stops at once.
+			for _, bad := range [][]string{{"--server", e.url, "--pin", "md5//x"}, {"--server", strings.Replace(e.url, "https:", "http:", 1), "--pin", e.pin}} {
+				if code, out := pinned(e.pin, bad...); code == 0 || !strings.Contains(out, "--pin") {
+					t.Fatalf("%v: %d\n%s", bad, code, out)
+				}
+			}
+		})
 	}
 }

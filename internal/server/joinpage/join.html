@@ -30,7 +30,7 @@
   [hidden] { display: none !important; }
 </style>
 </head>
-<body data-server="{{.Server}}" data-join="{{.JoinURL}}" data-keys="{{.TailnetKeys}}">
+<body data-server="{{.Server}}" data-join="{{.JoinURL}}" data-keys="{{.TailnetKeys}}" data-direct="{{.Direct}}" data-pin="{{.Pin}}">
 <main>
   <div class="kicker">Pitlane</div>
   <h1>Add this computer as a test machine</h1>
@@ -51,7 +51,7 @@
         <li>Paste this line and press <kbd>Enter</kbd>:</li>
       </ol>
       <div class="cmd"><code id="cmd-windows"></code><button data-copy="cmd-windows">Copy</button></div>
-      <p class="note">It turns on WSL2 (Windows' built-in Linux) and sets up Pitlane in its own Linux system there, with Docker and Tailscale inside it, nothing else on Windows. The first time Windows may ask for a restart: restart, then paste the same line again. Afterwards it runs in the background from startup, also with nobody signed in. You decide when, with the Pitlane icon next to the clock: pause, resume, or set working hours. (Or <code>pitlane pause</code>, <code>pitlane resume</code>, <code>pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"</code> in any PowerShell window.) To remove it later: the same line with <code>$env:PITLANE_ACTION='uninstall';</code> in front.</p>
+      <p class="note">It turns on WSL2 (Windows' built-in Linux) and sets up Pitlane in its own Linux system there, with Docker{{if not .Direct}} and Tailscale{{end}} inside it, nothing else on Windows. The first time Windows may ask for a restart: restart, then paste the same line again. Afterwards it runs in the background from startup, also with nobody signed in. You decide when, with the Pitlane icon next to the clock: pause, resume, or set working hours. (Or <code>pitlane pause</code>, <code>pitlane resume</code>, <code>pitlane schedule "Sun-Fri 18:00-08:00, Sat-Sun"</code> in any PowerShell window.) To remove it later: the same line with <code>$env:PITLANE_ACTION='uninstall';</code> in front.</p>
     </section>
 
     <section data-for="mac" hidden>
@@ -60,13 +60,13 @@
         <li>Paste this line and press <kbd>Return</kbd>:</li>
       </ol>
       <div class="cmd"><code id="cmd-mac"></code><button data-copy="cmd-mac">Copy</button></div>
-      <p class="note">It checks for Tailscale and a container runtime (OrbStack or Docker Desktop) and asks before it installs either with Homebrew; it may ask for your password. It also adds Pitlane to the menu bar, where you decide when it works: pause, resume, or set working hours. (Or <code>pitlane availability pause</code>, <code>resume</code> or <code>schedule "Sun-Fri 18:00-08:00, Sat-Sun"</code> in a terminal.)</p>
+      <p class="note">It checks for {{if not .Direct}}Tailscale and {{end}}a container runtime (OrbStack or Docker Desktop) and asks before it installs {{if .Direct}}one{{else}}either{{end}} with Homebrew; it may ask for your password. It also adds Pitlane to the menu bar, where you decide when it works: pause, resume, or set working hours. (Or <code>pitlane availability pause</code>, <code>resume</code> or <code>schedule "Sun-Fri 18:00-08:00, Sat-Sun"</code> in a terminal.)</p>
     </section>
 
     <section data-for="linux" hidden>
       <ol><li>Paste this line in a terminal:</li></ol>
       <div class="cmd"><code id="cmd-linux"></code><button data-copy="cmd-linux">Copy</button></div>
-      <p class="note">It checks for Tailscale and Docker and asks before it installs them; it uses sudo where it must.</p>
+      <p class="note">It checks for {{if not .Direct}}Tailscale and {{end}}Docker and asks before it installs {{if .Direct}}it{{else}}them{{end}}; it uses sudo where it must.</p>
     </section>
 
     <p class="note" id="keys-on">The computer joins the server's private network (Tailscale) automatically, as a device that can reach only the Pitlane server.</p>

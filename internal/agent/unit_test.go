@@ -477,7 +477,7 @@ func TestMachineClientErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 	ctx := context.Background()
-	c := newMachineClient(srv.URL, "tok")
+	c := newMachineClient(srv.URL, "tok", "")
 	if l, err := c.Lease(ctx, api.LeaseRequest{WaitMs: 10}); l != nil || err != nil {
 		t.Fatalf("204 lease: %v %v", l, err)
 	}
@@ -496,7 +496,7 @@ func TestMachineClientErrors(t *testing.T) {
 	if err := c.Report(ctx, "j", "l", api.Report{}); !retryable(err) || !isCode(err, api.CodeInternal) {
 		t.Fatalf("502: %v", err)
 	}
-	bad := newMachineClient(srv.URL, "nope")
+	bad := newMachineClient(srv.URL, "nope", "")
 	if _, err := bad.Lease(ctx, api.LeaseRequest{}); !isCode(err, api.CodeUnauthorized) {
 		t.Fatalf("401: %v", err)
 	}
@@ -1049,7 +1049,7 @@ func TestStartWithRuntimeDownReportsAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, dk: dk, mc: newMachineClient(srv.URL, "tok"),
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, dk: dk, mc: newMachineClient(srv.URL, "tok", ""),
 		logger: log.New(io.Discard, "", 0), healthEvery: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -1085,7 +1085,7 @@ func TestStartWithRuntimeDownReportsAtOnce(t *testing.T) {
 // An upgrade that starts while Run waits for the runtime builds its base loader while Run
 // learns the runtime's architecture (go test -race).
 func TestBaseLoaderWhileRuntimeArrives(t *testing.T) {
-	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, mc: newMachineClient("http://127.0.0.1:1", "tok"), logger: log.New(io.Discard, "", 0)}
+	a := &Agent{cfg: &Config{WorkDir: t.TempDir()}, mc: newMachineClient("http://127.0.0.1:1", "tok", ""), logger: log.New(io.Discard, "", 0)}
 	done := make(chan struct{})
 	go func() { defer close(done); a.setRuntime(docker.Info{Architecture: "aarch64"}) }()
 	a.baseLoader(a.logf)

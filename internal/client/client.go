@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
 // Client calls a Pitlane server. It sets no overall HTTP timeout: long polls and the event stream
@@ -33,8 +34,13 @@ type Client struct {
 }
 
 // New returns a client for a resolved config.
+// With a pin it talks only to the server holding that TLS key.
 func New(c Config) *Client {
-	return &Client{Server: NormalizeServer(c.Server), Token: c.Token, HTTP: &http.Client{}, UserAgent: "pitlane-cli"}
+	hc := &http.Client{}
+	if c.Pin != "" {
+		hc.Transport = tlspin.Transport(c.Pin)
+	}
+	return &Client{Server: NormalizeServer(c.Server), Token: c.Token, HTTP: hc, UserAgent: "pitlane-cli"}
 }
 
 // IsPathParam reports whether a param of op is a path parameter ({name} in the path).
