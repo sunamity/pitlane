@@ -40,7 +40,11 @@ public protocol HTTPTransport: Sendable {
 public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     let session: URLSession
 
-    public init() {
+    /// pinFor gives the pin of a server's TLS key (host, port), or nil for the system's checks;
+    /// by default the pins `pitlane machine join --pin` and `pitlane login --pin` left on this Mac.
+    public init(pinFor: @escaping @Sendable (_ host: String, _ port: Int) -> String? = { host, port in
+        LocalPitlane.read().pin(host: host, port: port)
+    }) {
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
@@ -48,7 +52,7 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
         c.urlCache = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.timeoutIntervalForResource = 7 * 24 * 3600 // the event stream stays open
-        session = URLSession(configuration: c)
+        session = URLSession(configuration: c, delegate: PinningDelegate(pinFor: pinFor), delegateQueue: nil)
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {

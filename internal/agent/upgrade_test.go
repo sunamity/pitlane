@@ -44,7 +44,7 @@ func upgradeAgent(t *testing.T, says string, tamper bool) (*Agent, string, chan 
 	t.Cleanup(srv.Close)
 	exe := filepath.Join(t.TempDir(), "pitlane")
 	os.WriteFile(exe, []byte("old binary"), 0o755)
-	a := &Agent{cfg: &Config{Server: srv.URL, WorkDir: t.TempDir()}, mc: newMachineClient(srv.URL, "token"), releaseKey: pub,
+	a := &Agent{cfg: &Config{Server: srv.URL, WorkDir: t.TempDir()}, mc: newMachineClient(srv.URL, "token", ""), releaseKey: pub,
 		exe: exe, logger: log.New(io.Discard, "", 0), running: map[string]*runningJob{}, wake: make(chan struct{}, 1)}
 	return a, exe, reported
 }

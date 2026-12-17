@@ -222,7 +222,7 @@ func New(cfg *Config) (*Agent, error) {
 		Grace:     2 * time.Minute,
 		cfg:       cfg,
 		dk:        dk,
-		mc:        newMachineClient(cfg.Server, cfg.Token),
+		mc:        newMachineClient(cfg.Server, cfg.Token, cfg.ServerPin),
 		budgetMem: mem,
 		logger:    log.New(os.Stderr, "pitlane agent: ", log.LstdFlags),
 		running:   map[string]*runningJob{},

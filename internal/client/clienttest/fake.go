@@ -62,7 +62,13 @@ type Fake struct {
 }
 
 // New starts a fake server; it is closed with t.Cleanup by the caller (Close).
-func New() *Fake {
+func New() *Fake { return newFake(false) }
+
+// NewTLS starts a fake server over TLS with a self-signed certificate (its key's pin:
+// tlspin.Of(f.Certificate())).
+func NewTLS() *Fake { return newFake(true) }
+
+func newFake(tls bool) *Fake {
 	f := &Fake{changed: make(chan struct{}), Jobs: map[string]*api.Job{}, Groups: map[string]*api.Group{}, logs: map[string][]byte{},
 		outputs: map[string]map[string][]byte{}, Canned: map[string]any{}, Sequences: map[string][]any{}, Errors: map[string]*api.Error{}}
 	mux := http.NewServeMux()
@@ -70,7 +76,11 @@ func New() *Fake {
 		op := op
 		mux.HandleFunc(op.Method+" "+op.Path, func(w http.ResponseWriter, r *http.Request) { f.serve(op, w, r) })
 	}
-	f.Server = httptest.NewServer(mux)
+	if tls {
+		f.Server = httptest.NewTLSServer(mux)
+	} else {
+		f.Server = httptest.NewServer(mux)
+	}
 	return f
 }
 

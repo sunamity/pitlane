@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -58,6 +59,13 @@ type Options struct {
 	// Tailscale, when set, lets the server give each joining machine a one-time Tailscale auth
 	// key (join.tailnet_key).
 	Tailscale *TailscaleConfig
+	// ServerPin is the pin of the public TLS listener's self-signed key (serve.yaml tls
+	// self_signed): invites and join links for an https public URL carry it.
+	ServerPin string
+	// AdminFrom are the addresses whose admin operations the public listener serves
+	// (tls.admin_from); PublicJoinRequests serves join requests there (tls.join_requests).
+	AdminFrom          []netip.Prefix
+	PublicJoinRequests bool
 }
 
 // Server serves the API. Create with New, serve Handler(), run Run for the reaper, Close at the end.
@@ -105,7 +113,11 @@ type Server struct {
 
 	tailscale         *tailscaleAPI // nil without serve.yaml tailscale
 	tailnetKeyBuckets *buckets
-	bg                sync.WaitGroup
+	// publicAnon and publicAuth rate-limit the public listener per source address: requests
+	// without a token, and refused tokens.
+	publicAnon *buckets
+	publicAuth *buckets
+	bg         sync.WaitGroup
 }
 
 // Git work limits: at most gitConcurrency uploads and bundle builds at once. An upload that finds
@@ -162,7 +174,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls),
 		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{},
-		tailnetKeyBuckets: newBuckets(tailnetKeyBurst, tailnetKeyRefill, 1)}
+		tailnetKeyBuckets: newBuckets(tailnetKeyBurst, tailnetKeyRefill, 1),
+		publicAnon:        newBuckets(publicAnonBurst, publicAnonRefill, maxBuckets), publicAuth: newBuckets(publicAuthBurst, publicAuthRefill, maxBuckets)}
 	if opts.Tailscale != nil {
 		s.tailscale = newTailscaleAPI(*opts.Tailscale)
 	}

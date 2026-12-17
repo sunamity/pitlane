@@ -1,10 +1,10 @@
 # Operating Pitlane
 
-One `pitlane serve` per team, on a Linux host in your tailnet. Any number of machines (laptops, workstations, Linux boxes) run `pitlane agent` and pull jobs from it. Placeholders: server `pitlane.example.ts.net`, machine `mbp-alice`.
+One `pitlane serve` per team, on a Linux host that machines can reach over the internet (its public TLS listener) or over a tailnet. Any number of machines (laptops, workstations, Linux boxes) run `pitlane agent` and pull jobs from it: they only connect out, so they need no open port. Placeholders: server `https://pitlane.example.com` (or `https://203.0.113.7`; on a tailnet `http://pitlane.example.ts.net:7420`), machine `mbp-alice`.
 
 ## 1. Install the server
 
-Requirements: Linux (amd64 or arm64), `git`, Tailscale signed in to your tailnet, and `gh` signed in to GitHub for the release files (or copy them by hand). The server listens only on its tailnet address and on loopback.
+Requirements: Linux (amd64 or arm64), `git`, and `gh` signed in to GitHub for the release files (or copy them by hand). Machines reach the server over its public TLS listener (serve.yaml `tls`, §4), with port 443 open on the server; or over a tailnet, with Tailscale signed in on the server and every machine. Plain http is served only on loopback and tailnet addresses.
 
 ```sh
 # binary (or build it: go build -o pitlane ./cmd/pitlane)
@@ -18,10 +18,11 @@ sudo apt-get install -y git
 sudo useradd --system --home-dir /var/lib/pitlane --shell /usr/sbin/nologin pitlane
 sudo mkdir -p /etc/pitlane
 sudo tee /etc/pitlane/serve.yaml >/dev/null <<'EOF'
-listen: tailscale            # this host's tailnet IPv4; or an explicit tailnet IP, or 127.0.0.1 for a trial
-port: 7420
+port: 7420                   # plain http on loopback (the CLI on this host); listen: tailscale adds the tailnet address
 data_dir: /var/lib/pitlane
-public_url: http://pitlane.example.ts.net:7420   # the URL machines use in invites and install commands; default http://<tailnet IP>:<port>
+public_url: https://pitlane.example.com   # the URL machines use in invites and install commands
+tls:                         # the public listener (§4); leave it out to serve on a tailnet only (listen: tailscale)
+  self_signed: true          # or acme: {domains: [pitlane.example.com], email: you@example.com}, or cert_file and key_file
 # downloads_dir: /var/lib/pitlane/downloads      # default <data_dir>/downloads: binaries for the installer
 # release_repo: owner/name                       # default: the repository the binary was released from
 # release_keep: 3                                # releases kept in downloads_dir/<version>/ for machines not yet upgraded
@@ -36,7 +37,7 @@ EOF
 [Unit]
 Description=Pitlane server
 Wants=network-online.target
-After=network-online.target tailscaled.service
+After=network-online.target
 
 [Service]
 User=pitlane
@@ -51,6 +52,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# The public listener on port 443 without root:
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
@@ -62,7 +65,7 @@ sudo systemctl enable --now pitlane
 journalctl -u pitlane -f            # first start logs where the admin token was written
 ```
 
-Invites and install commands carry `public_url`. Without it, they carry `http://<tailnet address>:<port>` when the server listens on a tailnet address (`listen: tailscale` or a tailnet IP). Only a loopback-only server (`listen: 127.0.0.1`) falls back to the address the invite request came in on, and the invite warns that other machines cannot reach it. Set `public_url` for a MagicDNS name.
+Invites and install commands carry `public_url` (required with `tls`). Without it, they carry `http://<tailnet address>:<port>` when the server listens on a tailnet address (`listen: tailscale` or a tailnet IP). Only a loopback-only server (`listen: 127.0.0.1`) falls back to the address the invite request came in on, and the invite warns that other machines cannot reach it. Set `public_url` for a MagicDNS name.
 
 **Binaries and the base image for machines.** The server hands out the installer (`GET /install.sh`), the pitlane binaries (`GET /dl/pitlane-<os>-<arch>`), the base image (`GET /dl/pitlane-base-linux-<arch>.tar`, a `docker save` tar the agent loads), the macOS menu bar app (`GET /dl/pitlane-macos-app.zip`, [macos-app.md](macos-app.md)), `GET /dl/SHA256SUMS` and `GET /dl/SHA256SUMS.sig` to anything that reaches it, so a machine needs no GitHub access and no container registry. Fetch the release files once per server version, with your own `gh` login:
 
@@ -178,11 +181,36 @@ What is mapped:
 
 Not imported: sub-issue and other relations, cycles, projects and milestones, estimates and due dates, reactions, archived issues, attachments that are not images (files, Linear's link attachments), and images hosted elsewhere (their links stay as they are). A description over 64 KiB skips its issue, and a comment over 16 KiB (or without text) is skipped; both are listed. A comment edited in Linear after it was imported keeps its first text. An imported issue with images shows the import time as its `updated_at`.
 
-## 4. Network: one tailnet or a shared node
+## 4. Network: the public TLS listener, or a tailnet
 
-The server listens only on its tailnet address. A machine reaches it in one of two ways:
+Agents, the CLI and the Mac app only connect out to the server, over HTTPS long-polls; the server never connects to them. So the only question is how they reach the server.
 
-- **Shared node** (recommended when people use their own Tailscale accounts). Each person keeps their own tailnet. In the Tailscale admin console of the server's tailnet, share the server machine with each person (Machines, the server, Share); they accept the share link in their own account. A shared node keeps its `100.x` address, so the tailnet-only listen check still holds. Restrict shared users to the Pitlane port with an ACL rule from `autogroup:shared` to `<server>:7420`, e.g. `{"action": "accept", "src": ["autogroup:shared"], "dst": ["<server>:7420"]}`. Agents only connect out to the server, so the server's tailnet never needs to reach people's machines.
+### The public TLS listener (recommended)
+
+With serve.yaml `tls`, the server also listens on `tls.listen` (default `0.0.0.0:443`) with TLS, from anywhere. Machines need nothing but outgoing HTTPS: no VPN, no account, no open port. Open that port on the server's firewall; the plain http listener (`listen`) then defaults to loopback, for the CLI on the server host.
+
+```yaml
+public_url: https://203.0.113.7          # what invites tell machines
+tls:
+  self_signed: true                      # one of the three below
+  # acme: {domains: [pitlane.example.com], email: you@example.com}   # Let's Encrypt (TLS-ALPN-01: the listener must be port 443)
+  # cert_file: /etc/pitlane/tls.crt      # with key_file: your own certificate; reloaded when the files change
+  # key_file: /etc/pitlane/tls.key
+  # listen: 0.0.0.0:443                  # the default
+  # admin_from: [198.51.100.0/24]        # addresses whose admin operations it serves (default: none)
+  # join_requests: false                 # serve join requests (joining without a code) here too
+```
+
+- **Which certificate.** `acme` gets a publicly trusted certificate for a host name whose DNS points straight at the server (not through a proxy that terminates TLS, such as Cloudflare's orange cloud). `self_signed` needs no host name: the server makes a P-256 key once (`data_dir/tls/key.pem`) and a certificate for it, renewed with the same key before it expires.
+- **The pin.** A self-signed certificate is trusted through its key's **pin**, `sha256//<base64>` (the SHA-256 of the key, curl's `--pinnedpubkey` form; the server logs it at start). Every invite, install command and join link for an `https` `public_url` carries it (`--pin`, `PITLANE_SERVER_PIN`), the installer checks it with curl, and `machine join` keeps it in the agent config (`server_pin`). The agent, the CLI and the Mac app then talk to that key only, whatever the certificate says, so nothing on the way can stand in for the server. `pitlane login --pin` keeps it for the CLI; the CLI on a machine also takes its agent's pin for the same server. Deleting `key.pem` makes a new key: every machine then needs a new invite, so keep it with your backups (§9).
+- **What the public listener serves.** Everything the main listener does, with three differences because anyone can reach it: requests without a token, and refused tokens, are rate-limited per source address; admin operations are refused unless the caller's address is in `tls.admin_from` (admins use the web UI behind its login, or the CLI on the server host); and join requests (joining without a code) are refused unless `tls.join_requests` is set. Joining with a code works. Bearer tokens are hashed, scoped and revocable, as everywhere.
+- **Moving machines from a tailnet to it.** Keep `listen: tailscale` next to `tls` while machines move: both listen. On each machine re-run `pitlane machine join --skip-if-joined --server https://… --pin sha256//…` (or the installer with the new invite's command): the machine keeps its token and name and only changes its server. Then drop `listen: tailscale`.
+
+### A tailnet (optional)
+
+Without `tls`, the server listens only on its tailnet address (`listen: tailscale`) and loopback. A machine reaches it in one of two ways:
+
+- **Shared node** (when people use their own Tailscale accounts). Each person keeps their own tailnet. In the Tailscale admin console of the server's tailnet, share the server machine with each person (Machines, the server, Share); they accept the share link in their own account. A shared node keeps its `100.x` address, so the tailnet-only listen check still holds. Restrict shared users to the Pitlane port with an ACL rule from `autogroup:shared` to `<server>:7420`, e.g. `{"action": "accept", "src": ["autogroup:shared"], "dst": ["<server>:7420"]}`.
 - **One tailnet.** Every machine signs in to the server's tailnet. For unattended sign-in, create a **reusable, non-ephemeral** auth key, optionally tagged (e.g. `tag:pitlane-machine`, with an ACL that only lets that tag reach `<server>:7420`), and pass it to the installer in the environment: `TS_AUTHKEY=<key>` before `sh`. Why not ephemeral: an ephemeral node is removed whenever it goes offline, so a laptop that sleeps would rejoin under a new name every time, and ephemeral nodes count against Tailscale's ephemeral-node quota. An auth key only works in its own tailnet.
 
 Only the machine joins a tailnet. Job containers never do; they reach the network through the machine (see **Network** in §5).
@@ -199,13 +227,15 @@ pitlane machine invite --label mac            # a one-time code (valid 24h, 1h w
 It prints a one-line install command for the new machine:
 
 ```sh
-curl -fsSL http://pitlane.example.ts.net:7420/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- \
-  --server http://pitlane.example.ts.net:7420
+curl -fsSLk --pinnedpubkey sha256//<pin> https://203.0.113.7/install.sh | PITLANE_JOIN_CODE=<code> sh -s -- \
+  --server https://203.0.113.7 --pin sha256//<pin>
 ```
+
+With a publicly trusted certificate (`acme`) it is plain `curl -fsSL https://pitlane.example.com/install.sh | … --server https://pitlane.example.com`; on a tailnet, `curl -fsSL http://pitlane.example.ts.net:7420/install.sh | … --server http://pitlane.example.ts.net:7420`. `-k` with `--pinnedpubkey` makes curl skip the CA check and check the key's pin instead.
 
 Secrets go in the environment, not on the command line, where other processes on the machine could read them (`ps`): the join code as `PITLANE_JOIN_CODE`, a Tailscale auth key as `TS_AUTHKEY` (`… | PITLANE_JOIN_CODE=<code> TS_AUTHKEY=<key> sh -s -- …`). The installer unsets both before it runs anything else and hands the code to `pitlane machine join` in its environment. `--code` and `--ts-authkey` still work; `--code -` reads the code from stdin when the script is a file (piped to `sh`, stdin is the script).
 
-A brand-new machine cannot fetch `install.sh` before it reaches the server, so the invite also prints the ways onto the server's network:
+A server with the public TLS listener is reachable from any machine with internet access, so the install command is all it needs. A server on a tailnet only cannot be reached before the machine is on that tailnet, so for it the invite also prints the ways onto the server's network:
 
 - **(a) Tailscale first.** Install Tailscale and sign in (macOS: `brew install --cask tailscale-app`), then run the install command.
 - **(b) With `gh`.** If `gh` is signed in on the machine, it fetches the installer from the release instead, and the installer sets up Tailscale itself: `gh release download vX.Y.Z -R <owner/name> -p install.sh -O - | PITLANE_JOIN_CODE=… [TS_AUTHKEY=…] sh -s -- --server … [--share-link URL]`. The invite prints this line when the server knows its release repository (`release_repo`, or the build's).
@@ -246,14 +276,16 @@ Below `min_free_disk` (setting, default `15GiB`; `0` turns it off) on the disk j
 
 `machine join` exchanges the code for a machine token and writes `~/.config/pitlane/agent.yaml`. On macOS it then installs and loads a LaunchAgent (`~/Library/LaunchAgents/dev.pitlane.agent.plist`) that runs `pitlane agent` at login and restarts it if it exits; logs: `~/Library/Logs/pitlane-agent.log`. On Linux it installs a systemd unit `pitlane-agent.service`: a system unit when run as root, a user unit otherwise (then run `loginctl enable-linger $USER` so it runs without a login session). `--no-service` skips the service; run `pitlane agent` yourself. Without the installer, any copy of the binary joins the same way: `PITLANE_JOIN_CODE=… pitlane machine join --server …` (or `--code -` to read the code from stdin, or `--code CODE`).
 
-### A join link: computers outside the tailnet, and Windows
+### A join link: any computer, and Windows
 
 With `join_url` set, every invite also carries a **join link** (`pitlane machine invite`, the **Add machine** dialog). Send it to the computer's owner. The page shows the one command for their system, and the computer needs no tailnet, no `gh` and nobody on your side:
 
-- **Windows 10 (2004+) or 11:** one line in PowerShell as administrator. It turns on WSL2 and creates a Linux system of its own, named `pitlane`, in which the normal installer sets up Tailscale, Docker Engine and the agent. Nothing else is installed on Windows. A scheduled task runs it from startup as a hidden local account `pitlane`, so the machine works with nobody signed in. The first time, Windows may ask for a restart; after it, the same line again carries on. To remove it, run the same line with `$env:PITLANE_ACTION='uninstall';` in front. The agent is the Linux one, so jobs, upgrades and the sandbox work as on any Linux machine.
+- **Windows 10 (2004+) or 11:** one line in PowerShell as administrator. It turns on WSL2 and creates a Linux system of its own, named `pitlane`, in which the normal installer sets up Docker Engine and the agent (and Tailscale, for a server on a tailnet only). Nothing else is installed on Windows. A scheduled task runs it from startup as a hidden local account `pitlane`, so the machine works with nobody signed in. The first time, Windows may ask for a restart; after it, the same line again carries on. To remove it, run the same line with `$env:PITLANE_ACTION='uninstall';` in front. The agent is the Linux one, so jobs, upgrades and the sandbox work as on any Linux machine.
 - **macOS and Linux:** the usual installer, fetched through the public address.
 
-The code is in the link's fragment (`/join#code=…`), which browsers never send to a server. It works once, until it expires (`--ttl`).
+The code is in the link's fragment (`/join#code=…`), which browsers never send to a server. It works once, until it expires (`--ttl`). For a server with the public TLS listener, the page also carries the server's pin, and nothing on it mentions Tailscale.
+
+`join_url` is any https address that serves the server's `/join` pages without a login: the public TLS listener itself, when its certificate is publicly trusted (`acme`: then `join_url` can equal `public_url`, and no tunnel rule is needed), or the tunnel's host name in front of `ui_listen`. A self-signed listener would make browsers warn, so with `self_signed` use the tunnel.
 
 **Set it up** in `serve.yaml`:
 
@@ -529,13 +561,15 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 | `logs/` | job logs |
 | `admin.token` | the bootstrap admin secret |
 | `csrf.key` | keys the CSRF tokens of people logged in through `auth` (without it, they reload the UI once) |
+| `tls/` | the public listener's self-signed key and certificate (`tls.self_signed`): without `key.pem` the server makes a new key, and every machine pinned to the old one needs a new invite |
+| `acme/` | the ACME account and certificates (`tls.acme`); fetched again if lost |
 
 Online backup (safe while the server runs; SQLite's backup API respects WAL):
 
 ```sh
 sudo install -d -o pitlane -m 0750 /var/backups/pitlane
 sudo -u pitlane sqlite3 /var/lib/pitlane/pitlane.db ".backup '/var/backups/pitlane/pitlane.db'"
-sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token csrf.key
+sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token csrf.key $(test -d /var/lib/pitlane/tls && echo tls)
 ```
 
 Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl start pitlane`.

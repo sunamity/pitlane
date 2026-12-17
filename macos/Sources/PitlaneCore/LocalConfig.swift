@@ -69,12 +69,30 @@ public struct LocalPitlane: Equatable, Sendable {
     /// `pitlane machine join` (~/.config/pitlane/agent.yaml): this Mac is a machine.
     public var agentServer: String?
     public var agentName: String?
+    /// server_pin of each: the pin of that server's TLS key (a self-signed certificate).
+    public var loginPin: String?
+    public var agentPin: String?
 
-    public init(loginServer: String? = nil, loginToken: String? = nil, agentServer: String? = nil, agentName: String? = nil) {
+    public init(loginServer: String? = nil, loginToken: String? = nil, agentServer: String? = nil, agentName: String? = nil,
+                loginPin: String? = nil, agentPin: String? = nil) {
         self.loginServer = loginServer
         self.loginToken = loginToken
         self.agentServer = agentServer
         self.agentName = agentName
+        self.loginPin = loginPin
+        self.agentPin = agentPin
+    }
+
+    /// The pin of the https server at host and port, from the login or the agent config that
+    /// names that server; nil when neither pins it.
+    public func pin(host: String, port: Int) -> String? {
+        let target = "https://\(host.contains(":") ? "[\(host)]" : host):\(port)"
+        for (server, pin) in [(loginServer, loginPin), (agentServer, agentPin)] {
+            if let s = server, s.lowercased().hasPrefix("https://"), let p = pin, p.hasPrefix(ServerPin.prefix), sameServer(s, target) {
+                return p
+            }
+        }
+        return nil
     }
 
     /// ~/.config/pitlane on every OS (the CLI does not use Application Support).
@@ -89,11 +107,13 @@ public struct LocalPitlane: Equatable, Sendable {
             let y = FlatYAML.parse(text)
             out.loginServer = y["server"].map(normalizeServer)
             out.loginToken = y["token"]
+            out.loginPin = y["server_pin"]
         }
         if let text = try? String(contentsOf: dir.appendingPathComponent("agent.yaml"), encoding: .utf8) {
             let y = FlatYAML.parse(text)
             out.agentServer = y["server"].map(normalizeServer)
             out.agentName = y["name"]
+            out.agentPin = y["server_pin"]
         }
         return out
     }

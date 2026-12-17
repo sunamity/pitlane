@@ -294,9 +294,14 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	noService := cf.Bool("no-service", false, "do not install auto-start; run `pitlane agent` yourself")
 	dockerHost := cf.String("docker-host", "", "container runtime socket for the agent (default: discovered; e.g. a Podman socket)")
 	helperRef := cf.String("helper-image", "", "helper and base image for the agent (default "+agent.DefaultHelperImage()+", loaded from the server)")
-	skipJoined := cf.Bool("skip-if-joined", false, "if the server still accepts this machine's agent token, keep that join (the code is not used) and apply the given options")
+	skipJoined := cf.Bool("skip-if-joined", false, "if the server still accepts this machine's agent token, keep that join (the code is not used) and apply the given options; with another --server (and --pin), the agent moves to it")
+	cf.pinFlag()
 	if _, c, ok := a.parseExact(cf, args, 0); !ok {
 		return c
+	}
+	pin, err := a.pin(cf)
+	if err != nil {
+		return a.usageErr(cf, "%v", err)
 	}
 	switch *code {
 	case "-":
@@ -329,13 +334,20 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	server := client.NormalizeServer(cf.c.server)
 	if *skipJoined {
 		if old, err := agent.ReadConfig(path); err == nil {
-			m, err := machineSelf(ctx, server, old.Token)
+			if pin == "" && client.SameServer(old.Server, server) {
+				pin = old.ServerPin // the same server as before: its pin still holds
+			}
+			m, err := machineSelf(ctx, server, old.Token, pin)
 			switch {
 			case err == nil:
-				// Still joined: keep the token and install id, take the server URL as given, and
-				// apply the options that were passed.
-				old.Server = server
+				// Still joined: keep the token and install id, take the server URL (and its pin) as
+				// given, and apply the options that were passed.
 				updated := []string{}
+				moved := !client.SameServer(old.Server, server) || old.ServerPin != pin
+				old.Server, old.ServerPin = server, pin
+				if moved {
+					updated = append(updated, "server")
+				}
 				cf.Visit(func(f *flag.Flag) {
 					switch f.Name {
 					case "name":
@@ -429,12 +441,11 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	if old, err := agent.LoadConfig(path); err == nil && old.InstallID != "" {
 		installID = old.InstallID
 	}
-	cl := client.New(client.Config{Server: server})
+	cl := client.New(client.Config{Server: server, Pin: pin})
 	cl.UserAgent = "pitlane-cli/" + Version
 	budget := api.Budget{CPUs: *cpus, Memory: *memory, Jobs: *jobs}
 	platform := a.GOOS + "/" + runtime.GOARCH
 	var res api.JoinResult
-	var err error
 	if *code != "" {
 		res, err = cl.Join(ctx, api.JoinRequest{Code: *code, Name: *name, Budget: budget, Labels: labels.vals, Platform: platform, Version: Version})
 	} else {
@@ -452,7 +463,7 @@ func (a *App) machineJoin(ctx context.Context, args []string) int {
 	} else if res.Machine.Budget.CPUs > 0 {
 		budget = res.Machine.Budget
 	}
-	cfg := &agent.Config{Server: cl.Server, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels,
+	cfg := &agent.Config{Server: cl.Server, ServerPin: pin, Token: res.Token, Name: res.Machine.Name, Budget: budget, Labels: res.Machine.Labels,
 		DockerHost: *dockerHost, HelperImage: *helperRef, InstallID: installID}
 	if cfg.Name == "" {
 		cfg.Name = *name
@@ -653,8 +664,8 @@ func (a *App) machineReject(ctx context.Context, args []string) int {
 // machineSelf asks the server at server which machine the agent token belongs to (machine.self,
 // which changes nothing). A rejected token fails with unauthorized or forbidden; a token whose
 // machine record is gone fails with not_found.
-func machineSelf(ctx context.Context, server, token string) (api.Machine, error) {
-	c := client.New(client.Config{Server: server, Token: token})
+func machineSelf(ctx context.Context, server, token, pin string) (api.Machine, error) {
+	c := client.New(client.Config{Server: server, Token: token, Pin: pin})
 	c.UserAgent = "pitlane-cli/" + Version
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

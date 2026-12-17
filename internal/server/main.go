@@ -65,6 +65,9 @@ type Config struct {
 	// Tailscale lets the server give joining machines a one-time Tailscale auth key, so they
 	// join the tailnet with no sign-in. Needs join_url.
 	Tailscale *TailscaleConfig `yaml:"tailscale"`
+	// TLS is the public listener: machines, the CLI and the Mac app reach the server over it
+	// from anywhere, with no VPN. listen then defaults to loopback.
+	TLS *TLSConfig `yaml:"tls"`
 }
 
 // AuthConfig is serve.yaml auth: logging people in through an authenticating proxy.
@@ -136,14 +139,14 @@ func (c Config) LocalURL() string {
 
 // LoadConfig reads serve.yaml. A missing file at the default path means all defaults.
 func LoadConfig(path string, mustExist bool) (Config, error) {
-	cfg := DefaultConfig()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) && !mustExist {
-		return cfg, nil
+		return DefaultConfig(), nil
 	}
 	if err != nil {
-		return cfg, err
+		return DefaultConfig(), err
 	}
+	var cfg Config
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -151,6 +154,9 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 	}
 	def := DefaultConfig()
 	cfg.Port = cmp.Or(cfg.Port, def.Port)
+	if cfg.Listen == "" && cfg.TLS != nil {
+		cfg.Listen = "127.0.0.1" // the public listener is the TLS one; plain http stays on loopback
+	}
 	cfg.Listen = cmp.Or(cfg.Listen, def.Listen)
 	cfg.DataDir = cmp.Or(cfg.DataDir, def.DataDir)
 	if cfg.UIListen != "" {
@@ -174,7 +180,15 @@ func LoadConfig(path string, mustExist bool) (Config, error) {
 			return cfg, fmt.Errorf("%s: join_url %q: want the server's public https base URL, such as https://pitlane.example.com", path, cfg.JoinURL)
 		}
 		if cfg.PublicURL == "" {
-			return cfg, fmt.Errorf("%s: join_url needs public_url: the join page tells machines the server's tailnet URL", path)
+			return cfg, fmt.Errorf("%s: join_url needs public_url: the join page tells machines the server's address", path)
+		}
+	}
+	if t := cfg.TLS; t != nil {
+		if err := t.validate(); err != nil {
+			return cfg, fmt.Errorf("%s: %w", path, err)
+		}
+		if cfg.PublicURL == "" {
+			return cfg, fmt.Errorf("%s: tls needs public_url: invites tell machines the address, e.g. https://203.0.113.7 or https://pitlane.example.com", path)
 		}
 	}
 	if t := cfg.Tailscale; t != nil {
@@ -292,6 +306,15 @@ func Main(ctx context.Context, args []string, build Build) error {
 	if *unsafeAddr == "" {
 		opts.ListenAddr = addr
 	}
+	var stls *serverTLS
+	if t := cfg.TLS; t != nil {
+		if stls, err = newServerTLS(t, cfg.DataDir, []string{hostOf(cfg.PublicURL)}); err != nil {
+			return err
+		}
+		opts.ServerPin = stls.pin
+		opts.AdminFrom, _ = t.adminFrom() // validated by LoadConfig
+		opts.PublicJoinRequests = t.JoinRequests
+	}
 	srv, err := New(ctx, opts)
 	if err != nil {
 		return err
@@ -311,11 +334,20 @@ func Main(ctx context.Context, args []string, build Build) error {
 	}
 	// Every listener is open before any serves: once the main address answers, ui_listen does
 	// too, and a ui_listen that cannot bind stops the server before it serves anything.
-	var uln net.Listener
+	var uln, tln net.Listener
 	if cfg.UIListen != "" {
 		if uln, err = net.Listen("tcp", cfg.UIListen); err != nil {
 			ln.Close()
 			return fmt.Errorf("ui_listen: %w", err)
+		}
+	}
+	if stls != nil {
+		if tln, err = net.Listen("tcp", cfg.TLS.listen()); err != nil {
+			ln.Close()
+			if uln != nil {
+				uln.Close()
+			}
+			return fmt.Errorf("tls listen: %w", err)
 		}
 	}
 	// Request contexts derive from runCtx so long polls and event streams end at shutdown, which
@@ -332,7 +364,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 		defer wg.Done()
 		srv.Run(runCtx)
 	}()
-	serveErr := make(chan error, 3)
+	serveErr := make(chan error, 4)
 	go func() { serveErr <- hs.Serve(ln) }()
 	log.Info("pitlane serve listening", "addr", ln.Addr().String(), "data_dir", cfg.DataDir, "version", build.Version)
 	// Also answer on loopback, so the CLI on the server host (which defaults to 127.0.0.1 with the
@@ -354,6 +386,16 @@ func Main(ctx context.Context, args []string, build Build) error {
 		log.Info("pitlane serve: web UI listening", "addr", uln.Addr().String(), "login", cmp.Or(loginName(opts.Login), "tokens"))
 	}
 
+	// The public listener: TLS, from anywhere (serve.yaml tls).
+	var tlsServer *http.Server
+	if tln != nil {
+		tlsServer = newServer(srv.PublicHandler())
+		tlsServer.TLSConfig = stls.config
+		tlsServer.IdleTimeout = 2 * time.Minute
+		go func() { serveErr <- tlsServer.ServeTLS(tln, "", "") }()
+		log.Info("pitlane serve: public TLS listening", "addr", tln.Addr().String(), "public_url", cfg.PublicURL, "pin", cmp.Or(stls.pin, "none (publicly trusted certificate)"))
+	}
+
 	select {
 	case <-ctx.Done():
 	case err = <-serveErr:
@@ -361,7 +403,7 @@ func Main(ctx context.Context, args []string, build Build) error {
 	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, h := range []*http.Server{hs, uiServer} {
+	for _, h := range []*http.Server{hs, uiServer, tlsServer} {
 		if h != nil && h.Shutdown(shutdown) != nil {
 			h.Close()
 		}

@@ -33,7 +33,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Issues:** each project has its own issue tracker (`WEB-12`), with a list and a board in the web UI, the `pitlane issue` command and MCP tools for agents. A pull request that mentions an issue links to it, and merging one that says `Fixes WEB-12` closes it. `pitlane issue import linear` brings a Linear team's issues over with their numbers. See [Issues](docs/architecture.md#12-issues).
 - **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service. **Add machine** in the web UI (or `pitlane machine invite --prompt`) also gives a prompt to paste into a coding agent on the new machine, which checks what is missing and runs the right command.
 - **macOS menu bar app:** approvals waiting for you (each opens in the web UI, where you decide as yourself), your running and recent jobs, and this Mac's machine, with notifications when an approval waits, your job fails, or a pull request merges or a release goes out. On your own Mac that also runs jobs, the machine installer adds it with `--app`. See [the menu bar app](docs/macos-app.md).
-- **Private over Tailscale:** the server listens only on your tailnet, never on a public interface. Scoped tokens, or Cloudflare Access for the web UI. Machines need no git or registry access. Releases are signed.
+- **Secure without a VPN:** machines only connect out, over TLS pinned to the server's key; no open ports, no Tailscale account. Scoped tokens, or Cloudflare Access for the web UI. Machines need no git or registry access. Releases are signed.
 
 <table>
   <tr>
@@ -50,7 +50,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 
 ## Quickstart
 
-Pitlane runs over [Tailscale](https://tailscale.com): the server and every machine join one tailnet, or the server is shared into each person's own. The machine installer sets Tailscale up. See [Network](docs/operations.md#4-network-one-tailnet-or-a-shared-node).
+Machines reach the server over its public TLS listener (a self-signed certificate is fine: invites carry its key's pin), or over a tailnet. See [Network](docs/operations.md#4-network-the-public-tls-listener-or-a-tailnet).
 
 ```sh
 # 1. Server (Linux, in your tailnet); writes /var/lib/pitlane/admin.token on first start

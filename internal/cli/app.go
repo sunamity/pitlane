@@ -24,6 +24,7 @@ import (
 	"github.com/sunamity/pitlane/internal/helper"
 	"github.com/sunamity/pitlane/internal/mcp"
 	"github.com/sunamity/pitlane/internal/server"
+	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
 // Version is set at build time: -ldflags "-X github.com/sunamity/pitlane/internal/cli.Version=v0.1.0".
@@ -280,6 +281,7 @@ func (a *App) cmdHelp(ctx context.Context, args []string) int {
 // common are the flags every server-talking command takes.
 type common struct {
 	server, token string
+	pin           string // --pin, on the commands that take it (login, machine join)
 	json          bool
 }
 
@@ -301,6 +303,25 @@ func (a *App) newFlags(name, usage string) *cmdFlags {
 		fs.PrintDefaults()
 	}
 	return cf
+}
+
+// pinFlag adds --pin: the server's TLS key pin, for an https server with a self-signed
+// certificate (invites and join links carry it).
+func (cf *cmdFlags) pinFlag() {
+	cf.StringVar(&cf.c.pin, "pin", "", "the server's TLS key pin (sha256//…) from the invite, for a server with a self-signed certificate (default: PITLANE_SERVER_PIN)")
+}
+
+// pin is --pin, else PITLANE_SERVER_PIN, checked.
+func (a *App) pin(cf *cmdFlags) (string, error) {
+	pin := cf.c.pin
+	if pin == "" && a.Env.Getenv != nil {
+		pin = a.Env.Getenv("PITLANE_SERVER_PIN")
+	}
+	pin = strings.TrimSpace(pin)
+	if pin == "" {
+		return "", nil
+	}
+	return pin, tlspin.Valid(pin)
 }
 
 // parse parses interspersed flags and positionals. Everything after "--" is positional. With
@@ -407,7 +428,7 @@ func (m kv) Set(s string) error {
 // ---- connection and output ----
 
 func (a *App) client(c common) (*client.Client, error) {
-	cfg, err := a.Env.Resolve(c.server, c.token)
+	cfg, err := a.Env.ResolvePinned(c.server, c.token, c.pin)
 	if err != nil {
 		return nil, err
 	}

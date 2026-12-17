@@ -111,7 +111,7 @@ func newFakeCacheServer(t *testing.T, entries map[string]string) *fakeCacheServe
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
-	f.client = newMachineClient(f.srv.URL, "tok")
+	f.client = newMachineClient(f.srv.URL, "tok", "")
 	return f
 }
 
@@ -283,7 +283,7 @@ func TestCachePullFailuresNeverStopTheJob(t *testing.T) {
 		"volume fails":  func(r *syncRig) { r.vol.failList = true },
 		"install fails": func(r *syncRig) { r.vol.failInstall = true },
 		"server gone":   func(r *syncRig) { r.srv.srv.Close() },
-		"wrong lease":   func(r *syncRig) { r.sync.srv = newMachineClient(r.srv.srv.URL, "bad-token") },
+		"wrong lease":   func(r *syncRig) { r.sync.srv = newMachineClient(r.srv.srv.URL, "bad-token", "") },
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {

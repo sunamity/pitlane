@@ -100,14 +100,22 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 	// The code goes in the environment, not on a command line other processes can read (ps).
 	code := "PITLANE_JOIN_CODE=" + shellQuote(inv.Code)
 	args := " --server " + shellQuote(server)
+	pin := s.pinFor(server)
+	fetch := "curl -fsSL "
+	if pin != "" {
+		// A self-signed certificate: curl skips the CA check (-k) and checks the key's pin instead.
+		args += " --pin " + shellQuote(pin)
+		fetch = "curl -fsSLk --pinnedpubkey " + shellQuote(pin) + " "
+	}
+	direct := strings.HasPrefix(server, "https://")
 	if req.CPUs > 0 {
 		args += " --cpus " + strconv.FormatFloat(req.CPUs, 'f', -1, 64)
 	}
 	if req.Memory != "" {
 		args += " --memory " + shellQuote(req.Memory)
 	}
-	res := api.InviteResult{Invite: inv, Server: server,
-		InstallCommand: "curl -fsSL " + shellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
+	res := api.InviteResult{Invite: inv, Server: server, ServerPin: pin,
+		InstallCommand: fetch + shellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
 		JoinCommand:    code + " pitlane machine join" + args,
 	}
 	if s.opts.ReleaseRepo != "" {
@@ -121,12 +129,48 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		}
 		res.GHInstallCommand = "gh release download" + tag + " -R " + shellQuote(s.opts.ReleaseRepo) + " -p install.sh -O - | " + code + " sh -s --" + gh
 	}
-	res.Steps = []string{
+	if direct {
+		// The server answers over TLS from anywhere: no network to join first.
+		res.Steps = []string{"Run the install command on the machine: it reaches the server at " + server + " over the internet (TLS" +
+			map[bool]string{true: ", checked against the server's key pin", false: ""}[pin != ""] + ")."}
+	} else {
+		res.Steps = s.tailnetSteps(res, shareLink)
+	}
+	if s.opts.JoinURL != "" {
+		j := s.opts.JoinURL
+		res.JoinLink = s.joinLink(inv, req)
+		res.TailnetKeys = s.tailscale != nil && !direct
+		res.PublicInstallCommand = "curl -fsSL " + shellQuote(j+"/join/install.sh") + " | " + code + " PITLANE_JOIN_URL=" + shellQuote(j) + " sh -s --" + args
+		ps := "$env:PITLANE_SERVER=" + psQuote(server) + "; $env:PITLANE_JOIN_URL=" + psQuote(j) + "; $env:PITLANE_JOIN_CODE=" + psQuote(inv.Code) + ";"
+		if pin != "" {
+			ps += " $env:PITLANE_SERVER_PIN=" + psQuote(pin) + ";"
+		}
+		if a := strings.TrimSpace(strings.Replace(strings.Replace(args, " --server "+shellQuote(server), "", 1), " --pin "+shellQuote(pin), "", 1)); a != "" {
+			ps += " $env:PITLANE_INSTALL_ARGS=" + psQuote(a) + ";"
+		}
+		// Windows PowerShell 5.1 may default to TLS 1.0, which tunnels refuse: add TLS 1.2 (3072).
+		res.WindowsCommand = psTLS + ps + " irm " + psQuote(j+"/join/install.ps1") + " | iex"
+		tail := map[bool]string{true: ", and the computer joins the tailnet by itself.", false: "; they sign in to Tailscale once."}[res.TailnetKeys]
+		if direct {
+			tail = "."
+		}
+		res.Steps = append([]string{"(0) Easiest, from anywhere: send " + res.JoinLink + " to the computer's owner. It shows the one command for Windows, macOS or Linux" + tail}, res.Steps...)
+	}
+	res.AgentPrompt = agentPrompt(res, shareLink, direct)
+	if loopbackURL(server) {
+		res.Warning = "the server URL " + server + " is a loopback address that other machines cannot reach: set public_url in serve.yaml to the server's public (https) URL"
+	}
+	return res
+}
+
+// tailnetSteps are the ways onto the server's tailnet, for a server without a public TLS address.
+func (s *Server) tailnetSteps(res api.InviteResult, shareLink string) []string {
+	steps := []string{
 		"(a) Same tailnet as the server: install Tailscale and sign in (macOS: brew install --cask tailscale-app; " +
 			"Linux: curl -fsSL https://tailscale.com/install.sh | sh), then run the install command.",
 	}
 	if res.GHInstallCommand != "" {
-		res.Steps = append(res.Steps, "(b) Not on a tailnet yet, but gh is signed in to GitHub: run "+res.GHInstallCommand+
+		steps = append(steps, "(b) Not on a tailnet yet, but gh is signed in to GitHub: run "+res.GHInstallCommand+
 			" . It installs and starts Tailscale first; add TS_AUTHKEY=KEY before sh (a reusable, non-ephemeral auth key of your own tailnet) to sign in without a browser.")
 	}
 	c := "(c) Own Tailscale account (another tailnet): ask the server's admin to share the server machine with you " +
@@ -140,35 +184,27 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 			c += " The gh command already includes the link."
 		}
 	}
-	res.Steps = append(res.Steps, c)
-	if s.opts.JoinURL != "" {
-		j := s.opts.JoinURL
-		res.JoinLink = s.joinLink(inv, req)
-		res.TailnetKeys = s.tailscale != nil
-		res.PublicInstallCommand = "curl -fsSL " + shellQuote(j+"/join/install.sh") + " | " + code + " PITLANE_JOIN_URL=" + shellQuote(j) + " sh -s --" + args
-		ps := "$env:PITLANE_SERVER=" + psQuote(server) + "; $env:PITLANE_JOIN_URL=" + psQuote(j) + "; $env:PITLANE_JOIN_CODE=" + psQuote(inv.Code) + ";"
-		if a := strings.TrimSpace(strings.Replace(args, " --server "+shellQuote(server), "", 1)); a != "" {
-			ps += " $env:PITLANE_INSTALL_ARGS=" + psQuote(a) + ";"
-		}
-		// Windows PowerShell 5.1 may default to TLS 1.0, which tunnels refuse: add TLS 1.2 (3072).
-		res.WindowsCommand = psTLS + ps + " irm " + psQuote(j+"/join/install.ps1") + " | iex"
-		res.Steps = append([]string{"(0) Easiest, from anywhere: send " + res.JoinLink + " to the computer's owner. It shows the one command for Windows, macOS or Linux" +
-			map[bool]string{true: ", and the computer joins the tailnet by itself.", false: "; they sign in to Tailscale once."}[res.TailnetKeys]}, res.Steps...)
-	}
-	res.AgentPrompt = agentPrompt(res, shareLink)
-	if loopbackURL(server) {
-		res.Warning = "the server URL " + server + " is a loopback address that other machines cannot reach: set public_url in serve.yaml to the server's tailnet URL"
-	}
-	return res
+	return append(steps, c)
 }
 
 // agentPrompt is the invite as instructions for a coding agent on the new machine: the agent
 // finds out what the machine lacks and runs the one command that fits, where a person would
 // have to choose between the commands. The installer asks before it installs anything, and an
 // agent has no terminal to answer on, so the agent asks the person and re-runs with --yes.
-func agentPrompt(res api.InviteResult, shareLink string) string {
+func agentPrompt(res api.InviteResult, shareLink string, direct bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Add this machine to Pitlane, the test runner server at %s. Run its installer:\n\n    %s\n\n", res.Server, res.InstallCommand)
+	if direct {
+		b.WriteString("- The installer checks Docker and the server, and installs what is missing only with consent. " +
+			"It either stops and says what it would install, or asks [y/N]. Never answer its questions yourself: tell me what it wants to install, " +
+			"and only after I agree, re-run it with --yes after `sh -s --`.\n")
+		b.WriteString("- If it needs a sudo password, ask me for it.\n")
+		b.WriteString("- If the server does not answer, tell me what the installer printed; do not change the --server or --pin values.\n")
+		b.WriteString("- Don't add --cpus or --memory unless I ask: jobs may use all CPUs and half the memory.\n")
+		fmt.Fprintf(&b, "- The join code works once and expires %s. Keep it out of files and commits.\n\n", res.ExpiresAt.UTC().Format("2 Jan 15:04 MST"))
+		b.WriteString("When it is done, tell me the machine's name and whether it joined.")
+		return b.String()
+	}
 	b.WriteString("- The installer checks Docker, Tailscale and the server, and installs what is missing only with consent. " +
 		"It either stops and says what it would install, or asks [y/N]. Never answer its questions yourself: tell me what it wants to install, " +
 		"and only after I agree, re-run it with --yes after `sh -s --`.\n")
