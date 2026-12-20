@@ -18,6 +18,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
+	"github.com/sunamity/pitlane/internal/report"
 )
 
 type session struct {
@@ -305,6 +306,8 @@ func TestJobsRun(t *testing.T) {
 		for i := 1; i <= 250; i++ {
 			f.AppendLog("j1", fmt.Sprintf("line %d\n", i))
 		}
+		f.SetOutputs("j1", map[string][]byte{"junit.xml": []byte(`<testsuite name="x"><testcase name="TestRound" classname="x">` +
+			`<failure message="got 2, want 3">x_test.go:14: got 2, want 3</failure></testcase></testsuite>`)})
 		f.Finish("j1", api.StateFailed, clienttest.Exit(1), "")
 	}()
 	s := start(t, fakeClient(f))
@@ -313,13 +316,15 @@ func TestJobsRun(t *testing.T) {
 	if isErr {
 		t.Fatalf("jobs_run: %v", v)
 	}
-	job := v["job"].(map[string]any)
-	tail := v["log_tail"].(string)
-	if job["state"] != "failed" || job["exit_code"].(float64) != 1 || v["done"] != true {
-		t.Fatalf("job %v", job)
+	// The short result: no job record, the parsed failure, the end of a log without error lines.
+	fails, _ := v["failures"].([]any)
+	excerpt, _ := v["log_excerpt"].(string)
+	if v["job"] != "j1" || v["state"] != "failed" || v["exit_code"].(float64) != 1 || v["next"] != nil || len(fails) != 1 ||
+		strings.Count(excerpt, "\n") > report.ExcerptLines-1 || !strings.HasSuffix(excerpt, "line 250") {
+		t.Fatalf("result %v", v)
 	}
-	if strings.Count(tail, "\n") != 200 || !strings.HasPrefix(tail, "line 51\n") || !strings.HasSuffix(tail, "line 250\n") {
-		t.Fatalf("tail has %d lines: %.40q", strings.Count(tail, "\n"), tail)
+	if f0 := fails[0].(map[string]any); f0["test"] != "TestRound" || f0["file"] != "x_test.go" || f0["line"].(float64) != 14 {
+		t.Fatalf("failure %v", f0)
 	}
 	var req api.SubmitRequest
 	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
@@ -327,7 +332,8 @@ func TestJobsRun(t *testing.T) {
 	defer mu.Unlock()
 	if req.Scope != "run" || req.Command != "go test ./..." || req.Labels["requester"] != "agent" || req.Commit != commit || len(f.CallsOf("git.upload")) != 1 ||
 		req.Title != "Fix rounding" || req.Description != "Rounds half-even.\n\nSee #12." ||
-		req.Labels["session"] != "s-9" || req.Labels["model"] != "model-b" || req.Branch != "fix/rounding" || req.Repo != "git.example.com/example-org/app" {
+		req.Labels["session"] != "s-9" || req.Labels["model"] != "model-b" || req.Branch != "fix/rounding" || req.Repo != "git.example.com/example-org/app" ||
+		req.SupersedeKey != "branch=fix/rounding session=s-9" {
 		t.Fatalf("submit %+v", req)
 	}
 	// jobs_submit fills the agent labels too, without overriding given ones.
@@ -345,8 +351,25 @@ func TestJobsRun(t *testing.T) {
 	defer f2.Close()
 	s2 := start(t, fakeClient(f2))
 	v, isErr = s2.tool(1, "jobs_run", map[string]any{"project": "p", "scope": "light", "repo_path": repo, "wait_seconds": 0})
-	if isErr || v["done"] != false || v["next"] == nil {
+	if isErr || v["state"] != "queued" || v["next"] != `jobs_result {"id":"j1"}` {
 		t.Fatalf("no wait: %v", v)
+	}
+	// verbose: the job record and the log tail, as before; no_supersede sends no key.
+	v, isErr = s2.tool(2, "jobs_run", map[string]any{"project": "p", "scope": "light", "repo_path": repo, "wait_seconds": 0, "verbose": true, "no_supersede": true})
+	if isErr || v["done"] != false || v["job"].(map[string]any)["id"] != "j2" || v["next"] == nil {
+		t.Fatalf("verbose: %v", v)
+	}
+	req = api.SubmitRequest{}
+	json.Unmarshal(f2.CallsOf("jobs.submit")[1].Body, &req)
+	if req.SupersedeKey != "" {
+		t.Fatalf("no_supersede: %+v", req)
+	}
+	// jobs_result follows it to the end.
+	f2.Start("j2", "m1")
+	f2.AppendLog("j2", "ok\n")
+	f2.Finish("j2", api.StatePassed, clienttest.Exit(0), "")
+	if v, isErr = s2.tool(3, "jobs_result", map[string]any{"id": "j2", "wait_seconds": 5}); isErr || v["state"] != "passed" || v["log_excerpt"] != nil {
+		t.Fatalf("jobs_result: %v", v)
 	}
 }
 
@@ -544,12 +567,17 @@ func TestJobsRunSharded(t *testing.T) {
 	if isErr {
 		t.Fatalf("jobs_run: %v", v)
 	}
-	g := v["group"].(map[string]any)
 	shards := v["shards"].([]any)
 	first, second := shards[0].(map[string]any), shards[1].(map[string]any)
-	if g["state"] != "failed" || v["done"] != true || v["summary"] != "1 of 2 shards passed" || len(shards) != 2 ||
-		first["log_tail"] != nil || second["state"] != "failed" || second["exit_code"].(float64) != 2 || second["log_tail"] != "log of shard 2\n" {
+	if v["group"] != "g1" || v["state"] != "failed" || v["next"] != nil || v["summary"] != "1 of 2 shards passed" || len(shards) != 2 ||
+		first["log_excerpt"] != nil || second["state"] != "failed" || second["exit_code"].(float64) != 2 || second["log_excerpt"] != "log of shard 2" ||
+		second["shard"] != "2/2" {
 		t.Fatalf("group result: %v", v)
+	}
+	// verbose keeps the group record and the tails.
+	v, isErr = s.tool(4, "jobs_run", map[string]any{"project": "p", "scope": "full", "repo_path": repo, "shards": 2, "wait_seconds": 0, "verbose": true})
+	if isErr || v["group"].(map[string]any)["id"] == nil {
+		t.Fatalf("verbose group: %v", v)
 	}
 	var req api.SubmitRequest
 	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)

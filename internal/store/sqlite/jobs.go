@@ -15,7 +15,7 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from, infra_retries, infra_excluded`
+	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from, infra_retries, infra_excluded, flaky`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
@@ -25,7 +25,7 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom, &j.InfraRetries, &excluded)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom, &j.InfraRetries, &excluded, &j.Flaky)
 	if err != nil {
 		return j, err
 	}
@@ -289,7 +289,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 
 	row := newJob{key: key, handoff: req.Handoff, profile: store.ProfileKey(req.Project, req.Scope, req.Command),
-		fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, spec, 0, 0)}
+		fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, spec, 0, 0), supersede: store.SupersedeKey(sub.Actor, req)}
 	ttl, err := t.cacheTTL(ctx, org, req.NoCache)
 	if err != nil {
 		return api.SubmitResult{}, err
@@ -300,7 +300,13 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	if src.ID == "" {
 		res, found, err := t.findActive(ctx, org, key)
+		if err == nil && found && otherSubmitter(res.Job.SubmittedBy, res.Job.Labels, sub) {
+			_, err = t.ExecContext(ctx, `UPDATE jobs SET shared = 1 WHERE id = ?`, res.Job.ID)
+		}
 		if err != nil || found {
+			if err == nil {
+				res.Superseded, err = t.supersede(ctx, org, sub.Actor, row.supersede, res.Job.ID, "")
+			}
 			if err == nil {
 				err = t.remember(ctx, org, sub, res)
 			}
@@ -328,7 +334,56 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return api.SubmitResult{}, err
 	}
 	res := api.SubmitResult{Job: j}
+	if res.Superseded, err = t.supersede(ctx, org, sub.Actor, row.supersede, j.ID, ""); err != nil {
+		return res, err
+	}
 	return res, t.remember(ctx, org, sub, res)
+}
+
+// otherSubmitter reports whether sub comes from someone else than the job's first submitter:
+// another token, or another agent session. Their join makes the job shared.
+func otherSubmitter(submittedBy string, labels map[string]string, sub store.Submission) bool {
+	return !api.SameSubmitter(submittedBy, sub.Actor) || labels[api.LabelSession] != sub.Request.Labels[api.LabelSession]
+}
+
+// supersede cancels the queued jobs with the supersede key (store.SupersedeKey), except keepJob
+// and the shards of keepGroup: the submission that replaces them. Running jobs finish, and so do
+// jobs another submission joined (shared): someone else waits for those. It returns the ids it
+// cancelled.
+func (t *txn) supersede(ctx context.Context, org, actor, key, keepJob, keepGroup string) ([]string, error) {
+	if key == "" {
+		return nil, nil
+	}
+	rows, err := t.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND supersede_key = ? AND state = 'queued'
+		AND stop != 'cancel' AND shared = 0 AND id != ? AND (? = '' OR group_id != ?) ORDER BY seq`, org, key, keepJob, keepGroup, keepGroup)
+	if err != nil {
+		return nil, err
+	}
+	var old []api.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		old = append(old, j)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	by := keepJob
+	if keepGroup != "" {
+		by = keepGroup
+	}
+	var ids []string
+	for _, j := range old {
+		if err := t.finish(ctx, j, api.StateCancelled, nil, "superseded by "+by, actor); err != nil {
+			return nil, err
+		}
+		ids = append(ids, j.ID)
+	}
+	return ids, nil
 }
 
 // findActive returns the queued or running job with the dedupe key, if any. A job that is being
@@ -506,10 +561,38 @@ func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, re
 	if err := t.emit(ctx, jobEvent(api.EvJobFinished, actor, j, data)); err != nil {
 		return err
 	}
+	if (state == api.StatePassed || state == api.StateFailed) && j.CachedFrom == "" && j.Fingerprint != "" {
+		if err := t.markFlaky(ctx, j, state); err != nil {
+			return err
+		}
+	}
 	if j.Group != "" && api.Failed(state) {
 		return t.failGroup(ctx, j, actor)
 	}
 	return nil
+}
+
+// markFlaky marks j and every run with its fingerprint flaky when one of them ended with the
+// opposite result: the same inputs both passed and failed. Cache hits of a flaky pass say so too.
+func (t *txn) markFlaky(ctx context.Context, j api.Job, state string) error {
+	other := api.StateFailed
+	if state == api.StateFailed {
+		other = api.StatePassed
+	}
+	var id string
+	err := t.QueryRowContext(ctx, `SELECT id FROM jobs WHERE org = ? AND fingerprint = ? AND cached_from = '' AND state = ?
+		AND id != ? ORDER BY seq DESC LIMIT 1`, j.Org, j.Fingerprint, other, j.ID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET flaky = 1 WHERE org = ? AND fingerprint = ? AND cached_from = ''
+		AND state IN ('passed', 'failed')`, j.Org, j.Fingerprint); err != nil {
+		return err
+	}
+	return t.marker(ctx, j.Org, j.ID, "flaky: job %s %s with the same inputs", id, other)
 }
 
 func (s *Store) Withdraw(ctx context.Context, org, id, actor string) (api.Job, error) {

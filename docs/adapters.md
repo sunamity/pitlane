@@ -53,6 +53,10 @@ A job's spec (image, command, env, cost, services) is frozen when it is submitte
 
 Dedupe: by default an identical active job (same project, scope, commit, command and extra submit env) is joined, and `SubmitResult.joined` is `true`. Labels are not part of the key: a joined job keeps the labels of whoever submitted it first. Pass `dedupe_key: ""` to never join. Hand-off jobs never join and are never joined.
 
+Supersede: `supersede_key` (e.g. `branch=fix-vat session=s1`) cancels your older **queued** jobs with the same key, project, scope, command and extra env, whatever their commits; running jobs finish, and so do jobs another token or session joined. `SubmitResult.superseded` lists the cancelled ids, and each ends `cancelled` with the reason `superseded by <id>` (`job.finished`). `pitlane run` and `jobs_run` send `branch=<branch> session=<id>` by default when the job has a session label. An adapter that queues runs for a branch sets its own key, or none to keep every run.
+
+Flaky: a job whose fingerprint both passed and failed in jobs that ran carries `flaky: true`, as do cache hits of such a pass.
+
 ### Events
 
 `GET /v1/events?since=<seq>&types=job.started,job.finished` is a Server-Sent Events stream:
@@ -142,7 +146,7 @@ Every non-2xx response is `{"code": "...", "message": "...", "next": "..."}`. Br
 
 ### CLI
 
-`--json` prints the operation's result on stdout. Errors go to stderr with their `code` and `next`. Blocking commands (`run`, `wait`, `submit` without `--detach`) exit with:
+`--json` prints the operation's result on stdout. Errors go to stderr with their `code` and `next`. `pitlane run` and `pitlane wait` with `--digest` (the default when `PITLANE_AGENT` is set) print the short result (architecture §6) instead of streaming the log: as text, or with `--json` as `{"result","exit","exit_code","reason","digest"}`, where `digest` replaces `job` (and `group`). An adapter that reads `job` from `run --json` passes `--digest=false` or leaves `PITLANE_AGENT` unset. Blocking commands (`run`, `wait`, `submit` without `--detach`) exit with:
 
 | Exit | Meaning |
 | --- | --- |

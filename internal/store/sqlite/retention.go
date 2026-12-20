@@ -50,7 +50,12 @@ func (s *Store) Purge(ctx context.Context, org string, before time.Time) (int, e
 		if _, err := t.ExecContext(ctx, `DELETE FROM job_groups WHERE org = ? AND id NOT IN (SELECT group_id FROM jobs WHERE group_id != '')`, org); err != nil {
 			return err
 		}
-		_, err = t.ExecContext(ctx, `DELETE FROM requests WHERE org = ? AND job_id LIKE 'g%' AND job_id NOT IN (SELECT id FROM job_groups)`, org)
+		if _, err := t.ExecContext(ctx, `DELETE FROM requests WHERE org = ? AND job_id LIKE 'g%' AND job_id NOT IN (SELECT id FROM job_groups)`, org); err != nil {
+			return err
+		}
+		// Fair-share usage no job added to since the cutoff has decayed away (one row per
+		// requester, agent session or token, so sessions come and go).
+		_, err = t.ExecContext(ctx, `DELETE FROM fair_usage WHERE org = ? AND at < ?`, org, ms(before))
 		return err
 	})
 	if err != nil {

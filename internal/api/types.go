@@ -411,6 +411,11 @@ type SubmitRequest struct {
 	// scope that declares none; 1 runs one plain job. 0: the scope's own.
 	Shards  int  `json:"shards,omitempty"`
 	NoCache bool `json:"no_cache,omitempty"`
+	// SupersedeKey (e.g. "branch=fix-login session=s1"): a new submission cancels the
+	// submitter's older queued jobs with the same key, project, scope, command and extra env,
+	// whatever their commits. Running jobs finish, and so do jobs another token or session joined.
+	// "" supersedes nothing; hand-offs never.
+	SupersedeKey string `json:"supersede_key,omitempty"`
 }
 
 // SubmitResult is the job submitted, or, for a sharded run, its group (Job is then empty: a
@@ -419,6 +424,8 @@ type SubmitResult struct {
 	Job    Job    `json:"job"`
 	Joined bool   `json:"joined"` // an identical active job (or group) existed and is returned instead
 	Group  *Group `json:"group,omitempty"`
+	// Superseded lists the older queued jobs this submission cancelled (SubmitRequest.SupersedeKey).
+	Superseded []string `json:"superseded,omitempty"`
 }
 
 // JobSpec is the frozen, resolved description a machine runs.
@@ -521,6 +528,9 @@ type Job struct {
 
 	Fingerprint string `json:"fingerprint,omitempty"`
 	CachedFrom  string `json:"cached_from,omitempty"`
+	// Flaky: a job with the same fingerprint ran with the opposite result (one passed, the other
+	// failed), so the result does not follow from the inputs alone. Such a pass is no cache source.
+	Flaky bool `json:"flaky,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.

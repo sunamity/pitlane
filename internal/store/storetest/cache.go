@@ -238,6 +238,9 @@ func testCacheShards(t *testing.T, e *env) {
 	if third.ID != byShard[3].ID || e.group(again.ID).State != api.StatePassed {
 		t.Fatalf("group after shard 3: %+v", e.group(again.ID))
 	}
+	if !third.Flaky || !e.job(leases[3].JobID).Flaky || e.job(leases[1].JobID).Flaky {
+		t.Fatalf("shard 3 failed, then passed with the same inputs: flaky, the others not: %+v", third)
+	}
 
 	all := e.submitGroup("split", tree("t1"))
 	if all.State != api.StatePassed || all.Counts[api.StatePassed] != 3 {
@@ -271,9 +274,15 @@ func testCacheRetry(t *testing.T, e *env) {
 		t.Fatalf("retry: %+v", retried)
 	}
 	passed := e.finishJob(m, api.StatePassed, 0, "", nil)
+	if !passed.Flaky {
+		t.Fatalf("the retry passed what failed with the same inputs: %+v", passed)
+	}
 	for _, j := range e.submitGroup("split", tree("t1"), shards(2)).Jobs {
 		if j.Shard == failed.Shard {
 			e.wantHit(j, passed.ID)
+			if !j.Flaky {
+				t.Fatalf("a hit of a flaky pass says so: %+v", j)
+			}
 		}
 	}
 }

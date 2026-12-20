@@ -15,6 +15,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/client/clienttest"
+	"github.com/sunamity/pitlane/internal/report"
 )
 
 func gitRun(t *testing.T, dir string, args ...string) string {
@@ -59,7 +60,7 @@ func TestRunSnapshotsUploadsAndExits(t *testing.T) {
 		f.AppendLog("j1", "hello from remote\n")
 		f.Finish("j1", api.StateFailed, clienttest.Exit(7), "")
 	}()
-	code := ta.run("run", "--label", "requester=me", "--label", "agent=given", "--", "go", "test", "-run", "it's")
+	code := ta.run("run", "--digest=false", "--label", "requester=me", "--label", "agent=given", "--", "go", "test", "-run", "it's")
 	if code != 7 {
 		t.Fatalf("exit %d, stderr %s", code, ta.errb.String())
 	}
@@ -70,7 +71,8 @@ func TestRunSnapshotsUploadsAndExits(t *testing.T) {
 	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
 	if req.Project != "demo" || req.Scope != "run" || req.Command != `go test -run 'it'"'"'s'` || req.Labels["requester"] != "me" ||
 		req.Labels["agent"] != "given" || req.Labels["session"] != "s-1" || req.Labels["link"] != "https://agents.example.com/s-1" ||
-		req.Labels["model"] != "" || req.Branch != "feature/vat" || req.Repo != "git.example.com/example-org/app" {
+		req.Labels["model"] != "" || req.Branch != "feature/vat" || req.Repo != "git.example.com/example-org/app" ||
+		req.SupersedeKey != "branch=feature/vat session=s-1" {
 		t.Fatalf("request %+v", req)
 	}
 	head := gitRun(t, repo, "rev-parse", "HEAD")
@@ -84,6 +86,70 @@ func TestRunSnapshotsUploadsAndExits(t *testing.T) {
 	ta2 := newTestApp(t, f)
 	if code := ta2.run("run", "--project", "p"); code != ExitUsage {
 		t.Fatal(code)
+	}
+}
+
+// An agent (PITLANE_AGENT set) gets the short result by default: no streamed log, the parsed
+// failures and the log lines around the first error; --json carries it as digest.
+func TestRunDigest(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	ta := newTestApp(t, f)
+	repo := ta.home
+	gitRun(t, repo, "init", "-q", "-b", "main")
+	os.WriteFile(filepath.Join(repo, ".pitlane.yml"), []byte("project: demo\n"), 0o644)
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-q", "-m", "init")
+	ta.env["PITLANE_AGENT"], ta.env["PITLANE_SESSION"] = "coder", "s-2"
+	f.OnNegotiate = func(string, api.NegotiateRequest) api.NegotiateResult { return api.NegotiateResult{Present: true} }
+	finish := func(id string) {
+		waitFor(t, "submit", hasJob(f, id))
+		f.Start(id, "m1")
+		f.AppendLog(id, "building\n--- FAIL: TestVAT (0.01s)\n    vat_test.go:21: got 20, want 21\nFAIL\n")
+		f.Finish(id, api.StateFailed, clienttest.Exit(1), "")
+	}
+	go finish("j1")
+	if code := ta.run("run", "--scope", "unit"); code != 1 {
+		t.Fatalf("exit %d, stderr %s", code, ta.errb.String())
+	}
+	out := ta.out.String()
+	if !strings.HasPrefix(out, "j1 demo/unit @ ") || !strings.Contains(out, "FAIL TestVAT  vat_test.go:21") ||
+		!strings.Contains(out, "got 20, want 21") || !strings.Contains(out, "| --- FAIL: TestVAT") {
+		t.Fatalf("stdout %q", out)
+	}
+	var req api.SubmitRequest
+	json.Unmarshal(f.CallsOf("jobs.submit")[0].Body, &req)
+	if req.SupersedeKey != "branch=main session=s-2" {
+		t.Fatalf("supersede key %q", req.SupersedeKey)
+	}
+
+	mark := len(ta.out.String())
+	go finish("j2")
+	if code := ta.run("run", "--scope", "unit", "--json", "--no-supersede"); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	var res struct {
+		Result string          `json:"result"`
+		Job    json.RawMessage `json:"job"`
+		Digest report.Digest   `json:"digest"`
+	}
+	js := ta.out.String()[mark:]
+	if err := json.Unmarshal([]byte(js), &res); err != nil {
+		t.Fatalf("%v: %s", err, js)
+	}
+	if res.Result != "exit" || res.Job != nil || res.Digest.Job != "j2" || len(res.Digest.Failures) != 1 || res.Digest.Failures[0].Line != 21 {
+		t.Fatalf("json %s", js)
+	}
+	req = api.SubmitRequest{}
+	json.Unmarshal(f.CallsOf("jobs.submit")[1].Body, &req)
+	if req.SupersedeKey != "" {
+		t.Fatalf("--no-supersede sent %q", req.SupersedeKey)
+	}
+
+	// pitlane wait --digest
+	mark = len(ta.out.String())
+	if code := ta.run("wait", "j2"); code != 1 || !strings.Contains(ta.out.String()[mark:], "FAIL TestVAT") {
+		t.Fatalf("wait: %d %q", code, ta.out.String()[mark:])
 	}
 }
 

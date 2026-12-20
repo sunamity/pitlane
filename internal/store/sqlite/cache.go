@@ -18,6 +18,7 @@ type newJob struct {
 	shard       int
 	shards      int
 	fingerprint string
+	supersede   string // store.SupersedeKey
 }
 
 func (t *txn) addJob(ctx context.Context, org string, sub store.Submission, p api.Project, spec api.JobSpec, text store.JobText, row newJob, src api.Job) (string, error) {
@@ -30,12 +31,12 @@ func (t *txn) addJob(ctx context.Context, org string, sub store.Submission, p ap
 	id := newID("j")
 	_, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
 		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible,
-		title, description, branch, repo, group_id, shard, shards, fingerprint, cached_from)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		title, description, branch, repo, group_id, shard, shards, fingerprint, cached_from, supersede_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
 		row.key, row.handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
 		ms(t.now), row.profile, store.FairKey(labels, sub.Actor), spec.Preemptible,
-		text.Title, text.Description, text.Branch, text.Repo, row.group, row.shard, row.shards, row.fingerprint, src.ID)
+		text.Title, text.Description, text.Branch, text.Repo, row.group, row.shard, row.shards, row.fingerprint, src.ID, row.supersede)
 	if err != nil {
 		return id, err
 	}
@@ -67,7 +68,8 @@ func (t *txn) cacheSource(ctx context.Context, org, fingerprint string, ttl time
 }
 
 func (t *txn) cacheHit(ctx context.Context, org, id string, src api.Job, actor string) error {
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET outputs = (SELECT outputs FROM jobs WHERE id = ?) WHERE id = ?`, src.ID, id); err != nil {
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET outputs = (SELECT outputs FROM jobs WHERE id = ?1), flaky = (SELECT flaky FROM jobs WHERE id = ?1)
+		WHERE id = ?2`, src.ID, id); err != nil {
 		return err
 	}
 	j, err := getJob(ctx, t, org, id)

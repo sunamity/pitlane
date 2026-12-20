@@ -192,8 +192,15 @@ func (t *txn) submitGroup(ctx context.Context, org string, sub store.Submission,
 			"a sharded run cannot be a handoff: its shards are scheduled one by one")
 	}
 	gkey := store.GroupDedupeKey(key, n)
+	supersede := store.SupersedeKey(sub.Actor, req)
 	if g, found, err := t.findActiveGroup(ctx, org, gkey); err != nil || found {
 		res := api.SubmitResult{Group: &g, Joined: true}
+		if err == nil && otherSubmitter(g.SubmittedBy, g.Labels, sub) {
+			_, err = t.ExecContext(ctx, `UPDATE jobs SET shared = 1 WHERE org = ? AND group_id = ?`, org, g.ID)
+		}
+		if err == nil {
+			res.Superseded, err = t.supersede(ctx, org, sub.Actor, supersede, "", g.ID)
+		}
 		if err == nil {
 			err = t.remember(ctx, org, sub, res)
 		}
@@ -220,7 +227,8 @@ func (t *txn) submitGroup(ctx context.Context, org string, sub store.Submission,
 	for shard := 1; shard <= n; shard++ {
 		sp := spec
 		store.ApplyShard(&sp, sc, shard, n)
-		row := newJob{profile: profile, group: gid, shard: shard, shards: n, fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, sp, shard, n)}
+		row := newJob{profile: profile, group: gid, shard: shard, shards: n, fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, sp, shard, n),
+			supersede: supersede}
 		src, err := t.cacheSource(ctx, org, row.fingerprint, ttl)
 		if err != nil {
 			return api.SubmitResult{}, err
@@ -240,6 +248,9 @@ func (t *txn) submitGroup(ctx context.Context, org string, sub store.Submission,
 		return api.SubmitResult{}, err
 	}
 	res := api.SubmitResult{Group: &g}
+	if res.Superseded, err = t.supersede(ctx, org, sub.Actor, supersede, "", gid); err != nil {
+		return res, err
+	}
 	return res, t.remember(ctx, org, sub, res)
 }
 
