@@ -419,3 +419,49 @@ scopes:
 		t.Error("json cache with an unknown field accepted")
 	}
 }
+
+// Agent sessions sharing one token are fair-shared per session; a requester label wins.
+func TestFairKeySession(t *testing.T) {
+	if a, b := FairKey(map[string]string{"session": "s1"}, "agents"), FairKey(map[string]string{"session": "s2"}, "agents"); a == b {
+		t.Fatalf("one key for two sessions: %s", a)
+	}
+	if k := FairKey(map[string]string{"session": "s1", "requester": "ci"}, "agents"); k != "requester:ci" {
+		t.Fatalf("requester wins: %s", k)
+	}
+	if k := FairKey(nil, "agents"); k != "token:agents" {
+		t.Fatalf("token: %s", k)
+	}
+}
+
+func TestSupersedeKey(t *testing.T) {
+	req := api.SubmitRequest{Project: "p", Scope: "unit", Commit: "c1", SupersedeKey: "branch=x"}
+	base := SupersedeKey("Alice", req)
+	if base == "" || SupersedeKey("alice", req) != base {
+		t.Fatalf("the submitter folds like SameSubmitter: %q", base)
+	}
+	other := req
+	other.Commit = "c2"
+	if SupersedeKey("alice", other) != base {
+		t.Fatal("the commit is not part of the key")
+	}
+	for name, mut := range map[string]func(*api.SubmitRequest){
+		"scope":   func(r *api.SubmitRequest) { r.Scope = "lint" },
+		"command": func(r *api.SubmitRequest) { r.Command = "go test ./a" },
+		"env":     func(r *api.SubmitRequest) { r.Env = map[string]string{"A": "1"} },
+		"key":     func(r *api.SubmitRequest) { r.SupersedeKey = "branch=y" },
+	} {
+		r := req
+		mut(&r)
+		if SupersedeKey("alice", r) == base {
+			t.Errorf("%s is part of the key", name)
+		}
+	}
+	if SupersedeKey("bob", req) == base {
+		t.Error("the submitter is part of the key")
+	}
+	h := req
+	h.Handoff = true
+	if SupersedeKey("alice", h) != "" || SupersedeKey("alice", api.SubmitRequest{Project: "p", Scope: "unit"}) != "" {
+		t.Error("hand-offs and submissions without a key supersede nothing")
+	}
+}

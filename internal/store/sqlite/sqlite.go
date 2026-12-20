@@ -323,6 +323,13 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// Machines the job is held from until they run another release (JSON: machine ->
 	// store.ReleaseHold, api.YieldRelease).
 	{"jobs", "release_holds", "TEXT NOT NULL DEFAULT ''", ""},
+	// store.SupersedeKey of the submission ('' for none): a newer one cancels it while queued.
+	{"jobs", "supersede_key", "TEXT NOT NULL DEFAULT ''", ""},
+	// 1: a job with the same fingerprint ran with the opposite result (api.Job.Flaky).
+	{"jobs", "flaky", "INTEGER NOT NULL DEFAULT 0", ""},
+	// 1: another submission joined the job (dedupe), so a supersede by its first submitter
+	// leaves it: someone else waits for it.
+	{"jobs", "shared", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
@@ -345,6 +352,8 @@ CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 CREATE INDEX IF NOT EXISTS issues_list ON issues (org, status_rank, priority_rank, updated_at);
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs (org, fingerprint, finished_at) WHERE fingerprint != '' AND state = 'passed' AND cached_from = '';
+CREATE INDEX IF NOT EXISTS jobs_fingerprint_failed ON jobs (org, fingerprint) WHERE fingerprint != '' AND cached_from = '' AND state = 'failed';
+CREATE INDEX IF NOT EXISTS jobs_supersede ON jobs (org, supersede_key) WHERE supersede_key != '' AND state = 'queued';
 `
 
 func (s *Store) migrate(ctx context.Context) error {

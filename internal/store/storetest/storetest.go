@@ -125,6 +125,11 @@ func Run(t *testing.T, open Factory) {
 		{"CacheTTL", testCacheTTL},
 		{"CacheShards", testCacheShards},
 		{"CacheRetry", testCacheRetry},
+		{"Supersede", testSupersede},
+		{"SupersedeShards", testSupersedeShards},
+		{"SupersedeShared", testSupersedeShared},
+		{"Flaky", testFlaky},
+		{"FairShareSessions", testFairShareSessions},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

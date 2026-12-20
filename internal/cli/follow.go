@@ -27,6 +27,9 @@ type outcome struct {
 	// how the shards fared.
 	Group   *api.Group `json:"group,omitempty"`
 	Summary string     `json:"summary,omitempty"`
+	// Digest is the short result (report.Digest or report.GroupDigest) that --digest prints in
+	// place of Job or Group.
+	Digest any `json:"digest,omitempty"`
 }
 
 // Line is the --result-file line.

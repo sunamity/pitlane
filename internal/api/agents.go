@@ -89,3 +89,15 @@ type AgentJob struct {
 
 // AgentJobsMax is how many jobs an AgentSession lists.
 const AgentJobsMax = 5
+
+// DefaultSupersedeKey is the supersede key `pitlane run` and MCP jobs_run send: the checkout's
+// branch and the session label, so each agent session replaces only its own stale runs. ""
+// (supersede nothing) without a session label, which could otherwise match another person's run
+// on a branch of the same name with the same token, or without a branch (a detached HEAD).
+func DefaultSupersedeKey(branch string, labels map[string]string) string {
+	s := labels[LabelSession]
+	if branch == "" || s == "" {
+		return ""
+	}
+	return "branch=" + branch + " session=" + s
+}

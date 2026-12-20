@@ -488,3 +488,11 @@ func (a *App) cmdMCP(ctx context.Context, args []string) int {
 	}
 	return 0
 }
+
+// getenv reads the environment the App was given ("" without one).
+func (a *App) getenv(k string) string {
+	if a.Env.Getenv == nil {
+		return ""
+	}
+	return a.Env.Getenv(k)
+}

@@ -852,12 +852,32 @@ func ShardProfileKey(key string, shards int) string {
 	return key + "#" + strconv.Itoa(shards)
 }
 
-// FairKey is the fairness key of a job: its requester label, else the submitting token's name.
+// FairKey is the fairness key of a job: its requester label, else its agent session (the
+// session label, per token, as agents.list groups them), else the submitting token's name. So
+// agent sessions sharing one token each get their own share.
 func FairKey(labels map[string]string, actor string) string {
 	if r := labels["requester"]; r != "" {
 		return "requester:" + r
 	}
+	if s := labels[api.LabelSession]; s != "" {
+		return "session:" + s + "/token:" + actor
+	}
 	return "token:" + actor
+}
+
+// SupersedeKey is what a job stores to be superseded by: a hash of the submitter (folded as
+// SameSubmitter compares), the submission's supersede key, and the project, scope, custom command
+// and extra env (DefaultDedupeKey without the commit). "" when the submission gives no key or is
+// a hand-off. Two submissions supersede one another only when all of these match.
+func SupersedeKey(actor string, req api.SubmitRequest) string {
+	if req.SupersedeKey == "" || req.Handoff {
+		return ""
+	}
+	h := sha256.New()
+	for _, part := range []string{api.FoldName(actor), req.SupersedeKey, DefaultDedupeKey(req.Project, req.Scope, "", req.Command, req.Env)} {
+		fmt.Fprintf(h, "%d:%s", len(part), part)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ParseSpec reads a ProjectSpec from YAML (or JSON) and rejects unknown fields. A top-level

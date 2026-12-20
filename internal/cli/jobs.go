@@ -17,6 +17,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/gitsnap"
+	"github.com/sunamity/pitlane/internal/report"
 	"gopkg.in/yaml.v3"
 )
 
@@ -135,6 +136,8 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
 	noCache := cf.Bool("no-cache", false, "run even when a job with the same inputs passed recently (no cache hit)")
+	noSupersede := cf.Bool("no-supersede", false, "keep older queued runs of this scope and command on this branch (by default this run replaces them)")
+	digest := cf.Bool("digest", a.getenv("PITLANE_AGENT") != "", "print a short result instead of the log: failures with file and line, the log lines around the first error (default on when PITLANE_AGENT is set)")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
 	jc := addJobContext(cf)
 	cmdArgs, _, err := cf.parse(args, true)
@@ -176,14 +179,28 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	branch, repo := gitsnap.Where(ctx, wd)
-	res, err := c.Submit(ctx, api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
+	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repo,
-		Priority: *prio, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache})
+		Priority: *prio, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache}
+	if !*noSupersede {
+		req.SupersedeKey = api.DefaultSupersedeKey(branch, req.Labels)
+	}
+	res, err := c.Submit(ctx, req)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	o := followOpts{Sink: a.Stdout, Quiet: cf.c.json, Joined: res.Joined}
+	if *digest {
+		o.Sink = nil
+	}
+	if len(res.Superseded) > 0 {
+		a.status(o, "replaced older queued runs of %s/%s on %s: %s (--no-supersede keeps them)", *project, *scope, branch, strings.Join(res.Superseded, ", "))
+	}
 	if res.Group != nil {
+		if *digest && !*detach {
+			a.groupQueued(o, res, short(commit))
+			return a.finishDigest(ctx, c, cf.c, a.followGroup(ctx, c, *res.Group, o), res)
+		}
 		return a.runGroup(ctx, c, cf.c, res, o, *detach, short(commit))
 	}
 	a.status(o, "job %s %s (%s/%s @ %s)%s", res.Job.ID, res.Job.State, *project, *scope, short(commit), joinedNote(res.Joined))
@@ -195,11 +212,49 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 		}
 		return 0
 	}
+	if *digest {
+		return a.finishDigest(ctx, c, cf.c, a.follow(ctx, c, res.Job, o), res)
+	}
 	if cf.c.json {
 		o.Sink = a.Stderr
 	}
 	out := a.follow(ctx, c, res.Job, o)
 	return a.finish(cf.c, out)
+}
+
+// finishDigest prints the short result of a followed job or group (report.Digest) instead of the
+// plain outcome line: as text on stdout, or with --json as the outcome whose digest replaces the
+// job or group record. Without a job to describe, or when reading it fails, it falls back to
+// finish.
+func (a *App) finishDigest(ctx context.Context, c *client.Client, cc common, out outcome, res api.SubmitResult) int {
+	ctx = context.WithoutCancel(ctx)
+	var text string
+	switch {
+	case out.Group != nil:
+		gd, err := c.GroupDigest(ctx, *out.Group)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "pitlane: result: %v\n", err)
+			return a.finish(cc, out)
+		}
+		gd.Joined, gd.Superseded = res.Joined, res.Superseded
+		out.Digest, out.Group, text = gd, nil, report.GroupText(gd)
+	case out.Job != nil:
+		d, err := c.Digest(ctx, *out.Job)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "pitlane: result: %v\n", err)
+			return a.finish(cc, out)
+		}
+		d.Joined, d.Superseded = res.Joined, res.Superseded
+		out.Digest, out.Job, text = d, nil, report.Text(d)
+	default:
+		return a.finish(cc, out)
+	}
+	if cc.json {
+		a.printJSON(out)
+		return out.Exit
+	}
+	fmt.Fprint(a.Stdout, text)
+	return out.Exit
 }
 
 func joinedNote(joined bool) string {
@@ -402,8 +457,9 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdWait(ctx context.Context, args []string) int {
-	cf := a.newFlags("wait", "JOB|GROUP [--log FILE]")
+	cf := a.newFlags("wait", "JOB|GROUP [--log FILE] [--digest]")
 	logFile := cf.String("log", "", "append the job's log to this file while waiting")
+	digest := cf.Bool("digest", a.getenv("PITLANE_AGENT") != "", "print a short result: failures with file and line, the log lines around the first error (default on when PITLANE_AGENT is set)")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
@@ -411,6 +467,9 @@ func (a *App) cmdWait(ctx context.Context, args []string) int {
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if *digest && *logFile == "" {
+		return a.waitDigest(ctx, c, cf.c, pos[0])
 	}
 	if api.IsGroupID(pos[0]) {
 		return a.waitGroupCmd(ctx, c, cf.c, pos[0], *logFile)
@@ -438,6 +497,39 @@ func (a *App) cmdWait(ctx context.Context, args []string) int {
 		}
 	}
 	return a.finish(cf.c, final(j))
+}
+
+// waitDigest is `pitlane wait --digest`: wait for the job or group to end, then print its short
+// result.
+func (a *App) waitDigest(ctx context.Context, c *client.Client, cc common, id string) int {
+	interrupted := func(err error) int {
+		if ctx.Err() != nil {
+			return ExitCancelled // waiting was interrupted; the job is not ours to cancel
+		}
+		return a.fail(cc, err)
+	}
+	if api.IsGroupID(id) {
+		g, err := c.Group(ctx, id)
+		for err == nil && !api.Final(g.State) {
+			g, err = c.WaitGroup(ctx, id, 60000)
+		}
+		if err != nil {
+			return interrupted(err)
+		}
+		outs := make([]outcome, 0, len(g.Jobs))
+		for _, j := range g.Jobs {
+			outs = append(outs, final(j))
+		}
+		return a.finishDigest(ctx, c, cc, groupOutcome(g, outs), api.SubmitResult{})
+	}
+	j, err := c.Job(ctx, id)
+	for err == nil && !api.Final(j.State) {
+		j, err = c.Wait(ctx, id, 60000)
+	}
+	if err != nil {
+		return interrupted(err)
+	}
+	return a.finishDigest(ctx, c, cc, final(j), api.SubmitResult{})
 }
 
 func (a *App) cmdLogs(ctx context.Context, args []string) int {

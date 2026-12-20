@@ -16,6 +16,7 @@ import (
 	"github.com/sunamity/pitlane/internal/client"
 	"github.com/sunamity/pitlane/internal/gitsnap"
 	"github.com/sunamity/pitlane/internal/jsonschema"
+	"github.com/sunamity/pitlane/internal/report"
 )
 
 type tool struct {
@@ -66,19 +67,24 @@ func buildTools() []tool {
 	ts = append(ts, tool{
 		Name: "jobs_run",
 		Description: "Snapshot a local git work tree (uncommitted changes included), upload it, submit a job and wait up to wait_seconds. " +
-			"Returns {job, log_tail (last 200 lines), done}. If not done, call jobs_wait or logs_tail with job.id; the job keeps running. " +
-			"When a job with the same inputs (the files sent, project version, image, setup, command, env, services, shard) passed recently, the result comes at once from it: job.cached_from names it; no_cache forces a real run.",
+			"Returns a short result: state, exit_code, failures (test, file, line, message: parsed from JUnit XML, go test -json or TAP the job writes to $PITLANE_OUT, else from the log), " +
+			"log_excerpt (the log lines around the first error) and advice; nothing more for a pass. verbose returns {job, log_tail} instead. " +
+			"If not done, call jobs_result with the id; the job keeps running. " +
+			"When a job with the same inputs (the files sent, project version, image, setup, command, env, services, shard) passed recently, the result comes at once from it: cached_from names it; no_cache forces a real run. " +
+			"A run on a branch replaces this session's older queued runs of the same scope and command there (superseded lists them); no_supersede keeps them.",
 		InputSchema: jsonschema.Object(map[string]jsonschema.Schema{
 			"project":      {"type": "string", "description": "project name"},
 			"scope":        {"type": "string", "description": "scope (default \"run\" when command is given)"},
 			"command":      {"type": "string", "description": "shell command for an allow_command scope"},
 			"repo_path":    {"type": "string", "description": "path to the git work tree (default: the MCP server's working directory)"},
-			"labels":       {"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "labels, e.g. {\"requester\":\"agent\"}; agent, session, session_title, model and link default from PITLANE_AGENT, PITLANE_SESSION, PITLANE_SESSION_TITLE, PITLANE_MODEL and PITLANE_LINK"},
+			"labels":       {"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "labels, e.g. {\"pr\":\"42\"}; agent, session, session_title, model and link default from PITLANE_AGENT, PITLANE_SESSION, PITLANE_SESSION_TITLE, PITLANE_MODEL and PITLANE_LINK. Each session gets its own fair share of the machines (a requester label overrides that)"},
 			"title":        {"type": "string", "description": "one line saying what the job is for, shown to people (at most 120 characters)"},
 			"description":  {"type": "string", "description": "markdown: what the change does, why it is being tested, links to the PR or issue (at most 8 KiB)"},
 			"priority":     {"type": "integer"},
-			"shards":       {"type": "integer", "description": "run as this many shards at once (at most the scope's shards; 1: one plain job); a sharded scope returns {group, done, shards, summary} instead of {job, log_tail}"},
-			"no_cache":     {"type": "boolean", "description": "run even when a job with the same inputs passed recently; by default such a job is answered at once from that job (job.cached_from names it)"},
+			"shards":       {"type": "integer", "description": "run as this many shards at once (at most the scope's shards; 1: one plain job); a sharded scope returns one result per shard"},
+			"no_cache":     {"type": "boolean", "description": "run even when a job with the same inputs passed recently; by default such a job is answered at once from that job (cached_from names it)"},
+			"no_supersede": {"type": "boolean", "description": "keep this session's older queued runs of the same scope and command on this branch; by default they are cancelled"},
+			"verbose":      {"type": "boolean", "description": "return the whole job record and the last 200 log lines instead of the short result"},
 			"wait_seconds": {"type": "integer", "description": "how long to wait for the result (default 300, max 3600; 0 returns at once)"},
 		}, []string{"project"}),
 		call: jobsRun,
@@ -90,6 +96,15 @@ func buildTools() []tool {
 			"lines": {"type": "integer", "description": "number of lines (default 100)"},
 		}, []string{"id"}),
 		call: logsTail,
+	}, tool{
+		Name: "jobs_result",
+		Description: "Wait up to wait_seconds for a job (or a sharded run, g...) and return its short result, as jobs_run does: state, failures with file and line, " +
+			"log_excerpt and advice. Use it to follow a job jobs_run returned before it finished.",
+		InputSchema: jsonschema.Object(map[string]jsonschema.Schema{
+			"id":           {"type": "string", "description": "job id, or a group id (g...)"},
+			"wait_seconds": {"type": "integer", "description": "how long to wait (default 300, max 3600; 0 returns at once)"},
+		}, []string{"id"}),
+		call: jobsResult,
 	}, tool{
 		Name: "approvals_wait",
 		Description: "Wait up to wait_seconds for a person to decide an approval. Returns {approval, decided, next}: approved and not stale means go on; " +
@@ -417,37 +432,105 @@ func shardTails(ctx context.Context, c *client.Client, g api.Group, n int, faile
 	return out, nil
 }
 
-// groupRun waits for a sharded run until deadline and returns the group with the tail of every
-// shard that did not pass.
-func groupRun(ctx context.Context, c *client.Client, res api.SubmitResult, deadline time.Time) (any, error) {
-	g, err := *res.Group, error(nil)
+// waitGroup waits for a sharded run until it is final or deadline passes.
+func waitGroup(ctx context.Context, c *client.Client, g api.Group, deadline time.Time) (api.Group, error) {
+	var err error
 	for !api.Final(g.State) {
 		left := time.Until(deadline)
 		if left <= 0 {
 			break
 		}
 		if g, err = c.WaitGroup(ctx, g.ID, min(left.Milliseconds(), 60000)); err != nil {
+			return g, err
+		}
+	}
+	return g, nil
+}
+
+// waitJob waits for a job until it is final or deadline passes.
+func waitJob(ctx context.Context, c *client.Client, job api.Job, deadline time.Time) (api.Job, error) {
+	var err error
+	for !api.Final(job.State) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		if job, err = c.Wait(ctx, job.ID, min(left.Milliseconds(), 60000)); err != nil {
+			return job, err
+		}
+	}
+	return job, nil
+}
+
+// groupRun waits for a sharded run until deadline and returns its result: one digest per shard,
+// or (verbose) the group with the tail of every shard that did not pass.
+func groupRun(ctx context.Context, c *client.Client, res api.SubmitResult, deadline time.Time, verbose bool) (any, error) {
+	g, err := waitGroup(ctx, c, *res.Group, deadline)
+	if err != nil {
+		return nil, err
+	}
+	if !verbose {
+		gd, err := c.GroupDigest(ctx, g)
+		if err != nil {
 			return nil, err
 		}
+		gd.Joined, gd.Superseded = res.Joined, res.Superseded
+		if !api.Final(g.State) {
+			gd.Next = "jobs_result {\"id\":\"" + g.ID + "\"}"
+		}
+		return gd, nil
 	}
 	shards, err := shardTails(ctx, c, g, 100, true)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{"group": g, "joined": res.Joined, "done": api.Final(g.State), "shards": shards,
-		"summary": groupSummary(g)}
+		"summary": report.Summary(g)}
+	if len(res.Superseded) > 0 {
+		out["superseded"] = res.Superseded
+	}
 	if !api.Final(g.State) {
 		out["next"] = "groups_wait {\"id\":\"" + g.ID + "\"} or logs_tail with the group id"
 	}
 	return out, nil
 }
 
-func groupSummary(g api.Group) string {
-	s := fmt.Sprintf("%d of %d shards passed", g.Counts[api.StatePassed], g.Shards)
-	if g.Cached > 0 {
-		s += fmt.Sprintf(" (%d cached from earlier jobs with the same inputs)", g.Cached)
+// jobsResult waits for a job or group and returns its digest.
+func jobsResult(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
+	id := str(args["id"])
+	if id == "" {
+		return nil, api.E(api.CodeBadRequest, "jobs_list", "id is required")
 	}
-	return s
+	deadline := time.Now().Add(time.Duration(min(intArg(args, "wait_seconds", 300), 3600)) * time.Second)
+	if api.IsGroupID(id) {
+		g, err := c.Group(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return groupRun(ctx, c, api.SubmitResult{Group: &g}, deadline, false)
+	}
+	job, err := c.Job(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return jobDigest(ctx, c, api.SubmitResult{Job: job}, deadline)
+}
+
+// jobDigest waits for res's job until deadline and returns its digest.
+func jobDigest(ctx context.Context, c *client.Client, res api.SubmitResult, deadline time.Time) (any, error) {
+	job, err := waitJob(ctx, c, res.Job, deadline)
+	if err != nil {
+		return nil, err
+	}
+	d, err := c.Digest(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+	d.Joined, d.Superseded = res.Joined, res.Superseded
+	if !api.Final(job.State) {
+		d.Next = "jobs_result {\"id\":\"" + job.ID + "\"}"
+	}
+	return d, nil
 }
 
 func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, error) {
@@ -491,38 +574,38 @@ func jobsRun(ctx context.Context, c *client.Client, args map[string]any) (any, e
 	if labels = api.WithAgentLabels(labels, os.Getenv); len(labels) > 0 {
 		req.Labels = labels
 	}
+	if args["no_supersede"] != true {
+		req.SupersedeKey = api.DefaultSupersedeKey(branch, labels)
+	}
 	res, err := c.Submit(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	deadline := time.Now().Add(time.Duration(wait) * time.Second)
+	verbose := args["verbose"] == true
 	if res.Group != nil {
-		return groupRun(ctx, c, res, deadline)
+		return groupRun(ctx, c, res, deadline, verbose)
 	}
-	job := res.Job
-	for !api.Final(job.State) {
-		left := time.Until(deadline)
-		if left <= 0 {
-			break
-		}
-		ms := left.Milliseconds()
-		if ms > 60000 {
-			ms = 60000
-		}
-		if job, err = c.Wait(ctx, job.ID, ms); err != nil {
-			return nil, err
-		}
+	if !verbose {
+		return jobDigest(ctx, c, res, deadline)
+	}
+	job, err := waitJob(ctx, c, res.Job, deadline)
+	if err != nil {
+		return nil, err
 	}
 	_, b, err := fullLog(ctx, c, job.ID)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{"job": job, "joined": res.Joined, "done": api.Final(job.State), "log_tail": tail(b, 200)}
+	if len(res.Superseded) > 0 {
+		out["superseded"] = res.Superseded
+	}
 	if job.CachedFrom != "" {
 		out["cached"] = job.Reason + "; pass no_cache to run it"
 	}
 	if !api.Final(job.State) {
-		out["next"] = "jobs_wait {\"id\":\"" + job.ID + "\"} or logs_tail"
+		out["next"] = "jobs_result {\"id\":\"" + job.ID + "\"}, jobs_wait or logs_tail"
 	}
 	return out, nil
 }

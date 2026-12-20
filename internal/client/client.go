@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/report"
 	"github.com/sunamity/pitlane/internal/tlspin"
 )
 
@@ -716,4 +717,50 @@ func PrivateDir(dir string) error {
 		return os.Chmod(dir, 0o700)
 	}
 	return nil
+}
+
+// FullLog reads a job's whole log as the server holds it now.
+func (c *Client) FullLog(ctx context.Context, id string) ([]byte, error) {
+	var all []byte
+	for {
+		ch, err := c.Log(ctx, id, int64(len(all)), 0)
+		if err != nil {
+			return all, err
+		}
+		all = append(all, ch.Data...)
+		if len(ch.Data) == 0 || ch.Size < 0 || int64(len(all)) >= ch.Size {
+			return all, nil
+		}
+	}
+}
+
+// Digest is j's result for a coding agent (report.Build): its outputs and log are read only when
+// it ended without passing.
+func (c *Client) Digest(ctx context.Context, j api.Job) (report.Digest, error) {
+	if !report.NeedsDetail(j) {
+		return report.Build(j, nil, nil), nil
+	}
+	out, err := c.Outputs(ctx, j.ID)
+	if err != nil {
+		return report.Digest{}, err
+	}
+	log, err := c.FullLog(ctx, j.ID)
+	if err != nil {
+		return report.Digest{}, err
+	}
+	return report.Build(j, out, log), nil
+}
+
+// GroupDigest is a sharded run's result: the digest of each shard's latest job.
+func (c *Client) GroupDigest(ctx context.Context, g api.Group) (report.GroupDigest, error) {
+	gd := report.GroupDigest{Group: g.ID, Project: g.Project, Scope: g.Scope, Commit: g.Commit[:min(12, len(g.Commit))],
+		State: g.State, Summary: report.Summary(g)}
+	for _, j := range g.Jobs {
+		d, err := c.Digest(ctx, j)
+		if err != nil {
+			return gd, err
+		}
+		gd.Shards = append(gd.Shards, d)
+	}
+	return gd, nil
 }
