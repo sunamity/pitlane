@@ -529,7 +529,7 @@ type Job struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 	CachedFrom  string `json:"cached_from,omitempty"`
 	// Flaky: a job with the same fingerprint ran with the opposite result (one passed, the other
-	// failed), so the result does not follow from the inputs alone. Such a pass is no cache source.
+	// failed), so the result does not follow from the inputs alone. A cache hit of such a pass carries it too.
 	Flaky bool `json:"flaky,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
