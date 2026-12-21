@@ -271,13 +271,14 @@ function markAt(marks: (Shape & { id: string })[], [x, y]: [number, number], w: 
 }
 
 /** A screenshot as large as fits its box (never larger than it is), with the marks drawn on it.
- * With review, a drag draws a new mark (a tap, a small one) and a tap on a mark or its number
- * opens its comment; card, the comment, floats beside the mark it belongs to. Two fingers zoom
- * into it and move it about, to mark a small spot on a phone. */
+ * With review, a tap on a mark or its number opens its comment; card, the comment, floats beside
+ * the mark it belongs to. Only with a tool picked does a drag draw a new mark (a tap, a small
+ * one); without one, a drag moves a zoomed screenshot about. Two fingers zoom into it and move it
+ * about, to look at or mark a small spot on a phone. */
 export function ScreenshotStage({
   a,
   review,
-  tool = "rect",
+  tool = null,
   sel,
   onSel,
   card,
@@ -285,7 +286,8 @@ export function ScreenshotStage({
 }: {
   a: Attachment
   review?: Review
-  tool?: Tool
+  /** The shape a drag draws; null: a drag draws nothing. */
+  tool?: Tool | null
   sel?: Sel | null
   onSel?: (s: Sel | null) => void
   /** The open comment, shown beside its mark. */
@@ -303,6 +305,8 @@ export function ScreenshotStage({
   const fingers = React.useRef(new Map<number, [number, number]>())
   const pinch = React.useRef<{ d: number; m: [number, number]; z: typeof zoom } | null>(null)
   const pinched = React.useRef(false)
+  // Without a tool, one pointer moves the zoomed screenshot (or taps a mark): where it went down.
+  const pan = React.useRef<{ id: number; x: number; y: number; z: typeof zoom } | null>(null)
   const cardRef = React.useRef<HTMLDivElement>(null)
   const [cardH, setCardH] = React.useState(0)
   React.useLayoutEffect(() => {
@@ -324,7 +328,7 @@ export function ScreenshotStage({
     const r = surface.current!.getBoundingClientRect()
     return [clamp01((e.clientX - r.left) / r.width), clamp01((e.clientY - r.top) / r.height)]
   }
-  const draft = drag ? { n: 0, ...shapeOf(tool, drag.p, drag.q) } : null
+  const draft = drag && tool ? { n: 0, ...shapeOf(tool, drag.p, drag.q) } : null
 
   // The comment beside its mark: below it, or above it when there is no room below, or over its
   // bottom when there is room for neither; within the box left to right.
@@ -384,7 +388,9 @@ export function ScreenshotStage({
           <div
             ref={surface}
             data-mark-surface
-            className="absolute inset-0 cursor-crosshair touch-none"
+            data-drawing={tool ? "" : undefined}
+            data-zoomed={zoom.s !== 1 ? "" : undefined}
+            className={cn("absolute inset-0 touch-none", tool ? "cursor-crosshair" : zoom.s !== 1 && "cursor-grab active:cursor-grabbing")}
             onPointerDown={(e) => {
               if (e.pointerType === "mouse" && e.button !== 0) return
               e.preventDefault()
@@ -394,11 +400,16 @@ export function ScreenshotStage({
                 if (fingers.current.size === 2) {
                   // A second finger: a pinch, not a mark.
                   setDrag(null)
+                  pan.current = null
                   pinched.current = true
                   pinch.current = { ...two(), z: zoom }
                   return
                 }
                 if (fingers.current.size > 2 || pinched.current) return
+              }
+              if (!tool) {
+                pan.current = { id: e.pointerId, x: e.clientX, y: e.clientY, z: zoom }
+                return
               }
               const p = at(e)
               setDrag({ p, q: p, id: e.pointerId })
@@ -415,6 +426,11 @@ export function ScreenshotStage({
                 const cy = (pc.m[1] - oy - pc.z.ty) / pc.z.s
                 return setZoom({ s, tx: m[0] - ox - s * cx, ty: m[1] - oy - s * cy })
               }
+              const pn = pan.current
+              if (pn && pn.id === e.pointerId) {
+                if (pn.z.s !== 1) setZoom({ ...pn.z, tx: pn.z.tx + e.clientX - pn.x, ty: pn.z.ty + e.clientY - pn.y })
+                return
+              }
               if (!drag || drag.id !== e.pointerId) return
               const q = at(e)
               setDrag((d) => (d ? { ...d, q } : d))
@@ -423,7 +439,18 @@ export function ScreenshotStage({
               fingers.current.delete(e.pointerId)
               if (fingers.current.size < 2) pinch.current = null
               if (fingers.current.size === 0) pinched.current = false
-              if (!drag || drag.id !== e.pointerId) return
+              const pn = pan.current
+              if (pn && pn.id === e.pointerId) {
+                pan.current = null
+                // A tap (not a drag) on a mark opens its comment.
+                const hit = Math.hypot(e.clientX - pn.x, e.clientY - pn.y) < 6 ? markAt(here, at(e), w, h) : undefined
+                if (hit) {
+                  const m = here.find((x) => x.id === hit)!
+                  onSel?.({ id: m.id, fresh: false, text: m.text ?? "" })
+                }
+                return
+              }
+              if (!drag || drag.id !== e.pointerId || !tool) return
               const q = at(e)
               setDrag(null)
               const tap = Math.hypot((q[0] - drag.p[0]) * w, (q[1] - drag.p[1]) * h) * zoom.s < 6
@@ -440,6 +467,7 @@ export function ScreenshotStage({
               fingers.current.delete(e.pointerId)
               if (fingers.current.size < 2) pinch.current = null
               if (fingers.current.size === 0) pinched.current = false
+              pan.current = null
               setDrag(null)
             }}
           />
@@ -551,8 +579,9 @@ export function MarkCard({
   )
 }
 
-/** The Box and Arrow buttons, on a dark bar. */
-export function ToolPicker({ tool, onTool }: { tool: Tool; onTool: (t: Tool) => void }) {
+/** The Box and Arrow buttons, on a dark bar. None is picked at first, so a drag on the screenshot
+ * (a finger on a phone) only looks; a tap on the picked one puts it down again. */
+export function ToolPicker({ tool, onTool }: { tool: Tool | null; onTool: (t: Tool | null) => void }) {
   return (
     <span className="inline-flex overflow-hidden rounded-md border border-white/15" role="group" aria-label="Shape" data-mark-tools>
       {(
@@ -565,8 +594,9 @@ export function ToolPicker({ tool, onTool }: { tool: Tool; onTool: (t: Tool) => 
           key={t}
           type="button"
           aria-pressed={tool === t}
-          aria-label={label}
-          onClick={() => onTool(t)}
+          aria-label={`Mark with a ${label.toLowerCase()}`}
+          title={tool === t ? `Stop marking` : `Mark with a ${label.toLowerCase()}`}
+          onClick={() => onTool(tool === t ? null : t)}
           data-tool={t}
           className={cn(
             "inline-flex h-9 items-center gap-1.5 px-2.5 text-xs outline-none focus-visible:bg-white/15 md:h-8",
@@ -602,7 +632,7 @@ export function DraftMarks({
     return (
       <p className="flex items-start gap-1.5 text-xs leading-5 text-muted-foreground" data-marks-hint>
         <SquareDashedMousePointerIcon className="mt-0.5 size-3.5 shrink-0" />
-        <span>Open a screenshot and drag on it to mark a spot with your comment. The agent gets each one.</span>
+        <span>Open a screenshot, pick Box or Arrow and drag on it to mark a spot with your comment. The agent gets each one.</span>
       </p>
     )
   const byId = new Map(images.map((a) => [a.id, a]))
