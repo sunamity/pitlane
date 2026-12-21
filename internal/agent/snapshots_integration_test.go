@@ -27,7 +27,7 @@ func TestSnapshotsInDocker(t *testing.T) {
 		Env:       map[string]string{"PITLANE_SNAPSHOT_READ": "/elsewhere"},
 		Snapshots: &api.JobSnapshots{Name: "e2e", Write: true, EntryMax: 1 << 20},
 		Command: `set -e
-case "$PITLANE_IMAGE_DIGEST" in sha256:*) ;; *) echo "no image digest"; exit 1;; esac
+case "$PITLANE_IMAGE_DIGEST" in alpine@sha256:*) ;; *) echo "not the registry digest: $PITLANE_IMAGE_DIGEST"; exit 1;; esac
 test "$PITLANE_SNAPSHOT_READ" = /pitlane/snapshots
 test "$PITLANE_E2E_SNAPSHOT_WRITE" = /pitlane/snapshot-staging
 mkdir -p /tmp/s/data && echo pg > /tmp/s/data/f && chown 70:70 /tmp/s/data/f && chmod 600 /tmp/s/data/f
