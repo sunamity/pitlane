@@ -1094,3 +1094,32 @@ func TestBaseLoaderWhileRuntimeArrives(t *testing.T) {
 		t.Fatalf("arch %q", bl.Arch)
 	}
 }
+
+func TestStaleBases(t *testing.T) {
+	refs := []string{
+		"pitlane-base:v0.9.8",           // newer: another agent mid-upgrade
+		"pitlane-base:v0.9.7",           // this release
+		"pitlane-base:latest",           // FROM pitlane-base
+		"pitlane-base:v0.9.7+abc1234",   // a development build's
+		"pitlane-base:v0.9.6",           // older
+		"localhost/pitlane-base:v0.8.0", // older, as Podman spells it
+		"pitlane-base:v0.9.7-rc.1",      // a pre-release of this one: older
+		"pitlane-base:dev",              // not a release
+	}
+	got := staleBases(refs, "pitlane-base:v0.9.7", "v0.9.7")
+	want := []string{"pitlane-base:v0.9.6", "localhost/pitlane-base:v0.8.0", "pitlane-base:v0.9.7-rc.1"}
+	if !slices.Equal(got, want) {
+		t.Errorf("staleBases = %v, want %v", got, want)
+	}
+	// A development build of v0.9.7 counts as v0.9.7; "dev" removes none.
+	if got := staleBases(refs, "pitlane-base:v0.9.7+abc1234", "v0.9.7+abc1234"); !slices.Equal(got, want) {
+		t.Errorf("dev build of v0.9.7: %v, want %v", got, want)
+	}
+	if got := staleBases(refs, "pitlane-base:dev", "dev"); len(got) != 0 {
+		t.Errorf("dev: %v, want none", got)
+	}
+	// The configured helper image stays even when it is an older release.
+	if got := staleBases([]string{"pitlane-base:v0.9.6"}, "pitlane-base:v0.9.6", "v0.9.7"); len(got) != 0 {
+		t.Errorf("helper_image pinned to v0.9.6: %v, want none", got)
+	}
+}

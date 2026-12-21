@@ -91,11 +91,14 @@ func TestLabelGuard(t *testing.T) {
 			t.Errorf("labels %v: listed %d/%d/%d foreign objects", labels, len(cs), len(ns), len(vs))
 		}
 		for name, rm := range map[string]func() error{
-			"container": func() error { return c.ContainerRemove(ctx, sel, "c1") },
-			"network":   func() error { return c.NetworkRemove(ctx, sel, "n1") },
-			"volume":    func() error { return c.VolumeRemove(ctx, sel, "v1") },
-			"image":     func() error { return c.ImageRemove(ctx, sel, "img:1") },
-			"image tag": func() error { return c.ImageUntag(ctx, sel, "alpine:3.20") }, // outside pitlane.local/
+			"container":           func() error { return c.ContainerRemove(ctx, sel, "c1") },
+			"network":             func() error { return c.NetworkRemove(ctx, sel, "n1") },
+			"volume":              func() error { return c.VolumeRemove(ctx, sel, "v1") },
+			"image":               func() error { return c.ImageRemove(ctx, sel, "img:1") },
+			"image tag":           func() error { return c.ImageUntag(ctx, sel, "alpine:3.20") }, // outside pitlane.local/
+			"base tag":            func() error { return c.BaseUntag(ctx, sel, "alpine:3.20") },  // not pitlane-base
+			"base latest":         func() error { return c.BaseUntag(ctx, sel, "pitlane-base:latest") },
+			"base, zero selector": func() error { return c.BaseUntag(ctx, Selector{}, "pitlane-base:v0.9.6") },
 		} {
 			if err := rm(); !errors.Is(err, ErrNotOwned) {
 				t.Errorf("labels %v: %s remove = %v, want ErrNotOwned", labels, name, err)
@@ -118,6 +121,12 @@ func TestLabelGuard(t *testing.T) {
 	}
 	if reqs := f.requests(); !strings.HasPrefix(reqs[len(reqs)-1], "DELETE /volumes/v1") {
 		t.Fatalf("owned volume not removed: %v", reqs[len(reqs)-1])
+	}
+	if err := c.BaseUntag(ctx, sel, "pitlane-base:v0.9.6"); err != nil {
+		t.Fatal(err)
+	}
+	if reqs := f.requests(); reqs[len(reqs)-1] != "DELETE /images/pitlane-base:v0.9.6?noprune=0" {
+		t.Fatalf("an older base image tag not removed: %v", reqs[len(reqs)-1])
 	}
 }
 
@@ -146,7 +155,7 @@ func TestDeletesAreGuardedInSource(t *testing.T) {
 				hasOwned = hasOwned || x.Sel.Name == "owned"
 				hasFilter = hasFilter || x.Sel.Name == "filter"
 			case *ast.Ident:
-				hasOwned = hasOwned || x.Name == "ownedTag" // a tag in Pitlane's own namespace
+				hasOwned = hasOwned || x.Name == "ownedTag" || x.Name == "ownedBase" // a tag in Pitlane's own namespace, or of its base image
 			}
 			return true
 		})
@@ -166,7 +175,7 @@ func TestDeletesAreGuardedInSource(t *testing.T) {
 			t.Errorf("%s lists without a Selector filter", fn.Name.Name)
 		}
 	}
-	if deletes != 5 {
-		t.Errorf("found %d DELETE senders, want 5 (container, image, image tag, network, volume): update this test", deletes)
+	if deletes != 6 {
+		t.Errorf("found %d DELETE senders, want 6 (container, image, image tag, base image tag, network, volume): update this test", deletes)
 	}
 }

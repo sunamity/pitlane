@@ -127,6 +127,7 @@ func (a *Agent) pruneVolumes(ctx context.Context, now time.Time) {
 	if retention == 0 {
 		return
 	}
+	a.pruneBases(ctx)
 	var vols []docker.Volume
 	sels := map[string]docker.Selector{}
 	for _, kind := range []string{LabelMirror, LabelCache} {
@@ -177,6 +178,45 @@ func (a *Agent) pruneVolumes(ctx context.Context, now time.Time) {
 	if removed > 0 {
 		a.logf("removed %d mirror/cache volume(s) and image(s) unused for %s", removed, retention)
 	}
+}
+
+// pruneBases removes the base images of releases older than this agent's (pitlane-base:<release>,
+// loaded for an earlier release's jobs): this agent never runs them again, and each takes a few
+// hundred MiB. Its own base image, any other tag (latest, a development build's) and newer
+// releases' (another agent on the same runtime, mid-upgrade) stay. A development build of a
+// release counts as that release; "dev" removes none.
+func (a *Agent) pruneBases(ctx context.Context) {
+	refs, err := a.dk.ImageRefs(ctx, api.BaseImageRepo)
+	if err != nil {
+		a.logf("base image prune: list: %v", err)
+		return
+	}
+	var removed []string
+	for _, ref := range staleBases(refs, a.cfg.HelperImage, Version) {
+		if err := a.dk.BaseUntag(ctx, a.owned(), ref); err != nil {
+			a.logf("base image prune: remove %s: %v", ref, err)
+			continue
+		}
+		removed = append(removed, ref)
+	}
+	if len(removed) > 0 {
+		a.logf("removed the base image(s) of older releases: %s", strings.Join(removed, ", "))
+	}
+}
+
+// staleBases picks, of refs (pitlane-base tags), those of a release older than version, never keep.
+func staleBases(refs []string, keep, version string) []string {
+	var out []string
+	for _, ref := range refs {
+		_, tag := docker.SplitRef(ref)
+		if ref == keep || !api.IsReleaseVersion(tag) {
+			continue
+		}
+		if c, ok := api.CompareVersions(tag, version); ok && c < 0 {
+			out = append(out, ref)
+		}
+	}
+	return out
 }
 
 // pruneDue reports whether the volume prune is due: hourly, or every pruneLowEvery while the
