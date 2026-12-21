@@ -180,7 +180,7 @@ function useWide() {
 
 /** The screenshot viewer, full screen: one screenshot as large as fits; arrows, ← → keys, swipes
  * beside it and the filmstrip move between them; Esc closes. With review, a decider marks it right
- * there: a drag on it draws a box or an arrow, whose comment opens beside it (docked at the bottom
+ * there: with Box or Arrow picked, a drag on it draws one, whose comment opens beside it (docked at the bottom
  * on a phone); a tap on a mark opens its comment again. */
 function Viewer({
   images,
@@ -199,7 +199,8 @@ function Viewer({
 }) {
   const index = view ? images.findIndex((x) => x.id === view.attachment) : -1
   const a = index >= 0 ? images[index] : undefined
-  const [tool, setTool] = React.useState<Tool>("rect")
+  // No tool at first: a finger on the screenshot zooms and looks; marking starts with a tool.
+  const [tool, setTool] = React.useState<Tool | null>(null)
   const [sel, setSel] = React.useState<Sel | null>(null)
   const wide = useWide()
   const touch = React.useRef<{ x: number; y: number } | null>(null)
@@ -236,6 +237,7 @@ function Viewer({
   }
   const close = () => {
     commit()
+    setTool(null)
     onView(null)
   }
   const select = (s: Sel | null) => {
@@ -286,7 +288,8 @@ function Viewer({
             if (e.key === "ArrowLeft") go(-1)
           }}
           onTouchStart={(e) => {
-            const inside = (e.target as HTMLElement).closest("[data-mark-surface], [data-mark-editor], [data-mark-label]")
+            // Swipes move between screenshots, except while drawing, on a zoomed one, or on a comment.
+            const inside = (e.target as HTMLElement).closest("[data-mark-surface][data-drawing], [data-mark-surface][data-zoomed], [data-mark-editor], [data-mark-label]")
             touch.current = inside ? null : { x: e.touches[0]!.clientX, y: e.touches[0]!.clientY }
           }}
           onTouchEnd={(e) => {
@@ -302,7 +305,7 @@ function Viewer({
           <DialogPrimitive.Title className="sr-only">{a?.caption || "Screenshot"}</DialogPrimitive.Title>
           <DialogPrimitive.Description className="sr-only">
             Screenshot {index + 1} of {images.length}. Use the arrow keys or swipe to move between screenshots.
-            {review ? " Drag on the screenshot to mark a spot and comment on it." : ""}
+            {review ? " Pick Box or Arrow, then drag on the screenshot to mark a spot and comment on it." : ""}
           </DialogPrimitive.Description>
           <div className="flex h-14 shrink-0 items-center gap-2 pr-2 pl-3 text-sm sm:gap-3 sm:pr-3 md:h-12">
             <span className="shrink-0 tabular text-white/70" data-lightbox-count>
@@ -352,8 +355,10 @@ function Viewer({
               <p className="min-h-5 text-center text-xs text-white/60" data-viewer-hint>
                 {review
                   ? here
-                    ? `${plural(here, "mark")} on this one. Tap a number to change its comment, or drag to add another.`
-                    : "Drag on the screenshot to mark a spot, or tap it. Each mark gets your comment for the agent."
+                    ? `${plural(here, "mark")} on this one. Tap a number to change its comment${tool ? ", or drag to add another." : ", or pick Box or Arrow to add another."}`
+                    : tool
+                      ? "Drag on the screenshot to mark a spot, or tap it. Each mark gets your comment for the agent."
+                      : "Pick Box or Arrow to mark a spot for the agent. Two fingers zoom."
                   : null}
               </p>
               {images.length > 1 && (

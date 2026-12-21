@@ -152,6 +152,7 @@ async function drawMark(p: Page, subject: string) {
   await card.locator("[data-gallery] [data-attachment] button").first().click()
   const surface = p.locator("[data-lightbox] [data-mark-surface]")
   await expect(surface).toBeVisible()
+  await p.locator('[data-lightbox] [data-tool="rect"]').click()
   const b = (await surface.boundingBox())!
   await p.mouse.move(b.x + b.width * 0.2, b.y + b.height * 0.2)
   await p.mouse.down()

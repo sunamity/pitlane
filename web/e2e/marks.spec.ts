@@ -145,6 +145,13 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     const surface = stage.locator("[data-mark-surface]")
     await expect(surface).toBeVisible()
     await imagesLoaded(owner, stage)
+    // No tool is picked at first: a drag only looks, and draws nothing.
+    await expect(box.locator("[data-tool][aria-pressed=true]")).toHaveCount(0)
+    await dragMouse(owner, surface, [0.05, 0.08], [0.45, 0.3])
+    await expect(stage.locator("[data-mark-label]"), "a drag without a tool draws nothing").toHaveCount(0)
+    await expect(box.locator("[data-mark-editor]")).toHaveCount(0)
+    await box.locator('[data-tool="rect"]').click()
+    await expect(box.locator('[data-tool="rect"]')).toHaveAttribute("aria-pressed", "true")
     await dragMouse(owner, surface, [0.05, 0.08], [0.45, 0.3])
     const editor = box.locator("[data-mark-editor] textarea")
     await expect(editor).toBeFocused()
@@ -352,6 +359,14 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     const phoneSurface = phoneStage.locator("[data-mark-surface]")
     const scrolled = () => owner!.evaluate(() => Array.from(document.querySelectorAll("*")).reduce((s, el) => s + el.scrollTop, 0) + window.scrollY)
     const before = await scrolled()
+    // Without a tool a finger only looks: it draws nothing, and the page stays.
+    await dragTouch(owner, phoneSurface, [0.5, 0.6], [0.5, 0.3])
+    await expect(phoneStage.locator("[data-mark-label]"), "a finger without a tool draws nothing").toHaveCount(0)
+    await expect(phoneBox.locator("[data-mark-editor]")).toHaveCount(0)
+    expect(await scrolled(), "nor scrolls the page").toBe(before)
+    await owner.waitForTimeout(1000)
+    await phoneBox.locator('[data-tool="rect"]').tap()
+    await expect(phoneBox.locator('[data-tool="rect"]')).toHaveAttribute("aria-pressed", "true")
     // Measured while the finger is still down: once it lifts, the new mark's comment box takes the focus.
     await dragTouch(owner, phoneSurface, [0.15, 0.6], [0.55, 0.2], async () => {
       expect(await scrolled(), "drawing does not scroll the page").toBe(before)
@@ -417,6 +432,19 @@ test("marks on screenshots: drawn, edited, deleted, sent; the agent gets them dr
     await expect(phoneBox.locator("[data-mark-editor]")).toHaveCount(0)
     const zoomed = (await tallStage.locator("[data-mark-surface]").boundingBox())!
     expect(zoomed.width, "zoomed in three times").toBeCloseTo(sb.width * 3, -1)
+    // With the tool put down, one finger moves the zoomed screenshot about and draws nothing.
+    await owner.waitForTimeout(1000)
+    await phoneBox.locator('[data-tool="rect"]').tap()
+    await expect(phoneBox.locator("[data-tool][aria-pressed=true]")).toHaveCount(0)
+    await owner.waitForTimeout(1000)
+    await dragTouch(owner, tallStage.locator("[data-mark-surface]"), [0.5, 0.3], [0.5, 0.2])
+    await expect(tallStage.locator("[data-mark-label]"), "a finger without a tool draws no mark").toHaveCount(0)
+    await expect(phoneBox.locator("[data-mark-editor]")).toHaveCount(0)
+    await expect(tallStage.locator("[data-zoom-reset]"), "and keeps the zoom").toHaveText("300% · Fit")
+    {
+      const moved = (await tallStage.locator("[data-mark-surface]").boundingBox())!
+      expect(moved.y, "it moved the screenshot up").toBeLessThan(zoomed.y - 20)
+    }
     await owner.waitForTimeout(2000)
     await tallStage.locator("[data-zoom-reset]").tap()
     await expect(tallStage.locator("[data-zoom-reset]")).toHaveCount(0)
