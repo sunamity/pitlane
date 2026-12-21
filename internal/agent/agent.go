@@ -136,6 +136,7 @@ type Agent struct {
 	statsWake chan struct{} // reports the host now (the owner's availability changed)
 	projLock  map[string]*sync.Mutex
 	imgLock   map[string]*sync.Mutex
+	snapUse   map[string]int // snapshot copy volume -> running jobs that mount it
 	killJobs  context.CancelCauseFunc
 	done      chan struct{}
 

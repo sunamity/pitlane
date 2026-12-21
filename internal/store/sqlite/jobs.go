@@ -281,6 +281,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	if err != nil {
 		return api.SubmitResult{}, err
 	}
+	spec.Snapshots = store.SnapshotAccess(p, req.Scope, sub.Snapshot)
 
 	if n, err := store.ShardCount(p.Spec.Scopes[req.Scope], req.Shards); err != nil {
 		return api.SubmitResult{}, err

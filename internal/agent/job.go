@@ -92,6 +92,12 @@ type job struct {
 	image      *api.JobImage     // where the job's built image came from (builds only)
 	sync       *cacheSync        // synced caches: pulled before the job, pushed after a pass
 	synced     []syncedCache
+	snaps      *jobSnapshots // the snapshot cache: pulled before the job, a producer's entries pushed after a pass
+	// releaseSnaps ends the job's use of the machine's snapshot copy; extraEnv is set over the
+	// spec's env (snapshot paths, image digest) and dropEnv removed from it first.
+	releaseSnaps func()
+	extraEnv     map[string]string
+	dropEnv      []string
 }
 
 // memLimit is a container's hard memory limit and the declared one it may be below.
@@ -150,6 +156,7 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	rep.Image = j.image
 	a.noteInfra(rep)
 	j.pushCaches(ctx, rep)
+	j.publishSnapshots(ctx, rep)
 	// Why the job ended is decided now: a shutdown that starts during cleanup must not drop a
 	// result that is already complete.
 	cause := context.Cause(ctx)
@@ -421,6 +428,18 @@ func (j *job) execute(ctx context.Context) *api.Report {
 		}
 	}
 
+	j.extraEnv = map[string]string{}
+	if ii, err := a.dk.ImageInspect(ctx, image); err == nil && ii.ID != "" {
+		j.extraEnv[api.EnvImageDigest] = ii.ID
+	}
+	_, j.dropEnv = api.SnapshotEnvNames("")
+	if sn := spec.Snapshots; sn != nil {
+		_, j.dropEnv = api.SnapshotEnvNames(sn.Name)
+		snapMounts, snapEnv := j.prepareSnapshots(ctx, func() string { return j.workspaceOwner(ctx, image) })
+		mounts = append(mounts, snapMounts...)
+		maps.Copy(j.extraEnv, snapEnv)
+	}
+
 	memory, err := api.ParseSize(spec.Cost.Memory)
 	if err != nil {
 		return j.fail(ctx, jobFault{fmt.Errorf("cost.memory: %w", err)})
@@ -650,6 +669,11 @@ func (j *job) env(memLimit int64) []string {
 	} {
 		env[k] = v
 	}
+	// Only the agent says where the snapshot cache is and whether this job may write it.
+	for _, k := range j.dropEnv {
+		delete(env, k)
+	}
+	maps.Copy(env, j.extraEnv)
 	out := make([]string, 0, len(env))
 	for _, k := range sortedKeys(env) {
 		out = append(out, k+"="+env[k])
@@ -1066,6 +1090,10 @@ func (j *job) oomKilled(ctx context.Context, code int) (memLimit, bool) {
 // cleanup removes everything labelled with this job (containers, network, workspace volume) and
 // the job directory. Mirror and cache volumes carry no job label and stay.
 func (j *job) cleanup(ctx context.Context) {
+	if j.releaseSnaps != nil {
+		j.releaseSnaps()
+		j.releaseSnaps = nil
+	}
 	if len(j.persistent) > 0 {
 		j.a.touchVolumes(j.persistent...)
 	}

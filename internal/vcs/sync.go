@@ -263,6 +263,19 @@ func (s *Syncer) providerFor(st *project, spec api.VCSSpec, token string) Provid
 	return st.provider
 }
 
+// OnBranch reports whether commit is on branch (branch...commit is behind or identical) in the
+// project's repository, asked now with the server's token.
+func (s *Syncer) OnBranch(ctx context.Context, p api.Project, branch, commit string) (bool, error) {
+	if p.Spec.VCS == nil {
+		return false, fmt.Errorf("project %s has no vcs", p.Name)
+	}
+	token, err := s.token()
+	if err != nil {
+		return false, err
+	}
+	return s.providerFor(s.state(p), *p.Spec.VCS, token).Contains(ctx, branch, commit)
+}
+
 // SyncNow syncs one project fully (open and closed pull requests and the release) now.
 func (s *Syncer) SyncNow(ctx context.Context, p api.Project) error {
 	if p.Spec.VCS == nil {

@@ -58,6 +58,11 @@ var (
 	qCacheName = Param{"name", "string", "entry name below the synced directory (plain relative path, at most 4 segments)"}
 	qCacheJob  = Param{"job", "string", "the leased job whose project's cache it is"}
 
+	pathSnapPlatform = Param{"platform", "string", "the machine's container platform slug (linux-amd64, linux-arm64)"}
+	pathSnapKey      = Param{"key", "string", "the entry's key: 64 lowercase hex digits"}
+	qSnapJob         = Param{"job", "string", "the leased job whose project's snapshot cache it is"}
+	qSnapSHA         = Param{"sha256", "string", "SHA-256 of the body, hex; the upload is refused when the bytes differ"}
+
 	pathProject    = Param{"project", "string", "project name"}
 	pathSubject    = Param{"subject", "string", "what the approval is about: pr:<number> or branch:<name> (URL-escaped, e.g. branch:agent%2Fx)"}
 	pathAttachID   = Param{"id", "string", "attachment id"}
@@ -167,6 +172,10 @@ var Ops = []Op{
 	{Name: "machine.cache_list", Method: "GET", Path: "/v1/caches/{cache}", Scope: ScopeMachine, Summary: "The entries (name, size) the server holds of a synced cache of the leased job's project; the cache must be declared with sync in the job's spec.", Query: []Param{pathCache, qCacheJob, qLease}, Out: CacheListing{}},
 	{Name: "machine.cache_get", Method: "GET", Path: "/v1/caches/{cache}/entry", Scope: ScopeMachine, Summary: "Download one synced cache entry (raw bytes); marks it used. 404 when the server has none.", Query: []Param{pathCache, qCacheName, qCacheJob, qLease}, Body: "raw"},
 	{Name: "machine.cache_put", Method: "PUT", Path: "/v1/caches/{cache}/entry", Scope: ScopeMachine, Summary: "Upload one synced cache entry (raw bytes, at most cache_entry_max). Entries are content-addressed: one the server has is kept as it is (created: false).", Query: []Param{pathCache, qCacheName, qCacheJob, qLease}, Body: "raw", Out: CachePutResult{}},
+	{Name: "machine.snapshot_list", Method: "GET", Path: "/v1/snapshots/{platform}", Scope: ScopeMachine, Summary: "The published snapshot entries (key, size, sha256, time) of the leased job's project for one platform, newest first; the job's scope must read snapshots.", Query: []Param{pathSnapPlatform, qSnapJob, qLease}, Out: SnapshotListing{}},
+	{Name: "machine.snapshot_get", Method: "GET", Path: "/v1/snapshots/{platform}/{key}", Scope: ScopeMachine, Summary: "Download one published snapshot entry (raw bytes; X-Pitlane-SHA256 is its digest, which the machine checks). 404 when there is none.", Query: []Param{pathSnapPlatform, pathSnapKey, qSnapJob, qLease}, Body: "raw"},
+	{Name: "machine.snapshot_claim", Method: "POST", Path: "/v1/snapshots/{platform}/claim", Scope: ScopeMachine, Summary: "Become the snapshot producer of the leased job's group (or job) on a platform: write is true for one trusted job per group and platform, so shards do not all capture the same state.", Query: []Param{pathSnapPlatform, qSnapJob, qLease}, Out: SnapshotClaim{}},
+	{Name: "machine.snapshot_put", Method: "PUT", Path: "/v1/snapshots/{platform}/{key}", Scope: ScopeMachine, Summary: "Upload a candidate entry (raw tar, at most the project's snapshots.entry_max) as the claimed producer. The server publishes it only after the job, and its group, passed; created is false when the key is published already.", Query: []Param{pathSnapPlatform, pathSnapKey, qSnapJob, qLease, qSnapSHA}, Body: "raw", Out: SnapshotPutResult{}},
 
 	// projects and settings
 	{Name: "projects.list", Method: "GET", Path: "/v1/projects", Scope: ScopeRead, Summary: "Projects at their current version.", Out: []Project{}, MCP: true},
@@ -177,6 +186,8 @@ var Ops = []Op{
 	{Name: "images.list", Method: "GET", Path: "/v1/images", Scope: ScopeRead, Summary: "Images built from project repositories: per key and platform, built (size, machine, age), building (on which machine) or missing.", Query: []Param{qProject}, Out: []Image{}, MCP: true},
 	{Name: "images.delete", Method: "DELETE", Path: "/v1/images/{key}", Scope: ScopeAdmin, Summary: "Delete a stored image (every platform, or one); the next job that needs it builds it again.", Query: []Param{pathKey, {"platform", "string", "only this platform slug (linux-amd64, linux-arm64)"}}, Out: []Image{}, MCP: true},
 	{Name: "caches.list", Method: "GET", Path: "/v1/caches", Scope: ScopeRead, Summary: "Synced caches the server holds, per project and cache: entries, bytes and when one was last used or added.", Query: []Param{qProject}, Out: []CacheSummary{}, MCP: true},
+	{Name: "snapshots.list", Method: "GET", Path: "/v1/snapshots", Scope: ScopeRead, Summary: "Snapshot caches the server holds, per project and platform: entries (key, size, sha256, published, producer job and commit), bytes, and jobs with candidates waiting for their gate.", Query: []Param{qProject}, Out: []SnapshotSummary{}, MCP: true},
+	{Name: "snapshots.delete", Method: "POST", Path: "/v1/snapshots/delete", Scope: ScopeOperate, Summary: "Delete published snapshot entries: one key, one platform's or the whole project's. Machines drop them from their own copies at their next job of the project.", In: SnapshotDeleteRequest{}, Out: SnapshotDeleteResult{}, MCP: true},
 	{Name: "settings.get", Method: "GET", Path: "/v1/settings", Scope: ScopeRead, Summary: "Server settings: class limits, lease TTL, max attempts, log cap, retention, scheduling knobs, min_free_disk, infra_retries.", Out: Settings{}, MCP: true},
 	{Name: "profiles.list", Method: "GET", Path: "/v1/profiles", Scope: ScopeRead, Summary: "Learned usage per project scope: measured estimate (CPU: p75 over passed runs of each run's p95 CPU; memory: p90 of peaks x memory_headroom) against the declared cost, and the cost the scheduler uses.", Query: []Param{qProject}, Out: []Profile{}, MCP: true},
 	{Name: "settings.put", Method: "PUT", Path: "/v1/settings", Scope: ScopeAdmin, Summary: "Replace server settings.", In: Settings{}, Out: Settings{}, MCP: true},

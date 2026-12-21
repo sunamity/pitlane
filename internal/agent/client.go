@@ -329,3 +329,85 @@ func (c *machineClient) CachePut(ctx context.Context, jobID, lease, cache, name 
 	}
 	return res.Created, nil
 }
+
+// snapshotPath is a machine.snapshot_* path for the machine's platform.
+func snapshotPath(platform, leaf string) string {
+	p := "/v1/snapshots/" + url.PathEscape(api.PlatformSlug(platform))
+	if leaf != "" {
+		p += "/" + url.PathEscape(leaf)
+	}
+	return p
+}
+
+func snapshotQuery(jobID, lease string) url.Values {
+	return url.Values{"job": {jobID}, "lease": {lease}}
+}
+
+// SnapshotList is the published entries of the job project's snapshot cache for platform.
+func (c *machineClient) SnapshotList(ctx context.Context, jobID, lease, platform string) ([]api.SnapshotEntry, error) {
+	resp, err := c.do(ctx, "GET", snapshotPath(platform, ""), snapshotQuery(jobID, lease), nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var l api.SnapshotListing
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&l); err != nil {
+		return nil, fmt.Errorf("decode snapshot listing: %w", err)
+	}
+	return l.Entries, nil
+}
+
+// SnapshotGet downloads one entry to w and returns its size, checked against the Content-Length.
+func (c *machineClient) SnapshotGet(ctx context.Context, jobID, lease, platform, key string, w io.Writer) (int64, error) {
+	resp, err := c.do(ctx, "GET", snapshotPath(platform, key), snapshotQuery(jobID, lease), nil, "")
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	n, err := io.Copy(w, resp.Body)
+	if err == nil && resp.ContentLength >= 0 && n != resp.ContentLength {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// SnapshotClaim asks to be the snapshot producer of the job's group on platform.
+func (c *machineClient) SnapshotClaim(ctx context.Context, jobID, lease, platform string) (api.SnapshotClaim, error) {
+	var cl api.SnapshotClaim
+	resp, err := c.do(ctx, "POST", snapshotPath(platform, "claim"), snapshotQuery(jobID, lease), nil, "")
+	if err != nil {
+		return cl, err
+	}
+	defer resp.Body.Close()
+	err = json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&cl)
+	return cl, err
+}
+
+// SnapshotPut uploads a candidate entry of size bytes whose SHA-256 is sha; created is false
+// when the key is published already.
+func (c *machineClient) SnapshotPut(ctx context.Context, jobID, lease, platform, key, sha string, r io.Reader, size int64) (bool, error) {
+	q := snapshotQuery(jobID, lease)
+	q.Set("sha256", sha)
+	u := c.base + snapshotPath(platform, key) + "?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, "PUT", u, r)
+	if err != nil {
+		return false, err
+	}
+	req.ContentLength = size
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("User-Agent", "pitlane-agent/"+Version)
+	req.Header.Set("Content-Type", "application/x-tar")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return false, decodeError(resp)
+	}
+	var res api.SnapshotPutResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&res); err != nil {
+		return false, fmt.Errorf("decode snapshot upload reply: %w", err)
+	}
+	return res.Created, nil
+}

@@ -46,7 +46,19 @@ func (s *Server) submit(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images, Tree: tree})
+	grant, err := s.snapshotGrant(c.r.Context(), c, p, req)
+	if err != nil {
+		return nil, err
+	}
+	if grant.Write {
+		// A producer runs: the test-result cache would skip the work that fills the snapshot cache.
+		req.NoCache = true
+		if req.SnapshotPrime {
+			never := ""
+			req.DedupeKey = &never
+		}
+	}
+	res, err := s.store.Submit(c.r.Context(), c.org(), store.Submission{Request: req, Actor: c.p.Name, Images: images, Tree: tree, Snapshot: grant})
 	if err != nil {
 		return nil, err
 	}

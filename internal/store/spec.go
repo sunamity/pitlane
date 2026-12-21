@@ -138,6 +138,7 @@ func ValidateSpec(s api.ProjectSpec) error {
 	if s.VCS != nil {
 		validateVCS(bad, *s.VCS)
 	}
+	validateSnapshots(bad, s)
 	if is := s.Issues; is != nil {
 		if is.Key != "" && !api.ValidIssueKey(is.Key) {
 			bad("issues.key %q must be 2-10 of A-Z and 0-9, starting with a letter", is.Key)
@@ -152,6 +153,98 @@ func ValidateSpec(s api.ProjectSpec) error {
 		return api.E(api.CodeInvalidSpec, "fix the spec and apply again", "%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// validateSnapshots checks the project's snapshots block and the scopes' access to it.
+func validateSnapshots(bad func(string, ...any), s api.ProjectSpec) {
+	for _, name := range slices.Sorted(maps.Keys(s.Scopes)) {
+		switch s.Scopes[name].Snapshots {
+		case "":
+		case api.SnapshotRead, api.SnapshotWrite:
+			if s.Snapshots == nil {
+				bad("scope %s: snapshots needs the project's snapshots block", name)
+			}
+		default:
+			bad("scope %s: snapshots %q must be read or write", name, s.Scopes[name].Snapshots)
+		}
+	}
+	sn := s.Snapshots
+	if sn == nil {
+		return
+	}
+	if sn.Name != "" && !api.ValidSnapshotName(sn.Name) {
+		bad("snapshots.name %q must be letters, digits and underscores, starting with a letter (at most 32)", sn.Name)
+	}
+	if sn.TrustedRef != "" && !branchRE.MatchString(sn.TrustedRef) {
+		bad("snapshots.trusted_ref %q is not a branch name", sn.TrustedRef)
+	}
+	if sn.EntryMax != "" {
+		if n, err := api.ParseSize(sn.EntryMax); err != nil || n <= 0 || n > api.SnapshotEntryLimit {
+			bad("snapshots.entry_max %q must be a size up to %s", sn.EntryMax, api.FormatSize(api.SnapshotEntryLimit))
+		}
+	}
+	if sn.Keep < 0 || sn.Keep > api.MaxSnapshotKeep {
+		bad("snapshots.keep %d must be between 1 and %d (0: the default, %d)", sn.Keep, api.MaxSnapshotKeep, api.DefaultSnapshotKeep)
+	}
+	if sn.TTL != "" {
+		if d, err := time.ParseDuration(sn.TTL); err != nil || d < api.MinSnapshotTTL || d > api.MaxSnapshotTTL {
+			bad("snapshots.ttl %q must be a duration from 1h to 720h", sn.TTL)
+		}
+	}
+}
+
+// SnapshotLimits are a project's snapshot cache bounds with their defaults: the largest entry,
+// the entries kept per platform and how long one is kept. ok is false without a snapshots block.
+func SnapshotLimits(s api.ProjectSpec) (entryMax int64, keep int, ttl time.Duration, ok bool) {
+	sn := s.Snapshots
+	if sn == nil {
+		return 0, 0, 0, false
+	}
+	entryMax, keep, ttl = api.DefaultSnapshotEntryMax, api.DefaultSnapshotKeep, api.DefaultSnapshotTTL
+	if n, err := api.ParseSize(sn.EntryMax); sn.EntryMax != "" && err == nil && n > 0 {
+		entryMax = min(n, api.SnapshotEntryLimit)
+	}
+	if sn.Keep > 0 {
+		keep = min(sn.Keep, api.MaxSnapshotKeep)
+	}
+	if d, err := time.ParseDuration(sn.TTL); sn.TTL != "" && err == nil {
+		ttl = min(max(d, api.MinSnapshotTTL), api.MaxSnapshotTTL)
+	}
+	return entryMax, keep, ttl, true
+}
+
+// TrustedRef is the branch whose commits may write a project's snapshot cache: snapshots.trusted_ref,
+// else vcs.default_branch, else main.
+func TrustedRef(s api.ProjectSpec) string {
+	if s.Snapshots != nil && s.Snapshots.TrustedRef != "" {
+		return s.Snapshots.TrustedRef
+	}
+	if s.VCS != nil {
+		return s.VCS.Branch()
+	}
+	return "main"
+}
+
+// SnapshotGrant is the server's decision on whether a submission may write the snapshot cache
+// (Submission.Snapshot). Only the server sets it, never a field of the request.
+type SnapshotGrant struct {
+	Write bool
+	Why   string
+}
+
+// SnapshotAccess is the job's frozen access to the snapshot cache: nil when its scope has none;
+// write only with the grant and a scope that declares write.
+func SnapshotAccess(p api.Project, scope string, g SnapshotGrant) *api.JobSnapshots {
+	sc, ok := p.Spec.Scopes[scope]
+	entryMax, _, _, has := SnapshotLimits(p.Spec)
+	if !ok || !has || (sc.Snapshots != api.SnapshotRead && sc.Snapshots != api.SnapshotWrite) {
+		return nil
+	}
+	js := &api.JobSnapshots{Name: p.Spec.Snapshots.Name, EntryMax: entryMax, Why: "read only: the scope reads snapshots"}
+	if sc.Snapshots == api.SnapshotWrite {
+		js.Write, js.Why = g.Write, g.Why
+	}
+	return js
 }
 
 // orgOf is the project's org (DefaultOrg for a project record without one).
