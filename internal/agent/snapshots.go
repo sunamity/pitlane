@@ -407,3 +407,21 @@ func (h helperSnapshots) Export(ctx context.Context, staging, stage string, entr
 	}, "snapshot-export", "--dir", pathSnapStaging, "--out", pathStage,
 		"--max", strconv.Itoa(api.MaxSnapshotCandidates), "--entry-max", strconv.FormatInt(entryMax, 10))
 }
+
+// imageIdentity is PITLANE_IMAGE_DIGEST: the same on every machine of a platform that runs the
+// same image, so snapshot keys built from it match between machines. A built image is named by
+// the server's image key for the platform; a pulled one by its registry digest; only an image
+// that has neither falls back to the local image ID, which depends on the machine's image store.
+func imageIdentity(b *api.ImageBuild, platform string, ii docker.ImageInspect) string {
+	if b != nil {
+		if k := b.Keys[platform]; k != "" {
+			return "pitlane-image:" + k
+		}
+	}
+	if len(ii.RepoDigests) > 0 {
+		d := slices.Clone(ii.RepoDigests)
+		slices.Sort(d)
+		return d[0]
+	}
+	return ii.ID
+}

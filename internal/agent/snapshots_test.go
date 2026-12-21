@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/docker"
 )
 
 type fakeSnapServer struct {
@@ -134,5 +135,24 @@ func TestSnapshotEnvComesFromTheAgentOnly(t *testing.T) {
 	env := strings.Join(j.env(1<<30), "\n")
 	if strings.Contains(env, "SNAPSHOT_WRITE") || !strings.Contains(env, "PITLANE_IMAGE_DIGEST=sha256:real") || !strings.Contains(env, "PITLANE_E2E_SNAPSHOT_READ=/pitlane/snapshots") {
 		t.Fatalf("env:\n%s", env)
+	}
+}
+
+func TestImageIdentity(t *testing.T) {
+	b := &api.ImageBuild{Keys: map[string]string{"linux/arm64": "k1"}}
+	local := docker.ImageInspect{ID: "sha256:local", RepoDigests: []string{"r@sha256:b", "r@sha256:a"}}
+	for _, c := range []struct {
+		b    *api.ImageBuild
+		ii   docker.ImageInspect
+		want string
+	}{
+		{b, local, "pitlane-image:k1"},
+		{nil, local, "r@sha256:a"},
+		{nil, docker.ImageInspect{ID: "sha256:local"}, "sha256:local"},
+		{&api.ImageBuild{}, docker.ImageInspect{ID: "sha256:local"}, "sha256:local"},
+	} {
+		if got := imageIdentity(c.b, "linux/arm64", c.ii); got != c.want {
+			t.Errorf("imageIdentity(%+v, %+v) = %q, want %q", c.b, c.ii, got, c.want)
+		}
 	}
 }

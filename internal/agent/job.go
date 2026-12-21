@@ -429,8 +429,10 @@ func (j *job) execute(ctx context.Context) *api.Report {
 	}
 
 	j.extraEnv = map[string]string{}
-	if ii, err := a.dk.ImageInspect(ctx, image); err == nil && ii.ID != "" {
-		j.extraEnv[api.EnvImageDigest] = ii.ID
+	if ii, err := a.dk.ImageInspect(ctx, image); err == nil {
+		if id := imageIdentity(spec.ImageBuild, a.platform, ii); id != "" {
+			j.extraEnv[api.EnvImageDigest] = id
+		}
 	}
 	_, j.dropEnv = api.SnapshotEnvNames("")
 	if sn := spec.Snapshots; sn != nil {

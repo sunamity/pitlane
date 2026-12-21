@@ -666,8 +666,9 @@ type rawStream struct{ io.ReadCloser }
 
 // ImageInspect is the subset of GET /images/{name}/json the agent uses.
 type ImageInspect struct {
-	ID           string `json:"Id"`
-	Architecture string `json:"Architecture"`
+	ID           string   `json:"Id"`
+	RepoDigests  []string `json:"RepoDigests"`
+	Architecture string   `json:"Architecture"`
 	Config       struct {
 		User string `json:"User"`
 	} `json:"Config"`
