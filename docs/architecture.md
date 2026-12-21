@@ -232,6 +232,32 @@ Only the files under `<path>/<sync>` (`sync` is one to three plain directory nam
 
 *Runtime cache.* Tools that download their own binaries or images on first use (a database runtime, a browser, a toolchain manager) keep them in a directory under the home directory. Declaring that directory as a cache, e.g. `runtime-cache: /root/.cache/<tool>`, makes the download happen once per machine instead of once per job.
 
+### Snapshots
+
+A **snapshot cache** keeps prepared state that is slow to build and the same for many jobs: a migrated and seeded database, a built app, a filled browser profile. The project computes a **content key** over everything the state depends on, and Pitlane keeps one opaque tar file per key and container platform. A job finds the entry for its key and restores it, or builds the state the slow way. Only a **trusted producer** may add entries, and only after it **passed**.
+
+```yaml
+snapshots:                    # the project's snapshot cache (all fields optional)
+  name: e2e                   # also PITLANE_E2E_SNAPSHOT_READ / _WRITE in the job env
+  trusted_ref: main           # whose commits may write; default vcs.default_branch, else main
+  entry_max: 512MiB           # largest entry (at most 16GiB)
+  keep: 2                     # entries kept per platform, newest first (at most 20)
+  ttl: 24h                    # an entry expires this long after it was published (1h to 30d)
+scopes:
+  e2e:  { command: ./ci/e2e.sh, snapshots: write }   # a trusted producer may write
+  unit: { command: ./ci/unit.sh, snapshots: read }   # read only
+```
+
+- **What a job sees.** A scope with `snapshots: read` or `write` gets the published entries of its machine's platform (`linux/amd64` or `linux/arm64`) as `/pitlane/snapshots/<key>.tar`, **read-only**, in `PITLANE_SNAPSHOT_READ` (and `PITLANE_<NAME>_SNAPSHOT_READ` with a `name`). Every job also gets `PITLANE_IMAGE_DIGEST` for the key: it names the image the job runs in the same way on every machine (the server's image key for a built image, the registry digest for a pulled one, the local image ID only for an image with neither). The set does not change during the job: the agent installs new entries into its per-project copy before a job starts and removes old ones only while no job of the project on that machine uses it. A job never sees a half-written entry.
+- **The key is the project's.** An entry is `<key>.tar`, the key 64 lowercase hex digits (a SHA-256). Put everything into it that makes a restored state wrong when it changes: `PITLANE_IMAGE_DIGEST`, the platform, the schema and seed files, the tool versions, the date if the state has dates in it. Pitlane never looks inside an entry and never guesses whether it fits.
+- **A miss is normal.** No entry for the key, an entry that failed its digest on the way, a cache the agent could not prepare, a server that did not answer: the job simply has no entry for that key, logs one `snapshots:` line and builds the state itself. Pitlane never fails a job over its snapshot cache, and a job should not either.
+- **Who writes.** The server decides when the job is submitted, and the decision is frozen with the job's spec. A job may write only if its scope says `snapshots: write` **and** its commit is on the trusted ref, which the server asks the project's VCS (the commit is an object name, so its content cannot change afterwards), **and** the submission adds nothing of its own: no extra `env`, no `command`, no hand-off. Anything else is read-only with the reason in the job's spec and log (`snapshots: read only: the commit is not on main`). A branch name, labels or an env var never grant writing, and a VCS that cannot answer means read-only. An explicit **prime** (`pitlane run --snapshot-prime`, operate scope) is the only other way: it makes a project without `vcs` writable for that job, and with `vcs` it still needs the commit on the trusted ref. A writing job never hits the test-result cache and is never joined, so it really runs.
+- **One producer per group.** Of a writing job's shards only one per platform gets the staging directory (`machine.snapshot_claim`); the others read. The producer gets an empty private directory, `/pitlane/snapshot-staging`, in `PITLANE_SNAPSHOT_WRITE` (and `PITLANE_<NAME>_SNAPSHOT_WRITE`), owned by the image's user. It writes `<key>.tar` there, best under a temporary name and renamed when complete. A job without write access never has these variables, even if the submission or project env sets them.
+- **Published after the pass.** When the producer passes, the agent uploads the top-level regular `<key>.tar` files from its staging directory (at most 4, each within `entry_max`; links and other names are skipped). The server computes each one's SHA-256 while it receives it and keeps it **pending**. It publishes the entry, by an atomic rename to `snapshots/<org>/<project>/<platform>/<key>.tar` beside its metadata, only when the job's latest attempt passed and, for a shard, its whole group passed. A failed, cancelled or retried job's or group's candidates are dropped; a key published already is kept as it is (the first one wins). Pending entries wait at most 24 hours.
+- **Pulled with a check.** Before a job, the agent lists the server's entries for its platform, downloads the ones its copy lacks into a staging directory on the host, checks size and SHA-256 against the listing, and installs them into the copy volume (`pitlane-snapshots-<hash>`, one per project) as root-owned `0444` files through a helper container. Volumes are copied, never hard-linked, so a job cannot change an entry another job sees. A pull is bounded by 10 minutes; what it could not get is a miss.
+- **Retention.** Per project and platform the server keeps the newest `keep` entries younger than `ttl`, after each publish and hourly. Machines drop entries the server no longer lists at their next job of the project. `pitlane snapshots` lists each project's entries (`snapshots.list`, MCP `snapshots_list`); `pitlane snapshots delete --project P [--platform linux/amd64] [--key K]` removes them (`snapshots.delete`, operate scope); `pitlane doctor` shows the disk they take.
+- **Not artifacts, not logs.** Entries are never listed as job artifacts, never sent to logs or events, and machines get them only under the lease of a job of the project whose spec has snapshot access.
+
 ## 5. Configuration as data
 
 Projects are server-side **resources**, versioned and managed through the API:
@@ -241,6 +267,7 @@ Projects are server-side **resources**, versioned and managed through the API:
 project: example
 image: registry.example.com/test-image:2026-12   # or build: { context: ci, dockerfile: ci/Dockerfile, args: { NODE: "22" } } (§4, Images)
 caches: { deps: /root/.cache/deps, build: /root/.cache/build, runtime-cache: /root/.cache/runtime, turbo: { path: /cache/turbo, sync: shared } }   # sync: shared between machines (§4, Caches)
+snapshots: { name: e2e }      # prepared state by content key, written only by trusted jobs (§4, Snapshots)
 env: { CI: "true", TZ: UTC }
 setup:
   - ./scripts/install-deps.sh
@@ -256,6 +283,7 @@ scopes:
     command: ./scripts/check.sh --integration
     cost: { cpus: 4, memory: 12GiB }
     caches: { fixtures: /root/.cache/fixtures }   # on top of the project's caches
+    snapshots: read            # the project's snapshot cache, read-only (`write`: trusted producers may add entries)
     services:                # each service's cost counts toward the job's (default 0.5 cpus / 512MiB)
       redis:
         image: redis:7

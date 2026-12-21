@@ -21,6 +21,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Any stack:** a project is an image, or a Dockerfile in your repository, plus the commands you already run.
 - **Your working tree:** runs the checkout as it is, uncommitted changes included. No push, no CI round trip.
 - **Services and caches:** Postgres or any container beside the job, with readiness checks, and cache volumes per project. A cache can sync a subdirectory between machines through the server, so a new machine starts warm.
+- **Snapshots:** prepared state (a seeded database, a built app) kept per project as tar files under a key the project computes. Every job of a scope with `snapshots: read` sees them read-only; only jobs on the trusted branch (or an operator's prime) can add one, and only after they passed. A missing or bad entry is a cache miss, never a failure.
 - **No registry:** machines build the image from your repository and share it through the server.
 - **Smart scheduling:** learned costs, packing, priorities, fair share, preemption, per-machine job and class limits and each host's free memory.
 - **Sharded suites:** one scope fans out into N shard jobs on different machines at once (`shards: N`, `PITLANE_SHARD` of `PITLANE_SHARDS`); the run passes when every shard does, and one exit code and one view cover them.
@@ -77,6 +78,7 @@ A project spec:
 project: web-app
 image: node:22-bookworm          # or build: { context: ci }
 caches: { npm: /root/.npm }       # add `sync: <subdir>` to share a content-addressed subdirectory between machines
+snapshots: { name: e2e }         # optional: prepared state restored by key; scopes opt in with `snapshots: read|write`
 setup: [npm ci]
 scopes:
   unit:

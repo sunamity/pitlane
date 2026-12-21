@@ -33,6 +33,9 @@ type Submission struct {
 	// Images keys the builds the project declares (Resolve); the server fills it.
 	Images ImageInputs
 	Tree   string
+	// Snapshot is whether the job may write the project's snapshot cache (SnapshotAccess),
+	// decided by the server from the commit, the submission's env and the token.
+	Snapshot SnapshotGrant
 }
 
 // WaitingFunc names the machines of an org with an open lease poll right now. A store is given

@@ -198,6 +198,9 @@ type ScopeSpec struct {
 	// that is less than the whole scope's cost. Default: Cost.
 	ShardCost *Cost `json:"shard_cost,omitempty" yaml:"shard_cost,omitempty"`
 	Cache     *bool `json:"cache,omitempty" yaml:"cache,omitempty"`
+	// Snapshots gives the scope's jobs the project's snapshot cache: "read" mounts the entries
+	// read-only; "write" also lets a trusted producer leave new ones (ProjectSpec.Snapshots).
+	Snapshots string `json:"snapshots,omitempty" yaml:"snapshots,omitempty"`
 }
 
 // ProjectSpec is what `projects.apply` takes, as JSON or YAML (also the .pitlane.yml overlay).
@@ -219,6 +222,8 @@ type ProjectSpec struct {
 	// Issues configures the project's issues: their key and who reads them. Optional: every
 	// project has issues.
 	Issues *IssuesSpec `json:"issues,omitempty" yaml:"issues,omitempty"`
+	// Snapshots configures the project's snapshot cache (scopes opt in with `snapshots:`).
+	Snapshots *SnapshotSpec `json:"snapshots,omitempty" yaml:"snapshots,omitempty"`
 }
 
 type Project struct {
@@ -416,6 +421,11 @@ type SubmitRequest struct {
 	// whatever their commits. Running jobs finish, and so do jobs another token or session joined.
 	// "" supersedes nothing; hand-offs never.
 	SupersedeKey string `json:"supersede_key,omitempty"`
+	// SnapshotPrime asks for a trusted snapshot producer (operate scope or above): the job may
+	// write the snapshot cache even when the project has no vcs to vouch for its commit. With
+	// vcs, the commit must still be on the trusted ref. It never joins another job and never
+	// hits the test-result cache, and it is refused with env of its own.
+	SnapshotPrime bool `json:"snapshot_prime,omitempty"`
 }
 
 // SubmitResult is the job submitted, or, for a sharded run, its group (Job is then empty: a
@@ -446,6 +456,8 @@ type JobSpec struct {
 	OutputsMax int64              `json:"outputs_max"`
 	// Preemptible is the scope's or the submission's preemptible flag, frozen.
 	Preemptible bool `json:"preemptible,omitempty"`
+	// Snapshots is the job's access to the project's snapshot cache; nil for none.
+	Snapshots *JobSnapshots `json:"snapshots,omitempty"`
 }
 
 // Total is what the job takes from a machine: the job container's cost plus every service's

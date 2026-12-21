@@ -135,6 +135,37 @@ caches:
 
 The synced directory must hold content-addressed files (a name is never rewritten with other contents): Turborepo's `<hash>.tar.zst` and metadata, sccache, a Bazel disk cache. A job pulls what its volume lacks before it starts and pushes its new entries after it **passed**, so the job decides what is shared: have a passing run copy the entries it wants to share into the synced directory, for example `cp -n .turbo/cache/* /cache/turbo/shared/` at the end of the full suite, and point the tool at a local directory (`TURBO_CACHE_DIR=/cache/turbo/local`) so unfinished work never lands there. Failed jobs push nothing, and a failed pull or push only logs a line (`cache turbo: pull stopped, the job runs colder`) and never fails a job. `pitlane caches` shows what the server holds per project; `cache_sync_max` (default `20GiB`) and `cache_entry_max` (default `1GiB`) bound it.
 
+### Restore prepared state from a snapshot
+
+When every job spends minutes building the same state (migrating and seeding a database, building the app under test), let trusted jobs keep it as a **snapshot** and the others restore it (architecture §4, [Snapshots](architecture.md#snapshots)):
+
+1. Declare the cache and which scopes use it:
+
+   ```yaml
+   snapshots: { name: e2e }      # trusted_ref: main, entry_max: 512MiB, keep: 2, ttl: 24h by default
+   scopes:
+     e2e: { command: ./ci/e2e.sh, snapshots: write }
+   ```
+
+   With `vcs`, writers are jobs whose commit the VCS reports on `trusted_ref` (default: `vcs.default_branch`, else `main`) and that add no `env` or `command` of their own. Without `vcs`, nothing writes until someone primes it (step 3).
+2. In the job, compute a key: the SHA-256 (64 lowercase hex digits) of everything the state depends on, `PITLANE_IMAGE_DIGEST` and the platform included. Then:
+
+   ```sh
+   if [ -f "$PITLANE_SNAPSHOT_READ/$key.tar" ]; then
+     restore "$PITLANE_SNAPSHOT_READ/$key.tar"           # read-only; copy what must change
+   else
+     build_state
+     if [ -n "${PITLANE_SNAPSHOT_WRITE:-}" ]; then       # set only for the trusted producer
+       capture > "$PITLANE_SNAPSHOT_WRITE/.tmp-$key" && mv "$PITLANE_SNAPSHOT_WRITE/.tmp-$key" "$PITLANE_SNAPSHOT_WRITE/$key.tar"
+     fi
+   fi
+   ```
+
+   Treat a failed restore like a miss and build the state. The server publishes the entry only after the job, and for shards the whole group, passed; a key that is published already stays as it is.
+3. The first entry comes from the next trusted job (e.g. the run after a merge to `main`). To make one now: `pitlane run --project P --scope e2e --snapshot-prime` from a commit on the trusted ref, with a token of operate scope. Each platform (`linux/amd64`, `linux/arm64`) needs its own producer, and a key that includes the date needs one every day.
+
+The job log says what happened: `snapshots: 2 entries for linux/amd64, up to date`, `snapshots: read only: the commit is not on main`, `snapshots: this job may write snapshots (commit on main)`, `snapshots: uploaded 1 candidate(s) (310MiB) …`. `pitlane snapshots [--project P]` lists what the server holds and what waits for its gate; `pitlane snapshots delete --project P [--platform linux/amd64] [--key K]` removes bad or stale entries (machines drop them at their next job). An entry over `entry_max` is skipped with a log line: raise `entry_max` (at most `16GiB`) or make the state smaller.
+
 ### From `image` to `build`
 
 With `build`, the machines build the project's image from its own repository and share it through the server: no registry, no registry tokens anywhere ([architecture §4, Images](architecture.md#images-built-from-the-repository)).

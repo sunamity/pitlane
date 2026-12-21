@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,6 +61,11 @@ type fakeServer struct {
 	lastReq  api.LeaseRequest
 	leaseReq int
 	maxMem   int64 // the most memory in use a heartbeat reported
+	// The snapshot cache: published entries (key -> body, and the digest the listing claims) and
+	// what producers uploaded (key -> body).
+	snaps       map[string][]byte
+	snapSHA     map[string]string
+	snapPending map[string][]byte
 }
 
 func (f *fakeServer) job(id string) *fakeJob {
@@ -200,6 +206,61 @@ func (f *fakeServer) handler() http.Handler {
 			return
 		}
 		w.Write(b)
+	}))
+	snapJob := func(w http.ResponseWriter, r *http.Request) *fakeJob {
+		j := f.job(r.URL.Query().Get("job"))
+		if j == nil || r.URL.Query().Get("lease") != j.lease.LeaseID {
+			writeErr(w, api.E(api.CodeStaleLease, "", "lease moved on"), nil)
+			return nil
+		}
+		return j
+	}
+	mux.HandleFunc("GET /v1/snapshots/{platform}", auth(func(w http.ResponseWriter, r *http.Request) {
+		if snapJob(w, r) == nil {
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		l := api.SnapshotListing{Entries: []api.SnapshotEntry{}}
+		for k, b := range f.snaps {
+			l.Entries = append(l.Entries, api.SnapshotEntry{Key: k, Size: int64(len(b)), SHA256: f.snapSHA[k]})
+		}
+		json.NewEncoder(w).Encode(l)
+	}))
+	mux.HandleFunc("GET /v1/snapshots/{platform}/{key}", auth(func(w http.ResponseWriter, r *http.Request) {
+		if snapJob(w, r) == nil {
+			return
+		}
+		f.mu.Lock()
+		b, ok := f.snaps[r.PathValue("key")]
+		f.mu.Unlock()
+		if !ok {
+			writeErr(w, api.E(api.CodeNotFound, "", "no entry"), nil)
+			return
+		}
+		w.Write(b)
+	}))
+	mux.HandleFunc("POST /v1/snapshots/{platform}/claim", auth(func(w http.ResponseWriter, r *http.Request) {
+		j := snapJob(w, r)
+		if j == nil {
+			return
+		}
+		json.NewEncoder(w).Encode(api.SnapshotClaim{Write: j.lease.Spec.Snapshots.Write, Why: "test"})
+	}))
+	mux.HandleFunc("PUT /v1/snapshots/{platform}/{key}", auth(func(w http.ResponseWriter, r *http.Request) {
+		if snapJob(w, r) == nil {
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		sum := sha256.Sum256(b)
+		if hex.EncodeToString(sum[:]) != r.URL.Query().Get("sha256") {
+			writeErr(w, api.E(api.CodeBadRequest, "", "digest"), nil)
+			return
+		}
+		f.mu.Lock()
+		f.snapPending[r.PathValue("key")] = b
+		f.mu.Unlock()
+		json.NewEncoder(w).Encode(api.SnapshotPutResult{Created: true})
 	}))
 	mux.HandleFunc("POST /v1/jobs/{id}/attempt/report", auth(func(w http.ResponseWriter, r *http.Request) {
 		j := leased(w, r)
@@ -394,7 +455,8 @@ func newDockerHarness(t *testing.T, ctx context.Context, prefix string, beforeSt
 		beforeStart(h)
 	}
 
-	h.fs = &fakeServer{t: t, repo: repo, project: "proj-" + h.suffix, suffix: h.suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{}}
+	h.fs = &fakeServer{t: t, repo: repo, project: "proj-" + h.suffix, suffix: h.suffix, queue: make(chan *api.Lease, 16), jobs: map[string]*fakeJob{},
+		snaps: map[string][]byte{}, snapSHA: map[string]string{}, snapPending: map[string][]byte{}}
 	srv := httptest.NewServer(h.fs.handler())
 	t.Cleanup(srv.Close)
 

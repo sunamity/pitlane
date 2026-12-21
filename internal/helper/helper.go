@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/sunamity/pitlane/internal/api"
 )
 
 const (
@@ -31,14 +33,15 @@ const (
 
 var shaRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
-// Main runs a helper subcommand: haves | checkout | chown | cache-list | cache-install | cache-export.
+// Main runs a helper subcommand: haves | checkout | chown | cache-list | cache-install |
+// cache-export | snapshot-list | snapshot-install | snapshot-stage | snapshot-export.
 func Main(ctx context.Context, args []string) error {
 	return run(ctx, args, os.Stdout, os.Stderr)
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pitlane helper haves|checkout|chown|cache-list|cache-install|cache-export [flags]")
+		return errors.New("usage: pitlane helper haves|checkout|chown|cache-list|cache-install|cache-export|snapshot-list|snapshot-install|snapshot-stage|snapshot-export [flags]")
 	}
 	switch args[0] {
 	case "haves":
@@ -122,8 +125,52 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return errors.New("cache-export: --dir is required")
 		}
 		return CacheExport(*dir, *out, *names)
+	case "snapshot-list":
+		fs := flag.NewFlagSet("snapshot-list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "/snapshots", "the machine's copy of the snapshot cache")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return SnapshotList(*dir, stdout)
+	case "snapshot-install":
+		fs := flag.NewFlagSet("snapshot-install", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		from := fs.String("from", "/stage", "directory holding the downloaded entries")
+		to := fs.String("to", "/snapshots", "the machine's copy of the snapshot cache")
+		sums := fs.String("sums", "/stage/.sums", `"<sha256>  <key>.tar" lines: the entries to install and their digests`)
+		keep := fs.String("keep", "", "comma-separated keys to keep with --prune")
+		prune := fs.Bool("prune", false, "remove the entries --keep does not list")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		var keys []string
+		if *keep != "" {
+			keys = strings.Split(*keep, ",")
+		}
+		return SnapshotInstall(*from, *to, *sums, keys, *prune, stdout)
+	case "snapshot-stage":
+		fs := flag.NewFlagSet("snapshot-stage", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "/staging", "the producer's staging directory")
+		owner := fs.String("uid", "", "give it to uid[:gid] (for non-root job images)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return SnapshotStage(*dir, *owner)
+	case "snapshot-export":
+		fs := flag.NewFlagSet("snapshot-export", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "/staging", "the producer's staging directory")
+		out := fs.String("out", "/stage", "directory to copy the entries to")
+		max := fs.Int("max", api.MaxSnapshotCandidates, "at most this many entries")
+		entryMax := fs.Int64("entry-max", 0, "skip entries larger than this many bytes (0: no bound)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return SnapshotExport(*dir, *out, *max, *entryMax, stdout)
 	}
-	return fmt.Errorf("unknown helper command %q (want haves, checkout, chown, cache-list, cache-install or cache-export)", args[0])
+	return fmt.Errorf("unknown helper command %q (want haves, checkout, chown, cache-list, cache-install, cache-export, snapshot-list, snapshot-install, snapshot-stage or snapshot-export)", args[0])
 }
 
 // git runs git with args and returns trimmed stdout.

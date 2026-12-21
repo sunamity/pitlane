@@ -628,7 +628,12 @@ func (s *Server) machineReport(c *call) (any, error) {
 	}
 	lease := c.r.URL.Query().Get("lease")
 	rep = s.releaseHandBack(c.r.Context(), c.org(), c.p.Machine, lease, rep)
-	return nil, s.store.Report(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), lease, rep)
+	if err := s.store.Report(c.r.Context(), c.org(), c.p.Machine, c.r.PathValue("id"), lease, rep); err != nil {
+		return nil, err
+	}
+	// A job that ended may decide its own snapshot candidates, or, as the last shard, its group's.
+	s.settleSnapshots(c.r.Context())
+	return nil, nil
 }
 
 // releaseHandBack decides what becomes of a job its machine hands back because its release may

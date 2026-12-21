@@ -136,6 +136,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
 	noCache := cf.Bool("no-cache", false, "run even when a job with the same inputs passed recently (no cache hit)")
+	snapshotPrime := cf.Bool("snapshot-prime", false, "a trusted snapshot producer (operate scope; the scope must write snapshots, and with vcs the commit must be on the trusted ref)")
 	noSupersede := cf.Bool("no-supersede", false, "keep older queued runs of this scope and command on this branch (by default this run replaces them)")
 	digest := cf.Bool("digest", a.getenv("PITLANE_AGENT") != "", "print a short result instead of the log: failures with file and line, the log lines around the first error (default on when PITLANE_AGENT is set)")
 	detach := cf.Bool("detach", false, "print the job id and return at once")
@@ -181,7 +182,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	branch, repo := gitsnap.Where(ctx, wd)
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: command,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repo,
-		Priority: *prio, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache}
+		Priority: *prio, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache, SnapshotPrime: *snapshotPrime}
 	if !*noSupersede {
 		req.SupersedeKey = api.DefaultSupersedeKey(branch, req.Labels)
 	}
@@ -331,6 +332,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	preemptible := cf.Bool("preemptible", false, "may be stopped and requeued for a higher-priority job")
 	shards := cf.Int("shards", 0, "run as this many shards at once (at most the scope's shards; 1: one plain job)")
 	noCache := cf.Bool("no-cache", false, "run even when a job with the same inputs passed recently (no cache hit)")
+	snapshotPrime := cf.Bool("snapshot-prime", false, "a trusted snapshot producer (operate scope; the scope must write snapshots, and with vcs the commit must be on the trusted ref)")
 	detach := cf.Bool("detach", false, "print the job and return at once")
 	logFile := cf.String("log", "", "append log bytes to this file (default stdout)")
 	outDir := cf.String("out-dir", "", "write the job's output files here when it ends")
@@ -401,7 +403,7 @@ func (a *App) cmdSubmit(ctx context.Context, args []string) int {
 	branch, repoName := gitsnap.Where(ctx, *repo)
 	req := api.SubmitRequest{Project: *project, Scope: *scope, Commit: commit, Command: *command, Env: env,
 		Labels: api.WithAgentLabels(labels, a.Env.Getenv), Title: title, Description: description, Branch: branch, Repo: repoName,
-		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache}
+		Priority: *prio, Handoff: *handoff, IfIdle: *ifIdle, RequestID: *requestID, Preemptible: *preemptible, Shards: *shards, NoCache: *noCache, SnapshotPrime: *snapshotPrime}
 	if len(env) == 0 {
 		req.Env = nil
 	}

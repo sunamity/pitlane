@@ -21,6 +21,7 @@ import (
 	"github.com/sunamity/pitlane/internal/cachestore"
 	"github.com/sunamity/pitlane/internal/gitrelay"
 	"github.com/sunamity/pitlane/internal/proxyauth"
+	"github.com/sunamity/pitlane/internal/snapstore"
 	"github.com/sunamity/pitlane/internal/store"
 	"github.com/sunamity/pitlane/internal/store/sqlite"
 	"github.com/sunamity/pitlane/internal/vcs"
@@ -77,8 +78,13 @@ type Server struct {
 	store  store.Store
 	relay  *gitrelay.Relay
 	caches *cachestore.Store // synced cache entries (caches.go)
-	log    *slog.Logger
-	vcs    *vcs.Syncer // the Work view's sync of pull requests and releases
+	// snapshots holds the projects' snapshot caches, snaps the producer claims and vcs answers
+	// (snapshots.go); onBranch asks a project's vcs whether a commit is on a branch.
+	snapshots *snapstore.Store
+	snaps     snapshotState
+	onBranch  func(ctx context.Context, p api.Project, branch, commit string) (bool, error)
+	log       *slog.Logger
+	vcs       *vcs.Syncer // the Work view's sync of pull requests and releases
 
 	handlerMap map[string]handler
 
@@ -205,7 +211,9 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	}
 	s.store, s.relay = st, relay
 	s.caches = cachestore.New(filepath.Join(opts.DataDir, "caches"), nil)
+	s.snapshots = snapstore.New(filepath.Join(opts.DataDir, "snapshots"), opts.Now)
 	s.vcs = vcs.New(st, vcs.Options{TokenFile: opts.GitHubTokenFile, APIURL: opts.GitHubAPIURL, Now: opts.Now, Logger: opts.Logger})
+	s.onBranch = s.vcs.OnBranch
 	s.handlerMap = s.handlers()
 	s.sweepUploads(time.Time{}) // no upload runs before the server serves
 	return s, nil
@@ -295,6 +303,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 	}
 	s.retainImages(ctx, org, st, now)
 	s.enforceCacheQuota(org, st, nil)
+	s.retainAllSnapshots(ctx, org)
 	s.retainApprovals(ctx, org, st, now)
 	keepFor := store.Retention(st)
 	if keepFor == 0 {
