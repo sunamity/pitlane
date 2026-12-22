@@ -146,9 +146,11 @@ type ProviderStatus struct {
 	Kind    string `json:"kind"`
 	Workers int    `json:"workers"`
 	// Image is the baked image workers boot from now ("" while none is ready); Bake says what
-	// baking does: "", "baking <release> since <time>", or the last failure.
+	// baking does: "", "baking <release> since <time>", or "bake of <release> failed <time>",
+	// with the provider's answer in BakeError.
 	Image        string     `json:"image,omitempty"`
 	Bake         string     `json:"bake,omitempty"`
+	BakeError    string     `json:"bake_error,omitempty"`
 	BackoffUntil *time.Time `json:"backoff_until,omitempty"` // after failures to start a worker
 	LastError    string     `json:"last_error,omitempty"`
 }

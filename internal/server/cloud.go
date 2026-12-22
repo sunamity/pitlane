@@ -233,7 +233,8 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 			case b.running:
 				ps.Bake = fmt.Sprintf("baking %s since %s", b.release, b.since.UTC().Format(time.RFC3339))
 			case b.err != "":
-				ps.Bake = fmt.Sprintf("bake of %s failed %s: %s", b.release, b.failed.UTC().Format(time.RFC3339), b.err)
+				ps.Bake = fmt.Sprintf("bake of %s failed %s", b.release, b.failed.UTC().Format(time.RFC3339))
+				ps.BakeError = b.err
 			}
 		}
 		if bo, ok := cs.backoff[p.Name]; ok && s.now().Before(bo.until) {

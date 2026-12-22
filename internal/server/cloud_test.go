@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -412,6 +414,27 @@ func TestCloudBakedImage(t *testing.T) {
 	}
 	if h.fake.Bakes != 1 {
 		t.Fatalf("baked again: %d", h.fake.Bakes)
+	}
+}
+
+// A failed bake is reported with the provider's answer, and workers fall back to installing at boot.
+func TestCloudBakeFailureShown(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick() // connects the fake; a "test" server bakes nothing
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.fake.BakeErr = errors.New("400 InvalidRequest: Validation failed for following fields: billing_info")
+	h.tick()
+	h.srv.cloud.bg.Wait()
+	st := h.tick()
+	p := st.Providers[0]
+	if !strings.Contains(p.Bake, "bake of v1.2.3 failed") || !strings.Contains(p.BakeError, "billing_info") {
+		t.Fatalf("bake status: %+v", p)
+	}
+	if !slices.ContainsFunc(st.Notes, func(n string) bool { return strings.Contains(n, "billing_info") }) {
+		t.Fatalf("notes: %q", st.Notes)
 	}
 }
 

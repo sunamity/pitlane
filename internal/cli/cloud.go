@@ -83,6 +83,15 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	for _, n := range st.Notes {
 		fmt.Fprintf(a.Stderr, "pitlane: note: %s\n", n)
 	}
+	// Errors last and on their own lines, so a failed bake or tick is not lost in the provider line.
+	for _, p := range st.Providers {
+		if p.BakeError != "" {
+			fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: %s: %s\n", p.Name, p.Bake, p.BakeError)
+		}
+	}
+	if st.LastError != "" {
+		fmt.Fprintf(a.Stderr, "pitlane: error: the last cloud tick failed: %s\n", st.LastError)
+	}
 	if len(st.Workers) == 0 {
 		return 0
 	}
