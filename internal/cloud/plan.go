@@ -50,9 +50,9 @@ func dur(s string, def time.Duration, what string) (time.Duration, error) {
 	if s == "" {
 		return def, nil
 	}
-	d, err := time.ParseDuration(s)
+	d, err := api.ParseDuration(s)
 	if err != nil || d < 0 {
-		return 0, fmt.Errorf("%s %q: want a duration like 5m", what, s)
+		return 0, fmt.Errorf("%s %q: want a duration like 5m or 1d", what, s)
 	}
 	return d, nil
 }

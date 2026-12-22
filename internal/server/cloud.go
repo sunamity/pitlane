@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -45,15 +46,16 @@ const (
 )
 
 type cloudState struct {
-	key    []byte
-	prefix string // starts every name this server makes at a provider
+	gcm    cipher.AEAD // seals credentials with cloud.key
+	prefix string      // starts every name this server makes at a provider
 
 	mu        sync.Mutex
 	conns     map[string]cloudConn // by provider name
 	backoff   map[string]backoff
 	bakes     map[string]*bake
-	images    map[string]string // provider -> ready image of this release
+	images    map[string]readyImage // provider -> its ready image
 	lastScale time.Time
+	lastPrune time.Time // only the loop's goroutine uses it
 	decision  string
 	decidedAt time.Time
 	lastErr   string
@@ -86,22 +88,23 @@ func newCloudState(dataDir string) (*cloudState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the cloud credential key: %w", err)
 	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
 	sum := sha256.Sum256(append([]byte("pitlane cloud prefix "), key...))
-	return &cloudState{key: key, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-",
-		conns: map[string]cloudConn{}, backoff: map[string]backoff{}, bakes: map[string]*bake{}, images: map[string]string{},
+	return &cloudState{gcm: gcm, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-",
+		conns: map[string]cloudConn{}, backoff: map[string]backoff{}, bakes: map[string]*bake{}, images: map[string]readyImage{},
 		every: cloudEvery}, nil
 }
 
 // seal encrypts a credential for org's provider; open reverses it.
 func (c *cloudState) seal(org, provider, plain string) (string, error) {
-	block, err := aes.NewCipher(c.key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
+	gcm := c.gcm
 	nonce := make([]byte, gcm.NonceSize())
 	rand.Read(nonce)
 	out := gcm.Seal(nonce, nonce, []byte(plain), []byte(org+"/"+provider))
@@ -113,14 +116,7 @@ func (c *cloudState) open(org, provider, sealed string) (string, error) {
 	if err != nil || !strings.HasPrefix(sealed, sealedPrefix) {
 		return "", errors.New("the stored credential is not sealed by this server")
 	}
-	block, err := aes.NewCipher(c.key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
+	gcm := c.gcm
 	if len(raw) < gcm.NonceSize() {
 		return "", errors.New("the stored credential is cut short")
 	}
@@ -173,10 +169,11 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 		if err := store.CheckLabels(p.Labels); err != nil {
 			return nil, err
 		}
-		if _, err := cloud.ParseProvider(*p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers); err != nil || cloud.BuiltinSizes(p.Kind) == nil {
-			if err == nil {
-				err = fmt.Errorf("unknown kind %q (known: %v)", p.Kind, cloud.Kinds())
-			}
+		offered := cloud.BuiltinSizes(p.Kind)
+		if offered == nil {
+			return nil, api.E(api.CodeBadRequest, "", "provider %s: unknown kind %q (known: %v)", p.Name, p.Kind, cloud.Kinds())
+		}
+		if _, err := cloud.ParseProvider(*p, offered, pol.MaxWorkers); err != nil {
 			return nil, api.E(api.CodeBadRequest, "", "provider %s: %v", p.Name, err)
 		}
 		// The kind's own settings, checked by making a connector (it makes no request).
@@ -225,7 +222,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 		out.DecidedAt = new(cs.decidedAt.UTC())
 	}
 	for _, p := range cfg.Providers {
-		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name]}
+		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image}
 		for _, w := range ws {
 			if w.Provider == p.Name && w.State != api.WorkerGone {
 				ps.Workers++
@@ -297,7 +294,11 @@ func (s *Server) cloudWorkerRemove(c *call) (any, error) {
 				if err != nil {
 					return nil, api.E(api.CodeBadRequest, "", "provider %s: %v", p.Name, err)
 				}
-				if err := s.removeWorker(ctx, org, conn, w, "removed by "+c.p.Name); err != nil {
+				byWorker, err := s.machinesByWorker(ctx, org)
+				if err != nil {
+					return nil, err
+				}
+				if err := s.removeWorker(ctx, org, conn, byWorker, w, "removed by "+c.p.Name); err != nil {
 					return nil, err
 				}
 				return s.cloudStatusOf(ctx, org)
@@ -388,14 +389,15 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		return err
 	}
 	var notes []string
-	if !strings.HasPrefix(s.opts.PublicURL, "https://") || !s.opts.PublicTLS {
+	canJoin := strings.HasPrefix(s.opts.PublicURL, "https://") && s.opts.PublicTLS
+	if !canJoin {
 		notes = append(notes, "workers join over the public TLS listener: set tls and an https public_url in serve.yaml")
 	}
 	provs := map[string]*liveProvider{}
 	for _, p := range cfg.Providers {
 		lp := &liveProvider{cfg: p}
 		if lp.conn, err = s.cloudConn(org, p); err == nil {
-			lp.pol, err = cloud.ParseProvider(p, lp.conn.Sizes(), pol.MaxWorkers)
+			lp.pol, err = cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)
 		}
 		if err == nil {
 			var vms []cloud.Worker
@@ -417,15 +419,9 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	ms, err := s.store.Machines(ctx, org)
+	byWorker, err := s.machinesByWorker(ctx, org)
 	if err != nil {
 		return err
-	}
-	byWorker := map[string]api.Machine{}
-	for _, m := range ms {
-		if m.CloudWorker != "" {
-			byWorker[m.CloudWorker] = m
-		}
 	}
 
 	// Reconcile the records with the providers and the machines.
@@ -436,6 +432,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			continue
 		}
 		known[w.Name] = true
+		was := w
 		lp := provs[w.Provider]
 		if lp == nil {
 			live = append(live, w) // its provider cannot be reached now: leave it be
@@ -456,7 +453,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			s.goneWorker(ctx, org, w, "gone at the provider")
 			continue
 		case exists && vm.State == cloud.StateFailed:
-			s.removeWorker(ctx, org, lp.conn, w, "failed at the provider")
+			s.removeWorker(ctx, org, lp.conn, byWorker, w, "failed at the provider")
 			s.backoffProvider(w.Provider, now, "worker "+w.Name+" failed at the provider")
 			continue
 		}
@@ -470,11 +467,11 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			ev = &api.Event{Type: api.EvCloudWorkerJoined, Actor: cloudActor, Machine: m.Name,
 				Data: map[string]any{"provider": w.Provider, "size": w.Size, "boot_s": w.BootS, "image": w.Image}}
 		case w.State == api.WorkerStarting && now.Sub(w.CreatedAt) > lp.pol.BootTimeout:
-			s.removeWorker(ctx, org, lp.conn, w, fmt.Sprintf("did not join within %s", lp.pol.BootTimeout))
+			s.removeWorker(ctx, org, lp.conn, byWorker, w, fmt.Sprintf("did not join within %s", lp.pol.BootTimeout))
 			s.backoffProvider(w.Provider, now, "worker "+w.Name+" did not join")
 			continue
 		case (w.State == api.WorkerJoined || w.State == api.WorkerDraining) && !joined:
-			s.removeWorker(ctx, org, lp.conn, w, "its machine was removed")
+			s.removeWorker(ctx, org, lp.conn, byWorker, w, "its machine was removed")
 			continue
 		}
 		if joined {
@@ -489,15 +486,17 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 				w.IdleSince = new(now)
 			}
 		}
-		if err := s.store.PutCloudWorker(ctx, org, w, ev); err != nil {
-			return err
+		if ev != nil || !reflect.DeepEqual(was, w) {
+			if err := s.store.PutCloudWorker(ctx, org, w, ev); err != nil {
+				return err
+			}
 		}
 		live = append(live, w)
 	}
 	// Orphans: a VM with this server's prefix and no live record (a bake VM is the bake's).
 	for _, lp := range provs {
 		for name, vm := range lp.vms {
-			if known[name] || strings.HasPrefix(name, s.cloud.prefix+"bake-") || vm.State == cloud.StateGone {
+			if known[name] || strings.HasPrefix(name, s.cloud.prefix+cloud.BakeTag) || vm.State == cloud.StateGone {
 				continue
 			}
 			s.log.Warn("cloud: deleting a VM no worker record knows", "provider", lp.cfg.Name, "vm", name)
@@ -542,11 +541,13 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 		in.Workers = append(in.Workers, lw)
 	}
-	if in.Queue, err = s.cloudQueue(ctx, org, now, byWorker); err != nil {
-		return err
+	if !canJoin {
+		in.Providers = nil
 	}
-	if len(notes) > 0 && strings.HasPrefix(notes[0], "workers join") {
-		in.Providers = nil // no worker could join
+	if len(in.Providers) > 0 || len(in.Workers) > 0 { // else the queue changes nothing
+		if in.Queue, err = s.cloudQueue(ctx, org, now, byWorker); err != nil {
+			return err
+		}
 	}
 	plan := cloud.Decide(in)
 
@@ -568,7 +569,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	for _, d := range plan.Delete {
 		w := byName[d.Name]
 		if lp := provs[w.Provider]; lp != nil {
-			s.removeWorker(ctx, org, lp.conn, w, cmp.Or(w.Reason, d.Reason))
+			s.removeWorker(ctx, org, lp.conn, byWorker, w, cmp.Or(w.Reason, d.Reason))
 		}
 	}
 	for _, st := range plan.Start {
@@ -583,6 +584,10 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		s.cloud.mu.Unlock()
 	}
 	s.decided(plan.Why, notes)
+	if now.Sub(s.cloud.lastPrune) < time.Hour {
+		return nil
+	}
+	s.cloud.lastPrune = now
 	return s.store.PruneCloudWorkers(ctx, org, now.Add(-cloudKeep))
 }
 
@@ -663,14 +668,14 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 		CPUs: st.Size.CPUs, Memory: st.Size.Mem, CostPerHour: st.Size.CostPerHour, CreatedAt: now,
 		Reason: fmt.Sprintf("for %d queued jobs", len(st.Jobs))}
 	s.cloud.mu.Lock()
-	w.Image = s.cloud.images[lp.cfg.Name]
+	w.Image = s.cloud.images[lp.cfg.Name].image
 	s.cloud.mu.Unlock()
 	// The record first: a VM the provider made is never one the server does not know.
 	if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
 		return err
 	}
 	code := newSecret("plj_")
-	if err := s.store.CreateWorkerInvite(ctx, org, hashSecret(code), now.Add(lp.pol.BootTimeout+inviteSlack), nil, w.Name); err != nil {
+	if err := s.store.CreateWorkerInvite(ctx, org, hashSecret(code), now.Add(lp.pol.BootTimeout+inviteSlack), w.Name); err != nil {
 		return err
 	}
 	j := cloud.Join{Server: strings.TrimRight(s.opts.PublicURL, "/"), Pin: s.opts.ServerPin, Code: code, Name: w.Name,
@@ -678,10 +683,6 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 	script := cloud.InstallScript(j)
 	if w.Image != "" {
 		script = cloud.JoinScript(j)
-	}
-	if m := lp.conn.MaxScript(); m > 0 && len(script) > m {
-		s.goneWorker(ctx, org, w, "boot script too long")
-		return fmt.Errorf("the boot script is %d bytes, the provider takes %d", len(script), m)
 	}
 	vm, err := lp.conn.Provision(ctx, cloud.WorkerSpec{Name: w.Name, Size: w.Size, Image: w.Image, Script: script})
 	if err != nil {
@@ -696,24 +697,29 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 
 // removeWorker deletes a worker's VM, then its machine (requeueing what still ran there), and
 // records it gone.
-func (s *Server) removeWorker(ctx context.Context, org string, conn cloud.Provider, w api.CloudWorker, why string) error {
+func (s *Server) removeWorker(ctx context.Context, org string, conn cloud.Provider, byWorker map[string]api.Machine, w api.CloudWorker, why string) error {
 	if w.ID != "" {
 		if err := conn.Destroy(ctx, w.ID); err != nil {
 			return fmt.Errorf("deleting %s: %w", w.Name, err)
 		}
 	}
-	ms, err := s.store.Machines(ctx, org)
-	if err != nil {
-		return err
-	}
-	byWorker := map[string]api.Machine{}
-	for _, m := range ms {
-		if m.CloudWorker != "" {
-			byWorker[m.CloudWorker] = m
-		}
-	}
 	s.dropMachine(ctx, org, w.Name, byWorker)
 	return s.goneWorker(ctx, org, w, why)
+}
+
+// machinesByWorker is the org's cloud workers' machines by worker name.
+func (s *Server) machinesByWorker(ctx context.Context, org string) (map[string]api.Machine, error) {
+	ms, err := s.store.Machines(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]api.Machine{}
+	for _, m := range ms {
+		if m.CloudWorker != "" {
+			out[m.CloudWorker] = m
+		}
+	}
+	return out, nil
 }
 
 func (s *Server) dropMachine(ctx context.Context, org, worker string, byWorker map[string]api.Machine) {
@@ -733,21 +739,35 @@ func (s *Server) goneWorker(ctx context.Context, org string, w api.CloudWorker, 
 			"hours": hours, "cost": hours * w.CostPerHour, "boot_s": w.BootS}})
 }
 
+// readyImage is a provider's image for a release; the image string is the provider's own.
+type readyImage struct{ release, image string }
+
 // ensureImage keeps the provider's ready image for release known, and starts a bake where there
 // is none. It says why not, when it cannot.
 func (s *Server) ensureImage(ctx context.Context, org string, lp *liveProvider, release string, now time.Time) string {
 	s.cloud.mu.Lock()
 	ready := s.cloud.images[lp.cfg.Name]
+	var b bake
+	if p := s.cloud.bakes[lp.cfg.Name]; p != nil {
+		b = *p
+	}
 	s.cloud.mu.Unlock()
-	if strings.HasSuffix(ready, "@"+release) || strings.HasSuffix(ready, "@"+strings.ReplaceAll(release, "+", "-")) {
+	if ready.release == release && ready.image != "" {
 		return ""
+	}
+	// A running bake sets the image when done; after a failure the next try waits bakeRetry.
+	if b.release == release && b.running {
+		return ""
+	}
+	if b.release == release && b.err != "" && now.Sub(b.failed) < bakeRetry {
+		return fmt.Sprintf("provider %s: workers install at boot (slower): the last bake failed (%s)", lp.cfg.Name, b.err)
 	}
 	img, err := lp.conn.(cloud.Baker).Image(ctx, release)
 	if err != nil {
 		return fmt.Sprintf("provider %s: image: %v", lp.cfg.Name, err)
 	}
 	s.cloud.mu.Lock()
-	s.cloud.images[lp.cfg.Name] = img
+	s.cloud.images[lp.cfg.Name] = readyImage{release, img}
 	s.cloud.mu.Unlock()
 	if img != "" {
 		return ""
@@ -804,7 +824,7 @@ func (s *Server) startBake(org, provider string, conn cloud.Provider, force bool
 			b.err, b.failed = err.Error(), s.now()
 			data["error"] = err.Error()
 		} else {
-			cs.images[provider] = img
+			cs.images[provider] = readyImage{release, img}
 			data["image"] = img
 		}
 		cs.mu.Unlock()

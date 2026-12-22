@@ -170,7 +170,7 @@ type Store interface {
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
 	// CreateWorkerInvite is an invite for the cloud worker worker: the machine that joins with
 	// it carries Machine.CloudWorker. It emits no machine.invited (cloud.worker_started tells).
-	CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, worker string) error
+	CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, worker string) error
 	Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error)
 	// TailnetKey counts a Tailscale auth key for an unused, unexpired invite and emits
 	// machine.tailnet_key; at most max per invite (busy past it), invite_invalid for an unknown,

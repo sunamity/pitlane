@@ -2,12 +2,9 @@ package cli
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -128,21 +125,9 @@ func (a *App) cloudConfigSet(ctx context.Context, args []string) int {
 	if !ok {
 		return code
 	}
-	var b []byte
-	var err error
-	if pos[0] == "-" {
-		b, err = io.ReadAll(a.Stdin)
-	} else {
-		b, err = os.ReadFile(pos[0])
-	}
-	if err != nil {
-		return a.usageErr(cf, "%v", err)
-	}
 	var cfg api.CloudConfig
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
-		return a.usageErr(cf, "%s: %v", pos[0], err)
+	if err := a.readJSONArg(pos[0], &cfg); err != nil {
+		return a.usageErr(cf, "%v", err)
 	}
 	return a.putCloudConfig(ctx, cf, cfg, "cloud config saved")
 }

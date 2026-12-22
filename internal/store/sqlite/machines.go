@@ -177,19 +177,20 @@ func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.M
 	return s.export(org, v, s.now(), store.MinFreeDisk(set)), nil
 }
 
-func (s *Store) CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, worker string) error {
-	return s.tx(ctx, func(t *txn) error {
-		_, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by, cloud_worker) VALUES (?, ?, ?, ?, ?, ?)`,
-			hash, org, ms(expires), toJSON(emptyIfNil(labels)), "cloud", worker)
-		return err
-	})
+func (s *Store) CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, worker string) error {
+	return s.tx(ctx, func(t *txn) error { return insertInvite(ctx, t, org, hash, expires, nil, "cloud", worker) })
+}
+
+func insertInvite(ctx context.Context, t *txn, org, hash string, expires time.Time, labels []string, actor, worker string) error {
+	_, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by, cloud_worker) VALUES (?, ?, ?, ?, ?, ?)`,
+		hash, org, ms(expires), toJSON(emptyIfNil(labels)), actor, worker)
+	return err
 }
 
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
 	labels = emptyIfNil(labels)
 	return s.tx(ctx, func(t *txn) error {
-		if _, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by) VALUES (?, ?, ?, ?, ?)`,
-			hash, org, ms(expires), toJSON(labels), actor); err != nil {
+		if err := insertInvite(ctx, t, org, hash, expires, labels, actor, ""); err != nil {
 			return err
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineInvited, Actor: actor,

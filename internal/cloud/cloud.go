@@ -13,9 +13,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -58,10 +59,6 @@ type Worker struct {
 
 // Provider is a connector to one provider account.
 type Provider interface {
-	// Sizes are the sizes it offers, smallest first.
-	Sizes() []Size
-	// MaxScript is the longest boot script it can pass (0: no limit).
-	MaxScript() int
 	// Provision starts a worker. It returns once the provider accepted it; the worker boots on.
 	Provision(ctx context.Context, spec WorkerSpec) (Worker, error)
 	// Status returns one worker; one the provider does not know is StateGone, not an error.
@@ -81,6 +78,10 @@ type Baker interface {
 	// deletes it. It blocks until the image is ready, minutes; ctx bounds it.
 	Bake(ctx context.Context, release, script string) (string, error)
 }
+
+// BakeTag follows Config.Prefix in the name of a VM a Baker makes; the server leaves such VMs to
+// the bake rather than deleting them as orphans.
+const BakeTag = "bake-"
 
 // Markers a bake script prints on the serial console.
 const (
@@ -104,36 +105,27 @@ var ErrNotFound = errors.New("not found")
 // Factory makes a connector.
 type Factory func(Config) (Provider, error)
 
-var (
-	mu        sync.Mutex
-	factories = map[string]Factory{}
-	sizes     = map[string]func() []Size{}
-)
+type kind struct {
+	f     Factory
+	sizes func() []Size
+}
 
-// Register adds a kind. builtin lists its sizes for validation without a credential.
-func Register(kind string, f Factory, builtin func() []Size) {
-	mu.Lock()
-	defer mu.Unlock()
-	factories[kind], sizes[kind] = f, builtin
+// kinds is filled by Register from init functions only, so it needs no lock.
+var kinds = map[string]kind{}
+
+// Register adds a kind: its factory, and its sizes, smallest first. Call it from init.
+func Register(name string, f Factory, sizes func() []Size) {
+	kinds[name] = kind{f, sizes}
 }
 
 // Kinds lists the registered kinds.
 func Kinds() []string {
-	mu.Lock()
-	defer mu.Unlock()
-	var out []string
-	for k := range factories {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(kinds))
 }
 
 // New makes a connector of cfg.Provider.Kind.
 func New(cfg Config) (Provider, error) {
-	mu.Lock()
-	f := factories[cfg.Provider.Kind]
-	mu.Unlock()
+	f := kinds[cfg.Provider.Kind].f
 	if f == nil {
 		return nil, fmt.Errorf("unknown kind %q (known: %v)", cfg.Provider.Kind, Kinds())
 	}
@@ -144,14 +136,12 @@ func New(cfg Config) (Provider, error) {
 }
 
 // BuiltinSizes lists a kind's sizes as it offers them, nil for an unknown kind.
-func BuiltinSizes(kind string) []Size {
-	mu.Lock()
-	f := sizes[kind]
-	mu.Unlock()
-	if f == nil {
+func BuiltinSizes(name string) []Size {
+	k, ok := kinds[name]
+	if !ok {
 		return nil
 	}
-	return f()
+	return k.sizes()
 }
 
 // SelectSizes applies a provider's sizes setting to what its kind offers: only the sizes named
@@ -162,12 +152,7 @@ func SelectSizes(offered []Size, want []api.CloudSize) ([]Size, error) {
 	}
 	var out []Size
 	for _, w := range want {
-		i := -1
-		for k, s := range offered {
-			if s.Name == w.Name {
-				i = k
-			}
-		}
+		i := slices.IndexFunc(offered, func(s Size) bool { return s.Name == w.Name })
 		if i < 0 {
 			var names []string
 			for _, s := range offered {

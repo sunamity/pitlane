@@ -229,8 +229,8 @@ func TestShellQuote(t *testing.T) {
 		"x&y;z":                              "'x&y;z'",
 		"":                                   "''",
 	} {
-		if got := shellQuote(in); got != want {
-			t.Errorf("shellQuote(%q) = %s, want %s", in, got, want)
+		if got := api.ShellQuote(in); got != want {
+			t.Errorf("api.ShellQuote(%q) = %s, want %s", in, got, want)
 		}
 	}
 }

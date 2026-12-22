@@ -69,9 +69,6 @@ func Get(credential string) *Fake {
 	return fakes[credential]
 }
 
-func (f *Fake) Sizes() []cloud.Size { return Sizes() }
-func (f *Fake) MaxScript() int      { return 2000 }
-
 func (f *Fake) Provision(ctx context.Context, s cloud.WorkerSpec) (cloud.Worker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -82,7 +79,7 @@ func (f *Fake) Provision(ctx context.Context, s cloud.WorkerSpec) (cloud.Worker,
 	if !strings.HasPrefix(s.Name, f.Prefix) {
 		return cloud.Worker{}, fmt.Errorf("name %q lacks prefix %q", s.Name, f.Prefix)
 	}
-	if len(s.Script) > f.MaxScript() {
+	if len(s.Script) > 2000 {
 		return cloud.Worker{}, fmt.Errorf("script too long")
 	}
 	f.n++

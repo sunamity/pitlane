@@ -83,7 +83,6 @@ type Conn struct {
 	bake                          bool
 	prefix                        string
 	http                          *http.Client
-	sizes                         []cloud.Size
 	pubKey                        string
 	// Poll is how often Bake checks progress; tests shorten it.
 	Poll time.Duration
@@ -113,10 +112,6 @@ func New(cfg cloud.Config) (cloud.Provider, error) {
 	if !validName.MatchString(c.prefix + "x") {
 		return nil, fmt.Errorf("ubicloud: name prefix %q: want lowercase letters, digits and -", c.prefix)
 	}
-	var err error
-	if c.sizes, err = cloud.SelectSizes(Sizes(), cfg.Provider.Sizes); err != nil {
-		return nil, fmt.Errorf("ubicloud: %w", err)
-	}
 	// Ubicloud wants an SSH key per VM. Nobody holds this one's private half, so nobody can log
 	// in; the firewall admits nothing inbound anyway.
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -136,9 +131,6 @@ func sshEd25519(pub ed25519.PublicKey) string {
 	}
 	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(b.Bytes()) + " pitlane-worker"
 }
-
-func (c *Conn) Sizes() []cloud.Size { return c.sizes }
-func (c *Conn) MaxScript() int      { return MaxScript }
 
 // vm is the API's VM.
 type vm struct {
@@ -395,7 +387,7 @@ func (c *Conn) Bake(ctx context.Context, release, script string) (string, error)
 	ver := version(release)
 	var suffix [4]byte
 	rand.Read(suffix[:])
-	name := fmt.Sprintf("%sbake-%x", c.prefix, suffix)
+	name := fmt.Sprintf("%s%s%x", c.prefix, cloud.BakeTag, suffix)
 	v, err := c.create(ctx, name, bakeSize, "", script)
 	if err != nil {
 		return "", fmt.Errorf("bake VM: %w", err)
