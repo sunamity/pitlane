@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -315,6 +316,44 @@ func TestCloudWorkerMarked(t *testing.T) {
 	}
 	if len(ms) != 2 || marks[name] != name || marks["base"] != "" {
 		t.Fatalf("machines: %+v", marks)
+	}
+}
+
+// With both polling, a fresh job goes to the org's own machine, never the cloud worker (the
+// tier holds for hold_max after the job is queued).
+func TestCloudBasePreferred(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.clk.Add(cloud.DefaultScaleUpAfter)
+	ctok := h.joinWorker(live(h.tick())[0].Name)
+	var jobs []api.Job
+	h.call("GET", "/v1/jobs?state=queued", h.admin, nil, &jobs)
+	for _, j := range jobs {
+		h.call("POST", "/v1/jobs/"+j.ID+"/cancel", h.admin, map[string]any{}, &map[string]any{})
+	}
+	var inv api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+	var base api.JoinResult
+	h.call("POST", "/v1/machines/join", "", api.JoinRequest{Code: inv.Code, Name: "base", Budget: api.Budget{CPUs: 4, Memory: "8GiB"},
+		Platform: "linux/amd64", Version: "test"}, &base)
+
+	poll := func(tok string, budget api.BudgetUpdate) <-chan int {
+		got := make(chan int, 1)
+		go func() {
+			resp, _ := h.do("POST", "/v1/machine/lease", tok, api.LeaseRequest{Budget: budget, WaitMs: 3000, Running: []string{}})
+			got <- resp.StatusCode
+		}()
+		return got
+	}
+	b := poll(base.Token, api.BudgetUpdate{CPUs: 4, Memory: "8GiB"})
+	c := poll(ctok, api.BudgetUpdate{CPUs: 4, Memory: "12GiB"})
+	time.Sleep(300 * time.Millisecond) // both are waiting
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	if code := <-b; code != http.StatusOK {
+		t.Fatalf("the base machine: %d, want a lease", code)
+	}
+	if code := <-c; code != http.StatusNoContent {
+		t.Fatalf("the cloud worker: %d, want none", code)
 	}
 }
 
