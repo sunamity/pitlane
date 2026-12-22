@@ -12,7 +12,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 )
 
-const cloudUsage = `Usage: pitlane cloud                          overflow workers, the last decision and the boot time
+const cloudUsage = `Usage: pitlane cloud                          overflow workers, the last decision and boot times
        pitlane cloud config                   print the config (JSON; credentials show only as set)
        pitlane cloud config set FILE          replace it (JSON; - reads stdin; a provider without credential keeps its own)
        pitlane cloud credential PROVIDER      set the provider's API token, read from stdin
@@ -64,7 +64,9 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	if st.Decision != "" {
 		fmt.Fprintf(a.Stdout, "decision: %s\n", st.Decision)
 	}
-	fmt.Fprintf(a.Stdout, "boot estimate: %.0fs\n", st.BootS)
+	if st.BootS > 0 {
+		fmt.Fprintf(a.Stdout, "median boot: %s\n", secs(st.BootS))
+	}
 	for _, p := range st.Providers {
 		fmt.Fprintf(a.Stdout, "provider %s (%s): %d workers, image %s", p.Name, p.Kind, p.Workers, dash(p.Image))
 		if p.Bake != "" {

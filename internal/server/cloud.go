@@ -217,7 +217,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	out := api.CloudStatus{Enabled: cfg.Enabled, Workers: ws, Decision: cs.decision, LastError: cs.lastErr,
-		Notes: slices.Clone(cs.notes), BootS: bootEstimate(ws).Seconds(), Providers: []api.ProviderStatus{}}
+		Notes: slices.Clone(cs.notes), BootS: medianBoot(ws).Seconds(), Providers: []api.ProviderStatus{}}
 	if !cs.decidedAt.IsZero() {
 		out.DecidedAt = new(cs.decidedAt.UTC())
 	}
@@ -618,8 +618,8 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 	return out, nil
 }
 
-// bootEstimate is the median creation-to-join time of the latest workers, DefaultBoot without any.
-func bootEstimate(ws []api.CloudWorker) time.Duration {
+// medianBoot is the median creation-to-join time of the latest workers, 0 without any.
+func medianBoot(ws []api.CloudWorker) time.Duration {
 	var boots []float64
 	for _, w := range ws { // newest first
 		if w.BootS > 0 {
@@ -630,7 +630,7 @@ func bootEstimate(ws []api.CloudWorker) time.Duration {
 		}
 	}
 	if len(boots) == 0 {
-		return cloud.DefaultBoot
+		return 0
 	}
 	slices.Sort(boots)
 	return time.Duration(boots[len(boots)/2] * float64(time.Second))

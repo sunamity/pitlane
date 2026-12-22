@@ -13,13 +13,10 @@ import (
 // Defaults of api.CloudConfig and api.CloudProvider.
 const (
 	DefaultMaxWorkers  = 2
-	DefaultWaitExceeds = time.Hour
 	DefaultCooldown    = 3 * time.Minute
 	DefaultMinLifetime = 10 * time.Minute
 	DefaultIdleTimeout = 10 * time.Minute
 	DefaultBootTimeout = 10 * time.Minute
-	// DefaultBoot is the boot time assumed before any worker was measured: creation to join.
-	DefaultBoot = 90 * time.Second
 )
 
 // Policy is an org's config with defaults applied and durations parsed (Policy of CloudConfig).
@@ -59,11 +56,8 @@ func dur(s string, def time.Duration, what string) (time.Duration, error) {
 func ParsePolicy(c api.CloudConfig) (Policy, error) {
 	p := Policy{MaxWorkers: cmp.Or(c.MaxWorkers, DefaultMaxWorkers)}
 	var err error
-	if p.WaitExceeds, err = dur(c.ScaleUpWhenWaitExceeds, DefaultWaitExceeds, "scale_up_when_wait_exceeds"); err != nil {
+	if p.WaitExceeds, err = c.WaitExceeds(); err != nil {
 		return p, err
-	}
-	if p.WaitExceeds <= 0 {
-		return p, fmt.Errorf("scale_up_when_wait_exceeds must be positive")
 	}
 	if p.Cooldown, err = dur(c.Cooldown, DefaultCooldown, "cooldown"); err != nil {
 		return p, err
@@ -167,9 +161,9 @@ type Plan struct {
 //
 // Scale up: a queued job counts as demand when it is an overflow job (no machine of the org's own
 // is predicted to start it within scale_up_when_wait_exceeds) and some provider could run it
-// (its requires among the provider's labels, its cost within a size). Demand first fills the room of workers that are starting or have
-// room; the rest is packed onto new workers, each the smallest size that holds its jobs. No
-// scale-up within cooldown of the last, nor past any cap.
+// (its requires among the provider's labels, its cost within a size). Demand first fills the
+// room of workers that are starting or have room; the rest is packed onto new workers, each the
+// smallest size that holds its jobs. No scale-up within cooldown of the last, nor past any cap.
 //
 // Scale down: a worker with no job for its provider's idle_timeout, older than min_lifetime, is
 // drained, unless demand waits that it could take; a drained worker with no job is deleted. A

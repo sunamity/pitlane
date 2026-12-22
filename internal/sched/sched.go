@@ -207,8 +207,10 @@ type State struct {
 	// making is every queued job some preemption is making room for.
 	served map[string]string
 	making map[string]bool
-	// overflow is Overflow, computed in prepare when a provisioned machine is there.
+	// overflow is Overflow, computed when first needed: by a provisioned machine that could
+	// otherwise take a job, or by a caller.
 	overflow map[string]bool
+	waits    map[string]Wait // Explain's result
 }
 
 // Decision is what a polling machine gets.
@@ -272,9 +274,6 @@ func (s *State) prepare() {
 	s.pos = make(map[string]int, len(out))
 	for i, j := range out {
 		s.pos[j.ID] = i
-	}
-	if slices.ContainsFunc(s.Machines, func(m Machine) bool { return m.Provisioned }) {
-		s.overflow = s.Overflow()
 	}
 	s.onlyFit, s.onlyOn = map[string]string{}, map[string][]Job{}
 	for _, j := range out {
@@ -423,7 +422,7 @@ func (s *State) everFits(m *Machine, j Job) bool {
 
 // may is j.May(m), and for a provisioned machine also that j is an overflow job.
 func (s *State) may(m *Machine, j Job) bool {
-	return j.May(m) && (!m.Provisioned || s.Policy.OverflowAfter <= 0 || s.overflow[j.ID])
+	return j.May(m) && (!m.Provisioned || s.Policy.OverflowAfter <= 0 || s.Overflow()[j.ID])
 }
 
 // Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter): those that no
@@ -434,23 +433,25 @@ func (s *State) Overflow() map[string]bool {
 	if s.Policy.OverflowAfter <= 0 || s.overflow != nil {
 		return s.overflow
 	}
-	own := &State{Now: s.Now, Queue: s.Queue, Fair: s.Fair, Policy: s.Policy}
-	own.Policy.OverflowAfter = 0
-	for _, m := range s.Machines {
-		if !m.Provisioned {
-			own.Machines = append(own.Machines, m)
+	own := s // without provisioned machines, its own prediction
+	if slices.ContainsFunc(s.Machines, func(m Machine) bool { return m.Provisioned }) {
+		own = &State{Now: s.Now, Queue: s.Queue, Fair: s.Fair, Policy: s.Policy}
+		for _, m := range s.Machines {
+			if !m.Provisioned {
+				own.Machines = append(own.Machines, m)
+			}
 		}
 	}
 	waits := own.Explain()
-	out := map[string]bool{}
+	s.overflow = map[string]bool{}
 	for _, j := range own.order {
-		able := slices.ContainsFunc(own.Machines, func(m Machine) bool { return own.everFits(&m, j) })
+		able := own.anyOnline(func(m *Machine) bool { return own.everFits(m, j) })
 		w := waits[j.ID]
 		if !able || !w.Start.IsZero() && w.Start.Sub(s.Now) > s.Policy.OverflowAfter {
-			out[j.ID] = true
+			s.overflow[j.ID] = true
 		}
 	}
-	return out
+	return s.overflow
 }
 
 // classOpen reports whether j's class may start on some machine that could take it: no limit,

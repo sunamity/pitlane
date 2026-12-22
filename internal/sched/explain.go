@@ -22,12 +22,15 @@ type Wait struct {
 // maxPlan caps how many queued jobs get a predicted start; the rest get a reason only.
 const maxPlan = 200
 
-// Explain returns a Wait for every queued job. It agrees with Pick: a job is "starting" only if
+// Explain returns a Wait for every queued job (computed once per State). It agrees with Pick: a job is "starting" only if
 // some machine would pick it now. Predicted starts use the live scheduler's accounting: the
 // shadow time for the head job; for the others, in serving order, the earliest time a machine has
 // room for them (roomAt) once the running jobs and the jobs placed before them end, each placed
 // job counted for its p90 (its timeout when unknown).
 func (s *State) Explain() map[string]Wait {
+	if s.waits != nil {
+		return s.waits
+	}
 	s.prepare()
 	picks := map[string]Job{} // machine -> the job it would pick now
 	for i := range s.Machines {
@@ -83,6 +86,7 @@ func (s *State) Explain() map[string]Wait {
 		}
 		out[j.ID] = w
 	}
+	s.waits = out
 	return out
 }
 

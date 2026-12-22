@@ -139,7 +139,6 @@ func TestCloudConfigCredential(t *testing.T) {
 func TestCloudWorkerLifecycle(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(2, api.Cost{CPUs: 1, Memory: "2GiB"}) // no machine of the org's own: overflow at once
-	h.clk.Add(2 * time.Minute)
 	st := h.tick()
 	ws := live(st)
 	if len(ws) != 1 || ws[0].Size != "small" || ws[0].State != api.WorkerStarting || !strings.Contains(st.Decision, "starting small on fake1 for 2 jobs") {
@@ -209,7 +208,6 @@ func TestCloudWorkerLifecycle(t *testing.T) {
 func TestCloudIdleScaleDown(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(2 * time.Minute)
 	name := live(h.tick())[0].Name
 	h.joinWorker(name)
 	// The job goes away before the worker takes it.
@@ -242,7 +240,6 @@ func TestCloudIdleScaleDown(t *testing.T) {
 func TestCloudBootTimeoutOrphansBackoff(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(2 * time.Minute)
 	name := live(h.tick())[0].Name
 	h.fake.Add(h.srv.cloud.prefix + "wstray1")
 	h.fake.Add("someone-elses-vm")
@@ -303,7 +300,6 @@ func TestCloudOffAndNoTLS(t *testing.T) {
 func TestCloudWorkerMarked(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(2 * time.Minute)
 	name := live(h.tick())[0].Name
 	h.joinWorker(name)
 	var inv api.InviteResult
@@ -326,7 +322,6 @@ func TestCloudWorkerMarked(t *testing.T) {
 func TestCloudBasePreferred(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(2 * time.Minute)
 	ctok := h.joinWorker(live(h.tick())[0].Name)
 	var jobs []api.Job
 	h.call("GET", "/v1/jobs?state=queued", h.admin, nil, &jobs)
@@ -406,7 +401,6 @@ func TestCloudBakedImage(t *testing.T) {
 		t.Fatalf("bakes: %d", h.fake.Bakes)
 	}
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(2 * time.Minute)
 	st := h.tick()
 	if st.Providers[0].Image != "img@v1.2.3" {
 		t.Fatalf("image: %+v", st.Providers)

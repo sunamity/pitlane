@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // CloudConfig is an org's cloud overflow settings (cloud.config_get, cloud.config_put): the
 // providers the server may start workers with when the queue backs up, and the rules for when.
@@ -117,9 +120,24 @@ type CloudStatus struct {
 	// standard-8 on ubicloud" or "1 job waits; the org's machines start it within scale_up_when_wait_exceeds (1h0m0s)".
 	Decision  string     `json:"decision,omitempty"`
 	DecidedAt *time.Time `json:"decided_at,omitempty"`
-	BootS     float64    `json:"boot_estimate_s"` // the boot time the loop assumes: the recent median, or a default
+	BootS     float64    `json:"boot_median_s,omitempty"` // the median creation-to-join time of the latest workers
 	LastError string     `json:"last_error,omitempty"`
 	Notes     []string   `json:"notes,omitempty"` // config problems, e.g. no credential
+}
+
+// DefaultWaitExceeds is scale_up_when_wait_exceeds by default.
+const DefaultWaitExceeds = time.Hour
+
+// WaitExceeds is scale_up_when_wait_exceeds, parsed, its default applied.
+func (c CloudConfig) WaitExceeds() (time.Duration, error) {
+	if c.ScaleUpWhenWaitExceeds == "" {
+		return DefaultWaitExceeds, nil
+	}
+	d, err := ParseDuration(c.ScaleUpWhenWaitExceeds)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("scale_up_when_wait_exceeds %q: want a positive duration like 1h", c.ScaleUpWhenWaitExceeds)
+	}
+	return d, nil
 }
 
 // ProviderStatus is one provider in cloud.status.
