@@ -103,7 +103,7 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 	}
 	var labelled []*Machine
 	for _, m := range online {
-		if j.May(m) {
+		if s.may(m, j) {
 			labelled = append(labelled, m)
 		}
 	}
@@ -202,7 +202,7 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 func (s *State) heldBack(j Job) string {
 	for k := range s.Machines {
 		m := &s.Machines[k]
-		if m.State != Active || !j.May(m) || !fitsIn(s.capacity(m), j.Need) {
+		if m.State != Active || !s.may(m, j) || !fitsIn(s.capacity(m), j.Need) {
 			continue
 		}
 		if d := m.DiskShort; d != nil {

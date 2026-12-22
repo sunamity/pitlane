@@ -530,6 +530,10 @@ type Job struct {
 	EstimatedStart *time.Time `json:"estimated_start,omitempty"`
 	// EstimatedMachine is where it is predicted to start (with EstimatedStart).
 	EstimatedMachine string `json:"estimated_machine,omitempty"`
+	// Overflow is set while cloud workers are on and no machine of the org's own is predicted
+	// to start it within scale_up_when_wait_exceeds (or none could run it): a cloud worker may
+	// take it.
+	Overflow bool `json:"overflow,omitempty"`
 	// SchedCost is what the scheduler counts the job as taking: min(declared, estimate), with a
 	// floor. Frozen when the job is leased; the container limit stays the declared cost.
 	SchedCost *Resources `json:"sched_cost,omitempty"`

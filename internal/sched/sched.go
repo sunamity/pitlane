@@ -107,9 +107,9 @@ type Machine struct {
 	// Waiting is set while the machine has an open lease poll.
 	Waiting bool
 	Warm    map[string]bool // projects it ran recently (cache warmth)
-	// Provisioned is set for a worker the server started at a cloud provider for overflow: a
-	// machine of the org's own stands above it for every job (machine choice), so it takes only
-	// what the org's machines leave.
+	// Provisioned is set for a worker the server started at a cloud provider for overflow. It
+	// takes only overflow jobs (Policy.OverflowAfter), and a machine of the org's own stands
+	// above it for every job (machine choice).
 	Provisioned bool
 	Running     []Running
 	// HostMem is the memory its host has available by its latest fresh sample, everything
@@ -181,6 +181,10 @@ type Policy struct {
 	PreemptAfter  time.Duration  // 0: no preemption
 	Backfill      bool           // duration-aware (EASY) backfill
 	HostMemory    bool           // a job's memory must also fit what the host has left (HostMem)
+	// OverflowAfter makes a job an overflow job when no machine of the org's own (not
+	// Provisioned) is predicted to start it within this long, or none could ever run it.
+	// Provisioned machines take only overflow jobs. 0: no overflow (cloud workers are off).
+	OverflowAfter time.Duration
 }
 
 // State is a snapshot to decide from. Build it, then call its methods; do not change it after
@@ -203,6 +207,8 @@ type State struct {
 	// making is every queued job some preemption is making room for.
 	served map[string]string
 	making map[string]bool
+	// overflow is Overflow, computed in prepare when a provisioned machine is there.
+	overflow map[string]bool
 }
 
 // Decision is what a polling machine gets.
@@ -266,6 +272,9 @@ func (s *State) prepare() {
 	s.pos = make(map[string]int, len(out))
 	for i, j := range out {
 		s.pos[j.ID] = i
+	}
+	if slices.ContainsFunc(s.Machines, func(m Machine) bool { return m.Provisioned }) {
+		s.overflow = s.Overflow()
 	}
 	s.onlyFit, s.onlyOn = map[string]string{}, map[string][]Job{}
 	for _, j := range out {
@@ -374,7 +383,7 @@ func (s *State) fits(m *Machine, j Job) bool {
 
 // fitsBudget is fits without the host: Pitlane's own accounting only.
 func (s *State) fitsBudget(m *Machine, j Job) bool {
-	return m.State == Active && j.May(m) && m.hasSlot(len(m.Running)) &&
+	return m.State == Active && s.may(m, j) && m.hasSlot(len(m.Running)) &&
 		fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
 }
 
@@ -409,7 +418,39 @@ func (s *State) hostRoom(m *Machine) (room int64, ok bool) {
 
 // everFits reports whether m could take j once idle: active, online, labels, budget.
 func (s *State) everFits(m *Machine, j Job) bool {
-	return m.State == Active && m.Online && j.May(m) && fitsIn(s.capacity(m), j.Need)
+	return m.State == Active && m.Online && s.may(m, j) && fitsIn(s.capacity(m), j.Need)
+}
+
+// may is j.May(m), and for a provisioned machine also that j is an overflow job.
+func (s *State) may(m *Machine, j Job) bool {
+	return j.May(m) && (!m.Provisioned || s.Policy.OverflowAfter <= 0 || s.overflow[j.ID])
+}
+
+// Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter): those that no
+// machine of the org's own is predicted to start within OverflowAfter, by the same prediction
+// Explain gives with the provisioned machines left out, or that none of them could ever run. A
+// job without a prediction that one of them could run is not one. Nil when OverflowAfter is 0.
+func (s *State) Overflow() map[string]bool {
+	if s.Policy.OverflowAfter <= 0 || s.overflow != nil {
+		return s.overflow
+	}
+	own := &State{Now: s.Now, Queue: s.Queue, Fair: s.Fair, Policy: s.Policy}
+	own.Policy.OverflowAfter = 0
+	for _, m := range s.Machines {
+		if !m.Provisioned {
+			own.Machines = append(own.Machines, m)
+		}
+	}
+	waits := own.Explain()
+	out := map[string]bool{}
+	for _, j := range own.order {
+		able := slices.ContainsFunc(own.Machines, func(m Machine) bool { return own.everFits(&m, j) })
+		w := waits[j.ID]
+		if !able || !w.Start.IsZero() && w.Start.Sub(s.Now) > s.Policy.OverflowAfter {
+			out[j.ID] = true
+		}
+	}
+	return out
 }
 
 // classOpen reports whether j's class may start on some machine that could take it: no limit,

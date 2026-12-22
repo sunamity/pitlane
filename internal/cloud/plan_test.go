@@ -23,11 +23,12 @@ func testSizes() []Size {
 func input(queue ...Need) Input {
 	pol, _ := ParsePolicy(api.CloudConfig{MaxWorkers: 3})
 	pp, _ := ParseProvider(api.CloudProvider{Name: "ubi"}, testSizes(), pol.MaxWorkers)
-	return Input{Now: t0, Policy: pol, Providers: []ProviderPolicy{pp}, Queue: queue, Boot: 90 * time.Second}
+	return Input{Now: t0, Policy: pol, Providers: []ProviderPolicy{pp}, Queue: queue}
 }
 
-func job(id string, cpus float64, memGiB int64, waited time.Duration) Need {
-	return Need{ID: id, CPUs: cpus, Mem: memGiB * gib, Waited: waited}
+// job is an overflow job: the org's own machines are not predicted to start it within the hour.
+func job(id string, cpus float64, memGiB int64) Need {
+	return Need{ID: id, CPUs: cpus, Mem: memGiB * gib, Overflow: true}
 }
 
 func sizesOf(p Plan) []string {
@@ -40,7 +41,7 @@ func sizesOf(p Plan) []string {
 
 // Jobs are packed onto as few workers as fit, each the smallest size that holds its jobs.
 func TestDecidePacksAndRightSizes(t *testing.T) {
-	in := input(job("a", 2, 4, 5*time.Minute), job("b", 1, 2, 5*time.Minute), job("c", 1, 2, 5*time.Minute))
+	in := input(job("a", 2, 4), job("b", 1, 2), job("c", 1, 2))
 	p := Decide(in)
 	if got := strings.Join(sizesOf(p), ","); got != "s4" {
 		t.Fatalf("one s4 for 4 cpus / 8GiB: got %q (%s)", got, p.Why)
@@ -49,39 +50,33 @@ func TestDecidePacksAndRightSizes(t *testing.T) {
 		t.Fatalf("all three packed: %+v", p.Start)
 	}
 	// One small job: the smallest size.
-	if got := strings.Join(sizesOf(Decide(input(job("a", 1, 1, 5*time.Minute)))), ","); got != "s2" {
+	if got := strings.Join(sizesOf(Decide(input(job("a", 1, 1)))), ","); got != "s2" {
 		t.Fatalf("smallest for a small job: %q", got)
 	}
 	// More than the largest holds: a second worker, right-sized too.
-	in = input(job("a", 6, 20, 5*time.Minute), job("b", 4, 8, 5*time.Minute))
+	in = input(job("a", 6, 20), job("b", 4, 8))
 	if got := strings.Join(sizesOf(Decide(in)), ","); got != "s8,s4" {
 		t.Fatalf("two workers: %q", got)
 	}
 }
 
-// Hysteresis: a job must wait scale_up_after (unless a burst), not start sooner on a machine
-// there is than a worker boots, and no scale-up within cooldown or past max_workers.
+// Only overflow jobs count: one the org's own machines are predicted to start within
+// scale_up_when_wait_exceeds starts no worker, however long it waited or how many wait. No
+// scale-up within cooldown either.
 func TestDecideHysteresis(t *testing.T) {
-	if p := Decide(input(job("a", 1, 1, 30*time.Second))); len(p.Start) != 0 || !strings.Contains(p.Why, "below scale_up_after") {
-		t.Fatalf("a fresh job starts a worker: %+v", p)
+	var soon []Need
+	for i := range 10 {
+		n := job(string(rune('a'+i)), 1, 1)
+		n.Overflow = false
+		soon = append(soon, n)
 	}
-	var burst []Need
-	for i := range DefaultQueueLength {
-		burst = append(burst, job(string(rune('a'+i)), 1, 1, time.Second))
+	if p := Decide(input(soon...)); len(p.Start) != 0 || !strings.Contains(p.Why, "within scale_up_when_wait_exceeds (1h0m0s)") {
+		t.Fatalf("jobs the org's machines start within the hour started a worker: %+v", p)
 	}
-	if p := Decide(input(burst...)); len(p.Start) == 0 {
-		t.Fatalf("a burst of queue_length jobs waits: %s", p.Why)
+	if p := Decide(input(append(soon, job("z", 1, 1))...)); len(p.Start) != 1 || len(p.Start[0].Jobs) != 1 {
+		t.Fatalf("the one overflow job: %+v", p)
 	}
-	soon := job("a", 1, 1, 5*time.Minute)
-	soon.StartsIn = time.Minute // a machine there is takes it before a worker boots (90s)
-	if p := Decide(input(soon)); len(p.Start) != 0 || !strings.Contains(p.Why, "sooner than a worker boots") {
-		t.Fatalf("started a worker for a job that starts in 1m: %+v", p)
-	}
-	soon.StartsIn = 10 * time.Minute
-	if p := Decide(input(soon)); len(p.Start) != 1 {
-		t.Fatalf("no worker for a job that starts in 10m: %s", p.Why)
-	}
-	in := input(job("a", 1, 1, 5*time.Minute))
+	in := input(job("a", 1, 1))
 	in.LastScale = t0.Add(-time.Minute)
 	if p := Decide(in); len(p.Start) != 0 || !strings.Contains(p.Why, "cooldown") {
 		t.Fatalf("scaled up within cooldown: %+v", p)
@@ -94,12 +89,12 @@ func TestDecideHysteresis(t *testing.T) {
 
 // Workers that are starting or have room take demand before a new one starts; caps hold.
 func TestDecideUsesRoomAndCaps(t *testing.T) {
-	in := input(job("a", 2, 4, 5*time.Minute))
+	in := input(job("a", 2, 4))
 	in.Workers = []LiveWorker{{Name: "w1", Provider: "ubi", State: api.WorkerStarting, CPUs: 4, Mem: 14 * gib, Labels: []string{"cloud", "ubi"}, Created: t0}}
 	if p := Decide(in); len(p.Start) != 0 {
 		t.Fatalf("started another worker while one boots with room: %+v", p)
 	}
-	in = input(job("a", 2, 4, 5*time.Minute), job("b", 8, 28, 5*time.Minute))
+	in = input(job("a", 2, 4), job("b", 8, 28))
 	in.Policy.MaxWorkers = 1
 	p := Decide(in)
 	if len(p.Start) != 1 || p.Start[0].Size.Name != "s8" || !strings.Contains(p.Why, "left for later") {
@@ -113,17 +108,17 @@ func TestDecideUsesRoomAndCaps(t *testing.T) {
 
 // Labels: only jobs whose requires a provider's workers have count.
 func TestDecideLabels(t *testing.T) {
-	mac := job("a", 1, 1, 5*time.Minute)
+	mac := job("a", 1, 1)
 	mac.Requires = []string{"mac"}
 	if p := Decide(input(mac)); len(p.Start) != 0 || !strings.Contains(p.Why, "none a cloud worker could run") {
 		t.Fatalf("a mac job starts a cloud worker: %+v", p)
 	}
-	cl := job("b", 1, 1, 5*time.Minute)
+	cl := job("b", 1, 1)
 	cl.Requires = []string{"cloud"}
 	if p := Decide(input(cl)); len(p.Start) != 1 {
 		t.Fatalf("a job that requires cloud: %s", p.Why)
 	}
-	huge := job("c", 64, 200, 5*time.Minute)
+	huge := job("c", 64, 200)
 	if p := Decide(input(huge)); len(p.Start) != 0 {
 		t.Fatalf("a job no size holds: %+v", p)
 	}
@@ -131,7 +126,7 @@ func TestDecideLabels(t *testing.T) {
 
 // Providers: by priority, then by the cost of the size the job needs; each under its own cap.
 func TestDecideProviderOrder(t *testing.T) {
-	in := input(job("a", 1, 1, 5*time.Minute))
+	in := input(job("a", 1, 1))
 	cheap, _ := ParseProvider(api.CloudProvider{Name: "cheap", Sizes: nil}, []Size{{Name: "x", CPUs: 2, Mem: 6 * gib, CostPerHour: 0.01}}, 3)
 	in.Providers = append(in.Providers, cheap)
 	if p := Decide(in); p.Start[0].Provider != "cheap" {
@@ -166,7 +161,7 @@ func TestDecideScaleDown(t *testing.T) {
 		t.Fatalf("drained before min_lifetime: %+v", p)
 	}
 	in.Workers[0].Created = t0.Add(-time.Hour)
-	in.Queue = []Need{job("a", 1, 1, 5*time.Minute)}
+	in.Queue = []Need{job("a", 1, 1)}
 	if p := Decide(in); len(p.Drain) != 0 {
 		t.Fatalf("drained while demand waits that it could take: %+v", p)
 	}

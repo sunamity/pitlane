@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/cloud"
 )
 
 func (s *Store) CloudConfig(ctx context.Context, org string) (api.CloudConfig, error) {
@@ -21,8 +22,31 @@ func (s *Store) CloudConfig(ctx context.Context, org string) (api.CloudConfig, e
 	return fromJSON[api.CloudConfig](body), nil
 }
 
+// overflowAfter is the scheduler's Policy.OverflowAfter: the org's scale_up_when_wait_exceeds
+// while its cloud workers are on, else 0.
+func overflowAfter(ctx context.Context, q querier, org string) (time.Duration, error) {
+	var body string
+	err := q.QueryRowContext(ctx, `SELECT body FROM cloud_config WHERE org = ?`, org).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	c := fromJSON[api.CloudConfig](body)
+	if !c.Enabled {
+		return 0, nil
+	}
+	p, err := cloud.ParsePolicy(c)
+	if err != nil {
+		return 0, nil // the server refuses a config that does not parse; none is stored
+	}
+	return p.WaitExceeds, nil
+}
+
 func (s *Store) PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string) error {
 	return s.tx(ctx, func(t *txn) error {
+		t.sched = true // the scheduler's OverflowAfter
 		if _, err := t.ExecContext(ctx, `INSERT INTO cloud_config (org, body) VALUES (?, ?)
 			ON CONFLICT (org) DO UPDATE SET body = excluded.body`, org, toJSON(c)); err != nil {
 			return err

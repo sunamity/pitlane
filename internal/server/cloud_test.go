@@ -49,9 +49,13 @@ func (h *cloudHarness) tick() api.CloudStatus {
 	return st
 }
 
-func (h *cloudHarness) submit(n int, cost api.Cost) {
+func (h *cloudHarness) submit(n int, cost api.Cost) { h.submitTimeout(n, cost, "") }
+
+// submitTimeout submits n jobs whose scope has that timeout (the scheduler's duration guess while
+// it has no history).
+func (h *cloudHarness) submitTimeout(n int, cost api.Cost, timeout string) {
 	h.t.Helper()
-	spec := api.ProjectSpec{Image: "registry.example.com/demo:1", Scopes: map[string]api.ScopeSpec{"unit": {Command: "make unit", Cost: cost}}}
+	spec := api.ProjectSpec{Image: "registry.example.com/demo:1", Scopes: map[string]api.ScopeSpec{"unit": {Command: "make unit", Cost: cost, Timeout: timeout}}}
 	h.call("POST", "/v1/projects/demo/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
 	src := gittest.New(h.t)
 	commit := src.Commit()
@@ -116,7 +120,8 @@ func TestCloudConfigCredential(t *testing.T) {
 	// Refused: unknown kind, bad durations, duplicate names, a kind's bad settings.
 	for _, bad := range []api.CloudConfig{
 		{Providers: []api.CloudProvider{{Name: "x", Kind: "nope"}}},
-		{ScaleUpAfter: "soon", Providers: []api.CloudProvider{}},
+		{ScaleUpWhenWaitExceeds: "soon", Providers: []api.CloudProvider{}},
+		{ScaleUpWhenWaitExceeds: "0s", Providers: []api.CloudProvider{}},
 		{Providers: []api.CloudProvider{{Name: "a", Kind: cloudtest.Kind}, {Name: "a", Kind: cloudtest.Kind}}},
 		{Providers: []api.CloudProvider{{Name: "u", Kind: "ubicloud"}}}, // no project_id
 		{Providers: []api.CloudProvider{{Name: "a", Kind: cloudtest.Kind, Sizes: []api.CloudSize{{Name: "huge"}}}}},
@@ -133,11 +138,8 @@ func TestCloudConfigCredential(t *testing.T) {
 // deleted at the provider and removed as a machine.
 func TestCloudWorkerLifecycle(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
-	h.submit(2, api.Cost{CPUs: 1, Memory: "2GiB"})
-	if st := h.tick(); len(live(st)) != 0 || !strings.Contains(st.Decision, "below scale_up_after") {
-		t.Fatalf("started a worker for fresh jobs: %+v", st)
-	}
-	h.clk.Add(cloud.DefaultScaleUpAfter)
+	h.submit(2, api.Cost{CPUs: 1, Memory: "2GiB"}) // no machine of the org's own: overflow at once
+	h.clk.Add(2 * time.Minute)
 	st := h.tick()
 	ws := live(st)
 	if len(ws) != 1 || ws[0].Size != "small" || ws[0].State != api.WorkerStarting || !strings.Contains(st.Decision, "starting small on fake1 for 2 jobs") {
@@ -207,7 +209,7 @@ func TestCloudWorkerLifecycle(t *testing.T) {
 func TestCloudIdleScaleDown(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(cloud.DefaultScaleUpAfter)
+	h.clk.Add(2 * time.Minute)
 	name := live(h.tick())[0].Name
 	h.joinWorker(name)
 	// The job goes away before the worker takes it.
@@ -240,7 +242,7 @@ func TestCloudIdleScaleDown(t *testing.T) {
 func TestCloudBootTimeoutOrphansBackoff(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(cloud.DefaultScaleUpAfter)
+	h.clk.Add(2 * time.Minute)
 	name := live(h.tick())[0].Name
 	h.fake.Add(h.srv.cloud.prefix + "wstray1")
 	h.fake.Add("someone-elses-vm")
@@ -301,7 +303,7 @@ func TestCloudOffAndNoTLS(t *testing.T) {
 func TestCloudWorkerMarked(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(cloud.DefaultScaleUpAfter)
+	h.clk.Add(2 * time.Minute)
 	name := live(h.tick())[0].Name
 	h.joinWorker(name)
 	var inv api.InviteResult
@@ -324,7 +326,7 @@ func TestCloudWorkerMarked(t *testing.T) {
 func TestCloudBasePreferred(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(cloud.DefaultScaleUpAfter)
+	h.clk.Add(2 * time.Minute)
 	ctok := h.joinWorker(live(h.tick())[0].Name)
 	var jobs []api.Job
 	h.call("GET", "/v1/jobs?state=queued", h.admin, nil, &jobs)
@@ -357,6 +359,39 @@ func TestCloudBasePreferred(t *testing.T) {
 	}
 }
 
+// Only a job the org's own machines are not predicted to start within scale_up_when_wait_exceeds
+// starts a worker: one predicted in 30m starts none, however long it waits; one predicted in 2h
+// does.
+func TestCloudWaitThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		timeout string
+		workers int
+	}{{"30m", 0}, {"2h", 1}} {
+		t.Run(tc.timeout, func(t *testing.T) {
+			h := newCloudHarness(t, api.CloudConfig{})
+			var inv api.InviteResult
+			h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+			var base api.JoinResult
+			h.call("POST", "/v1/machines/join", "", api.JoinRequest{Code: inv.Code, Name: "base", Budget: api.Budget{CPUs: 2, Memory: "4GiB"},
+				Platform: "linux/amd64", Version: "test"}, &base)
+			// The base machine runs one job; the next waits for it to end (its timeout, no history).
+			h.submitTimeout(2, api.Cost{CPUs: 2, Memory: "2GiB"}, tc.timeout)
+			var l api.Lease
+			h.call("POST", "/v1/machine/lease", base.Token, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 2, Memory: "4GiB"}, WaitMs: 1000, Running: []string{}}, &l)
+			if l.JobID == "" {
+				t.Fatal("the base machine got no job")
+			}
+			st := h.tick()
+			if len(live(st)) != tc.workers {
+				t.Fatalf("workers: %d, want %d (%s)", len(live(st)), tc.workers, st.Decision)
+			}
+			if tc.workers == 0 && !strings.Contains(st.Decision, "within scale_up_when_wait_exceeds (1h0m0s)") {
+				t.Fatalf("decision: %s", st.Decision)
+			}
+		})
+	}
+}
+
 // A release server bakes the provider's image once and starts workers from it with a join-only
 // script.
 func TestCloudBakedImage(t *testing.T) {
@@ -371,7 +406,7 @@ func TestCloudBakedImage(t *testing.T) {
 		t.Fatalf("bakes: %d", h.fake.Bakes)
 	}
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.clk.Add(cloud.DefaultScaleUpAfter)
+	h.clk.Add(2 * time.Minute)
 	st := h.tick()
 	if st.Providers[0].Image != "img@v1.2.3" {
 		t.Fatalf("image: %+v", st.Providers)

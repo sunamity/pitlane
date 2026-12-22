@@ -12,24 +12,22 @@ import (
 
 // Defaults of api.CloudConfig and api.CloudProvider.
 const (
-	DefaultMaxWorkers   = 2
-	DefaultScaleUpAfter = 2 * time.Minute
-	DefaultQueueLength  = 6
-	DefaultCooldown     = 3 * time.Minute
-	DefaultMinLifetime  = 10 * time.Minute
-	DefaultIdleTimeout  = 10 * time.Minute
-	DefaultBootTimeout  = 10 * time.Minute
+	DefaultMaxWorkers  = 2
+	DefaultWaitExceeds = time.Hour
+	DefaultCooldown    = 3 * time.Minute
+	DefaultMinLifetime = 10 * time.Minute
+	DefaultIdleTimeout = 10 * time.Minute
+	DefaultBootTimeout = 10 * time.Minute
 	// DefaultBoot is the boot time assumed before any worker was measured: creation to join.
 	DefaultBoot = 90 * time.Second
 )
 
 // Policy is an org's config with defaults applied and durations parsed (Policy of CloudConfig).
 type Policy struct {
-	MaxWorkers   int
-	ScaleUpAfter time.Duration
-	QueueLength  int
-	Cooldown     time.Duration
-	MinLifetime  time.Duration
+	MaxWorkers  int
+	WaitExceeds time.Duration // scale_up_when_wait_exceeds
+	Cooldown    time.Duration
+	MinLifetime time.Duration
 }
 
 // ProviderPolicy is a provider's generic settings, parsed.
@@ -59,10 +57,13 @@ func dur(s string, def time.Duration, what string) (time.Duration, error) {
 
 // ParsePolicy applies the defaults to c.
 func ParsePolicy(c api.CloudConfig) (Policy, error) {
-	p := Policy{MaxWorkers: cmp.Or(c.MaxWorkers, DefaultMaxWorkers), QueueLength: cmp.Or(c.QueueLength, DefaultQueueLength)}
+	p := Policy{MaxWorkers: cmp.Or(c.MaxWorkers, DefaultMaxWorkers)}
 	var err error
-	if p.ScaleUpAfter, err = dur(c.ScaleUpAfter, DefaultScaleUpAfter, "scale_up_after"); err != nil {
+	if p.WaitExceeds, err = dur(c.ScaleUpWhenWaitExceeds, DefaultWaitExceeds, "scale_up_when_wait_exceeds"); err != nil {
 		return p, err
+	}
+	if p.WaitExceeds <= 0 {
+		return p, fmt.Errorf("scale_up_when_wait_exceeds must be positive")
 	}
 	if p.Cooldown, err = dur(c.Cooldown, DefaultCooldown, "cooldown"); err != nil {
 		return p, err
@@ -70,8 +71,8 @@ func ParsePolicy(c api.CloudConfig) (Policy, error) {
 	if p.MinLifetime, err = dur(c.MinLifetime, DefaultMinLifetime, "min_lifetime"); err != nil {
 		return p, err
 	}
-	if c.MaxWorkers < 0 || c.QueueLength < 0 {
-		return p, fmt.Errorf("max_workers and queue_length must not be negative")
+	if c.MaxWorkers < 0 {
+		return p, fmt.Errorf("max_workers must not be negative")
 	}
 	return p, nil
 }
@@ -102,10 +103,9 @@ type Need struct {
 	CPUs     float64
 	Mem      int64
 	Requires []string
-	Waited   time.Duration // since it was queued
-	// StartsIn is when the scheduler predicts it starts on a machine there is, from now; 0 when
-	// it has no prediction.
-	StartsIn time.Duration
+	// Overflow: no machine of the org's own is predicted to start it within
+	// scale_up_when_wait_exceeds (api.Job.Overflow).
+	Overflow bool
 }
 
 // LiveWorker is a worker of the org that is not gone, as the planner sees it.
@@ -139,8 +139,7 @@ type Input struct {
 	Providers []ProviderPolicy // usable ones: a credential, not backing off
 	Queue     []Need
 	Workers   []LiveWorker
-	LastScale time.Time     // the last scale-up
-	Boot      time.Duration // expected creation-to-join time
+	LastScale time.Time // the last scale-up
 }
 
 // Start is a worker to start.
@@ -166,10 +165,9 @@ type Plan struct {
 
 // Decide plans from in. It reads no clock and keeps no state.
 //
-// Scale up: a queued job counts as demand when some provider could run it (its requires among
-// the provider's labels, its cost within a size), it has waited scale_up_after (or queue_length
-// such jobs wait), and the scheduler does not expect it to start on a machine there is sooner
-// than a worker would boot. Demand first fills the room of workers that are starting or have
+// Scale up: a queued job counts as demand when it is an overflow job (no machine of the org's own
+// is predicted to start it within scale_up_when_wait_exceeds) and some provider could run it
+// (its requires among the provider's labels, its cost within a size). Demand first fills the room of workers that are starting or have
 // room; the rest is packed onto new workers, each the smallest size that holds its jobs. No
 // scale-up within cooldown of the last, nor past any cap.
 //
@@ -198,18 +196,11 @@ func Decide(in Input) Plan {
 			cands = append(cands, n)
 		}
 	}
-	burst := len(cands) >= in.Policy.QueueLength
 	var demand []Need
-	soon := 0
 	for _, n := range cands {
-		if !burst && n.Waited < in.Policy.ScaleUpAfter {
-			continue
+		if n.Overflow {
+			demand = append(demand, n)
 		}
-		if n.StartsIn > 0 && n.StartsIn <= in.Boot {
-			soon++ // a machine there is takes it before a worker could boot
-			continue
-		}
-		demand = append(demand, n)
 	}
 
 	// Room of the workers there are: starting ones in full, joined ones what they have free.
@@ -279,7 +270,7 @@ func Decide(in Input) Plan {
 	total := len(in.Workers)
 	switch {
 	case len(unmet) == 0:
-		plan.Why = whyNoDemand(len(in.Queue), len(cands), len(demand), soon, in)
+		plan.Why = whyNoDemand(len(in.Queue), len(cands), len(demand), in)
 		return plan
 	case !in.LastScale.IsZero() && in.Now.Sub(in.LastScale) < in.Policy.Cooldown:
 		plan.Why = fmt.Sprintf("%s wait for a worker; cooldown until %s", jobs(len(unmet)), in.LastScale.Add(in.Policy.Cooldown).UTC().Format(time.TimeOnly))
@@ -351,16 +342,14 @@ func Decide(in Input) Plan {
 	return plan
 }
 
-func whyNoDemand(queued, cands, demand, soon int, in Input) string {
+func whyNoDemand(queued, cands, demand int, in Input) string {
 	switch {
 	case queued == 0:
 		return "no jobs wait"
 	case cands == 0:
 		return fmt.Sprintf("%s wait, none a cloud worker could run (labels or size)", jobs(queued))
-	case demand == 0 && soon > 0:
-		return fmt.Sprintf("%s wait; %d start on a machine sooner than a worker boots (%s)", jobs(cands), soon, in.Boot.Round(time.Second))
 	case demand == 0:
-		return fmt.Sprintf("%s wait, below scale_up_after (%s) and queue_length (%d)", jobs(cands), in.Policy.ScaleUpAfter, in.Policy.QueueLength)
+		return fmt.Sprintf("%s wait; the org's machines start them within scale_up_when_wait_exceeds (%s)", jobs(cands), in.Policy.WaitExceeds)
 	}
 	return fmt.Sprintf("%s wait; the workers there are have room", jobs(demand))
 }

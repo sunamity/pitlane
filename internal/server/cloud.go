@@ -517,7 +517,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	}
 
 	// Plan.
-	in := cloud.Input{Now: now, Policy: pol, Boot: bootEstimate(ws)}
+	in := cloud.Input{Now: now, Policy: pol}
 	s.cloud.mu.Lock()
 	in.LastScale = s.cloud.lastScale
 	for _, lp := range provs {
@@ -545,7 +545,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		in.Providers = nil
 	}
 	if len(in.Providers) > 0 || len(in.Workers) > 0 { // else the queue changes nothing
-		if in.Queue, err = s.cloudQueue(ctx, org, now, byWorker); err != nil {
+		if in.Queue, err = s.cloudQueue(ctx, org); err != nil {
 			return err
 		}
 	}
@@ -592,8 +592,8 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 }
 
 // cloudQueue is the queue as the planner sees it: each queued job's scheduling cost, labels,
-// wait, and when the scheduler expects it to start on a machine of the org's own.
-func (s *Server) cloudQueue(ctx context.Context, org string, now time.Time, byWorker map[string]api.Machine) ([]cloud.Need, error) {
+// and whether it is an overflow job (the scheduler's prediction for the org's own machines).
+func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, error) {
 	jobs, err := s.store.Jobs(ctx, org, api.JobFilter{States: []string{api.StateQueued}})
 	if err != nil {
 		return nil, err
@@ -601,24 +601,17 @@ func (s *Server) cloudQueue(ctx context.Context, org string, now time.Time, byWo
 	if err := s.store.Annotate(ctx, org, jobs); err != nil {
 		return nil, err
 	}
-	cloudMachines := map[string]bool{}
-	for _, m := range byWorker {
-		cloudMachines[m.Name] = true
-	}
 	var out []cloud.Need
 	for _, j := range jobs {
 		if j.CancelReq {
 			continue
 		}
-		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Waited: now.Sub(j.CreatedAt)}
+		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Overflow: j.Overflow}
 		if j.SchedCost != nil {
 			n.CPUs, n.Mem = j.SchedCost.CPUs, j.SchedCost.Memory
 		} else {
 			n.CPUs = j.Spec.Cost.CPUs
 			n.Mem, _ = api.ParseSize(j.Spec.Cost.Memory)
-		}
-		if j.EstimatedStart != nil && !cloudMachines[j.EstimatedMachine] {
-			n.StartsIn = max(j.EstimatedStart.Sub(now), time.Millisecond)
 		}
 		out = append(out, n)
 	}

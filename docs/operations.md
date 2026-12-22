@@ -412,7 +412,7 @@ Limits: requests expire after 24 hours and are then deleted; at most 20 wait at 
 
 ### Cloud overflow workers
 
-When the queue backs up, the server can start extra machines at a cloud provider, run jobs on them, and delete them once idle. Your own machines stay the base: for a job queued less than `hold_max` ago, a waiting machine of your own wins over a cloud worker (architecture §3). Ubicloud is the provider implemented so far; the config is per org.
+When the queue backs up for long, the server can start extra machines at a cloud provider, run jobs on them, and delete them once idle. Your own machines stay the base: a cloud worker takes only **overflow jobs**, the ones that none of your machines is predicted to start within `scale_up_when_wait_exceeds` (default `1h`; the same prediction the queue shows, e.g. "starts ~3m on build-1"), or that none of them could run at all. Everything your machines get to within that time stays with them. `jobs.list` marks overflow jobs with `overflow: true`. Ubicloud is the provider implemented so far; the config is per org.
 
 A worker joins like any machine: it gets a one-time join code in its boot script and connects out to the public TLS listener (§4). So the server needs `tls` and an `https` `public_url`; without them nothing starts, and `pitlane cloud` says why. A worker accepts no inbound connections: on Ubicloud it runs in a private subnet whose firewall has no rules, and its SSH key is thrown away at creation.
 
@@ -435,7 +435,7 @@ pitlane cloud                                    # workers, the last decision, b
 
 The credential (a Ubicloud personal access token) is sealed with `cloud.key` in `data_dir` and never shown again: `pitlane cloud config` prints only `credential_set`. A config put without a credential keeps the stored one.
 
-**When a worker starts.** Every 15 s the server looks at the queued jobs a provider's workers could run (a worker has the labels `cloud`, the provider's name and the provider's `labels`; a job whose `requires` asks for something else never goes there). It counts a job once it has waited `scale_up_after` (default `2m`), or every such job once `queue_length` of them wait (default 6). It leaves out a job predicted to start elsewhere sooner than a worker could boot (the median of the last boot times, 90 s until there are any). It fills the room of workers already starting or running first. Then it packs the rest onto as few VMs as it can, and picks the cheapest size that holds each VM's jobs. Providers are tried by `priority`, then by cost. At most `max_workers` workers run in all (default 2), and at most the provider's `max_workers` at that provider. After a start it waits `cooldown` (default `3m`) before starting more.
+**When a worker starts.** Every 15 s the server looks at the queued jobs a provider's workers could run (a worker has the labels `cloud`, the provider's name and the provider's `labels`; a job whose `requires` asks for something else never goes there). It counts only overflow jobs, however long the others have waited or however many wait. It fills the room of workers already starting or running first. Then it packs the rest onto as few VMs as it can, and picks the cheapest size that holds each VM's jobs. Providers are tried by `priority`, then by cost. At most `max_workers` workers run in all (default 2), and at most the provider's `max_workers` at that provider. After a start it waits `cooldown` (default `3m`) before starting more.
 
 **When it goes.** A worker idle for the provider's `idle_timeout` (default `10m`), and alive at least `min_lifetime` (default `10m`), is drained if no waiting job fits it, and deleted once its jobs are done. A worker that has not joined within `boot_timeout` (default `10m`) is deleted, and the provider backs off (1 min, doubling to 30 min). VMs with this server's name prefix that it no longer tracks are deleted. `pitlane cloud remove NAME` deletes one now.
 
@@ -445,8 +445,7 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 | --- | --- | --- |
 | `enabled` | `false` | |
 | `max_workers` | 2 | all providers together |
-| `scale_up_after` | `2m` | |
-| `queue_length` | 6 | |
+| `scale_up_when_wait_exceeds` | `1h` | a job counts, and a cloud worker may take it, only when your machines are predicted to start it later than this |
 | `cooldown` | `3m` | |
 | `min_lifetime` | `10m` | |
 | provider `priority` | 0 | lower first |
