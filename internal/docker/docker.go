@@ -739,6 +739,33 @@ func (c *Client) OwnedImageTags(ctx context.Context, labelKey string) ([]string,
 	return tags, nil
 }
 
+// BaseUntag removes the tag ref of an older release's base image (pitlane-base:<release>, as
+// ImageRefs spells it; ErrNotOwned for any other ref, or an invalid sel), and the image when
+// nothing else holds it: no other tag, child image or container. Missing or in use is not an
+// error: it stays.
+func (c *Client) BaseUntag(ctx context.Context, sel Selector, ref string) error {
+	if !ownedBase(sel, ref) {
+		return ErrNotOwned
+	}
+	err := c.call(ctx, "DELETE", imagePath(ref), url.Values{"noprune": {"0"}}, nil, nil)
+	if IsNotFound(err) || IsConflict(err) {
+		return nil
+	}
+	return err
+}
+
+// ownedBase reports whether ref is a versioned tag of Pitlane's base image, pitlane-base (also
+// as Podman or Docker Hub spell it), not latest (and sel a valid selector).
+func ownedBase(sel Selector, ref string) bool {
+	name, tag := SplitRef(ref)
+	switch name {
+	case "pitlane-base", "localhost/pitlane-base", "docker.io/library/pitlane-base":
+	default:
+		return false
+	}
+	return sel.valid() && tag != "latest" && !strings.ContainsAny(ref, "@ ")
+}
+
 // ImageRefs lists the tags of repository repo on the runtime, newest image first. A tag counts
 // as repo's when its name is repo, also as Podman (localhost/) or Docker Hub spell it.
 func (c *Client) ImageRefs(ctx context.Context, repo string) ([]string, error) {
