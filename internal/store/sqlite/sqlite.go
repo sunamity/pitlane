@@ -173,6 +173,9 @@ CREATE TABLE IF NOT EXISTS run_days (
 	org TEXT NOT NULL, day TEXT NOT NULL, machine TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	jobs INTEGER NOT NULL, minutes INTEGER NOT NULL, PRIMARY KEY (org, day, machine, cpus, mem));
 CREATE TABLE IF NOT EXISTS savings_config (org TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_config (org TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_workers (
+	org TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (org, name));
 `
 
 // Open opens (creating if needed) the database in WAL mode.
@@ -299,6 +302,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// 1: the machine's disk for jobs is low (machine.disk_low was the last of its disk events),
 	// so a server restart does not tell it again.
 	{"machines", "disk_low", "INTEGER NOT NULL DEFAULT 0", ""},
+	// The cloud worker an invite was made for, and the machine that joined with it ('' for none).
+	{"invites", "cloud_worker", "TEXT NOT NULL DEFAULT ''", ""},
+	{"machines", "cloud_worker", "TEXT NOT NULL DEFAULT ''", ""},
 	// A measured run's p95 CPU (u_cpu is its average), which profiles learn CPU from. Runs
 	// recorded before have it in their usage JSON; 0 where they do not (learning falls back to
 	// the average).

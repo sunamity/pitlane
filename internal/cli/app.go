@@ -150,6 +150,7 @@ func commands() []command {
 		{"usage", "Metered usage", (*App).cmdUsage},
 		{"availability", "On a machine: its owner's pause and weekly schedule (status | pause [--finish] | resume | schedule SPEC)", (*App).cmdAvailability},
 		{"savings", "Hosted-runner equivalent cost of the runs, less what the machines cost (savings config | machine | rate)", (*App).cmdSavings},
+		{"cloud", "Overflow workers at cloud providers (cloud config | credential | bake | remove)", (*App).cmdCloud},
 		{"profiles", "Learned usage per scope against the declared cost", (*App).cmdProfiles},
 		{"caches", "Synced caches the server holds, per project: entries, size, last used", (*App).cmdCaches},
 		{"snapshots", "Snapshot caches the server holds, per project and platform (snapshots delete to remove entries)", (*App).cmdSnapshots},

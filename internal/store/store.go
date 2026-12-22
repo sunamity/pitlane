@@ -168,6 +168,9 @@ type Store interface {
 
 	// Machines.
 	CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error
+	// CreateWorkerInvite is an invite for the cloud worker worker: the machine that joins with
+	// it carries Machine.CloudWorker. It emits no machine.invited (cloud.worker_started tells).
+	CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, worker string) error
 	Join(ctx context.Context, org, codeHash string, req api.JoinRequest, tokenHash string) (api.Machine, error)
 	// TailnetKey counts a Tailscale auth key for an unused, unexpired invite and emits
 	// machine.tailnet_key; at most max per invite (busy past it), invite_invalid for an unknown,
@@ -327,6 +330,18 @@ type Store interface {
 	// normalized one.
 	SavingsConfig(ctx context.Context, org string) (api.SavingsConfig, error)
 	PutSavingsConfig(ctx context.Context, org string, c api.SavingsConfig, actor string) error
+
+	// Cloud overflow. CloudConfig is the config as put (credentials as the server sealed them),
+	// zero when none was. CloudWorkers lists the org's worker records, newest first;
+	// PutCloudWorker writes one, with ev (if any) emitted in the same transaction;
+	// PruneCloudWorkers deletes gone ones that went before before.
+	CloudConfig(ctx context.Context, org string) (api.CloudConfig, error)
+	PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string) error
+	CloudWorkers(ctx context.Context, org string) ([]api.CloudWorker, error)
+	PutCloudWorker(ctx context.Context, org string, w api.CloudWorker, ev *api.Event) error
+	PruneCloudWorkers(ctx context.Context, org string, before time.Time) error
+	// CloudEvent records an event of the cloud control loop (e.g. cloud.baked).
+	CloudEvent(ctx context.Context, ev api.Event) error
 
 	// Web UI sessions. Only hashes of session ids are stored. A session is bound to the hash of
 	// the token it was opened with: revoking the token deletes its sessions. Session reads and

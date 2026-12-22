@@ -709,6 +709,10 @@ type Machine struct {
 	// when nobody has since it joined.
 	StateBy string     `json:"state_by,omitempty"`
 	StateAt *time.Time `json:"state_at,omitempty"`
+	// CloudWorker names the cloud worker the server started this machine as (cloud.status),
+	// absent for the org's own machines. Set at join from the invite, never by the machine: the
+	// scheduler ranks such a machine below the org's own.
+	CloudWorker string `json:"cloud_worker,omitempty"`
 }
 
 // Quarantine is a machine kept from jobs after infrastructure errors in a row.
@@ -961,8 +965,16 @@ const (
 	EvProjectApplied       = "project.applied"
 	EvSettingsChanged      = "settings.changed"
 	EvSavingsChanged       = "savings.changed" // savings.config_put
-	EvTokenCreated         = "token.created"
-	EvTokenRevoked         = "token.revoked"
+	// Cloud overflow: the config was put; a worker was started at a provider, its machine joined,
+	// and it was removed (data: provider, size, reason, boot_s); a machine image was baked or a
+	// bake failed (data: provider, release, image or error).
+	EvCloudConfigChanged = "cloud.config_changed"
+	EvCloudWorkerStarted = "cloud.worker_started"
+	EvCloudWorkerJoined  = "cloud.worker_joined"
+	EvCloudWorkerRemoved = "cloud.worker_removed"
+	EvCloudBaked         = "cloud.baked"
+	EvTokenCreated       = "token.created"
+	EvTokenRevoked       = "token.revoked"
 )
 
 // Event is one line of the stream (SSE `GET /v1/events?since=`; `id:` is Seq) and of the audit log.

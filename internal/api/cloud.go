@@ -1,0 +1,146 @@
+package api
+
+import "time"
+
+// CloudConfig is an org's cloud overflow settings (cloud.config_get, cloud.config_put): the
+// providers the server may start workers with when the queue backs up, and the rules for when.
+// Durations are Go durations ("90s", "10m"); empty means the default.
+type CloudConfig struct {
+	// Enabled turns the control loop on. Off, the server starts no worker and removes none it
+	// started (they keep running until removed with cloud.worker_remove or turned on again).
+	Enabled bool `json:"enabled"`
+	// MaxWorkers caps the org's cloud workers at once, over all providers (default 2).
+	MaxWorkers int `json:"max_workers,omitempty"`
+	// ScaleUpAfter is how long a job a cloud worker could run must have waited before it counts
+	// as demand (default 2m). QueueLength such jobs count at once, waited or not (default 6).
+	ScaleUpAfter string `json:"scale_up_after,omitempty"`
+	QueueLength  int    `json:"queue_length,omitempty"`
+	// Cooldown is the least time between two scale-ups (default 3m). MinLifetime is the least
+	// time a worker lives once started (default 10m): per-minute billing makes a short life
+	// cheap, but a queue that bounces must not create and delete workers over and over.
+	Cooldown    string `json:"cooldown,omitempty"`
+	MinLifetime string `json:"min_lifetime,omitempty"`
+	// Providers, tried by priority (lower first), then by the cost of the size the demand needs.
+	Providers []CloudProvider `json:"providers"`
+}
+
+// CloudProvider is one provider account. The generic fields apply to every kind; the block named
+// by Kind holds that kind's own settings.
+type CloudProvider struct {
+	Name     string `json:"name"` // unique in the org; a machine label of its workers
+	Kind     string `json:"kind"` // "ubicloud"
+	Priority int    `json:"priority,omitempty"`
+	// MaxWorkers caps this provider's workers at once (default: the org's max_workers).
+	MaxWorkers int `json:"max_workers,omitempty"`
+	// IdleTimeout: a worker with no job for this long is removed (default 10m). BootTimeout: a
+	// worker that has not joined this long after it was started is removed (default 10m).
+	IdleTimeout string `json:"idle_timeout,omitempty"`
+	BootTimeout string `json:"boot_timeout,omitempty"`
+	// Labels are machine labels of its workers, besides "cloud" and the provider's name: jobs
+	// whose requires are all among them can run there.
+	Labels []string `json:"labels,omitempty"`
+	// Sizes limits the sizes used (default: all the kind offers) and may set a size's cost per
+	// hour (default: the kind's list price), which orders providers and sizes.
+	Sizes []CloudSize `json:"sizes,omitempty"`
+	// Credential is write-only: cloud.config_put takes it, and an empty one keeps the stored
+	// credential; cloud.config_get never returns it, only CredentialSet.
+	Credential    string `json:"credential,omitempty"`
+	CredentialSet bool   `json:"credential_set"`
+
+	Ubicloud *UbicloudConfig `json:"ubicloud,omitempty"`
+}
+
+// CloudSize is a worker size a provider offers: what one worker of it gives jobs, and what it
+// costs.
+type CloudSize struct {
+	Name        string  `json:"name"`
+	CPUs        float64 `json:"cpus,omitempty"`
+	Memory      string  `json:"memory,omitempty"` // e.g. 32GiB
+	CostPerHour float64 `json:"cost_per_hour,omitempty"`
+}
+
+// UbicloudConfig is a Ubicloud provider's own settings. The credential is a personal access token.
+type UbicloudConfig struct {
+	ProjectID string `json:"project_id"`           // pj...
+	Location  string `json:"location,omitempty"`   // default eu-central-h1 (Germany)
+	BootImage string `json:"boot_image,omitempty"` // stock image for baking and fallback, default ubuntu-noble
+	// MachineImage is the name of the machine image the server bakes per release (default
+	// pitlane-worker): workers boot from <name>@<release>, with Docker, pitlane and the base
+	// image on disk. Bake: false never bakes; workers then install everything at boot.
+	MachineImage string `json:"machine_image,omitempty"`
+	Bake         *bool  `json:"bake,omitempty"`
+	APIURL       string `json:"api_url,omitempty"` // default https://api.ubicloud.com; tests replace it
+}
+
+// Cloud worker states. A worker is recorded as creating before the provider is asked, so a VM
+// is never started without a record.
+const (
+	WorkerCreating = "creating" // being created at the provider
+	WorkerStarting = "starting" // created, not joined yet
+	WorkerJoined   = "joined"   // its machine joined
+	WorkerDraining = "draining" // takes no new jobs; removed once its jobs end
+	WorkerGone     = "gone"     // removed (kept a while for its history)
+)
+
+// CloudWorker is a worker the server started.
+type CloudWorker struct {
+	Name     string `json:"name"` // also its machine's name
+	Provider string `json:"provider"`
+	Size     string `json:"size"`
+	ID       string `json:"id,omitempty"`    // the provider's id
+	Image    string `json:"image,omitempty"` // what it booted from: a baked image, or the stock one (slower)
+	State    string `json:"state"`
+	Reason   string `json:"reason,omitempty"` // why it was started, drained or removed
+	// The budget it joins with, and its cost per hour.
+	CPUs        float64 `json:"cpus"`
+	Memory      int64   `json:"memory"`
+	CostPerHour float64 `json:"cost_per_hour,omitempty"`
+
+	CreatedAt    time.Time  `json:"created_at"`
+	JoinedAt     *time.Time `json:"joined_at,omitempty"`
+	FirstLeaseAt *time.Time `json:"first_lease_at,omitempty"`
+	IdleSince    *time.Time `json:"idle_since,omitempty"`
+	EndsAt       *time.Time `json:"ends_at,omitempty"` // the provider takes it back then (spot)
+	GoneAt       *time.Time `json:"gone_at,omitempty"`
+	// BootS is seconds from its creation to its join, FirstLeaseS to its first job.
+	BootS       float64 `json:"boot_s,omitempty"`
+	FirstLeaseS float64 `json:"first_lease_s,omitempty"`
+}
+
+// CloudStatus is cloud.status: the workers (live ones, then recently gone), each provider's bake
+// state, and what the control loop decided last.
+type CloudStatus struct {
+	Enabled   bool             `json:"enabled"`
+	Workers   []CloudWorker    `json:"workers"`
+	Providers []ProviderStatus `json:"providers"`
+	// Decision is the loop's last answer in words, e.g. "3 jobs need 6 cpus / 12GiB: starting
+	// standard-8 on ubicloud" or "no demand: 1 job waits, below scale_up_after".
+	Decision  string     `json:"decision,omitempty"`
+	DecidedAt *time.Time `json:"decided_at,omitempty"`
+	BootS     float64    `json:"boot_estimate_s"` // the boot time the loop assumes: the recent median, or a default
+	LastError string     `json:"last_error,omitempty"`
+	Notes     []string   `json:"notes,omitempty"` // config problems, e.g. no credential
+}
+
+// ProviderStatus is one provider in cloud.status.
+type ProviderStatus struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Workers int    `json:"workers"`
+	// Image is the baked image workers boot from now ("" while none is ready); Bake says what
+	// baking does: "", "baking <release> since <time>", or the last failure.
+	Image        string     `json:"image,omitempty"`
+	Bake         string     `json:"bake,omitempty"`
+	BackoffUntil *time.Time `json:"backoff_until,omitempty"` // after failures to start a worker
+	LastError    string     `json:"last_error,omitempty"`
+}
+
+// CloudBakeRequest is cloud.bake: bake the provider's machine image for this server's release now.
+type CloudBakeRequest struct {
+	Provider string `json:"provider"`
+}
+
+// CloudRemoveRequest is cloud.worker_remove.
+type CloudRemoveRequest struct {
+	Name string `json:"name"`
+}

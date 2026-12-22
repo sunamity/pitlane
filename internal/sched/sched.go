@@ -107,7 +107,11 @@ type Machine struct {
 	// Waiting is set while the machine has an open lease poll.
 	Waiting bool
 	Warm    map[string]bool // projects it ran recently (cache warmth)
-	Running []Running
+	// Provisioned is set for a worker the server started at a cloud provider for overflow: a
+	// machine of the org's own stands above it for every job (machine choice), so it takes only
+	// what the org's machines leave.
+	Provisioned bool
+	Running     []Running
 	// HostMem is the memory its host has available by its latest fresh sample, everything
 	// running there counted (Pitlane's jobs and other work); nil: unknown, or jobs run in a VM
 	// the host's numbers do not describe. Used only with Policy.HostMemory.
@@ -560,17 +564,21 @@ func (s *State) score(m *Machine, j Job, i, n int) float64 {
 	return fit + weightAge*age + weightOrder*order + weightWarm*warm
 }
 
-// standing is how good a machine is for a job when choosing between machines: one that is not
-// the only one able to fit some other queued job (plenty) beats one that is, then a machine that
-// ran the project lately (warm) beats one that did not.
-type standing struct{ plenty, warm bool }
+// standing is how good a machine is for a job when choosing between machines: one of the org's
+// own (base) beats a provisioned cloud worker, then one that is not the only one able to fit
+// some other queued job (plenty) beats one that is, then a machine that ran the project lately
+// (warm) beats one that did not.
+type standing struct{ base, plenty, warm bool }
 
 func (a standing) above(b standing) bool {
+	if a.base != b.base {
+		return a.base
+	}
 	return a.plenty && !b.plenty || a.plenty == b.plenty && a.warm && !b.warm
 }
 
 func (s *State) standing(m *Machine, j Job) standing {
-	return standing{plenty: !s.scarce(m, j), warm: m.Warm[j.Project]}
+	return standing{base: !m.Provisioned, plenty: !s.scarce(m, j), warm: m.Warm[j.Project]}
 }
 
 // scarce reports whether giving j to m would stand in the way of another queued job that only
@@ -588,7 +596,8 @@ func (s *State) scarce(m *Machine, j Job) bool {
 // holdFor reports whether m should leave j to a better machine, and which one, at most until
 // hold_max after j was queued. The better machine must stand strictly higher (so two machines
 // never defer to each other) and either be waiting now and take j itself, or (when m is scarce
-// and it is not) be predicted to have room for j before the hold ends.
+// and it is not, or m is provisioned and it is not) be predicted to have room for j before the
+// hold ends.
 func (s *State) holdFor(m *Machine, j Job) (string, bool) {
 	if s.Policy.HoldMax <= 0 {
 		return "", false
@@ -615,7 +624,9 @@ func (s *State) holdFor(m *Machine, j Job) (string, bool) {
 			}
 			continue
 		}
-		if !mine.plenty && theirs.plenty { // m is scarce, w is not: wait for w to free up
+		// m is scarce and w is not, or m is a cloud worker and w a machine of the org's own:
+		// wait for w to free up.
+		if !mine.plenty && theirs.plenty || !mine.base && theirs.base {
 			if at, _, ok := s.roomAt(w, w.Used, s.releases(w), j.Need); ok && !at.After(until) {
 				return w.Name, true
 			}

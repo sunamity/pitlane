@@ -1,0 +1,359 @@
+package server
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/cloud"
+	"github.com/sunamity/pitlane/internal/cloud/cloudtest"
+	"github.com/sunamity/pitlane/internal/gitrelay/gittest"
+)
+
+type cloudHarness struct {
+	*harness
+	clk  *fakeClock
+	fake *cloudtest.Fake
+	cred string
+}
+
+// newCloudHarness is a server with the public TLS listener, a fake provider "fake1" turned on,
+// and the demo project; the control loop runs only when the test calls tick.
+func newCloudHarness(t *testing.T, cfg api.CloudConfig) *cloudHarness {
+	clk := &fakeClock{now: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}
+	h := newHarnessSetup(t, Options{Now: clk.Now, PublicURL: "https://pitlane.example.com", PublicTLS: true, Version: "test"},
+		func(s *Server) { s.cloud.every = time.Hour })
+	cred := "cred-" + t.Name()
+	if cfg.Providers == nil {
+		cfg.Enabled = true
+		cfg.Providers = []api.CloudProvider{{Name: "fake1", Kind: cloudtest.Kind, Credential: cred}}
+	}
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &api.CloudConfig{})
+	return &cloudHarness{harness: h, clk: clk, cred: cred}
+}
+
+func (h *cloudHarness) tick() api.CloudStatus {
+	h.t.Helper()
+	if err := h.srv.cloudTick(context.Background(), api.DefaultOrg); err != nil {
+		h.t.Fatal(err)
+	}
+	h.fake = cloudtest.Get(h.cred)
+	var st api.CloudStatus
+	h.call("GET", "/v1/cloud", h.admin, nil, &st)
+	return st
+}
+
+func (h *cloudHarness) submit(n int, cost api.Cost) {
+	h.t.Helper()
+	spec := api.ProjectSpec{Image: "registry.example.com/demo:1", Scopes: map[string]api.ScopeSpec{"unit": {Command: "make unit", Cost: cost}}}
+	h.call("POST", "/v1/projects/demo/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
+	src := gittest.New(h.t)
+	commit := src.Commit()
+	h.call("POST", "/v1/projects/demo/git/upload", h.admin, src.Bundle("HEAD"), &api.UploadResult{})
+	for range n {
+		never := ""
+		h.call("POST", "/v1/jobs", h.admin, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: commit, DedupeKey: &never}, &api.SubmitResult{})
+	}
+}
+
+var codeRE = regexp.MustCompile(`PITLANE_JOIN_CODE=(plj_[A-Za-z0-9_-]+)`)
+
+// joinWorker joins the machine of a started worker with the code from its boot script.
+func (h *cloudHarness) joinWorker(name string) string {
+	h.t.Helper()
+	script, _ := h.fake.Script(name)
+	m := codeRE.FindStringSubmatch(script)
+	if m == nil {
+		h.t.Fatalf("no join code in the boot script of %s:\n%s", name, script)
+	}
+	var res api.JoinResult
+	h.call("POST", "/v1/machines/join", "", api.JoinRequest{Code: m[1], Name: name, Budget: api.Budget{CPUs: 4, Memory: "12GiB"},
+		Platform: "linux/amd64", Version: "test", Labels: []string{"cloud", "fake1"}}, &res)
+	if res.Machine.CloudWorker != name {
+		h.t.Fatalf("joined machine is not marked as the cloud worker: %+v", res.Machine)
+	}
+	return res.Token
+}
+
+func live(st api.CloudStatus) []api.CloudWorker {
+	var out []api.CloudWorker
+	for _, w := range st.Workers {
+		if w.State != api.WorkerGone {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// The credential is write-only, stored sealed, and kept by a put without one.
+func TestCloudConfigCredential(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	var got api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &got)
+	if len(got.Providers) != 1 || got.Providers[0].Credential != "" || !got.Providers[0].CredentialSet {
+		t.Fatalf("config get: %+v", got)
+	}
+	stored, _ := h.srv.store.CloudConfig(context.Background(), api.DefaultOrg)
+	if c := stored.Providers[0].Credential; !strings.HasPrefix(c, sealedPrefix) || strings.Contains(c, h.cred) {
+		t.Fatalf("stored credential not sealed: %q", c)
+	}
+	// A put without a credential keeps it; the connector still opens it.
+	got.Providers[0].MaxWorkers = 1
+	h.call("PUT", "/v1/cloud/config", h.admin, got, &got)
+	if !got.Providers[0].CredentialSet {
+		t.Fatal("credential lost by a put without one")
+	}
+	h.tick()
+	if h.fake == nil {
+		t.Fatal("the connector was not made with the stored credential")
+	}
+	// Refused: unknown kind, bad durations, duplicate names, a kind's bad settings.
+	for _, bad := range []api.CloudConfig{
+		{Providers: []api.CloudProvider{{Name: "x", Kind: "nope"}}},
+		{ScaleUpAfter: "soon", Providers: []api.CloudProvider{}},
+		{Providers: []api.CloudProvider{{Name: "a", Kind: cloudtest.Kind}, {Name: "a", Kind: cloudtest.Kind}}},
+		{Providers: []api.CloudProvider{{Name: "u", Kind: "ubicloud"}}}, // no project_id
+		{Providers: []api.CloudProvider{{Name: "a", Kind: cloudtest.Kind, Sizes: []api.CloudSize{{Name: "huge"}}}}},
+	} {
+		h.fail("PUT", "/v1/cloud/config", h.admin, bad, api.CodeBadRequest)
+	}
+	// Only admins.
+	op := h.token("op", "operate")
+	h.fail("GET", "/v1/cloud/config", op, nil, api.CodeForbidden)
+}
+
+// The whole life of a worker: demand starts one, right-sized; it joins with its one-time code
+// and is marked provisioned; its boot time is recorded; idle past the timeout it is drained,
+// deleted at the provider and removed as a machine.
+func TestCloudWorkerLifecycle(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(2, api.Cost{CPUs: 1, Memory: "2GiB"})
+	if st := h.tick(); len(live(st)) != 0 || !strings.Contains(st.Decision, "below scale_up_after") {
+		t.Fatalf("started a worker for fresh jobs: %+v", st)
+	}
+	h.clk.Add(cloud.DefaultScaleUpAfter)
+	st := h.tick()
+	ws := live(st)
+	if len(ws) != 1 || ws[0].Size != "small" || ws[0].State != api.WorkerStarting || !strings.Contains(st.Decision, "starting small on fake1 for 2 jobs") {
+		t.Fatalf("scale-up: %+v", st)
+	}
+	name := ws[0].Name
+	if !strings.HasPrefix(name, h.srv.cloud.prefix+"w") {
+		t.Fatalf("worker name %q lacks the prefix %q", name, h.srv.cloud.prefix)
+	}
+	script, image := h.fake.Script(name)
+	// No baked image (the test server is no release): the worker installs at boot.
+	if image != "" || !strings.Contains(script, "https://pitlane.example.com/install.sh") || !strings.Contains(script, "--label cloud --label fake1") {
+		t.Fatalf("boot script (image %q):\n%s", image, script)
+	}
+	// Cooldown: more demand does not start another one at once, nor while it boots with room.
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	if st := h.tick(); len(live(st)) != 1 {
+		t.Fatalf("second worker during cooldown: %+v", st)
+	}
+
+	h.clk.Add(70 * time.Second)
+	mtok := h.joinWorker(name)
+	st = h.tick()
+	w := live(st)[0]
+	if w.State != api.WorkerJoined || w.BootS != 70 || st.BootS != 70 {
+		t.Fatalf("joined: %+v (estimate %v)", w, st.BootS)
+	}
+	var ms []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	found := false
+	for _, m := range ms {
+		found = found || m.Name == name && m.CloudWorker == name
+	}
+	if !found {
+		t.Fatalf("machine of the worker: %+v", ms)
+	}
+
+	// It takes a job: first lease recorded.
+	var l api.Lease
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "12GiB"}, WaitMs: 2000, Running: []string{}}, &l)
+	if l.JobID == "" {
+		t.Fatal("the worker got no job")
+	}
+	h.clk.Add(5 * time.Second)
+	if w := live(h.tick())[0]; w.FirstLeaseS != 75 || w.IdleSince != nil {
+		t.Fatalf("first lease: %+v", w)
+	}
+
+	// The job is cancelled; the queue is emptied; idle past idle_timeout and min_lifetime: drained,
+	// then deleted.
+	var jobs []api.Job
+	h.call("GET", "/v1/jobs?state=queued,running", h.admin, nil, &jobs)
+	for _, j := range jobs {
+		h.call("POST", "/v1/jobs/"+j.ID+"/cancel", h.admin, map[string]any{}, &map[string]any{})
+	}
+	h.call("DELETE", "/v1/machines/"+name, h.admin, nil, nil) // the machine goes; the loop removes its VM
+	st = h.tick()
+	if len(live(st)) != 0 || st.Workers[0].Reason != "its machine was removed" {
+		t.Fatalf("worker of a removed machine: %+v", st.Workers)
+	}
+	if _, ok := h.fake.Live()[name]; ok {
+		t.Fatal("VM of a removed machine still exists")
+	}
+}
+
+// Idle drain and delete, and min_lifetime.
+func TestCloudIdleScaleDown(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.clk.Add(cloud.DefaultScaleUpAfter)
+	name := live(h.tick())[0].Name
+	h.joinWorker(name)
+	// The job goes away before the worker takes it.
+	var jobs []api.Job
+	h.call("GET", "/v1/jobs?state=queued", h.admin, nil, &jobs)
+	h.call("POST", "/v1/jobs/"+jobs[0].ID+"/cancel", h.admin, map[string]any{}, &map[string]any{})
+	if w := live(h.tick())[0]; w.State != api.WorkerJoined || w.IdleSince == nil {
+		t.Fatalf("idle: %+v", w)
+	}
+	h.clk.Add(cloud.DefaultIdleTimeout)
+	if w := live(h.tick())[0]; w.State != api.WorkerDraining || !strings.HasPrefix(w.Reason, "idle for") {
+		t.Fatalf("not drained when idle: %+v", w)
+	}
+	st := h.tick()
+	if len(live(st)) != 0 || st.Workers[0].State != api.WorkerGone {
+		t.Fatalf("not deleted after the drain: %+v", st.Workers)
+	}
+	if len(h.fake.Live()) != 0 {
+		t.Fatalf("VM left: %v", h.fake.Live())
+	}
+	var ms []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	if len(ms) != 0 {
+		t.Fatalf("machine left: %+v", ms)
+	}
+}
+
+// A worker that never joins is deleted at boot_timeout and its provider backs off; a VM with
+// the server's prefix and no record is deleted; a provider that fails backs off.
+func TestCloudBootTimeoutOrphansBackoff(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.clk.Add(cloud.DefaultScaleUpAfter)
+	name := live(h.tick())[0].Name
+	h.fake.Add(h.srv.cloud.prefix + "wstray1")
+	h.fake.Add("someone-elses-vm")
+	h.clk.Add(time.Minute)
+	h.tick()
+	if _, ok := h.fake.Live()[h.srv.cloud.prefix+"wstray1"]; ok {
+		t.Fatal("orphan not deleted")
+	}
+	if _, ok := h.fake.Live()["someone-elses-vm"]; !ok {
+		t.Fatal("a VM without the prefix was deleted")
+	}
+	h.clk.Add(cloud.DefaultBootTimeout)
+	st := h.tick()
+	if len(live(st)) != 0 || !strings.Contains(st.Workers[0].Reason, "did not join") {
+		t.Fatalf("boot timeout: %+v", st.Workers)
+	}
+	if _, ok := h.fake.Live()[name]; ok {
+		t.Fatal("VM that never joined not deleted")
+	}
+	if st.Providers[0].BackoffUntil == nil {
+		t.Fatalf("no backoff after a failed boot: %+v", st.Providers)
+	}
+	// While it backs off, nothing starts; after, the next try fails at the provider: backoff doubles.
+	h.clk.Add(30 * time.Second)
+	if st := h.tick(); len(live(st)) != 0 {
+		t.Fatalf("started during backoff: %+v", st)
+	}
+	h.clk.Add(45 * time.Second)
+	h.fake.FailNext = context.DeadlineExceeded
+	st = h.tick()
+	if len(live(st)) != 0 || st.Providers[0].BackoffUntil == nil || !st.Providers[0].BackoffUntil.After(h.clk.Now().Add(time.Minute)) {
+		t.Fatalf("after a refused start: %+v", st)
+	}
+}
+
+// Off: nothing happens; no public TLS: no worker could join, so none starts.
+func TestCloudOffAndNoTLS(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = false
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	h.submit(8, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.clk.Add(time.Hour)
+	if st := h.tick(); len(st.Workers) != 0 || !strings.HasPrefix(st.Decision, "off") {
+		t.Fatalf("off: %+v", st)
+	}
+	cfg.Enabled = true
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	h.srv.opts.PublicTLS = false
+	if st := h.tick(); len(st.Workers) != 0 || len(st.Notes) == 0 || !strings.Contains(st.Notes[0], "public TLS") {
+		t.Fatalf("without TLS: %+v", st)
+	}
+}
+
+// A cloud worker joins marked as one (the scheduler ranks the org's own machines above it, see
+// sched.TestHoldBaseOverProvisioned); a machine joined by invite is not.
+func TestCloudWorkerMarked(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.clk.Add(cloud.DefaultScaleUpAfter)
+	name := live(h.tick())[0].Name
+	h.joinWorker(name)
+	var inv api.InviteResult
+	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
+	h.call("POST", "/v1/machines/join", "", api.JoinRequest{Code: inv.Code, Name: "base", Budget: api.Budget{CPUs: 4, Memory: "8GiB"},
+		Platform: "linux/amd64", Version: "test"}, &api.JoinResult{})
+	var ms []api.Machine
+	h.call("GET", "/v1/machines", h.admin, nil, &ms)
+	marks := map[string]string{}
+	for _, m := range ms {
+		marks[m.Name] = m.CloudWorker
+	}
+	if len(ms) != 2 || marks[name] != name || marks["base"] != "" {
+		t.Fatalf("machines: %+v", marks)
+	}
+}
+
+// A release server bakes the provider's image once and starts workers from it with a join-only
+// script.
+func TestCloudBakedImage(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.tick()
+	h.srv.cloud.bg.Wait()
+	if h.fake.Bakes != 1 {
+		t.Fatalf("bakes: %d", h.fake.Bakes)
+	}
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.clk.Add(cloud.DefaultScaleUpAfter)
+	st := h.tick()
+	if st.Providers[0].Image != "img@v1.2.3" {
+		t.Fatalf("image: %+v", st.Providers)
+	}
+	w := live(st)[0]
+	script, image := h.fake.Script(w.Name)
+	if image != "img@v1.2.3" || w.Image != image || strings.Contains(script, "install.sh") || !strings.Contains(script, "/usr/local/bin/pitlane machine join") {
+		t.Fatalf("worker from the image %q:\n%s", image, script)
+	}
+	if h.fake.Bakes != 1 {
+		t.Fatalf("baked again: %d", h.fake.Bakes)
+	}
+}
+
+func writeDownload(t *testing.T, s *Server, version, name string) {
+	t.Helper()
+	dir := filepath.Join(s.opts.DownloadsDir, version)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -33,7 +33,7 @@ type runningRow struct {
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
-		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at
+		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at, cloud_worker
 		FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, err
@@ -47,7 +47,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var seen, qSince, qUntil, qWait, stateAt int64
 		var q quarantine
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
-			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt); err != nil {
+			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -65,7 +65,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		}
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, quar: q, sched: sched.Machine{Name: m.Name, State: m.State,
-			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels}}
+			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels, Provisioned: m.CloudWorker != ""}}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -177,6 +177,14 @@ func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.M
 	return s.export(org, v, s.now(), store.MinFreeDisk(set)), nil
 }
 
+func (s *Store) CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, worker string) error {
+	return s.tx(ctx, func(t *txn) error {
+		_, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by, cloud_worker) VALUES (?, ?, ?, ?, ?, ?)`,
+			hash, org, ms(expires), toJSON(emptyIfNil(labels)), "cloud", worker)
+		return err
+	})
+}
+
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
 	labels = emptyIfNil(labels)
 	return s.tx(ctx, func(t *txn) error {
@@ -201,9 +209,9 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 	err = s.tx(ctx, func(t *txn) error {
 		var expires int64
 		var used sql.NullInt64
-		var inviteLabels string
-		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, labels FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
-			Scan(&expires, &used, &inviteLabels)
+		var inviteLabels, worker string
+		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, labels, cloud_worker FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
+			Scan(&expires, &used, &inviteLabels, &worker)
 		if errors.Is(err, sql.ErrNoRows) || used.Valid || (err == nil && ms(t.now) >= expires) {
 			return api.E(api.CodeInviteInvalid, "ask an admin for a new code (machines.invite)", "the join code is unknown, used or expired")
 		}
@@ -214,7 +222,7 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 			return err
 		}
 		req.Name, req.Labels = name, append(slices.Clone(req.Labels), fromJSON[[]string](inviteLabels)...)
-		out, err = t.addMachine(ctx, org, req, tokenHash)
+		out, err = t.addMachine(ctx, org, req, tokenHash, worker)
 		return err
 	})
 	return out, err
@@ -252,15 +260,15 @@ func (s *Store) UntailnetKey(ctx context.Context, org, codeHash string) error {
 
 // addMachine creates a joined machine and its token, under req.Name or the next free variant of
 // it, and emits machine.joined: the end of an invite join and of an approved join request.
-func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, tokenHash string) (api.Machine, error) {
+func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, tokenHash, worker string) (api.Machine, error) {
 	name, err := t.freeMachineName(ctx, org, req.Name)
 	if err != nil {
 		return api.Machine{}, err
 	}
 	labels := emptyIfNil(slices.Compact(slices.Sorted(slices.Values(req.Labels))))
-	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, job_limit, labels, platform, version, state, last_seen, joined_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, req.Budget.Jobs, toJSON(labels),
-		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now)); err != nil {
+	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, job_limit, labels, platform, version, state, last_seen, joined_at, cloud_worker)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, req.Budget.Jobs, toJSON(labels),
+		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now), worker); err != nil {
 		return api.Machine{}, err
 	}
 	tokName := store.MachineTokenPrefix + name

@@ -1,0 +1,188 @@
+// Package cloud is the server's overflow capacity: connectors that start and remove worker
+// machines at a cloud provider, and the pure decision of when to (Plan). A worker joins like any
+// machine (a one-time join code, the public TLS listener, outbound only) and pulls jobs; the
+// scheduler knows only that it is provisioned, and ranks it below the org's own machines.
+//
+// A connector implements Provider. Kinds that can boot from a prepared disk image also implement
+// Baker, so a worker starts with Docker, pitlane and the base image already on disk and its boot
+// script only joins. A kind that reclaims workers (spot instances) reports Worker.EndsAt, and the
+// control loop drains the worker; jobs cut off are requeued like after any machine loss.
+package cloud
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+// Size is a worker size: what one worker gives jobs (Pitlane's budget there, not the raw VM) and
+// what it costs.
+type Size struct {
+	Name        string
+	CPUs        float64
+	Mem         int64   // bytes jobs may use
+	CostPerHour float64 // 0: unknown
+}
+
+// WorkerSpec is a worker to start.
+type WorkerSpec struct {
+	Name   string // unique, with the connector's prefix; also the machine name
+	Size   string
+	Image  string // a baked image (Baker.Image); "" boots the kind's stock image
+	Script string // run as root at first boot: joins the server (and installs pitlane first without Image)
+}
+
+// Worker states, as a connector reports them.
+const (
+	StateStarting = "starting" // being created or booting
+	StateRunning  = "running"
+	StateStopped  = "stopped"
+	StateGone     = "gone" // deleted, or being deleted
+	StateFailed   = "failed"
+)
+
+// Worker is a worker as its provider sees it.
+type Worker struct {
+	ID     string
+	Name   string
+	Size   string
+	State  string
+	EndsAt *time.Time // the provider reclaims it then (a spot interruption notice)
+}
+
+// Provider is a connector to one provider account.
+type Provider interface {
+	// Sizes are the sizes it offers, smallest first.
+	Sizes() []Size
+	// MaxScript is the longest boot script it can pass (0: no limit).
+	MaxScript() int
+	// Provision starts a worker. It returns once the provider accepted it; the worker boots on.
+	Provision(ctx context.Context, spec WorkerSpec) (Worker, error)
+	// Status returns one worker; one the provider does not know is StateGone, not an error.
+	Status(ctx context.Context, id string) (Worker, error)
+	// List returns this server's workers only (by the name prefix it was made with), any state.
+	List(ctx context.Context) ([]Worker, error)
+	// Destroy deletes a worker. A worker that is already gone is no error.
+	Destroy(ctx context.Context, id string) error
+}
+
+// Baker is a Provider that boots workers from an image it prepares once per release.
+type Baker interface {
+	// Image returns the ready image for release, or "" when there is none yet.
+	Image(ctx context.Context, release string) (string, error)
+	// Bake prepares that image: it starts a worker that runs script (which installs everything,
+	// prints BakeDone to the serial console and powers off, or BakeFailed), captures its disk and
+	// deletes it. It blocks until the image is ready, minutes; ctx bounds it.
+	Bake(ctx context.Context, release, script string) (string, error)
+}
+
+// Markers a bake script prints on the serial console.
+const (
+	BakeDone   = "PITLANE-BAKE-DONE"
+	BakeFailed = "PITLANE-BAKE-FAILED"
+)
+
+// Config is what a connector is made from.
+type Config struct {
+	Provider   api.CloudProvider
+	Credential string
+	// Prefix starts every name the connector makes, so List finds only this server's workers
+	// even in an account others use too (e.g. "pitlane-3fa9c2-").
+	Prefix string
+	HTTP   *http.Client
+}
+
+// ErrNotFound is what connectors wrap for a worker the provider does not know.
+var ErrNotFound = errors.New("not found")
+
+// Factory makes a connector.
+type Factory func(Config) (Provider, error)
+
+var (
+	mu        sync.Mutex
+	factories = map[string]Factory{}
+	sizes     = map[string]func() []Size{}
+)
+
+// Register adds a kind. builtin lists its sizes for validation without a credential.
+func Register(kind string, f Factory, builtin func() []Size) {
+	mu.Lock()
+	defer mu.Unlock()
+	factories[kind], sizes[kind] = f, builtin
+}
+
+// Kinds lists the registered kinds.
+func Kinds() []string {
+	mu.Lock()
+	defer mu.Unlock()
+	var out []string
+	for k := range factories {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// New makes a connector of cfg.Provider.Kind.
+func New(cfg Config) (Provider, error) {
+	mu.Lock()
+	f := factories[cfg.Provider.Kind]
+	mu.Unlock()
+	if f == nil {
+		return nil, fmt.Errorf("unknown kind %q (known: %v)", cfg.Provider.Kind, Kinds())
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: 60 * time.Second}
+	}
+	return f(cfg)
+}
+
+// BuiltinSizes lists a kind's sizes as it offers them, nil for an unknown kind.
+func BuiltinSizes(kind string) []Size {
+	mu.Lock()
+	f := sizes[kind]
+	mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	return f()
+}
+
+// SelectSizes applies a provider's sizes setting to what its kind offers: only the sizes named
+// (all when none is), each with the cost per hour set there, if any. Smallest first.
+func SelectSizes(offered []Size, want []api.CloudSize) ([]Size, error) {
+	if len(want) == 0 {
+		return offered, nil
+	}
+	var out []Size
+	for _, w := range want {
+		i := -1
+		for k, s := range offered {
+			if s.Name == w.Name {
+				i = k
+			}
+		}
+		if i < 0 {
+			var names []string
+			for _, s := range offered {
+				names = append(names, s.Name)
+			}
+			return nil, fmt.Errorf("size %q is not offered (offered: %v)", w.Name, names)
+		}
+		s := offered[i]
+		if w.CostPerHour > 0 {
+			s.CostPerHour = w.CostPerHour
+		}
+		out = append(out, s)
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		return out[a].CPUs < out[b].CPUs || out[a].CPUs == out[b].CPUs && out[a].Mem < out[b].Mem
+	})
+	return out, nil
+}

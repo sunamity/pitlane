@@ -1,0 +1,211 @@
+package cloud
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+)
+
+const gib = 1 << 30
+
+var t0 = time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+func testSizes() []Size {
+	return []Size{
+		{Name: "s2", CPUs: 2, Mem: 6 * gib, CostPerHour: 0.07},
+		{Name: "s4", CPUs: 4, Mem: 14 * gib, CostPerHour: 0.13},
+		{Name: "s8", CPUs: 8, Mem: 30 * gib, CostPerHour: 0.25},
+	}
+}
+
+func input(queue ...Need) Input {
+	pol, _ := ParsePolicy(api.CloudConfig{MaxWorkers: 3})
+	pp, _ := ParseProvider(api.CloudProvider{Name: "ubi"}, testSizes(), pol.MaxWorkers)
+	return Input{Now: t0, Policy: pol, Providers: []ProviderPolicy{pp}, Queue: queue, Boot: 90 * time.Second}
+}
+
+func job(id string, cpus float64, memGiB int64, waited time.Duration) Need {
+	return Need{ID: id, CPUs: cpus, Mem: memGiB * gib, Waited: waited}
+}
+
+func sizesOf(p Plan) []string {
+	var out []string
+	for _, s := range p.Start {
+		out = append(out, s.Size.Name)
+	}
+	return out
+}
+
+// Jobs are packed onto as few workers as fit, each the smallest size that holds its jobs.
+func TestDecidePacksAndRightSizes(t *testing.T) {
+	in := input(job("a", 2, 4, 5*time.Minute), job("b", 1, 2, 5*time.Minute), job("c", 1, 2, 5*time.Minute))
+	p := Decide(in)
+	if got := strings.Join(sizesOf(p), ","); got != "s4" {
+		t.Fatalf("one s4 for 4 cpus / 8GiB: got %q (%s)", got, p.Why)
+	}
+	if len(p.Start[0].Jobs) != 3 {
+		t.Fatalf("all three packed: %+v", p.Start)
+	}
+	// One small job: the smallest size.
+	if got := strings.Join(sizesOf(Decide(input(job("a", 1, 1, 5*time.Minute)))), ","); got != "s2" {
+		t.Fatalf("smallest for a small job: %q", got)
+	}
+	// More than the largest holds: a second worker, right-sized too.
+	in = input(job("a", 6, 20, 5*time.Minute), job("b", 4, 8, 5*time.Minute))
+	if got := strings.Join(sizesOf(Decide(in)), ","); got != "s8,s4" {
+		t.Fatalf("two workers: %q", got)
+	}
+}
+
+// Hysteresis: a job must wait scale_up_after (unless a burst), not start sooner on a machine
+// there is than a worker boots, and no scale-up within cooldown or past max_workers.
+func TestDecideHysteresis(t *testing.T) {
+	if p := Decide(input(job("a", 1, 1, 30*time.Second))); len(p.Start) != 0 || !strings.Contains(p.Why, "below scale_up_after") {
+		t.Fatalf("a fresh job starts a worker: %+v", p)
+	}
+	var burst []Need
+	for i := range DefaultQueueLength {
+		burst = append(burst, job(string(rune('a'+i)), 1, 1, time.Second))
+	}
+	if p := Decide(input(burst...)); len(p.Start) == 0 {
+		t.Fatalf("a burst of queue_length jobs waits: %s", p.Why)
+	}
+	soon := job("a", 1, 1, 5*time.Minute)
+	soon.StartsIn = time.Minute // a machine there is takes it before a worker boots (90s)
+	if p := Decide(input(soon)); len(p.Start) != 0 || !strings.Contains(p.Why, "sooner than a worker boots") {
+		t.Fatalf("started a worker for a job that starts in 1m: %+v", p)
+	}
+	soon.StartsIn = 10 * time.Minute
+	if p := Decide(input(soon)); len(p.Start) != 1 {
+		t.Fatalf("no worker for a job that starts in 10m: %s", p.Why)
+	}
+	in := input(job("a", 1, 1, 5*time.Minute))
+	in.LastScale = t0.Add(-time.Minute)
+	if p := Decide(in); len(p.Start) != 0 || !strings.Contains(p.Why, "cooldown") {
+		t.Fatalf("scaled up within cooldown: %+v", p)
+	}
+	in.LastScale = t0.Add(-DefaultCooldown)
+	if p := Decide(in); len(p.Start) != 1 {
+		t.Fatalf("cooldown over: %s", p.Why)
+	}
+}
+
+// Workers that are starting or have room take demand before a new one starts; caps hold.
+func TestDecideUsesRoomAndCaps(t *testing.T) {
+	in := input(job("a", 2, 4, 5*time.Minute))
+	in.Workers = []LiveWorker{{Name: "w1", Provider: "ubi", State: api.WorkerStarting, CPUs: 4, Mem: 14 * gib, Labels: []string{"cloud", "ubi"}, Created: t0}}
+	if p := Decide(in); len(p.Start) != 0 {
+		t.Fatalf("started another worker while one boots with room: %+v", p)
+	}
+	in = input(job("a", 2, 4, 5*time.Minute), job("b", 8, 28, 5*time.Minute))
+	in.Policy.MaxWorkers = 1
+	p := Decide(in)
+	if len(p.Start) != 1 || p.Start[0].Size.Name != "s8" || !strings.Contains(p.Why, "left for later") {
+		t.Fatalf("max_workers 1: %+v", p)
+	}
+	in.Workers = []LiveWorker{{Name: "w1", Provider: "ubi", State: api.WorkerJoined, CPUs: 8, Mem: 30 * gib, Jobs: 1, Created: t0}}
+	if p := Decide(in); len(p.Start) != 0 || !strings.Contains(p.Why, "max_workers") {
+		t.Fatalf("past max_workers: %+v", p)
+	}
+}
+
+// Labels: only jobs whose requires a provider's workers have count.
+func TestDecideLabels(t *testing.T) {
+	mac := job("a", 1, 1, 5*time.Minute)
+	mac.Requires = []string{"mac"}
+	if p := Decide(input(mac)); len(p.Start) != 0 || !strings.Contains(p.Why, "none a cloud worker could run") {
+		t.Fatalf("a mac job starts a cloud worker: %+v", p)
+	}
+	cl := job("b", 1, 1, 5*time.Minute)
+	cl.Requires = []string{"cloud"}
+	if p := Decide(input(cl)); len(p.Start) != 1 {
+		t.Fatalf("a job that requires cloud: %s", p.Why)
+	}
+	huge := job("c", 64, 200, 5*time.Minute)
+	if p := Decide(input(huge)); len(p.Start) != 0 {
+		t.Fatalf("a job no size holds: %+v", p)
+	}
+}
+
+// Providers: by priority, then by the cost of the size the job needs; each under its own cap.
+func TestDecideProviderOrder(t *testing.T) {
+	in := input(job("a", 1, 1, 5*time.Minute))
+	cheap, _ := ParseProvider(api.CloudProvider{Name: "cheap", Sizes: nil}, []Size{{Name: "x", CPUs: 2, Mem: 6 * gib, CostPerHour: 0.01}}, 3)
+	in.Providers = append(in.Providers, cheap)
+	if p := Decide(in); p.Start[0].Provider != "cheap" {
+		t.Fatalf("same priority: the cheaper one: %+v", p.Start)
+	}
+	in.Providers[1].Priority = 1
+	if p := Decide(in); p.Start[0].Provider != "ubi" {
+		t.Fatalf("lower priority first: %+v", p.Start)
+	}
+	in.Providers[0].MaxWorkers = 0
+	if p := Decide(in); p.Start[0].Provider != "cheap" {
+		t.Fatalf("a provider at its cap is skipped: %+v", p.Start)
+	}
+}
+
+// Scale down: idle past idle_timeout and min_lifetime drains; demand it could take keeps it;
+// a drained empty one is deleted; a reclaimed one drains at once.
+func TestDecideScaleDown(t *testing.T) {
+	w := LiveWorker{Name: "w1", Provider: "ubi", State: api.WorkerJoined, CPUs: 4, Mem: 14 * gib, Labels: []string{"cloud", "ubi"},
+		Created: t0.Add(-time.Hour), IdleSince: t0.Add(-DefaultIdleTimeout)}
+	in := input()
+	in.Workers = []LiveWorker{w}
+	if p := Decide(in); len(p.Drain) != 1 {
+		t.Fatalf("idle worker not drained: %+v", p)
+	}
+	in.Workers[0].IdleSince = t0.Add(-time.Minute)
+	if p := Decide(in); len(p.Drain) != 0 {
+		t.Fatalf("drained before idle_timeout: %+v", p)
+	}
+	in.Workers[0].IdleSince, in.Workers[0].Created = t0.Add(-DefaultIdleTimeout), t0.Add(-5*time.Minute)
+	if p := Decide(in); len(p.Drain) != 0 {
+		t.Fatalf("drained before min_lifetime: %+v", p)
+	}
+	in.Workers[0].Created = t0.Add(-time.Hour)
+	in.Queue = []Need{job("a", 1, 1, 5*time.Minute)}
+	if p := Decide(in); len(p.Drain) != 0 {
+		t.Fatalf("drained while demand waits that it could take: %+v", p)
+	}
+	in.Queue = nil
+	in.Workers[0].State = api.WorkerDraining
+	if p := Decide(in); len(p.Delete) != 1 {
+		t.Fatalf("drained empty worker not deleted: %+v", p)
+	}
+	in.Workers[0].Jobs = 1
+	if p := Decide(in); len(p.Delete) != 0 {
+		t.Fatalf("deleted a worker with a job: %+v", p)
+	}
+	in.Workers[0].State, in.Workers[0].Ending = api.WorkerJoined, true
+	if p := Decide(in); len(p.Drain) != 1 {
+		t.Fatalf("reclaimed worker not drained: %+v", p)
+	}
+}
+
+func TestScripts(t *testing.T) {
+	j := Join{Server: "https://p.example.com", Pin: "sha256//abc=", Code: "plj_x'y", Name: "pitlane-abc123-wq", CPUs: 4, Mem: 14 * gib, Labels: []string{"cloud", "ubi"}}
+	js := JoinScript(j)
+	for _, want := range []string{"PITLANE_JOIN_CODE='plj_x'\\''y' /usr/local/bin/pitlane machine join", "--pin sha256//abc=", "--memory 14GiB", "--label cloud --label ubi", "--cpus 4"} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("join script lacks %q:\n%s", want, js)
+		}
+	}
+	is := InstallScript(j)
+	if !strings.Contains(is, "curl -fsSL -k --pinnedpubkey sha256//abc= https://p.example.com/install.sh | PITLANE_JOIN_CODE=") || !strings.Contains(is, "--yes") {
+		t.Fatalf("install script:\n%s", is)
+	}
+	bs := BakeScript("https://p.example.com", "", "v1.2.3")
+	for _, want := range []string{"https://p.example.com/dl/v1.2.3/\"$f\"", "ssh-keygen -Y verify", "sha256sum --ignore-missing -c SHA256SUMS", "docker load", BakeDone, "poweroff"} {
+		if !strings.Contains(bs, want) {
+			t.Fatalf("bake script lacks %q:\n%s", want, bs)
+		}
+	}
+	for _, s := range []string{js, is, bs} {
+		if len(s) > 2000 {
+			t.Fatalf("script of %d bytes is past Ubicloud's 2000:\n%s", len(s), s)
+		}
+	}
+}

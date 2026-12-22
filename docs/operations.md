@@ -410,6 +410,54 @@ Limits: requests expire after 24 hours and are then deleted; at most 20 wait at 
 - **Containers are hardened**: no `mount`, no device nodes, no raw sockets, `no-new-privileges` (so `sudo` in a job does not work) and at most `pids_limit` processes. Images that need more than `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE` will fail; run such steps at image build time.
 - **Network.** Jobs run on a Docker bridge network and can reach the LAN, the tailnet and the Pitlane server, like any process on the machine. If jobs must not reach those, firewall the machine or the runtime's bridge network (e.g. drop traffic from the Docker bridge subnet to the tailnet and LAN ranges, allowing only what tests need). An isolated job network with egress control is not built yet.
 
+### Cloud overflow workers
+
+When the queue backs up, the server can start extra machines at a cloud provider, run jobs on them, and delete them once idle. Your own machines stay the base: for a job queued less than `hold_max` ago, a waiting machine of your own wins over a cloud worker (architecture §3). Ubicloud is the provider implemented so far; the config is per org.
+
+A worker joins like any machine: it gets a one-time join code in its boot script and connects out to the public TLS listener (§4). So the server needs `tls` and an `https` `public_url`; without them nothing starts, and `pitlane cloud` says why. A worker accepts no inbound connections: on Ubicloud it runs in a private subnet whose firewall has no rules, and its SSH key is thrown away at creation.
+
+```sh
+cat > cloud.json <<'JSON'
+{
+  "enabled": true,
+  "max_workers": 2,
+  "providers": [{
+    "name": "ubicloud",
+    "kind": "ubicloud",
+    "ubicloud": { "project_id": "pj...", "location": "eu-central-h1" }
+  }]
+}
+JSON
+pitlane cloud config set cloud.json
+pitlane cloud credential ubicloud < token.txt   # or type it; read from stdin, stored sealed
+pitlane cloud                                    # workers, the last decision, boot times
+```
+
+The credential (a Ubicloud personal access token) is sealed with `cloud.key` in `data_dir` and never shown again: `pitlane cloud config` prints only `credential_set`. A config put without a credential keeps the stored one.
+
+**When a worker starts.** Every 15 s the server looks at the queued jobs a provider's workers could run (a worker has the labels `cloud`, the provider's name and the provider's `labels`; a job whose `requires` asks for something else never goes there). It counts a job once it has waited `scale_up_after` (default `2m`), or every such job once `queue_length` of them wait (default 6). It leaves out a job predicted to start elsewhere sooner than a worker could boot (the median of the last boot times, 90 s until there are any). It fills the room of workers already starting or running first. Then it packs the rest onto as few VMs as it can, and picks the cheapest size that holds each VM's jobs. Providers are tried by `priority`, then by cost. At most `max_workers` workers run in all (default 2), and at most the provider's `max_workers` at that provider. After a start it waits `cooldown` (default `3m`) before starting more.
+
+**When it goes.** A worker idle for the provider's `idle_timeout` (default `10m`), and alive at least `min_lifetime` (default `10m`), is drained if no waiting job fits it, and deleted once its jobs are done. A worker that has not joined within `boot_timeout` (default `10m`) is deleted, and the provider backs off (1 min, doubling to 30 min). VMs with this server's name prefix that it no longer tracks are deleted. `pitlane cloud remove NAME` deletes one now.
+
+**Boot time.** A worker from the stock image runs the installer (Docker, the binaries and the base image) before it joins. A server running a release bakes a machine image per release in the background: a VM installs everything, verifies the signed checksums, powers off, and is captured. Workers then boot from it with a script that only joins. `pitlane cloud bake ubicloud` bakes now. `pitlane cloud` shows each worker's `BOOT` (creation to join) and `FIRST JOB` (creation to its first lease); the `cloud.worker_removed` event carries the hours and cost.
+
+| Field | Default | |
+| --- | --- | --- |
+| `enabled` | `false` | |
+| `max_workers` | 2 | all providers together |
+| `scale_up_after` | `2m` | |
+| `queue_length` | 6 | |
+| `cooldown` | `3m` | |
+| `min_lifetime` | `10m` | |
+| provider `priority` | 0 | lower first |
+| provider `max_workers` | the global cap | |
+| provider `idle_timeout`, `boot_timeout` | `10m`, `10m` | |
+| provider `sizes` | the provider's list | names to allow, with optional `cost_per_hour` |
+| `ubicloud.location` | `eu-central-h1` | |
+| `ubicloud.machine_image` | `pitlane-worker` | the name of the image baked per release; workers boot from `<name>@<release>` |
+| `ubicloud.boot_image` | `ubuntu-noble` | the stock image baking and the fallback start from |
+| `ubicloud.bake` | `true` | `false`: never bake; workers install everything at boot |
+
 ## 6. Web UI
 
 `pitlane serve` serves a web UI at `/` on the same address as the API (`http://pitlane.example.ts.net:7420/`). Log in by pasting a token: a personal admin token, a `submit` or `operate` token for people who run jobs, or a `read` token (`pitlane token create NAME --scope read`) for people who only watch: it sees every page and live logs, with env values hidden (keys shown, values as `••••`), and the UI offers it no actions (what `read` sees: architecture.md §6). Machine tokens cannot log in.
@@ -593,6 +641,7 @@ All state lives in `data_dir` (`/var/lib/pitlane`):
 | `caches/` | synced cache entries (`<org>/<project>/<cache>/<name>`); machines push them again, so a backup may skip them |
 | `logs/` | job logs |
 | `admin.token` | the bootstrap admin secret |
+| `cloud.key` | seals the cloud providers' credentials: without it they must be entered again |
 | `csrf.key` | keys the CSRF tokens of people logged in through `auth` (without it, they reload the UI once) |
 | `tls/` | the public listener's self-signed key and certificate (`tls.self_signed`): without `key.pem` the server makes a new key, and every machine pinned to the old one needs a new invite |
 | `acme/` | the ACME account and certificates (`tls.acme`); fetched again if lost |
@@ -602,7 +651,7 @@ Online backup (safe while the server runs; SQLite's backup API respects WAL):
 ```sh
 sudo install -d -o pitlane -m 0750 /var/backups/pitlane
 sudo -u pitlane sqlite3 /var/lib/pitlane/pitlane.db ".backup '/var/backups/pitlane/pitlane.db'"
-sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token csrf.key $(test -d /var/lib/pitlane/tls && echo tls)
+sudo tar -C /var/lib/pitlane -czf /var/backups/pitlane/files.tgz git logs admin.token csrf.key $(test -f /var/lib/pitlane/cloud.key && echo cloud.key) $(test -d /var/lib/pitlane/tls && echo tls)
 ```
 
 Offline backup: `systemctl stop pitlane`, copy the whole `data_dir`, `systemctl start pitlane`.

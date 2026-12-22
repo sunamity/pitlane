@@ -379,7 +379,7 @@ func (s *Store) CollectJoin(ctx context.Context, org, id, secretHash string) (ap
 			return api.E(api.CodeConflict, "", "join request %s is %s", r.Verify, r.State)
 		}
 		m, err := t.addMachine(ctx, org, api.JoinRequest{Name: r.Name, Budget: r.Budget, Labels: r.Labels,
-			Platform: r.Platform, Version: r.Version}, tokenHash)
+			Platform: r.Platform, Version: r.Version}, tokenHash, "")
 		if err != nil {
 			return err
 		}

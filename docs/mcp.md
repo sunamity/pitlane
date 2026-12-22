@@ -68,6 +68,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
 | `events_list`, `usage_report`, `doctor`, `schema` | Audit trail (`job` selects one job's events), usage, health checks, the full contract. |
 | `savings_report`, `savings_config_get`, `savings_config_put` | Hosted-runner equivalent cost of the runs, less what the machines cost; the prices, machine costs and currency rates behind it (admin). |
+| `cloud_status`, `cloud_config_get`, `cloud_config_put`, `cloud_bake`, `cloud_worker_remove` | Cloud overflow workers: their state, boot times and the last decision; the per-org provider config (credentials write-only), baking a provider's image, deleting a worker (admin; status read, remove operate). |
 | `session_me` | Who your token is: name, scopes and kind. |
 
 `tools/list` is authoritative: every tool carries a one-line summary and a JSON Schema for its arguments. A failed call returns `isError: true` with the error JSON `{"code","message","next"}`. Branch on `code`, and call the tool named in `next` when there is one. The error codes are listed in [adapters.md](adapters.md#errors).

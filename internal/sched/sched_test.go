@@ -515,6 +515,34 @@ func TestHoldWarmNoPingPong(t *testing.T) {
 	}
 }
 
+// A provisioned cloud worker leaves a job to a waiting machine of the org's own, even a cold one
+// when it is warm, and takes it once no base machine has room.
+func TestHoldBaseOverProvisioned(t *testing.T) {
+	base, cloud := mach("base", 8, 32), mach("cloud", 8, 32)
+	base.Waiting, cloud.Waiting = true, true
+	cloud.Provisioned = true
+	cloud.Warm = map[string]bool{"p": true}
+	p := plain
+	p.HoldMax = 15 * time.Second
+	s := state(p, []Machine{base, cloud}, qj("a", 0, 1, res(2, 2)))
+	if got := pickID(t, s, "cloud"); got != "" {
+		t.Fatalf("cloud worker takes a job a waiting base machine takes: %s", got)
+	}
+	if got := pickID(t, s, "base"); got != "a" {
+		t.Fatalf("base machine takes it: %s", got)
+	}
+	// The base machine frees up within the hold: the cloud worker waits for it.
+	soon := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-time.Minute), time.Minute+10*time.Second)
+	if d := state(p, []Machine{soon, cloud}, qj("a", 0, 1, res(2, 2))).Pick("cloud"); d.OK {
+		t.Fatalf("cloud worker took a job a base machine has room for in 10s: %+v", d)
+	}
+	// The base machine is busy for long: the overflow goes to the cloud worker.
+	full := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-time.Minute), time.Hour)
+	if got := pickID(t, state(p, []Machine{full, cloud}, qj("a", 0, 1, res(2, 2))), "cloud"); got != "a" {
+		t.Fatalf("cloud worker does not take the overflow: %s", got)
+	}
+}
+
 func TestPreempt(t *testing.T) {
 	m := mach("m", 8, 32)
 	m.Running = []Running{
