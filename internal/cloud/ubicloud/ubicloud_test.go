@@ -289,12 +289,13 @@ func TestBake(t *testing.T) {
 		t.Fatalf("no image yet: %q %v", img, err)
 	}
 	// The bake VM prints its marker and keeps running: the connector stops it, then captures it.
+	// The traced script names both markers; only a marker on a line of its own counts.
 	f.onCreate = func(v map[string]any) {
 		if !strings.Contains(v["init_script"].(string), cloud.BakeDone) {
 			t.Errorf("bake VM without the bake script")
 		}
 		v["state"] = "running"
-		f.serial[v["id"].(string)] = "... docker load ...\n" + cloud.BakeDone + "\n"
+		f.serial[v["id"].(string)] = "+ trap 'echo " + cloud.BakeFailed + "' EXIT\r\n... docker load ...\r\n" + cloud.BakeDone + "\r\n"
 	}
 	script := cloud.BakeScript("https://p.example.com", "", "v1.2.3")
 	img, err := c.Bake(ctx, "v1.2.3", script)
@@ -311,13 +312,14 @@ func TestBake(t *testing.T) {
 	if img, err := c.Bake(ctx, "v1.2.4", script); err != nil || img != "pitlane-worker@v1.2.4" || len(f.versions["pitlane-worker"]) != 2 {
 		t.Fatalf("second bake: %q %v %v", img, err, f.versions)
 	}
-	// A failing script: the error carries the console's tail, and the VM is deleted.
+	// A failing script: the error carries the lines before the marker, not cloud-init's noise
+	// after it, and the VM is deleted.
 	f.onCreate = func(v map[string]any) {
 		v["state"] = "running"
-		f.serial[v["id"].(string)] = "+ curl ...\ncurl: (22) 404\n" + cloud.BakeFailed + "\n"
+		f.serial[v["id"].(string)] = "+ curl ...\r\ncurl: (22) 404\r\n" + cloud.BakeFailed + "\r\n[\x1b[0;1;31mFAILED\x1b[0m] Failed to start cloud-final.service\r\n"
 	}
 	_, err = c.Bake(ctx, "v1.2.5", script)
-	if err == nil || !strings.Contains(err.Error(), "curl: (22) 404") {
+	if err == nil || !strings.HasSuffix(err.Error(), "+ curl ...\ncurl: (22) 404") {
 		t.Fatalf("failed bake: %v", err)
 	}
 	if len(f.vms) != 0 {

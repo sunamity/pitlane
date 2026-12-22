@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -410,12 +411,11 @@ func (c *Conn) Bake(ctx context.Context, release, script string) (string, error)
 			Output *string `json:"output"`
 		}
 		if err := c.do(ctx, "GET", c.path("/vm/%s/serial-log", v.ID)+"?refresh=true", nil, &log); err == nil && log.Output != nil {
-			switch {
-			case strings.Contains(*log.Output, cloud.BakeFailed):
-				return "", fmt.Errorf("bake script failed on %s:\n%s", name, tail(*log.Output, 20))
-			case strings.Contains(*log.Output, cloud.BakeDone):
-				done = true
+			lines := consoleLines(*log.Output)
+			if i := slices.Index(lines, cloud.BakeFailed); i >= 0 {
+				return "", fmt.Errorf("bake script failed on %s; its last lines:\n%s", name, strings.Join(lines[max(0, i-25):i], "\n"))
 			}
+			done = slices.Contains(lines, cloud.BakeDone)
 		}
 		st, err := c.Status(ctx, v.ID)
 		if err != nil {
@@ -493,10 +493,14 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func tail(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+
+// consoleLines is a serial log's lines without carriage returns, colours or surrounding blanks.
+// A marker counts only as a whole line: the script's own traced lines name the markers too.
+func consoleLines(s string) []string {
+	lines := strings.Split(ansiRE.ReplaceAllString(s, ""), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSpace(strings.ReplaceAll(l, "\r", ""))
 	}
-	return strings.Join(lines, "\n")
+	return lines
 }
