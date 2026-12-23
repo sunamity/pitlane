@@ -120,9 +120,9 @@ type Store interface {
 	ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error)
 
 	// Machine protocol. Claim asks the scheduler for a job for machine.
-	// Claim leases machine a job. A machine that joined after joinedBy (not zero) is another
-	// one under the same name than the caller authenticated as: it gets nothing.
-	Claim(ctx context.Context, org, machine string, joinedBy time.Time) (Claimed, error)
+	// Claim leases machine a job. token (a hash; "" skips the check) must still be machine's:
+	// a poll whose machine was removed, or joined anew under its name, gets nothing.
+	Claim(ctx context.Context, org, machine, token string) (Claimed, error)
 	// AppendLog stores attempt log bytes at offset and extends the lease: the job's heartbeat.
 	// mem is the memory the job's containers use now (0: not measured), phase what the attempt
 	// does now (api.Phase*; "": not reported; a change emits job.phase). The reply says whether

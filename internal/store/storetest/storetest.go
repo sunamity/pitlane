@@ -270,7 +270,7 @@ func (e *env) submit(scope string, opts ...sub) api.Job {
 
 func (e *env) claim(machine string) *api.Lease {
 	e.t.Helper()
-	c, err := e.s.Claim(e.ctx, org, machine, time.Time{})
+	c, err := e.s.Claim(e.ctx, org, machine, "")
 	e.must(err)
 	return c.Lease
 }

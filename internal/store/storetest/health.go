@@ -321,7 +321,7 @@ func testQuarantine(t *testing.T, e *env) {
 	if l := e.claim(q); l != nil {
 		t.Fatalf("a quarantined machine took %s", l.JobID)
 	}
-	if c, err := e.s.Claim(e.ctx, org, q, time.Time{}); err != nil || !c.Recheck.Equal(e.clock.Now().Add(api.QuarantineFirst)) {
+	if c, err := e.s.Claim(e.ctx, org, q, ""); err != nil || !c.Recheck.Equal(e.clock.Now().Add(api.QuarantineFirst)) {
 		t.Fatalf("recheck: %v %v", c.Recheck, err)
 	}
 

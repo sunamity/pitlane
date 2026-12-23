@@ -461,7 +461,6 @@ func (s *Server) lease(c *call) (any, error) {
 		return nil, err
 	}
 	ctx, org, machine := c.r.Context(), c.org(), c.p.Machine
-	polled := c.at // the machine as it was when its token was checked: not one joined since
 	if err := s.store.TouchMachine(ctx, org, machine, store.Touch{Budget: req.Budget, Labels: req.Labels, Version: req.Version,
 		ServerBudget: req.ServerBudget}); err != nil {
 		return nil, err
@@ -471,7 +470,7 @@ func (s *Server) lease(c *call) (any, error) {
 	var lease *api.Lease
 	// Only a scheduling change or a threshold of the scheduler's rules can change the answer.
 	err := s.pollUntil(ctx, wait, s.store.SchedChanges, func() (bool, time.Time, error) {
-		c, err := s.store.Claim(ctx, org, machine, polled)
+		c, err := s.store.Claim(ctx, org, machine, c.hash) // its token still: not a machine joined anew under its name
 		lease = c.Lease
 		return lease != nil, c.Recheck, err
 	})

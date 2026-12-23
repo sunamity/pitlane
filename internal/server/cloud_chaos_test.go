@@ -213,10 +213,13 @@ func (c *chaos) providerHook(op, arg string) {
 // sometimes long enough after that its record is gone before the provider answers. The late
 // answer must not bring the record back; its VM is counted and deleted.
 func (c *chaos) lag(op, name string) bool {
-	if !c.on.Load() || c.rng.Intn(4) != 0 || !c.mu.TryLock() {
+	if !c.on.Load() || !c.mu.TryLock() {
 		return false
 	}
 	defer c.mu.Unlock()
+	if c.rng.Intn(4) != 0 { // the random source only under mu: config writers act beside the loop
+		return false
+	}
 	force := c.rng.Intn(2) == 0
 	code, b := c.do("POST", "/v1/cloud/workers/remove", c.h.admin, api.CloudRemoveRequest{Name: name, Force: force})
 	c.log("provider %s (slow): remove %s force=%v -> %d %s", op, name, force, code, bytes.TrimSpace(b))

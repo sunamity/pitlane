@@ -22,8 +22,15 @@ func TestCloudOneProviderPerAccount(t *testing.T) {
 	if !strings.Contains(e.Message, "same ubicloud account") {
 		t.Fatalf("refusal: %+v", e)
 	}
+	// Another spelling of the API URL, or another location, is the same project: refused too.
 	b := u("b")
-	b.Ubicloud.Location = "eu-north-h1" // another location is another account
+	b.Ubicloud.APIURL = "https://API.ubicloud.com"
+	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, api.CodeConflict)
+	b = u("b")
+	b.Ubicloud.Location = "eu-north-h1"
+	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, api.CodeConflict)
+	b = u("b")
+	b.Ubicloud.ProjectID = "pj2"
 	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, &api.CloudConfig{})
 }
 
@@ -215,4 +222,27 @@ func TestCloudBakeOnlyWhileOff(t *testing.T) {
 		t.Fatalf("on while baking: %+v", e)
 	}
 	h.stopRun() // ends the hanging bake
+}
+
+// A worker the provider never confirmed is given up after unclearHold, but its VM may still
+// land: its provider is not removed for lateCreate after, so the loop would see that VM.
+func TestCloudProviderKeptAfterUnclear(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick()
+	h.fake.FailNext = context.DeadlineExceeded
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	name := live(h.tick())[0].Name
+	h.setEnabled(false)
+	h.clk.Add(unclearHold + time.Minute)
+	for _, w := range h.tick().Workers {
+		if w.Name == name && w.State != api.WorkerGone {
+			t.Fatalf("not given up after unclearHold: %+v", w)
+		}
+	}
+	none := api.CloudConfig{Providers: []api.CloudProvider{}}
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "never confirmed") {
+		t.Fatalf("removal soon after: %+v", e)
+	}
+	h.clk.Add(lateCreate)
+	h.call("PUT", "/v1/cloud/config", h.admin, none, &api.CloudConfig{})
 }

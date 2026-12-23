@@ -43,7 +43,9 @@ const (
 	// unclearHold is how long a worker the provider never confirmed holds its slot, from its
 	// create, an unclear answer or the server's start, whichever is last: a VM may still appear
 	// that long after.
-	unclearHold    = 15 * time.Minute
+	unclearHold = 15 * time.Minute
+	// lateCreate is how long after such a worker is given up its provider is not removed.
+	lateCreate     = time.Hour
 	allJobs        = math.MaxInt32 // the loop reads every queued and running job, not a page
 	inviteSlack    = 5 * time.Minute
 	backoffFirst   = time.Minute
@@ -219,10 +221,10 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 	// orphans, and delete them.
 	byAccount := map[string]string{}
 	for _, p := range in.Providers {
-		if other, ok := byAccount[account(p)]; ok {
+		if other, ok := byAccount[owner(p)]; ok {
 			return nil, api.E(api.CodeConflict, "keep one of them", "providers %s and %s are the same %s account: one provider per account", other, p.Name, p.Kind)
 		}
-		byAccount[account(p)] = p.Name
+		byAccount[owner(p)] = p.Name
 	}
 	if in.Providers == nil {
 		in.Providers = []api.CloudProvider{}
@@ -270,9 +272,21 @@ func (s *Server) providersEmpty(ctx context.Context, org string, in api.CloudCon
 	if err != nil {
 		return err
 	}
+	ws, err := s.store.CloudWorkers(ctx, org)
+	if err != nil {
+		return err
+	}
 	for _, o := range old.Providers {
 		if sameAccount(in.Providers, o) {
 			continue
+		}
+		// A create the provider never confirmed may still land after its slot was given up
+		// (unclearHold): the provider stays while that could happen, so the loop sees the VM.
+		for _, w := range ws {
+			if w.Provider == o.Name && w.ID == "" && w.GoneAt != nil && s.now().Before(w.GoneAt.Add(lateCreate)) {
+				return api.E(api.CodeConflict, "turn cloud overflow off and change it after "+w.GoneAt.Add(lateCreate).UTC().Format(time.DateTime)+" UTC",
+					"provider %s: worker %s was never confirmed by the provider, and its VM may still appear until then", o.Name, w.Name)
+			}
 		}
 		conn, err := s.cloudConn(org, o)
 		if err != nil {
@@ -1018,6 +1032,16 @@ func admitWorker(c api.CloudConfig, live []api.CloudWorker, p api.CloudProvider,
 		return api.E(api.CodeConflict, "", "provider %s is at its max_cpus (%g of %g vCPUs)", p.Name, h.cpus, pp.MaxCPUs)
 	}
 	return nil
+}
+
+// owner is the account a provider's VMs live in, however it is reached: its kind, and for
+// Ubicloud its project (any location, any API URL). Two providers with one owner would each
+// take the other's VMs for orphans, so a config has one provider per owner.
+func owner(p api.CloudProvider) string {
+	if u := p.Ubicloud; u != nil {
+		return p.Kind + "|" + u.ProjectID
+	}
+	return p.Kind
 }
 
 // account is what identifies a provider's account: its kind, and for Ubicloud its project,
