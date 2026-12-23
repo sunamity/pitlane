@@ -64,8 +64,9 @@ type cloudState struct {
 	mu        sync.Mutex
 	conns     map[string]cloudConn // by provider name
 	backoff   map[string]backoff
-	bakes     map[string]*bake      // by provider: its last bake in this process
+	bakes     map[string]*bake      // by bakeKey: the last bake of each image in this process
 	images    map[string]readyImage // provider -> its ready image
+	warm      map[string]warmList   // by bakeKey: a prepared disk's versions as last listed
 	lastScale time.Time
 	lastPrune time.Time // only the loop's goroutine uses it
 	decision  string
@@ -102,17 +103,38 @@ type backoff struct {
 	err   string
 }
 
-// bake is a bake this process runs or ran. Its VM has a worker record (worker) like any, which
-// the loop leaves to the bake while it runs, and removes like any once it has not.
+// bake is a bake this process runs or ran: the release image, or a project's prepared disk
+// (warm.go). Its VM has a worker record (worker) like any, which the loop leaves to the bake while
+// it runs within its limit, and removes like any once it has not. One runs per provider at a time.
 type bake struct {
-	conn    cloud.Provider // the connector it bakes with: its failure holds for that one only
-	release string
-	worker  string // its VM's record
-	since   time.Time
-	running bool
-	cancel  context.CancelFunc // ends it: its VM is deleted then
-	err     string
-	failed  time.Time
+	conn     cloud.Provider // the connector it bakes with: its failure holds for that one only
+	provider string
+	release  string
+	worker   string // its VM's record
+	since    time.Time
+	limit    time.Duration // how long it may run
+	running  bool
+	cancel   context.CancelFunc // ends it: its VM is deleted then
+	err      string
+	failed   time.Time
+	warmBake // a prepared disk's build: its project and job
+}
+
+// bakeKey is the key of a provider's release image bake (project "") or of a project's prepared
+// disk there, in cloudState.bakes and warm.
+func bakeKey(provider, project string) string {
+	if project == "" {
+		return provider
+	}
+	return provider + "/" + project
+}
+
+// what says what b builds.
+func (b *bake) what() string {
+	if b.project != "" {
+		return "the prepared disk of " + b.project
+	}
+	return "the image of " + b.release
 }
 
 func newCloudState(dataDir string) (*cloudState, error) {
@@ -139,6 +161,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 // tests play a restart with it.
 func (c *cloudState) reset(now time.Time) {
 	c.conns, c.backoff, c.bakes, c.images = map[string]cloudConn{}, map[string]backoff{}, map[string]*bake{}, map[string]readyImage{}
+	c.warm = map[string]warmList{}
 	c.tidied, c.creates = map[string]bool{}, map[string]bool{}
 	c.quietTill, c.lastScale, c.started = time.Time{}, time.Time{}, now
 }
@@ -251,11 +274,9 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 		if err := oneAccountEach(old, in); err != nil {
 			return in, err
 		}
-		if in.Enabled { // turning overflow off always works: it is the emergency stop
-			if i := slices.IndexFunc(live, func(w api.CloudWorker) bool { return w.Bake }); i >= 0 {
-				return in, api.E(api.CodeConflict, "wait until cloud.status shows the bake's VM gone, then turn it on",
-					"a bake runs, or its VM %s on %s is not deleted yet: cloud overflow stays off until it is gone", live[i].Name, live[i].Provider)
-			}
+		// Turning overflow off always works: it is the emergency stop. A bake's VM, running or
+		// not deleted yet, holds its place in the caps like a worker (capsHold).
+		if in.Enabled {
 			if err := capsHold(pol, old, in, live); err != nil {
 				return in, err
 			}
@@ -500,6 +521,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 				ps.BakeError = b.err
 			}
 		}
+		ps.Warm = cs.warmDisks(p.Name)
 		if bo, ok := cs.backoff[p.Name]; ok && s.now().Before(bo.until) {
 			ps.BackoffUntil, ps.LastError = new(bo.until.UTC()), bo.err
 		}
@@ -526,7 +548,20 @@ func (s *Server) cloudBake(c *call) (any, error) {
 		if err != nil {
 			return nil, api.E(api.CodeBadRequest, "", "provider %s: %v", p.Name, err)
 		}
-		if err := s.startBake(ctx, org, p, conn); err != nil {
+		switch {
+		case in.Delete && in.Project == "":
+			return nil, api.E(api.CodeBadRequest, "", "delete takes a project: its prepared disk is deleted")
+		case in.Delete:
+			err = s.deleteWarm(ctx, org, p, conn, in.Project)
+		case in.Project != "":
+			err = s.startWarm(ctx, org, p, conn, in.Project)
+		default:
+			err = s.startBake(ctx, org, p, conn)
+		}
+		if err != nil {
+			if _, ok := err.(*api.Error); ok {
+				return nil, err
+			}
 			return nil, api.E(api.CodeBadRequest, "", "%v", err)
 		}
 		return s.cloudStatusOf(ctx, org)
@@ -772,6 +807,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			live = append(live, w)
 		}
 	}
+	s.listWarm(ctx, org, provs) // for cloud.status: the prepared disks there, every warmListTTL
 	if off {
 		return s.cloudOff(ctx, org, provs, live, notes, now)
 	}
@@ -942,7 +978,7 @@ func removeAt(w api.CloudWorker, pp cloud.ProviderPolicy, pol cloud.Policy) *tim
 func medianBoot(ws []api.CloudWorker) time.Duration {
 	var boots []float64
 	for _, w := range ws { // newest first
-		if w.BootS > 0 {
+		if w.BootS > 0 && !w.Bake { // a prepared disk's build joins too, from another image
 			boots = append(boots, w.BootS)
 		}
 		if len(boots) == bootSamples {
@@ -1272,6 +1308,14 @@ func (s *Server) retire(ctx context.Context, org string, conn cloud.Provider, na
 	if err != nil {
 		return w.State == api.WorkerGone, ignoreGone(w, err)
 	}
+	if w.Bake && w.Warm != "" {
+		// A prepared disk's build: its one job is cancelled first, so the release below does not
+		// requeue it for a machine that goes, and nothing waits for it to end.
+		if err := s.cancelPinned(ctx, org, name, w.Reason); err != nil {
+			return false, err
+		}
+		force = true
+	}
 	if _, err := s.store.CloudWorkerStep(ctx, org, name, store.WorkerStep{Kind: store.StepRelease, Force: force}); api.IsCode(err, api.CodeBusy) {
 		return false, nil // its jobs end first
 	} else if err != nil {
@@ -1544,10 +1588,14 @@ type readyImage struct {
 	conn           cloud.Provider
 }
 
-// baking is whether a bake runs on provider in this process; mu is held.
-func (c *cloudState) baking(provider string) bool {
-	b := c.bakes[provider]
-	return b != nil && b.running
+// runningOn is the bake that runs on provider in this process, or nil; mu is held.
+func (c *cloudState) runningOn(provider string) *bake {
+	for _, b := range c.bakes {
+		if b.running && b.provider == provider {
+			return b
+		}
+	}
+	return nil
 }
 
 // bakeOwns is whether w is the VM of a bake that runs in this process, within its time limit:
@@ -1556,7 +1604,7 @@ func (c *cloudState) bakeOwns(w api.CloudWorker, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	b := c.bakeOf(w)
-	if b == nil || now.After(w.CreatedAt.Add(bakeTimeout+creatingGrace)) {
+	if b == nil || now.After(w.CreatedAt.Add(b.limit+creatingGrace)) {
 		// Past its limit the bake's context has ended it; a connector that is still not back
 		// is ended again, and the loop removes the VM.
 		if b != nil {
@@ -1569,7 +1617,7 @@ func (c *cloudState) bakeOwns(w api.CloudWorker, now time.Time) bool {
 
 // bakeOf is the bake running here whose VM w is, or nil. mu held.
 func (c *cloudState) bakeOf(w api.CloudWorker) *bake {
-	if b := c.bakes[w.Provider]; b != nil && b.running && b.worker == w.Name {
+	if b := c.runningOn(w.Provider); b != nil && b.worker == w.Name {
 		return b
 	}
 	return nil
@@ -1597,22 +1645,21 @@ func (c *cloudState) imageFor(provider string, conn cloud.Provider) string {
 	return ""
 }
 
-// ensureImage keeps the provider's ready image for release known. It bakes none: a bake runs
-// only while overflow is off (startBake). It says why workers install at boot, when a bake for
-// this release failed.
+// ensureImage keeps the provider's ready image for release known. It bakes none: an admin does
+// (startBake). It says why workers install at boot, when a bake for this release failed.
 func (s *Server) ensureImage(ctx context.Context, lp *liveProvider, release string) string {
 	s.cloud.mu.Lock()
 	ready := s.cloud.images[lp.cfg.Name]
-	var b bake
-	if p := s.cloud.bakes[lp.cfg.Name]; p != nil {
-		b = *p
+	var failed string // the last bake of this release's image here failed so
+	if b := s.cloud.bakes[lp.cfg.Name]; b != nil && b.conn == lp.conn && b.release == release {
+		failed = b.err
 	}
 	s.cloud.mu.Unlock()
 	if ready.release == release && ready.image != "" && ready.conn == lp.conn {
 		return ""
 	}
-	if b.conn == lp.conn && b.release == release && b.err != "" {
-		return fmt.Sprintf("provider %s: workers install at boot (slower): the last bake failed (%s)", lp.cfg.Name, b.err)
+	if failed != "" {
+		return fmt.Sprintf("provider %s: workers install at boot (slower): the last bake failed (%s)", lp.cfg.Name, failed)
 	}
 	img, err := lp.conn.(cloud.Baker).Image(ctx, release)
 	if err != nil {
@@ -1627,95 +1674,159 @@ func (s *Server) ensureImage(ctx context.Context, lp *liveProvider, release stri
 // startBake bakes the provider's image for the server's release in the background. Its VM is
 // recorded first, like a worker's, and counted against the caps until it is gone.
 func (s *Server) startBake(ctx context.Context, org string, p api.CloudProvider, conn cloud.Provider) error {
-	provider := p.Name
 	baker, ok := conn.(cloud.Baker)
 	if !ok {
-		return fmt.Errorf("provider %s cannot bake images", provider)
+		return fmt.Errorf("provider %s cannot bake images", p.Name)
 	}
 	release := s.opts.Version
-	if !api.IsReleaseVersion(release) {
-		return fmt.Errorf("server version %q is no release: only a release's downloads can be baked", release)
+	if err := s.canBake(release); err != nil {
+		return err
 	}
 	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
 		if s.releaseFile(release, f) == "" {
 			return fmt.Errorf("the downloads dir lacks %s of %s (pitlane release fetch)", f, release)
 		}
 	}
+	size := sizeOf(p.Kind, baker.BakeSize())
+	b := &bake{provider: p.Name, release: release, limit: bakeTimeout, conn: conn}
+	w := api.CloudWorker{Reason: "image build of " + release}
+	bctx, err := s.beginBake(ctx, org, p, b, &w, size)
+	if errors.Is(err, errBaking) {
+		return nil // it runs already
+	}
+	if err != nil {
+		return err
+	}
+	script := cloud.BakeScript(strings.TrimRight(s.opts.PublicURL, "/"), s.opts.ServerPin, release)
+	go s.runBake(bctx, org, b, w, func(ctx context.Context, started func(string)) (string, error) {
+		return baker.Bake(ctx, w.Name, release, script, started)
+	})
+	return nil
+}
+
+// canBake refuses a bake the server cannot serve: its VM downloads the release from the
+// server's https public_url, or joins there.
+func (s *Server) canBake(release string) error {
+	if !api.IsReleaseVersion(release) {
+		return fmt.Errorf("server version %q is no release: only a release's downloads can be baked", release)
+	}
 	if !strings.HasPrefix(s.opts.PublicURL, "https://") {
 		return errors.New("baking downloads from the server's https public_url, which is not set")
 	}
+	return nil
+}
+
+// errBaking is beginBake's answer when the same image is baked already.
+var errBaking = errors.New("the bake runs already")
+
+// beginBake records bake b's VM (w, named here) of size on provider p and registers b, before
+// any provider call; the caller then runs it (runBake) under the context returned. While
+// overflow is on, it starts only if no job waits for a cloud worker now (bakeRoom). The record is
+// checked against the config and the caps in one step, as a worker's: a VM the provider made is
+// never one without a record, and a bake never takes the caps past a limit.
+func (s *Server) beginBake(ctx context.Context, org string, p api.CloudProvider, b *bake, w *api.CloudWorker, size cloud.Size) (context.Context, error) {
 	cs := s.cloud
 	cs.admit.Lock() // one at a time with config changes, other records and the network's tidy
 	defer cs.admit.Unlock()
-	size := sizeOf(p.Kind, baker.BakeSize())
+	if err := s.bakeRoom(ctx, org); err != nil {
+		return nil, err
+	}
 	now := s.now()
-	w := api.CloudWorker{Name: cs.newName(cloud.BakeTag), Provider: provider, Size: size.Name, State: api.WorkerCreating, Bake: true,
-		CPUs: size.CPUs, Memory: size.Mem, CostPerHour: size.CostPerHour, CreatedAt: now, Reason: "image build of " + release}
+	w.Name, w.Provider, w.Size, w.State, w.Bake = cs.newName(cloud.BakeTag), p.Name, size.Name, api.WorkerCreating, true
+	w.CPUs, w.Memory, w.CostPerHour, w.CreatedAt = size.CPUs, size.Mem, size.CostPerHour, now
 	// The bake is registered before its record is written, as a worker's create is: a pass of
 	// the loop that reads the record leaves it to the bake, and a lookup proves nothing.
 	cs.mu.Lock()
 	if cs.stopping {
 		cs.mu.Unlock()
-		return errors.New("the server is stopping")
+		return nil, errors.New("the server is stopping")
 	}
-	if cs.baking(provider) {
+	if r := cs.runningOn(p.Name); r != nil {
 		cs.mu.Unlock()
-		return nil
+		if r.project == "" && b.project == "" {
+			return nil, errBaking
+		}
+		return nil, fmt.Errorf("provider %s builds %s now (since %s): one build at a time", p.Name, r.what(), r.since.UTC().Format(time.RFC3339))
 	}
-	prev := cs.bakes[provider]
-	bctx, cancel := context.WithTimeout(cs.life, bakeTimeout)
-	b := &bake{release: release, worker: w.Name, since: now, running: true, conn: conn, cancel: cancel}
-	cs.bakes[provider], cs.creates[w.Name] = b, true
+	key := bakeKey(p.Name, b.project)
+	prev := cs.bakes[key]
+	bctx, cancel := context.WithTimeout(cs.life, b.limit)
+	b.worker, b.since, b.running, b.cancel = w.Name, now, true, cancel
+	cs.bakes[key], cs.creates[w.Name] = b, true
 	cs.mu.Unlock()
 	undo := func() {
 		cs.mu.Lock()
-		if cs.bakes[provider] == b {
-			cs.bakes[provider] = prev
+		if cs.bakes[key] == b {
+			cs.bakes[key] = prev
+			if prev == nil {
+				delete(cs.bakes, key)
+			}
 		}
 		delete(cs.creates, w.Name)
 		cs.mu.Unlock()
 		cancel()
 	}
-	// The record first, checked against the config and the caps in one step, as a worker's: a
-	// VM the provider made is never one without a record. A bake runs only while overflow is
-	// off and no worker is left, and overflow stays off until its VM is gone (cloudConfigPut).
-	if err := s.store.CreateCloudWorker(ctx, org, w, func(c api.CloudConfig, live []api.CloudWorker) error {
+	if err := s.store.CreateCloudWorker(ctx, org, *w, func(c api.CloudConfig, live []api.CloudWorker) error {
 		return admitBake(c, live, p, size)
 	}); err != nil {
 		undo()
-		return err
+		return nil, err
 	}
 	cs.mu.Lock()
 	if cs.stopping { // again, under the lock bg is added to with
 		cs.mu.Unlock()
 		undo()
-		if _, err := s.retire(context.WithoutCancel(ctx), org, conn, w.Name, "the server stopped before the bake started", false, true); err != nil {
+		if _, err := s.retire(context.WithoutCancel(ctx), org, b.conn, w.Name, "the server stopped before the bake started", false, true); err != nil {
 			s.log.Warn("cloud: removing a bake's record", "worker", w.Name, "err", err)
 		}
-		return errors.New("the server is stopping")
+		return nil, errors.New("the server is stopping")
 	}
-	cs.tidied[provider] = false // a bake makes the network anew: tidy again once it is gone
-	cs.quietTill = time.Time{}  // the loop follows its record from the next pass
+	cs.tidied[p.Name] = false  // a bake makes the network anew: tidy again once it is gone
+	cs.quietTill = time.Time{} // the loop follows its record from the next pass
 	cs.bg.Add(1)
 	cs.mu.Unlock()
-	script := cloud.BakeScript(strings.TrimRight(s.opts.PublicURL, "/"), s.opts.ServerPin, release)
-	go s.runBake(bctx, org, baker, b, w, script)
+	return bctx, nil
+}
+
+// bakeRoom refuses a bake while overflow is on and jobs wait for a cloud worker now, by the
+// loop's own reading of the queue (cloud.Demand): the bake's VM would hold a slot they need.
+// Under admit, so the config does not change meanwhile.
+func (s *Server) bakeRoom(ctx context.Context, org string) error {
+	cfg, err := s.store.CloudConfig(ctx, org)
+	if err != nil || !cfg.Enabled {
+		return err
+	}
+	pol, err := cloud.ParsePolicy(cfg)
+	if err != nil {
+		return err
+	}
+	in := cloud.Input{Now: s.now(), Policy: pol}
+	for _, p := range cfg.Providers {
+		if pp, err := cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers); err == nil {
+			in.Providers = append(in.Providers, pp)
+		}
+	}
+	settings, err := s.store.Settings(ctx, org)
+	if err != nil {
+		return err
+	}
+	in.Limits = settings.Limits
+	if in.Queue, err = s.cloudQueue(ctx, org); err != nil {
+		return err
+	}
+	if n := len(cloud.Demand(in)); n > 0 {
+		return fmt.Errorf("cloud overflow is on and %d queued job(s) wait for a cloud worker: bake once none waits, or while overflow is off", n)
+	}
 	return nil
 }
 
 // admitBake checks a bake's VM against the config and the records there are now
-// (store.CreateCloudWorker): overflow off, p unchanged, no worker left, and room in max_workers,
-// the provider's max_workers and max_cpus, which count a bake's VM like a worker.
+// (store.CreateCloudWorker): p unchanged, and room in max_workers, the provider's max_workers
+// and max_cpus, which count a bake's VM like a worker.
 func admitBake(c api.CloudConfig, live []api.CloudWorker, p api.CloudProvider, size cloud.Size) error {
-	if c.Enabled {
-		return errors.New("cloud overflow is on: bake while it is off and no cloud worker is left")
-	}
 	q, _ := named(c.Providers, p.Name)
 	if !sameAccount(c.Providers, p) || q.Credential != p.Credential {
 		return fmt.Errorf("provider %s changed meanwhile", p.Name)
-	}
-	if i := slices.IndexFunc(live, func(w api.CloudWorker) bool { return !w.Bake }); i >= 0 {
-		return fmt.Errorf("cloud worker %s is not gone yet: bake once no cloud worker is left", live[i].Name)
 	}
 	pol, err := cloud.ParsePolicy(c)
 	if err != nil {
@@ -1731,30 +1842,38 @@ func admitBake(c api.CloudConfig, live []api.CloudWorker, p api.CloudProvider, s
 	return nil
 }
 
-// runBake runs bake b with its VM's record w until it ends, then removes the VM by the record's
-// steps (retire): on to gone once the provider confirms it is not there, else left draining for
-// the loop, which retries each pass.
-func (s *Server) runBake(ctx context.Context, org string, baker cloud.Baker, b *bake, w api.CloudWorker, script string) {
+// runBake runs bake b with its VM's record w until it ends (build: the connector's Bake or
+// BakeWarm), then removes the VM by the record's steps (retire): on to gone once the provider
+// confirms it is not there, else left draining for the loop, which retries each pass.
+func (s *Server) runBake(ctx context.Context, org string, b *bake, w api.CloudWorker, build func(ctx context.Context, started func(id string)) (string, error)) {
 	cs := s.cloud
 	defer cs.bg.Done()
 	defer b.cancel()
 	provider := w.Provider
-	s.log.Info("cloud: baking the worker image", "provider", provider, "release", b.release, "vm", w.Name)
+	s.log.Info("cloud: baking "+b.what(), "provider", provider, "release", b.release, "vm", w.Name)
 	var started atomic.Bool
-	img, err := baker.Bake(ctx, w.Name, b.release, script, func(id string) {
+	img, err := build(ctx, func(id string) {
 		started.Store(true)
 		// From here a restart finds the VM by its id.
 		if _, err := s.store.CloudWorkerStep(context.WithoutCancel(ctx), org, w.Name, store.WorkerStep{Kind: store.StepStarted, ID: id}); err != nil {
 			s.log.Warn("cloud: recording a bake's VM", "worker", w.Name, "err", err)
 		}
 	})
+	b.cancel() // a prepared disk's watch of its machine ends with the build
+	b.watch.Wait()
 	// The rest is bounded on its own: the bake's time may be up, or the server stopping.
 	end, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	why, msg, absent := "image build done: image "+img, "", false
+	cs.mu.Lock()
+	why := b.why // a prepared disk's build that its watch ended
+	cs.mu.Unlock()
+	done, msg, absent := "image build done: image "+img, "", false
+	if b.project != "" {
+		done = "image build done: prepared disk " + img
+	}
 	if err != nil {
-		msg = cloud.Scrub(err.Error())
-		why = "image build failed: " + msg
+		msg = cloud.Scrub(cmp.Or(why, err.Error()))
+		done = "image build failed: " + msg
 		// No VM id and a definite no: nothing was made. No id and no clear answer: the VM may
 		// still appear, so its record holds its slot a while (heldUntil), looked up by name.
 		absent = !started.Load() && errors.Is(err, cloud.ErrRefused)
@@ -1775,8 +1894,16 @@ func (s *Server) runBake(ctx context.Context, org string, baker cloud.Baker, b *
 		}
 	}
 	// Draining before the loop may take it over: it then keeps this reason.
-	if _, derr := s.store.CloudWorkerStep(end, org, w.Name, store.WorkerStep{Kind: store.StepDrain, Reason: cloud.Scrub(why)}); derr != nil {
+	if _, derr := s.store.CloudWorkerStep(end, org, w.Name, store.WorkerStep{Kind: store.StepDrain, Reason: cloud.Scrub(done)}); derr != nil {
 		s.log.Warn("cloud: draining a bake's VM", "worker", w.Name, "err", derr)
+	}
+	if b.project != "" {
+		// Its job, if still queued or running, goes with it: no job waits for a gone machine.
+		// Also when its record is gone already (the loop took it over): the watch may have
+		// submitted the job after the loop's own cancel.
+		if cerr := s.cancelPinned(end, org, w.Name, done); cerr != nil {
+			s.log.Warn("cloud: cancelling a prepared disk's job (the loop retries)", "worker", w.Name, "err", cerr)
+		}
 	}
 	cs.mu.Lock()
 	b.running = false
@@ -1787,19 +1914,22 @@ func (s *Server) runBake(ctx context.Context, org string, baker cloud.Baker, b *
 		b.err, b.failed = msg, s.now()
 		data["error"] = b.err
 	} else {
-		if cs.conns[provider].p == b.conn { // else the config changed meanwhile: looked up anew
+		if b.project == "" && cs.conns[provider].p == b.conn { // else the config changed meanwhile: looked up anew
 			cs.images[provider] = readyImage{b.release, img, b.conn}
 		}
 		data["image"] = img
 	}
 	cs.mu.Unlock()
 	if err != nil {
-		s.log.Error("cloud: bake failed", "provider", provider, "err", msg)
+		s.log.Error("cloud: bake failed", "provider", provider, "what", b.what(), "err", msg)
 	} else {
-		s.log.Info("cloud: worker image ready", "provider", provider, "image", img)
+		s.log.Info("cloud: bake ready", "provider", provider, "what", b.what(), "image", img)
 	}
-	if _, rerr := s.retire(end, org, b.conn, w.Name, why, false, absent); rerr != nil {
+	if _, rerr := s.retire(end, org, b.conn, w.Name, done, false, absent); rerr != nil {
 		s.log.Warn("cloud: deleting a bake's VM (the loop retries)", "worker", w.Name, "err", cloud.Scrub(rerr.Error()))
+	}
+	if b.project != "" {
+		s.warmBuilt(end, org, b, img, err, data)
 	}
 	if err := s.store.CloudEvent(end, api.Event{Org: org, Type: api.EvCloudBaked, Actor: cloudActor, Data: data}); err != nil {
 		s.log.Error("cloud: recording the bake", "err", err)

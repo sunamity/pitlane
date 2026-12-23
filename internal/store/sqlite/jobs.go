@@ -244,6 +244,26 @@ func (s *Store) Submit(ctx context.Context, org string, sub store.Submission) (a
 	return res, err
 }
 
+// pinTarget refuses a pin to anything but a live image build: the org's cloud record of that
+// name, a bake, not gone. No job is pinned to a machine that may take other work.
+func (t *txn) pinTarget(ctx context.Context, org, name string) error {
+	var bake bool
+	var state string
+	err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.bake'), 0), json_extract(body, '$.state') FROM cloud_workers
+		WHERE org = ? AND name = ?`, org, name).Scan(&bake, &state)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return api.E(api.CodeBadRequest, "", "no cloud worker %s to pin a job to", name)
+	case err != nil:
+		return err
+	case !bake:
+		return api.E(api.CodeBadRequest, "", "cloud worker %s is no image build: a job is pinned only to one", name)
+	case state == api.WorkerGone:
+		return api.E(api.CodeBadRequest, "", "cloud worker %s is gone: no job is pinned to it", name)
+	}
+	return nil
+}
+
 func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api.SubmitResult, error) {
 	req := sub.Request
 	if req.RequestID != "" {
@@ -283,6 +303,9 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	spec.Snapshots = store.SnapshotAccess(p, req.Scope, sub.Snapshot)
 	if sub.Pin != "" {
+		if err := t.pinTarget(ctx, org, sub.Pin); err != nil {
+			return api.SubmitResult{}, err
+		}
 		key = "" // its own job: it joins no other, and no other joins it
 	}
 

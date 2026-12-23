@@ -352,6 +352,13 @@ func (f *Fake) bake(ctx context.Context, name, from, script string, started func
 	return nil
 }
 
+// SetBakeHang sets BakeHang while bakes may run.
+func (f *Fake) SetBakeHang(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.BakeHang = on
+}
+
 // ReleaseBake ends every bake that hangs (BakeHang) now, with an error.
 func (f *Fake) ReleaseBake() {
 	f.mu.Lock()
@@ -448,3 +455,24 @@ func (f *Fake) DeleteWarm(ctx context.Context, key, version string) error {
 }
 
 var _ cloud.WarmBaker = (*Fake)(nil)
+
+// SetBaked marks the image of release ready, as a bake would.
+func (f *Fake) SetBaked(release string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Baked[release] = true
+}
+
+// SeedWarm adds versions to the prepared disk key, as builds before would have.
+func (f *Fake) SeedWarm(key string, vs ...cloud.WarmImage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Warm[key] = append(f.Warm[key], vs...)
+}
+
+// WarmOf returns the versions of the prepared disk key.
+func (f *Fake) WarmOf(key string) []cloud.WarmImage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.Warm[key])
+}

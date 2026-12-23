@@ -337,3 +337,58 @@ func TestWarmVersion(t *testing.T) {
 		}
 	}
 }
+
+// The prepared disk's script joins without the service, runs the agent for one job, removes the
+// agent's config and token, the job's volumes and containers, the logs, cloud-init's state and the
+// machine id, keeps images and the other volumes, and never traces or prints its join code. It
+// fits Ubicloud's 2000 bytes with a long URL, a pin and labels.
+func TestWarmScript(t *testing.T) {
+	code := "plj_" + strings.Repeat("A", 43)
+	j := Join{Server: "https://pitlane.ci.some-rather-long-domain.example.com:8443", Pin: "sha256//" + strings.Repeat("b", 43) + "=",
+		Code: code, Name: "pitlane-3fa9c2-bake-abc123", CPUs: 2, Mem: 4 * gib, Labels: []string{"cloud", "ubicloud-de", "x86"}}
+	s := WarmScript(j)
+	if len(s) > 2000 {
+		t.Fatalf("script of %d bytes is past Ubicloud's 2000:\n%s", len(s), s)
+	}
+	for _, want := range []string{
+		"PITLANE_JOIN_CODE=" + api.ShellQuote(code) + " /usr/local/bin/pitlane machine join --no-service --server",
+		"--name pitlane-3fa9c2-bake-abc123", "--label cloud --label ubicloud-de",
+		"\n/usr/local/bin/pitlane agent --once\n",
+		"rm -rf /root/.config/pitlane ", "/root/.pitlane/agent/jobs",
+		"docker ps -aq | xargs -r docker rm -f", "docker volume ls -qf label=dev.pitlane.job | xargs -r docker volume rm",
+		"journalctl --rotate --vacuum-time=1s", "/var/log/pitlane*", "/var/lib/cloud/instances",
+		"cloud-init clean --logs --machine-id", ": >/etc/machine-id",
+		"echo " + BakeFailed, "echo " + BakeDone + " | con\npoweroff\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("warm script lacks %q:\n%s", want, s)
+		}
+	}
+	// Images and the kept volumes stay: nothing prunes them.
+	for _, never := range []string{"image prune", "image rm", "rmi", "volume prune", "system prune"} {
+		if strings.Contains(s, never) {
+			t.Fatalf("warm script has %q:\n%s", never, s)
+		}
+	}
+	// The code appears once, before tracing starts, and only the trap prints to the console.
+	join := strings.Index(s, "PITLANE_JOIN_CODE=")
+	if strings.Count(s, code) != 1 || strings.Index(s, "set -x") < join || strings.Contains(s[:join], "set -x") || strings.Contains(s, "-eux") {
+		t.Fatalf("the join code may be traced:\n%s", s)
+	}
+	if strings.Index(s, "pitlane agent --once") > strings.Index(s, "rm -rf /root/.config/pitlane") {
+		t.Fatal("cleanup before the job")
+	}
+}
+
+// Demand is the overflow jobs a provider could run, their class not paused; nothing else.
+func TestDemand(t *testing.T) {
+	in := input(job("a", 1, 1), Need{ID: "own", CPUs: 1, Mem: gib}, job("big", 64, 1), Need{ID: "c", CPUs: 1, Mem: gib, Overflow: true, Class: "e2e"})
+	in.Limits = map[string]int{"e2e": 0}
+	if d := Demand(in); len(d) != 1 || d[0].ID != "a" {
+		t.Fatalf("demand: %+v", d)
+	}
+	in.Providers = nil
+	if d := Demand(in); len(d) != 0 {
+		t.Fatalf("demand without providers: %+v", d)
+	}
+}

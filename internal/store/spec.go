@@ -98,7 +98,7 @@ func ValidateSpec(s api.ProjectSpec) error {
 		if sc.Timeout != "" {
 			checkDuration(bad, "scope "+name+": timeout", sc.Timeout)
 		}
-		jobTimeout := jobTimeout(s, sc)
+		jobTimeout := JobTimeout(s, sc)
 		checkCaches(bad, "scope "+name+": ", sc.Caches)
 		checkJobCaches(bad, "scope "+name+": ", jobCaches(s, sc), sc.Services)
 		for _, svc := range slices.Sorted(maps.Keys(sc.Services)) {
@@ -409,8 +409,8 @@ func checkJobCaches(bad func(string, ...any), where string, caches map[string]ap
 	}
 }
 
-// jobTimeout is the timeout of a scope's jobs: the scope's, else the project's, else the default.
-func jobTimeout(p api.ProjectSpec, sc api.ScopeSpec) time.Duration {
+// JobTimeout is the timeout of a scope's jobs: the scope's, else the project's, else the default.
+func JobTimeout(p api.ProjectSpec, sc api.ScopeSpec) time.Duration {
 	timeout := DefaultTimeout
 	for _, v := range []string{p.Timeout, sc.Timeout} {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
@@ -497,7 +497,7 @@ func Resolve(p api.Project, req api.SubmitRequest, in ImageInputs) (api.JobSpec,
 		return api.JobSpec{}, "", api.E(api.CodeBadRequest, "pass command", "scope %s/%s has no command; this scope needs one", p.Name, req.Scope)
 	}
 
-	timeout := jobTimeout(p.Spec, sc)
+	timeout := JobTimeout(p.Spec, sc)
 	outputsMax := int64(DefaultOutputsMax)
 	if n, err := api.ParseSize(p.Spec.OutputsMax); p.Spec.OutputsMax != "" && err == nil {
 		outputsMax = n

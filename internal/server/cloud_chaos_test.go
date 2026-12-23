@@ -378,13 +378,21 @@ func (c *chaos) act(at string) {
 			c.fake.FailProvision(errors.New("connection reset"))
 		}
 		c.log("%s: next create fails", at)
-	case 17: // an operator bakes the image: refused unless overflow is off and no worker is left
+	case 17: // an operator builds the release image or web's prepared disk: refused while a job waits
+		// for a cloud worker or the caps are full, and while another build runs. Some builds take
+		// long (until their limit, or the calm below); a prepared disk's VM joins (case 0, 1) and
+		// takes its pinned job (case 2, 3) like a worker.
+		req := api.CloudBakeRequest{Provider: "fake1"}
+		if c.rng.Intn(2) == 0 {
+			req.Project = "web"
+		}
+		c.fake.SetBakeHang(c.rng.Intn(2) == 0 || req.Project != "") // a prepared disk's VM stays to join
 		// Beside the loop, like a config write: the loop may hold the lock a bake's start waits for.
 		c.writers.Add(1)
 		go func() {
 			defer c.writers.Done()
-			code, b := c.do("POST", "/v1/cloud/bake", c.h.admin, api.CloudBakeRequest{Provider: "fake1"})
-			c.log("%s: bake -> %d %s", at, code, bytes.TrimSpace(b))
+			code, b := c.do("POST", "/v1/cloud/bake", c.h.admin, req)
+			c.log("%s: bake %q -> %d %s", at, req.Project, code, bytes.TrimSpace(b))
 		}()
 	case 12, 13: // more work
 		c.h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
@@ -401,7 +409,9 @@ func (c *chaos) config(enabled bool) api.CloudConfig {
 		Providers: []api.CloudProvider{{Name: "fake1", Kind: cloudtest.Kind, Credential: c.h.cred, IdleTimeout: "2m"}}}
 }
 
-// checkDestroy: when a VM is deleted, no machine is left on it to lease or run a job.
+// checkDestroy: when a VM is deleted, no machine is left on it to lease or run a job. A prepared
+// disk's build deletes its VM before the server removes its machine, which runs nothing but the
+// job pinned to it; the build's end cancels that job.
 func (c *chaos) checkDestroy(id string) {
 	name := ""
 	for n, w := range c.fake.Live() {
@@ -409,10 +419,21 @@ func (c *chaos) checkDestroy(id string) {
 			name = n
 		}
 	}
-	ms, _ := c.base.Machines(context.Background(), api.DefaultOrg)
+	ctx := context.Background()
+	ws, _ := c.base.CloudWorkers(ctx, api.DefaultOrg)
+	warm := slices.ContainsFunc(ws, func(w api.CloudWorker) bool { return w.Name == name && w.Bake && w.Warm != "" })
+	ms, _ := c.base.Machines(ctx, api.DefaultOrg)
 	for _, m := range ms {
-		if m.CloudWorker != "" && m.CloudWorker == name {
+		if m.CloudWorker == "" || m.CloudWorker != name {
+			continue
+		}
+		if !warm {
 			c.fail("VM %s (%s) is deleted while machine %s (%s, jobs %v) is on it", name, id, m.Name, m.State, m.Jobs)
+		}
+		for _, id := range m.Jobs {
+			if j, err := c.base.Job(ctx, api.DefaultOrg, id); err == nil && j.Pin != m.Name {
+				c.fail("job %s, not pinned to it, on machine %s of a prepared disk's build", id, m.Name)
+			}
 		}
 	}
 }
@@ -492,8 +513,11 @@ func TestCloudInterleavings(t *testing.T) {
 }
 
 func chaosRun(t *testing.T, seed int64) {
-	h := newCloudHarness(t, api.CloudConfig{})
-	h.releaseServer() // it can bake
+	// It can bake the release image and build web's prepared disk; only cloud workers run jobs.
+	h, _, _, _ := newWarmHarness(t)
+	if resp, b := h.do("DELETE", "/v1/machines/own", h.admin, nil); resp.StatusCode >= 300 {
+		t.Fatalf("removing own: %d %s", resp.StatusCode, b)
+	}
 	c := &chaos{h: h, base: h.srv.store, max: 3, rng: rand.New(rand.NewSource(seed)), tokens: map[string]string{},
 		tried: map[string]bool{}, tokOf: map[string]string{}, onM: map[string]string{}}
 	c.cur = c.config(true)
@@ -536,6 +560,8 @@ func chaosRun(t *testing.T, seed int64) {
 	}
 
 	// Calm: no faults, every job ends, overflow off; the loop removes everything.
+	c.fake.SetBakeHang(false)
+	c.fake.ReleaseBake()
 	h.srv.cloud.bg.Wait() // a bake ends: it uses the store swapped back below
 	c.fake.SetHook(nil)
 	c.fake.FailDestroy(nil)

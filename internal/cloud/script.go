@@ -101,3 +101,39 @@ echo ` + BakeDone + ` | con
 poweroff
 `
 }
+
+// WarmScript builds a prepared disk on a VM booted from the release image (WarmBaker.BakeWarm).
+// It joins as a machine of its own with j's one-time code (Docker, pitlane and the base image are
+// on disk) and runs the agent in the foreground until the server has the result of its one job,
+// the project's warm scope pinned to it (whether it passed is the server's to judge: the capture
+// checks its record). Then it keeps what a worker reuses (Docker images, the git mirror, cache
+// volumes, the snapshot copy) and removes the rest: the agent's config and machine token, the
+// job's workspace, volumes and containers, the logs, and cloud-init's state and the machine id,
+// so a worker booted from the disk runs its own boot script under an identity of its own. It ends
+// as BakeScript does: BakeDone and poweroff, or BakeFailed with its log's last lines when a step
+// failed. The code is never traced.
+func WarmScript(j Join) string {
+	return scriptHead + `set -eu
+trap '{ tail -n 25 ` + bootLog + `; echo ` + BakeFailed + `; } | con' EXIT
+echo pitlane: joining
+PITLANE_JOIN_CODE=` + api.ShellQuote(j.Code) + ` /usr/local/bin/pitlane machine join --no-service` + j.flags() + `
+set -x
+/usr/local/bin/pitlane agent --once
+rm -rf /root/.config/pitlane /root/.pitlane/agent/jobs /root/.pitlane/agent/probe /root/.pitlane/agent/image-*.tar
+docker ps -aq | xargs -r docker rm -f
+docker volume ls -qf label=` + warmJobLabel + ` | xargs -r docker volume rm
+docker network prune -f
+journalctl --rotate --vacuum-time=1s || true
+rm -rf /var/log/journal/* /var/log/pitlane* /var/lib/cloud/instances
+cloud-init clean --logs --machine-id || { cloud-init clean --logs; : >/etc/machine-id; }
+sync
+trap - EXIT
+set +x
+echo ` + BakeDone + ` | con
+poweroff
+`
+}
+
+// warmJobLabel marks the agent's volumes of one job (agent.LabelJob): a prepared disk keeps the
+// mirror, cache and snapshot volumes, which do not carry it.
+const warmJobLabel = "dev.pitlane.job"
