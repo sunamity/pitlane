@@ -321,3 +321,19 @@ func TestDecideBakeHeld(t *testing.T) {
 		}
 	}
 }
+
+func TestWarmVersion(t *testing.T) {
+	at := time.Date(2026, 12, 23, 18, 5, 0, 0, time.UTC)
+	v := WarmVersion("v0.10.0", "f1c6e7fcdde84a7cfc3a71d7a43b9233cdd0d223", at)
+	if v != "v0.10.0-f1c6e7fcdde8-202612231805" || WarmRelease(v) != "v0.10.0" {
+		t.Fatalf("%q -> %q", v, WarmRelease(v))
+	}
+	if r := WarmRelease(WarmVersion("v1.0.0-rc.1+x", "abcdef0123456789", at)); r != "v1.0.0-rc.1-x" {
+		t.Fatalf("release with dashes: %q", r)
+	}
+	for _, bad := range []string{"v0.10.0", "v0.10.0-abc-202612231805", ""} {
+		if r := WarmRelease(bad); r != "" {
+			t.Fatalf("%q: %q", bad, r)
+		}
+	}
+}
