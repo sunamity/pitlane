@@ -32,6 +32,16 @@ function Dot({ className }: { className: string }) {
   return <span className={cn("size-1.5 shrink-0 rounded-full", className)} />
 }
 
+/** Marks an image build's VM, and the project of a prepared disk's build. */
+function BakeTag({ w, className }: { w: CloudWorker; className: string }) {
+  if (!w.bake) return null
+  return (
+    <span className={cn("text-muted-foreground", className)} data-cloud-bake>
+      image build{w.warm && ` · ${w.warm}`}
+    </span>
+  )
+}
+
 function Figure({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="grid min-w-0 content-start gap-0.5">
@@ -52,7 +62,14 @@ export function CloudPanel({ st }: { st: CloudStatus }) {
   const p = providers[0]
   const problems = [
     st.last_error && `The last pass failed: ${st.last_error}`,
-    ...providers.flatMap((p) => [p.bake_error && `${p.name}: ${p.bake ?? "image build failed"}: ${p.bake_error}`, p.last_error && `${p.name}: ${p.last_error}`]),
+    ...providers.flatMap((p) => [
+      p.bake_error && `${p.name}: ${p.bake ?? "image build failed"}: ${p.bake_error}`,
+      ...(p.warm ?? []).flatMap((d) => [
+        d.build_error && `${p.name}: prepared disk of ${d.project}: ${d.build}: ${d.build_error}`,
+        d.list_error && `${p.name}: prepared disk of ${d.project}: listing: ${d.list_error}`,
+      ]),
+      p.last_error && `${p.name}: ${p.last_error}`,
+    ]),
     ...(st.notes ?? []),
   ].filter((x): x is string => !!x)
   const image = p?.image ? `${p.image.split("@").pop()} built` : p?.bake?.startsWith("baking") ? "building…" : "installs at boot"
@@ -220,7 +237,7 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
     onError: (e) => toastError(e, "Remove failed"),
   })
   const booting = w.state === "creating" || w.state === "starting"
-  const building = !!w.bake && booting
+  const building = !!w.bake && (booting || (!!w.warm && w.state === "joined")) // a prepared disk's VM runs its job joined
   const idleFor = w.idle_since && running.length === 0 ? now - Date.parse(w.idle_since) : 0
   const removeIn = w.remove_at ? Date.parse(w.remove_at) - now : undefined
   const state = building ? (
@@ -256,7 +273,7 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
           <span className="font-mono text-sm font-medium" title={w.name}>
             {shortName(w.name)}
           </span>
-          {w.bake && <span className="text-xs text-muted-foreground" data-cloud-bake>image build</span>}
+          <BakeTag w={w} className="text-xs" />
         </span>
         <span className="flex items-center gap-1.5 text-xs">{state}</span>
       </div>
@@ -388,7 +405,7 @@ export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) 
           <tr key={w.name}>
             <td className="font-mono text-xs" title={w.name}>
               {shortName(w.name)}
-              {w.bake && <span className="ml-2 font-sans text-muted-foreground" data-cloud-bake>image build</span>}
+              <BakeTag w={w} className="ml-2 font-sans" />
             </td>
             <td className="font-mono text-xs">{w.size}</td>
             <td className="text-muted-foreground tabular">{w.boot_s ? formatDuration(ms(w.boot_s)) : "–"}</td>

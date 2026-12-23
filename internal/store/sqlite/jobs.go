@@ -127,6 +127,10 @@ func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, lim
 		query += ` AND project = ?`
 		args = append(args, f.Project)
 	}
+	if f.Pin != "" {
+		query += ` AND pin = ?`
+		args = append(args, f.Pin)
+	}
 	query += ` ORDER BY seq DESC`
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -244,6 +248,25 @@ func (s *Store) Submit(ctx context.Context, org string, sub store.Submission) (a
 	return res, err
 }
 
+// pinTarget refuses a pin to anything but an image build whose machine has joined: the org's
+// cloud record of that name, a bake, joined. No job is pinned to a machine that may take other
+// work, nor to one that is going: once its record drains, a build's remove cancels its pinned
+// jobs, and none comes after.
+func (t *txn) pinTarget(ctx context.Context, org, name string) error {
+	w, err := t.cloudWorker(ctx, org, name)
+	switch {
+	case api.IsCode(err, api.CodeNotFound):
+		return api.E(api.CodeBadRequest, "", "no cloud worker %s to pin a job to", name)
+	case err != nil:
+		return err
+	case !w.Bake:
+		return api.E(api.CodeBadRequest, "", "cloud worker %s is no image build: a job is pinned only to one", name)
+	case w.State != api.WorkerJoined:
+		return api.E(api.CodeBadRequest, "", "cloud worker %s is %s: a job is pinned only to a build whose machine joined", name, w.State)
+	}
+	return nil
+}
+
 func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api.SubmitResult, error) {
 	req := sub.Request
 	if req.RequestID != "" {
@@ -283,6 +306,9 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 	}
 	spec.Snapshots = store.SnapshotAccess(p, req.Scope, sub.Snapshot)
 	if sub.Pin != "" {
+		if err := t.pinTarget(ctx, org, sub.Pin); err != nil {
+			return api.SubmitResult{}, err
+		}
 		key = "" // its own job: it joins no other, and no other joins it
 	}
 

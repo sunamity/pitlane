@@ -179,6 +179,38 @@ type Plan struct {
 	Why    string   // the decision in words
 }
 
+// Demand is what waits for a cloud worker now: the queued overflow jobs that some provider of in
+// could run, their class not paused (Decide scales up for these). A bake starts while overflow is
+// on only when there are none.
+func Demand(in Input) []Need {
+	return overflowing(candidates(in))
+}
+
+// candidates are the queued jobs some provider of in could run, their class not paused.
+func candidates(in Input) []Need {
+	var cands []Need
+	for _, n := range in.Queue {
+		if limit, ok := in.Limits[n.Class]; n.Class != "" && ok && limit <= 0 {
+			continue // its class is paused: no machine runs it, a new worker would not either
+		}
+		if slices.ContainsFunc(in.Providers, func(p ProviderPolicy) bool { return canRun(p, n) }) {
+			cands = append(cands, n)
+		}
+	}
+	return cands
+}
+
+// overflowing are the overflow jobs among ns.
+func overflowing(ns []Need) []Need {
+	var out []Need
+	for _, n := range ns {
+		if n.Overflow {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // Decide plans from in. It reads no clock and keeps no state.
 //
 // Scale up: a queued job counts as demand when it is an overflow job (no machine of the org's own
@@ -197,30 +229,8 @@ func Decide(in Input) Plan {
 		prov[p.Name] = p
 	}
 
-	// Demand.
-	runnable := func(n Need) bool {
-		for _, p := range in.Providers {
-			if canRun(p, n) {
-				return true
-			}
-		}
-		return false
-	}
-	var cands []Need
-	for _, n := range in.Queue {
-		if limit, ok := in.Limits[n.Class]; n.Class != "" && ok && limit <= 0 {
-			continue // its class is paused: no machine runs it, a new worker would not either
-		}
-		if runnable(n) {
-			cands = append(cands, n)
-		}
-	}
-	var demand []Need
-	for _, n := range cands {
-		if n.Overflow {
-			demand = append(demand, n)
-		}
-	}
+	cands := candidates(in)
+	demand := overflowing(cands)
 
 	// Room of the workers there are: starting ones in full, joined ones what they have free.
 	slices.SortStableFunc(demand, func(a, b Need) int { return cmp.Or(cmp.Compare(b.Mem, a.Mem), cmp.Compare(b.CPUs, a.CPUs)) })
@@ -433,11 +443,13 @@ func jobs(n int) string {
 }
 
 func canRun(p ProviderPolicy, n Need) bool {
-	if !hasAll(p.Labels, n.Requires) {
-		return false
-	}
-	big := p.Sizes[len(p.Sizes)-1]
-	return Res{big.CPUs, big.Mem}.fits(n)
+	return Fits(p.Sizes[len(p.Sizes)-1], p.Labels, n)
+}
+
+// Fits is whether a VM of size with labels can run n: its labels hold n's requires, and its
+// CPUs and memory n's cost.
+func Fits(size Size, labels []string, n Need) bool {
+	return hasAll(labels, n.Requires) && Res{size.CPUs, size.Mem}.fits(n)
 }
 
 // smallest is the cheapest size (else the smallest) whose room holds all of ns; the largest if

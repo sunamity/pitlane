@@ -72,8 +72,8 @@ func (h *cloudHarness) setEnabled(on bool) {
 	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
 }
 
-// bakeWhileOff bakes fake1's image by hand with overflow off, as bakes run only then, waits for
-// the bake, and turns overflow on again.
+// bakeWhileOff bakes fake1's image by hand with overflow off (so no queued job holds it back),
+// waits for the bake, and turns overflow on again.
 func (h *cloudHarness) bakeWhileOff() {
 	h.t.Helper()
 	h.tick() // connects the fake
@@ -589,7 +589,7 @@ func TestCloudBakeShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.fake.BakeHang = false
-	h.srv.cloud.bakes = map[string]*bake{} // a fresh server
+	h.srv.cloud.bakes = map[bakeID]*bake{} // a fresh server
 	h.tick()
 	vms, _ := h.fake.List(context.Background())
 	for _, vm := range vms {

@@ -11,6 +11,8 @@ package cloud
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -87,6 +89,85 @@ type Baker interface {
 	// BakeSize is the size of the VM Bake starts, one of the kind's sizes: the server counts it
 	// against the caps like a worker.
 	BakeSize() string
+}
+
+// WarmBaker is a Baker that also keeps prepared disks of projects (api.WarmSpec): the release
+// image after a project's warm scope ran once on it, so a worker starts with that project's
+// images, caches and snapshot copy already on disk. Each project has a disk of its own (WarmKey)
+// with versions.
+type WarmBaker interface {
+	Baker
+	// WarmImages lists the versions of the prepared disk key, any state, oldest first.
+	WarmImages(ctx context.Context, key string) ([]WarmImage, error)
+	// BakeWarm boots VM b.Name from b.From, runs b.Script and waits for it as Bake does, calling
+	// b.Started as Bake calls started. Once the script ended and the VM stopped, it asks
+	// b.Capture: the disk becomes version b.Version of b.Key only if that returns nil, else the
+	// VM is deleted. It blocks until the version is ready and returns its ref (WorkerSpec.Image).
+	BakeWarm(ctx context.Context, b WarmBake) (string, error)
+	// DeleteWarm deletes a version of key; one that is gone is no error.
+	DeleteWarm(ctx context.Context, key, version string) error
+}
+
+// WarmBake is one build of a prepared disk (WarmBaker.BakeWarm).
+type WarmBake struct {
+	Name    string // the VM's: Config.Prefix + BakeTag + ...
+	From    string // the image it boots from: the release image (Baker.Image)
+	Script  string
+	Key     string // WarmKey of the project
+	Version string
+	Started func(id string)
+	// Capture is asked once the script ended and the VM stopped; an error keeps the disk out.
+	Capture func(ctx context.Context) error
+}
+
+// WarmImage is a version of a prepared disk (WarmBaker.WarmImages).
+type WarmImage struct {
+	Ref     string // what WorkerSpec.Image takes
+	Version string
+	Ready   bool
+	MiB     int64 // the stored size the provider bills, 0 while unknown
+}
+
+// WarmKey names a project's prepared disk at a provider: short, and the same for the same org
+// and project.
+func WarmKey(org, project string) string {
+	h := sha256.Sum256([]byte(org + "/" + project))
+	return "w" + hex.EncodeToString(h[:5])
+}
+
+// WarmVersion is the version label of a prepared disk built at commit with release, at t:
+// "<release>-<12 hex of commit>-<UTC yyyymmddhhmm>", in the characters image labels take.
+func WarmVersion(release, commit string, t time.Time) string {
+	return label(release) + "-" + commit[:min(12, len(commit))] + "-" + t.UTC().Format("200601021504")
+}
+
+// WarmRelease is the release part of a WarmVersion label ("" for another label): a worker
+// boots only from a prepared disk built with the server's release.
+func WarmRelease(version string) string {
+	parts := strings.Split(version, "-")
+	if len(parts) < 3 || len(parts[len(parts)-1]) != 12 || len(parts[len(parts)-2]) != 12 {
+		return ""
+	}
+	return strings.Join(parts[:len(parts)-2], "-")
+}
+
+// WarmCommit is the commit prefix (12 hex) of a WarmVersion label ("" for another label).
+func WarmCommit(version string) string {
+	if WarmRelease(version) == "" {
+		return ""
+	}
+	parts := strings.Split(version, "-")
+	return parts[len(parts)-2]
+}
+
+// label maps s to the characters an image version label takes.
+func label(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
+			return r
+		}
+		return '-'
+	}, s)
 }
 
 // Tidier is a Provider with resources of its own besides workers, such as their network. Tidy

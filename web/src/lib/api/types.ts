@@ -504,8 +504,10 @@ export interface CloudWorker {
   id?: string
   image?: string
   state: "creating" | "starting" | "joined" | "draining" | "gone"
-  /** The VM of an image build (bake): it never joins or takes a job, and counts against the caps until it is gone. */
+  /** The VM of an image build (bake): it counts against the caps until it is gone, and never joins, but for a prepared disk's build (warm), which runs only the job pinned to it. */
   bake?: boolean
+  /** The project whose prepared disk the build makes. */
+  warm?: string
   /** Why it was started, drained or removed. */
   reason?: string
   /** Why its last lookup or delete at the provider failed; the loop retries each pass. */
@@ -551,6 +553,18 @@ export interface CloudProviderStatus {
   /** Its live workers' vCPUs together, and its max_cpus (absent: no cap). */
   cpus?: number
   max_cpus?: number
+  /** The prepared disks of the projects with a warm block. */
+  warm?: WarmDisk[]
+}
+
+/** A project's prepared disk at a provider: its versions as last listed, and its build. */
+export interface WarmDisk {
+  project: string
+  versions: { version: string; ready: boolean; mib?: number; commit?: string }[]
+  listed_at?: string
+  build?: string
+  build_error?: string
+  list_error?: string // why the last listing of its versions failed
 }
 
 export interface CloudSize {

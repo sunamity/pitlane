@@ -17,6 +17,8 @@ const cloudUsage = `Usage: pitlane cloud                          overflow worke
        pitlane cloud config set FILE          replace it (JSON; - reads stdin; a provider without credential keeps its own)
        pitlane cloud credential PROVIDER      set the provider's API token, read from stdin
        pitlane cloud bake PROVIDER            bake the provider's worker image for this server's release now
+       pitlane cloud warm build PROVIDER P    build project P's prepared disk from that image (its warm scope; one version kept)
+       pitlane cloud warm delete PROVIDER P   delete every version of P's prepared disk there
        pitlane cloud remove [--force] NAME    delete a cloud worker: an idle one now, a busy one once its jobs end (--force requeues them)`
 
 func (a *App) cmdCloud(ctx context.Context, args []string) int {
@@ -31,6 +33,8 @@ func (a *App) cmdCloud(ctx context.Context, args []string) int {
 			return a.cloudCredential(ctx, args[1:])
 		case "bake":
 			return a.cloudBake(ctx, args[1:])
+		case "warm":
+			return a.cloudWarm(ctx, args[1:])
 		case "remove":
 			return a.cloudRemove(ctx, args[1:])
 		case "-h", "--help", "help":
@@ -72,6 +76,22 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 		if p.Bake != "" {
 			fmt.Fprintf(a.Stdout, ", bake: %s", p.Bake)
 		}
+		for _, d := range p.Warm {
+			fmt.Fprintf(a.Stdout, "\n  prepared disk of %s:", d.Project)
+			if len(d.Versions) == 0 {
+				fmt.Fprint(a.Stdout, " none")
+			}
+			for _, v := range d.Versions {
+				ready := "ready"
+				if !v.Ready {
+					ready = "not ready"
+				}
+				fmt.Fprintf(a.Stdout, " %s (%s, %s, commit %s)", v.Version, ready, mib(v.MiB), dash(v.Commit))
+			}
+			if d.Build != "" {
+				fmt.Fprintf(a.Stdout, "; %s", d.Build)
+			}
+		}
 		if p.BackoffUntil != nil {
 			fmt.Fprintf(a.Stdout, ", backing off until %s", p.BackoffUntil.Local().Format(time.TimeOnly))
 		}
@@ -93,6 +113,14 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	for _, p := range st.Providers {
 		if p.BakeError != "" {
 			fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: %s: %s\n", p.Name, p.Bake, p.BakeError)
+		}
+		for _, d := range p.Warm {
+			if d.BuildError != "" {
+				fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: prepared disk of %s: %s: %s\n", p.Name, d.Project, d.Build, d.BuildError)
+			}
+			if d.ListError != "" {
+				fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: prepared disk of %s: listing: %s\n", p.Name, d.Project, d.ListError)
+			}
 		}
 	}
 	if st.LastError != "" {
@@ -118,6 +146,14 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 		}
 	}
 	return 0
+}
+
+// mib is a prepared disk's stored size, "size unknown" while the provider has none.
+func mib(n int64) string {
+	if n <= 0 {
+		return "size unknown"
+	}
+	return fmt.Sprintf("%d MiB", n)
 }
 
 func optSecs(s float64) string {
@@ -225,6 +261,38 @@ func (a *App) cloudBake(ctx context.Context, args []string) int {
 		return 0
 	}
 	fmt.Fprintf(a.Stdout, "baking the image of %s\n", pos[0])
+	return 0
+}
+
+// cloudWarm is pitlane cloud warm build|delete PROVIDER PROJECT: a project's prepared disk.
+func (a *App) cloudWarm(ctx context.Context, args []string) int {
+	ops := map[string]struct{ op, usage, done string }{
+		"build":  {"cloud.warm_build", "PROVIDER PROJECT   (builds in the background; pitlane cloud shows progress)", "building the prepared disk of %s on %s\n"},
+		"delete": {"cloud.warm_delete", "PROVIDER PROJECT   (deletes every version of its prepared disk there)", "deleted the prepared disk of %s on %s\n"},
+	}
+	if len(args) == 0 || ops[args[0]].op == "" {
+		fmt.Fprintln(a.Stderr, cloudUsage)
+		return ExitUsage
+	}
+	o := ops[args[0]]
+	cf := a.newFlags("cloud warm "+args[0], o.usage)
+	pos, code, ok := a.parseExact(cf, args[1:], 2)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var st api.CloudStatus
+	if err := c.Do(ctx, o.op, nil, nil, api.CloudWarmRequest{Provider: pos[0], Project: pos[1]}, &st); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(st)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, o.done, pos[1], pos[0])
 	return 0
 }
 

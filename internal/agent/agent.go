@@ -32,7 +32,7 @@ var Version = "dev"
 const (
 	LabelAgent     = docker.LabelAgent
 	LabelInstall   = docker.LabelInstall
-	LabelJob       = "dev.pitlane.job"
+	LabelJob       = api.LabelJob
 	LabelProject   = "dev.pitlane.project"
 	LabelMirror    = "dev.pitlane.mirror"
 	LabelCache     = "dev.pitlane.cache"      // a shared cache volume (kept, pruned when unused)
@@ -302,7 +302,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.checkAvailability() // before the first host report and lease poll
 	go a.reportHost(ctx, cmp.Or(a.hostEvery, api.HostStatsInterval))
 	go a.watchAvailability(ctx)
+	return a.serve(ctx, a.runJob)
+}
 
+// serve polls for leases and runs each attempt with run (runJob), which says whether the server
+// took its result. It stops polling when ctx ends, when the server rejects the machine token, or,
+// with Once, when the server has taken a result; then it waits for the jobs still running, up to
+// Grace.
+func (a *Agent) serve(ctx context.Context, run func(context.Context, *api.Lease) bool) error {
 	// Jobs outlive ctx (graceful shutdown); they end on their own or through killJobs.
 	jobsCtx, killJobs := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer killJobs(errShutdown)
@@ -331,7 +338,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			if prev != nil {
 				<-prev.done // same container and volume names: wait for its cleanup
 			}
-			if a.runJob(jctx, l) && a.Once {
+			if run(jctx, l) && a.Once {
 				stopPoll() // a stale or unreported attempt is not the one: the server runs it again here
 			}
 			a.mu.Lock()

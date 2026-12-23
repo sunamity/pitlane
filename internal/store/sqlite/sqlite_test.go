@@ -512,6 +512,40 @@ func TestPruneCloudWorkersByGoneAt(t *testing.T) {
 	}
 }
 
+// TestBakeJoin: the VM of a release image's bake never joins; a prepared disk's build joins only
+// as the machine of its record, and a refused join leaves its code unused.
+func TestBakeJoin(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	s, err := Open(ctx, Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const org = api.DefaultOrg
+	for _, w := range []api.CloudWorker{{Name: "vm-img", Bake: true}, {Name: "vm-warm", Bake: true, Warm: "demo"}} {
+		w.Provider, w.State, w.CreatedAt = "p", api.WorkerStarting, time.Now()
+		if err := s.CreateCloudWorker(ctx, org, w, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateWorkerInvite(ctx, org, "code-"+w.Name, time.Now().Add(time.Hour), w.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	join := func(code, name string) error {
+		_, err := s.Join(ctx, org, code, api.JoinRequest{Name: name, Budget: api.Budget{CPUs: 2, Memory: "4GiB"}, Platform: "linux/amd64", Version: "test"}, "tok-"+name)
+		return err
+	}
+	if err := join("code-vm-img", "vm-img"); err == nil || !strings.Contains(err.Error(), "image bake: it does not join") {
+		t.Fatalf("release image's bake VM: %v", err)
+	}
+	if err := join("code-vm-warm", "elsewhere"); err == nil || !strings.Contains(err.Error(), "joins as machine vm-warm only") {
+		t.Fatalf("a build under another name: %v", err)
+	}
+	if err := join("code-vm-warm", "vm-warm"); err != nil {
+		t.Fatalf("a build as its record's machine: %v", err)
+	}
+}
+
 // TestPinnedJob: a machine joined for an image build (its cloud record is a bake) takes only the
 // job pinned to it (store.Submission.Pin), and that job goes to no other machine.
 func TestPinnedJob(t *testing.T) {
@@ -557,6 +591,30 @@ func TestPinnedJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		return r.Job.ID
+	}
+	// A pin names a joined image build's record of this org, or the job is refused.
+	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-overflow", Provider: "p", State: api.WorkerJoined, CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-bake-0", Provider: "p", State: api.WorkerGone, Bake: true, CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Draining: its build ended, and retire cancels what is pinned to it; nothing may be pinned after.
+	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-bake-2", Provider: "p", State: api.WorkerDraining, Bake: true, CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for pin, want := range map[string]string{"base": "no cloud worker base", "vm-overflow": "is no image build", "vm-bake-0": "is gone", "vm-bake-2": "is draining"} {
+		req := api.SubmitRequest{Project: "demo", Scope: "warm", Commit: strings.Repeat("a", 40)}
+		if _, err := s.Submit(ctx, org, store.Submission{Request: req, Actor: "admin", Pin: pin}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("pinned to %s: %v, want %q", pin, err, want)
+		}
+	}
+	if _, err := s.ApplyProject(ctx, "other", spec, false, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	req := api.SubmitRequest{Project: "demo", Scope: "warm", Commit: strings.Repeat("a", 40)}
+	if _, err := s.Submit(ctx, "other", store.Submission{Request: req, Actor: "admin", Pin: "vm-bake-1"}); err == nil || !strings.Contains(err.Error(), "no cloud worker vm-bake-1") {
+		t.Fatalf("pinned to another org's build: %v", err)
 	}
 	plain := submit("test", "")
 	leases := map[string]string{}

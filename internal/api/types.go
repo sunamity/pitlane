@@ -581,8 +581,13 @@ type JobFilter struct {
 	States  []string          `json:"states,omitempty"`
 	Project string            `json:"project,omitempty"`
 	Labels  map[string]string `json:"labels,omitempty"`
+	Pin     string            `json:"pin,omitempty"`   // only the jobs pinned to this machine (Job.Pin)
 	Limit   int               `json:"limit,omitempty"` // default 100
 }
+
+// LabelJob is the container label on what a machine's agent makes for one job (its containers
+// and per-job volumes), the job's id; what outlives a job (mirror, caches, snapshots) lacks it.
+const LabelJob = "dev.pitlane.job"
 
 type CancelRequest struct {
 	Reason string     `json:"reason,omitempty"`

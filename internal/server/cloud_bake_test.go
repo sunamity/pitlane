@@ -175,13 +175,8 @@ func TestCloudBakeCleanupFails(t *testing.T) {
 	if st.Providers[0].Workers != 1 || len(h.fake.Live()) != 1 {
 		t.Fatalf("not counted, or the VM is gone: %+v %v", st.Providers[0], h.fake.Live())
 	}
-	// Overflow stays off while it is there.
-	var cfg api.CloudConfig
-	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
-	cfg.Enabled = true
-	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, cfg, api.CodeConflict); !strings.Contains(e.Message, b.Name) {
-		t.Fatalf("on with a bake VM left: %+v", e)
-	}
+	// Overflow may go on meanwhile: the VM holds its place in the caps until it is gone.
+	h.setEnabled(true)
 	for range 3 {
 		if b := bakes(h.tick())[0]; b.State != api.WorkerDraining || !strings.Contains(b.LastError, "delete refused for now") {
 			t.Fatalf("retry: %+v", b)

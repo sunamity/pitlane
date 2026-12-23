@@ -276,6 +276,9 @@ func (s *Server) machinesJoin(c *call) (any, error) {
 		return nil, err
 	}
 	s.log.Info("machine joined", "machine", m.Name, "platform", m.Platform)
+	if m.CloudWorker != "" {
+		s.cloud.poke(m.CloudWorker) // a prepared disk's build submits its job now
+	}
 	return api.JoinResult{Machine: m, Token: token}, nil
 }
 
@@ -625,6 +628,7 @@ func (s *Server) machineReport(c *call) (any, error) {
 	}
 	// A job that ended may decide its own snapshot candidates, or, as the last shard, its group's.
 	s.settleSnapshots(c.r.Context())
+	s.cloud.poke(c.p.Machine) // a prepared disk's build follows its job (its VM joins under its record's name)
 	return nil, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,17 +31,20 @@ func Sizes() []cloud.Size {
 type Fake struct {
 	Prefix string
 
-	mu         sync.Mutex
-	workers    map[string]*cloud.Worker // by id
-	scripts    map[string]string        // by id
-	images     map[string]string        // by id
-	n          int
-	FailNext   error           // Provision fails once with it
-	Baked      map[string]bool // releases with a ready image
+	mu       sync.Mutex
+	workers  map[string]*cloud.Worker // by id
+	scripts  map[string]string        // by id
+	images   map[string]string        // by id
+	n        int
+	FailNext error           // Provision fails once with it
+	Baked    map[string]bool // releases with a ready image
+	// Warm holds the prepared disks' versions by cloud.WarmKey, oldest first; tests may seed it.
+	Warm       map[string][]cloud.WarmImage
 	Bakes      int
 	BakeErr    error
-	BakeHang   bool // Bake keeps its VM until ctx ends or ReleaseBake, then deletes it, like a slow real bake
+	BakeHang   bool // Bake keeps its VM until ctx ends, ReleaseBake or FinishBake, like a slow real bake
 	release    chan struct{}
+	finish     chan struct{}
 	Tidies     int   // calls of Tidy
 	destroyErr error // every Destroy fails with it while set (FailDestroy)
 	listErr    error // every List fails with it while set (FailList)
@@ -124,7 +128,8 @@ func init() {
 		defer mu.Unlock()
 		f := fakes[c.Credential]
 		if f == nil {
-			f = &Fake{workers: map[string]*cloud.Worker{}, scripts: map[string]string{}, images: map[string]string{}, Baked: map[string]bool{}}
+			f = &Fake{workers: map[string]*cloud.Worker{}, scripts: map[string]string{}, images: map[string]string{}, Baked: map[string]bool{},
+				Warm: map[string][]cloud.WarmImage{}}
 			fakes[c.Credential] = f
 		}
 		f.Prefix = c.Prefix
@@ -288,21 +293,36 @@ func (f *Fake) BakeSize() string { return "small" }
 // with BakeHang only once ctx ends or ReleaseBake is called; else with the image, the VM
 // deleted by the capture. Between the script and the capture it calls Hook("bake-capture",
 // name): the VM is stopped then and still there.
-func (f *Fake) Bake(ctx context.Context, name, release, script string, started func(id string)) (img string, err error) {
+func (f *Fake) Bake(ctx context.Context, name, release, script string, started func(id string)) (string, error) {
+	err := f.bake(ctx, name, "", script, started, func() error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.Baked[release] = true
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return "img@" + release, nil
+}
+
+// bake runs a bake VM booted from image from; capture makes its image once the VM stopped (an
+// error keeps it out, and the VM is deleted).
+func (f *Fake) bake(ctx context.Context, name, from, script string, started func(id string), capture func() error) (err error) {
 	f.mu.Lock()
 	f.Bakes++
 	hang, bakeErr := f.BakeHang, f.BakeErr
 	if f.release == nil {
-		f.release = make(chan struct{})
+		f.release, f.finish = make(chan struct{}), make(chan struct{})
 	}
-	released := f.release
+	released, finished := f.release, f.finish
 	f.mu.Unlock()
 	if !strings.Contains(script, cloud.BakeDone) {
-		return "", fmt.Errorf("not a bake script: %w", cloud.ErrRefused)
+		return fmt.Errorf("not a bake script: %w", cloud.ErrRefused)
 	}
-	vm, err := f.Provision(ctx, cloud.WorkerSpec{Name: name, Size: f.BakeSize(), Script: script})
+	vm, err := f.Provision(ctx, cloud.WorkerSpec{Name: name, Size: f.BakeSize(), Image: from, Script: script})
 	if err != nil {
-		return "", fmt.Errorf("bake VM: %w", err)
+		return fmt.Errorf("bake VM: %w", err)
 	}
 	started(vm.ID)
 	switch {
@@ -312,23 +332,33 @@ func (f *Fake) Bake(ctx context.Context, name, release, script string, started f
 			err = ctx.Err()
 		case <-released:
 			err = errors.New("the bake was released")
+		case <-finished: // its script ended: on to the capture
 		}
 	case bakeErr != nil:
 		err = bakeErr
+	}
+	if err == nil {
+		f.Set(name, cloud.StateStopped, nil)
+		f.hook("bake-capture", name)
+		err = capture()
 	}
 	if err != nil {
 		if derr := f.Destroy(context.Background(), vm.ID); derr != nil {
 			err = errors.Join(err, fmt.Errorf("%w: deleting %s: %w", cloud.ErrCleanup, name, derr))
 		}
-		return "", err
+		return err
 	}
-	f.Set(name, cloud.StateStopped, nil)
-	f.hook("bake-capture", name)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.workers, vm.ID) // the capture deletes its source
-	f.Baked[release] = true
-	return "img@" + release, nil
+	return nil
+}
+
+// SetBakeHang sets BakeHang while bakes may run.
+func (f *Fake) SetBakeHang(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.BakeHang = on
 }
 
 // ReleaseBake ends every bake that hangs (BakeHang) now, with an error.
@@ -338,7 +368,18 @@ func (f *Fake) ReleaseBake() {
 	if f.release != nil {
 		close(f.release)
 	}
-	f.release = nil
+	f.release, f.finish = nil, nil
+}
+
+// FinishBake ends every bake that hangs (BakeHang) now as if its script had ended: its VM stops
+// and is captured if the capture check says yes.
+func (f *Fake) FinishBake() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.finish != nil {
+		close(f.finish)
+	}
+	f.release, f.finish = nil, nil
 }
 
 // Live returns the workers that exist, by name.
@@ -390,4 +431,61 @@ func (f *Fake) Tidy(ctx context.Context) ([]string, error) {
 	defer f.mu.Unlock()
 	f.Tidies++
 	return []string{"network " + f.Prefix + "net"}, nil
+}
+
+// WarmImages lists a prepared disk's versions (Warm).
+func (f *Fake) WarmImages(ctx context.Context, key string) ([]cloud.WarmImage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.Warm[key]), nil
+}
+
+// BakeWarm builds a prepared disk like Bake builds an image (FailProvision, Unclear, Late,
+// BakeErr and BakeHang apply, and Hook("bake-capture", name) runs with the VM stopped), but
+// boots from b.From and adds version b.Version to Warm only if b.Capture says yes.
+func (f *Fake) BakeWarm(ctx context.Context, b cloud.WarmBake) (string, error) {
+	if b.Capture == nil || b.From == "" {
+		return "", fmt.Errorf("a prepared disk needs its release image and a capture check: %w", cloud.ErrRefused)
+	}
+	ref := "warm-" + b.Key + "@" + b.Version
+	return ref, f.bake(ctx, b.Name, b.From, b.Script, b.Started, func() error {
+		if err := b.Capture(ctx); err != nil {
+			return fmt.Errorf("not captured: %w", err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.Warm[b.Key] = append(f.Warm[b.Key], cloud.WarmImage{Ref: ref, Version: b.Version, Ready: true, MiB: 6000})
+		return nil
+	})
+}
+
+// DeleteWarm deletes a version of a prepared disk.
+func (f *Fake) DeleteWarm(ctx context.Context, key, version string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Warm[key] = slices.DeleteFunc(f.Warm[key], func(w cloud.WarmImage) bool { return w.Version == version })
+	return nil
+}
+
+var _ cloud.WarmBaker = (*Fake)(nil)
+
+// SetBaked marks the image of release ready, as a bake would.
+func (f *Fake) SetBaked(release string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Baked[release] = true
+}
+
+// SeedWarm adds versions to the prepared disk key, as builds before would have.
+func (f *Fake) SeedWarm(key string, vs ...cloud.WarmImage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Warm[key] = append(f.Warm[key], vs...)
+}
+
+// WarmOf returns the versions of the prepared disk key.
+func (f *Fake) WarmOf(key string) []cloud.WarmImage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.Warm[key])
 }

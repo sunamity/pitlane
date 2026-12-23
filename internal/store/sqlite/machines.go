@@ -226,14 +226,20 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 		if worker != "" {
 			// A cloud worker joins only while its record waits for it: one the loop gave up on
 			// (boot timeout, refused, removed) gets no machine token, whatever its code says. A
-			// bake's VM never joins.
-			var state string
-			var bake bool
-			err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.state'), ''), coalesce(json_extract(body, '$.bake'), 0) FROM cloud_workers WHERE org = ? AND name = ?`, org, worker).Scan(&state, &bake)
-			if err == nil && bake {
+			// bake's VM never joins, but a prepared disk's build: that one joins under its record's
+			// name only, the machine its pinned job runs on (sched.Machine.Pinned).
+			w, err := t.cloudWorker(ctx, org, worker)
+			if err == nil && w.Bake && w.Warm == "" {
 				return api.E(api.CodeInviteInvalid, "", "%s is the VM of an image bake: it does not join", worker)
 			}
-			if errors.Is(err, sql.ErrNoRows) || err == nil && state != api.WorkerCreating && state != api.WorkerStarting {
+			if err == nil && w.Bake {
+				if free, ferr := t.freeMachineName(ctx, org, name); ferr != nil {
+					return ferr
+				} else if name != worker || free != name {
+					return api.E(api.CodeInviteInvalid, "", "%s builds a prepared disk: it joins as machine %s only", worker, worker)
+				}
+			}
+			if api.IsCode(err, api.CodeNotFound) || err == nil && w.State != api.WorkerCreating && w.State != api.WorkerStarting {
 				return api.E(api.CodeInviteInvalid, "", "cloud worker %s is not waiting to join (it was removed)", worker)
 			}
 			if err != nil {

@@ -58,10 +58,23 @@ const bootLog = "/var/log/pitlane-boot.log"
 // disk, so it only exchanges the code for a machine token and starts the agent. Its output ends
 // on the serial console.
 func JoinScript(j Join) string {
-	return scriptHead + "echo pitlane: joining\n" +
-		"PITLANE_JOIN_CODE=" + api.ShellQuote(j.Code) + " /usr/local/bin/pitlane machine join" + j.flags() + "\n" +
-		"tail -n 20 " + bootLog + " | con\n"
+	return scriptHead + "echo pitlane: joining\n" + joinLine(j, "") + "tail -n 20 " + bootLog + " | con\n"
 }
+
+// joinLine exchanges j's one-time code for a machine token (pitlane machine join, with extra
+// before the flags). Never traced: the code is a secret until it is used.
+func joinLine(j Join, extra string) string {
+	return "PITLANE_JOIN_CODE=" + api.ShellQuote(j.Code) + " /usr/local/bin/pitlane machine join" + extra + j.flags() + "\n"
+}
+
+// bakeEnd ends a bake's script once its disk is ready: no failure trap, no trace, BakeDone on
+// the serial console, and power off, after which the provider captures the disk.
+const bakeEnd = `sync
+trap - EXIT
+set +x
+printf '\n%s\n' ` + BakeDone + ` | con
+poweroff
+`
 
 // InstallScript joins a worker booted from a stock image: the server's installer installs Docker
 // and pitlane first (about a minute more than JoinScript).
@@ -94,10 +107,31 @@ docker load -i pitlane-base-linux-amd64.tar
 cd /; rm -rf "$D"
 cloud-init clean --logs --machine-id || cloud-init clean --logs
 rm -f ` + bootLog + `
-sync
-trap - EXIT
-set +x
-echo ` + BakeDone + ` | con
-poweroff
-`
+` + bakeEnd
+}
+
+// WarmScript builds a prepared disk on a VM booted from the release image (WarmBaker.BakeWarm).
+// It joins as a machine of its own with j's one-time code (Docker, pitlane and the base image are
+// on disk) and runs the agent in the foreground until the server has the result of its one job,
+// the project's warm scope pinned to it (whether it passed is the server's to judge: the capture
+// checks its record). Then it keeps what a worker reuses (Docker images, the git mirror, cache
+// volumes, the snapshot copy) and removes the rest: the agent's config and machine token, the
+// job's workspace, volumes and containers, the logs, and cloud-init's state and the machine id,
+// so a worker booted from the disk runs its own boot script under an identity of its own. It ends
+// as BakeScript does: BakeDone and poweroff, or BakeFailed with its log's last lines when a step
+// failed. The code is never traced.
+func WarmScript(j Join) string {
+	return scriptHead + `set -eu
+trap '{ tail -n 25 ` + bootLog + `; echo ` + BakeFailed + `; } | con' EXIT
+echo pitlane: joining
+` + joinLine(j, " --no-service") + `set -x
+/usr/local/bin/pitlane agent --once
+rm -rf /root/.config/pitlane /root/.pitlane/agent/jobs /root/.pitlane/agent/probe /root/.pitlane/agent/image-*.tar
+docker ps -aq | xargs -r docker rm -f
+docker volume ls -qf label=` + api.LabelJob + ` | xargs -r docker volume rm
+docker network prune -f
+journalctl --rotate --vacuum-time=1s || true
+rm -rf /var/log/journal/* /var/log/pitlane* /var/lib/cloud/instances
+cloud-init clean --logs --machine-id || { cloud-init clean --logs; : >/etc/machine-id; }
+` + bakeEnd
 }

@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,44 +203,121 @@ func TestCloudOrphanUnknownSize(t *testing.T) {
 	}
 }
 
-// A bake starts only while overflow is off and no cloud worker is left, and overflow is not
-// turned on while one runs.
-func TestCloudBakeOnlyWhileOff(t *testing.T) {
+// A bake may start while overflow is on, but only while no job waits for a cloud worker and its
+// VM fits the caps; overflow may be turned on while one runs, and its VM counts like a worker.
+func TestCloudBakeWhileOn(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
-	h.srv.opts.Version = "v1.2.3"
-	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
-		writeDownload(t, h.srv, "v1.2.3", f)
-	}
+	h.tick()
+	h.releaseServer()
 	h.tick()
 	if h.fake.Bakes != 0 {
-		t.Fatalf("baked while on: %d", h.fake.Bakes)
+		t.Fatalf("the loop baked by itself: %d", h.fake.Bakes)
 	}
-	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "overflow is on") {
-		t.Fatalf("bake while on: %+v", e)
-	}
+	// Jobs wait for a cloud worker: refused, before any record or provider call.
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
-	h.tick()
-	h.fake.FailDestroy(errors.New("not now"))
-	h.setEnabled(false)
-	h.tick()
-	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "not gone yet") {
-		t.Fatalf("bake with a worker left: %+v", e)
+	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "1 queued job(s) wait for a cloud worker") {
+		t.Fatalf("bake while jobs wait: %+v", e)
 	}
-	h.fake.FailDestroy(nil)
-	h.tick()
+	if h.fake.Bakes != 0 || len(bakes(h.status())) != 0 {
+		t.Fatal("a refused bake reached the provider or left a record")
+	}
+	// A worker takes it: nothing waits for the cloud, and the bake starts beside the worker.
+	w := live(h.tick())[0].Name
+	h.leaseAny(h.joinWorker(w))
 	h.fake.BakeHang = true
-	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.bake("fake1")
+	if b := bakes(h.status()); len(b) != 1 || len(live(h.status())) != 2 {
+		t.Fatalf("bake beside a worker: %+v", h.status().Workers)
+	}
+	// Its VM counts: the planner starts no worker past max_workers 2 for new demand.
 	var cfg api.CloudConfig
 	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
-	cfg.Enabled = true
-	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, cfg, api.CodeConflict); !strings.Contains(e.Message, "a bake runs") {
-		t.Fatalf("on while baking: %+v", e)
+	cfg.MaxWorkers = 2
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	h.clk.Add(3 * time.Minute) // past the cooldown, within the bake's time
+	h.submit(3, api.Cost{CPUs: 4, Memory: "8GiB"})
+	if st := h.tick(); len(live(st)) != 2 || !strings.Contains(st.Decision, "at max_workers (2)") {
+		t.Fatalf("a worker past the caps beside a bake: %+v", st)
 	}
-	h.stopRun() // ends the hanging bake
+	// Off and on again while it runs: off is accepted and follows its VM; on is accepted too.
+	h.setEnabled(false)
+	h.setEnabled(true)
+	h.fake.ReleaseBake()
+	h.srv.cloud.bg.Wait()
+	if b := bakes(h.tick())[0]; b.State != api.WorkerGone {
+		t.Fatalf("after the bake: %+v", b)
+	}
+	// Caps full (the waiting jobs took the second slot, then went): refused before anything is made.
+	h.fake.BakeHang = false
+	h.clk.Add(3 * time.Minute)
+	if st := h.tick(); len(live(st)) != 2 {
+		t.Fatalf("no second worker: %+v", st.Workers)
+	}
+	h.srv.store.CancelMatching(context.Background(), api.DefaultOrg, api.JobFilter{States: []string{api.StateQueued}}, "done", "test")
+	bakesBefore := h.fake.Bakes
+	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "at max_workers (2)") {
+		t.Fatalf("bake past max_workers: %+v", e)
+	}
+	if h.fake.Bakes != bakesBefore || len(bakes(h.status())) != 1 {
+		t.Fatal("a bake past the caps reached the provider or left a record")
+	}
+	h.stopRun()
 }
 
 // A worker the provider never confirmed is given up after unclearHold, but its VM may still
 // land: its provider is not removed for lateCreate after, so the loop would see that VM.
+// A queued job and a bake race for the last worker max_workers allows: whichever goes first under
+// the lock, the job wins. Its worker is made; the bake is refused before any record or provider
+// call: the job waits for a cloud worker until one takes it (and then the caps are full).
+func TestCloudBakeRaceLastWorker(t *testing.T) {
+	t.Run("bake first", func(t *testing.T) { raceLastWorker(t, "bake") })
+	t.Run("loop first", func(t *testing.T) { raceLastWorker(t, "loop") })
+	for i := range 10 {
+		t.Run(fmt.Sprint("together ", i), func(t *testing.T) { raceLastWorker(t, "") })
+	}
+}
+
+func raceLastWorker(t *testing.T, first string) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick()
+	h.releaseServer()
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.MaxWorkers = 1
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	var resp *http.Response
+	var data []byte
+	bake := func() { resp, data = h.do("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}) }
+	var st api.CloudStatus
+	switch first {
+	case "bake":
+		bake()
+		st = h.tick()
+	case "loop":
+		st = h.tick()
+		bake()
+	default:
+		var wg sync.WaitGroup
+		wg.Go(bake)
+		runtime.Gosched()
+		st = h.tick()
+		wg.Wait()
+	}
+	h.srv.cloud.bg.Wait()
+	e := h.wantError("bake", resp, data, api.CodeBadRequest)
+	if !strings.Contains(e.Message, "1 queued job(s) wait for a cloud worker") && !strings.Contains(e.Message, "at max_workers (1)") {
+		t.Fatalf("refused for another reason: %+v", e)
+	}
+	if h.fake.Bakes != 0 || len(bakes(h.status())) != 0 {
+		t.Fatal("the bake reached the provider or left a record")
+	}
+	if ws := live(st); len(ws) != 1 || ws[0].Bake {
+		t.Fatalf("the job's worker: %+v", st.Workers)
+	}
+	h.stopRun()
+}
+
 func TestCloudProviderKeptAfterUnclear(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.tick()

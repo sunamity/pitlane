@@ -96,9 +96,13 @@ type CloudWorker struct {
 	ID       string `json:"id,omitempty"`    // the provider's id
 	Image    string `json:"image,omitempty"` // what it booted from: a baked image, or the stock one (slower)
 	State    string `json:"state"`
-	// Bake marks the VM of an image bake: it never joins or takes a job, and counts against the
-	// caps until it is gone, like a worker.
-	Bake   bool   `json:"bake,omitempty"`
+	// Bake marks the VM of an image bake: it counts against the caps until it is gone, like a
+	// worker. It never joins, but for a prepared disk's build (Warm): that one joins and runs
+	// only its one pinned job (Job.Pin).
+	Bake bool `json:"bake,omitempty"`
+	// Warm is the project of a prepared disk (WarmSpec): the one a bake builds it for, or the
+	// one whose disk a worker booted from (Image). "" for none.
+	Warm   string `json:"warm,omitempty"`
 	Reason string `json:"reason,omitempty"` // why it was started, drained or removed
 	// LastError is why its last lookup or delete at the provider failed: a draining worker
 	// with one still costs money; the loop retries each pass.
@@ -193,9 +197,11 @@ type ProviderStatus struct {
 	// Image is the baked image workers boot from now ("" while none is ready); Bake says what
 	// baking does: "", "baking <release> since <time>", or "bake of <release> failed <time>",
 	// with the provider's answer in BakeError.
-	Image        string     `json:"image,omitempty"`
-	Bake         string     `json:"bake,omitempty"`
-	BakeError    string     `json:"bake_error,omitempty"`
+	Image     string `json:"image,omitempty"`
+	Bake      string `json:"bake,omitempty"`
+	BakeError string `json:"bake_error,omitempty"`
+	// Warm are the prepared disks of the projects with a warm block, and of those built here.
+	Warm         []WarmDisk `json:"warm,omitempty"`
 	BackoffUntil *time.Time `json:"backoff_until,omitempty"` // after failures to start a worker
 	LastError    string     `json:"last_error,omitempty"`
 }
@@ -203,6 +209,33 @@ type ProviderStatus struct {
 // CloudBakeRequest is cloud.bake: bake the provider's machine image for this server's release now.
 type CloudBakeRequest struct {
 	Provider string `json:"provider"`
+}
+
+// CloudWarmRequest is cloud.warm_build (build the project's prepared disk, WarmSpec, at the
+// provider from its release image) and cloud.warm_delete (delete every version of that disk).
+type CloudWarmRequest struct {
+	Provider string `json:"provider"`
+	Project  string `json:"project"`
+}
+
+// WarmDisk is a project's prepared disk at a provider (ProviderStatus.Warm): its versions as last
+// listed, and its build running or failed in this server, like ProviderStatus.Bake.
+type WarmDisk struct {
+	Project  string            `json:"project"`
+	Versions []WarmDiskVersion `json:"versions"`
+	// ListedAt is when the versions were listed (nil: not yet).
+	ListedAt   *time.Time `json:"listed_at,omitempty"`
+	Build      string     `json:"build,omitempty"` // "building <commit> since <time>", or "build of <commit> failed <time>"
+	BuildError string     `json:"build_error,omitempty"`
+	ListError  string     `json:"list_error,omitempty"` // why the last listing of its versions failed
+}
+
+// WarmDiskVersion is one version of a prepared disk.
+type WarmDiskVersion struct {
+	Version string `json:"version"`
+	Ready   bool   `json:"ready"`
+	MiB     int64  `json:"mib,omitempty"`    // the stored size the provider bills, 0 while unknown
+	Commit  string `json:"commit,omitempty"` // the 12-hex prefix it was built at
 }
 
 // CloudRemoveRequest is cloud.worker_remove.
