@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -215,8 +216,18 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		if body["destroy_source"] == true {
 			delete(f.vms, vmName)
 		}
-		f.versions[name] = append(f.versions[name], map[string]any{"id": f.id("mv"), "version": body["version"], "state": "ready", "latest": true})
+		f.versions[name] = append(f.versions[name], map[string]any{"id": f.id("mv"), "version": body["version"], "state": "ready", "latest": true,
+			"archive_size_mib": 6144})
 		out(map[string]any{"id": f.id("m1"), "name": name})
+	case parts[0] == "machine-image" && len(parts) == 4 && parts[2] == "version" && r.Method == "DELETE":
+		vs := f.versions[parts[1]]
+		i := slices.IndexFunc(vs, func(v map[string]any) bool { return v["version"] == parts[3] })
+		if i < 0 {
+			notFound()
+			return
+		}
+		f.versions[parts[1]] = slices.Delete(vs, i, i+1)
+		w.WriteHeader(204)
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		notFound()
@@ -384,6 +395,56 @@ func TestBake(t *testing.T) {
 	f.onCreate = func(v map[string]any) { v["state"] = "stopped" }
 	if img, err := c.Bake(ctx, "pitlane-abc123-bake-5", "v1.2.6", script, started); err != nil || img != "pitlane-worker@v1.2.6" {
 		t.Fatalf("bake by poweroff: %q %v", img, err)
+	}
+}
+
+// A prepared disk boots from the release image, is captured only when the server says yes,
+// gets a machine image of its own per key, and its versions are listed and deleted.
+func TestBakeWarm(t *testing.T) {
+	f, srv := newFake(t)
+	c := conn(t, srv)
+	ctx := context.Background()
+	var from string
+	f.onCreate = func(v map[string]any) {
+		from, _ = v["boot_image"].(string)
+		v["state"] = "stopped"
+	}
+	key := cloud.WarmKey("default", "demo")
+	if vs, err := c.WarmImages(ctx, key); err != nil || len(vs) != 0 {
+		t.Fatalf("none yet: %v %v", vs, err)
+	}
+	b := cloud.WarmBake{Name: "pitlane-abc123-bake-1", From: "pitlane-worker@v1.2.3", Script: "x", Key: key, Version: "v1.2.3-1",
+		Started: func(string) {}, Capture: func(context.Context) error { return errors.New("the job did not pass") }}
+	if _, err := c.BakeWarm(ctx, b); err == nil || !strings.Contains(err.Error(), "did not pass") || len(f.vms) != 0 {
+		t.Fatalf("refused capture: %v, %d VMs left", err, len(f.vms))
+	}
+	if from != "pitlane-worker@v1.2.3" {
+		t.Fatalf("booted from %q", from)
+	}
+	b.Capture = func(context.Context) error { return nil }
+	ref, err := c.BakeWarm(ctx, b)
+	if err != nil || ref != "pitlane-worker-"+key+"@v1.2.3-1" || len(f.vms) != 0 {
+		t.Fatalf("bake: %q %v", ref, err)
+	}
+	vs, err := c.WarmImages(ctx, key)
+	if err != nil || len(vs) != 1 || vs[0].Ref != ref || !vs[0].Ready || vs[0].MiB != 6144 {
+		t.Fatalf("versions: %+v %v", vs, err)
+	}
+	if err := c.DeleteWarm(ctx, key, "v1.2.3-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteWarm(ctx, key, "v1.2.3-1"); err != nil { // gone is no error
+		t.Fatal(err)
+	}
+	if vs, _ := c.WarmImages(ctx, key); len(vs) != 0 {
+		t.Fatalf("after delete: %+v", vs)
+	}
+	// Without a capture check, its release image or a bake name, nothing is made.
+	for _, bad := range []cloud.WarmBake{{Name: b.Name, From: b.From, Key: key, Version: "v"}, {Name: b.Name, Key: key, Version: "v", Capture: b.Capture},
+		{Name: "pitlane-abc123-w1", From: b.From, Key: key, Version: "v", Capture: b.Capture}} {
+		if _, err := c.BakeWarm(ctx, bad); !errors.Is(err, cloud.ErrRefused) || len(f.vms) != 0 {
+			t.Fatalf("%+v: %v", bad, err)
+		}
 	}
 }
 
