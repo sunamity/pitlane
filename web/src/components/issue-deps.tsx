@@ -56,7 +56,7 @@ function DepRow({ d, onRemove, removeLabel }: { d: IssueDep; onRemove?: () => vo
           type="button"
           onClick={onRemove}
           aria-label={removeLabel}
-          className="mr-0.5 grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 outline-none group-hover/dep:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-60"
+          className="mr-0.5 grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 outline-none group-focus-within/dep:opacity-100 group-hover/dep:opacity-100 hover:bg-accent hover:text-foreground focus:opacity-100 focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-60"
           data-dep-remove={d.key}
         >
           <XIcon className="size-3.5" />
