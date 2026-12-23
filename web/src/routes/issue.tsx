@@ -2,7 +2,6 @@ import * as React from "react"
 import { Link, useParams } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, LockIcon, PencilIcon, TagIcon, TriangleAlertIcon, UnlinkIcon, UserIcon } from "lucide-react"
-import { toast } from "sonner"
 import { useAppActions } from "@/components/app-actions"
 import { Evidence } from "@/components/attachments"
 import { Avatar, httpUrl, useCopy } from "@/components/bits"
@@ -558,12 +557,7 @@ function Fields({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
   const known = useKnown(i.project)
   const set = (patch: Parameters<typeof update.mutate>[0]["patch"]) => update.mutate({ issue: i, patch })
   const blockers = openBlockers(i)
-  // Moving a blocked issue on is allowed; it is said, never refused.
-  const setStatus = (s: string) => {
-    if (blockers.length > 0 && (s === "in_progress" || s === "in_review"))
-      toast.warning(`${i.key} is still blocked`, { description: `It waits for ${blockers.map((d) => d.key).join(", ")}.` })
-    set({ status: s })
-  }
+  const setStatus = (s: string) => set({ status: s }) // useIssueUpdate warns when it is still blocked
   const a = i.assignee
   const labels = i.labels ?? []
   const status = (

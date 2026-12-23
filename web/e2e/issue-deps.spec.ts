@@ -50,7 +50,7 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     const drop = file("Drop the old totals table", "todo", "low", "ledger")
     const release = file("Release 2.4", "todo", "urgent", "release")
     const old = file("Keep the old totals endpoint for a month", "todo", "low", "api")
-    const long = file("Reconcile the ledger totals with the bank statements imported before the schema change, per account and month", "todo", "medium", "ledger,reports,migration")
+    const long = file("Reconcile the ledger totals with the bank statements imported before the schema change, per account and month", "todo", "medium", "reconciliation-reports,schema-migration,ledger")
     created.push(base, vat, dash, csv, drop, release, old, long)
     asAgent(["issue", "block", long, "--by", base])
     for (const k of [vat, dash, csv]) asAgent(["issue", "block", k, "--by", base])
@@ -138,6 +138,27 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     await expect(row(page, base).locator("[data-blocked]")).toHaveCount(0)
     await page.goto(`/issues?project=${project()}&view=board`)
     await expect(card(page, release).locator("[data-blocked]")).toHaveAttribute("data-blocked", "4")
+    // The board's status menu warns as the issue page does (a drag goes through the same update).
+    await card(page, csv).locator("[data-card-status]").click()
+    await page.locator('[data-status-option="in_progress"]').click()
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: `${csv} is still blocked` })).toBeVisible()
+    await expect.poll(async () => (await getIssue(csv)).status).toBe("in_progress")
+    asAgent(["issue", "update", csv, "--status", "todo"])
+    // Reopened straight into progress while blocked: warned too.
+    asAgent(["issue", "update", drop, "--status", "done"])
+    await page.goto(`/issues/${drop}`)
+    await page.locator('button[data-field="status"]').click()
+    await page.locator('[data-status-option="in_progress"]').click()
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: `${drop} is still blocked` })).toBeVisible()
+    asAgent(["issue", "update", drop, "--status", "todo"])
+    // A blocker closed elsewhere: its dependent's open page drops the count without a reload.
+    await page.goto(`/issues/${dash}`)
+    await expect(page.locator("[data-blocked-note]")).toHaveText("Blocked by 1 open issue")
+    asAgent(["issue", "update", base, "--status", "done"])
+    await expect(page.locator("[data-blocked-note]")).toHaveCount(0)
+    await expect(dep(page, base)).toHaveAttribute("data-dep-status", "done")
+    asAgent(["issue", "update", base, "--status", "in_review"])
+    await expect(page.locator("[data-blocked-note]")).toHaveText("Blocked by 1 open issue")
     if (shots) {
       await page.goto(`/issues?project=${project()}`)
       await row(page, release).locator("[data-blocked]").hover()
@@ -181,8 +202,11 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     const lc = card(p, long)
     await expect(lc.locator("[data-blocked]")).toBeVisible()
     const box = (await lc.boundingBox())!
-    const sign = (await lc.locator("[data-blocked]").boundingBox())!
-    expect(sign.x + sign.width).toBeLessThanOrEqual(box.x + box.width)
+    // Every piece of its metadata row, not only the sign: labels, links and the avatar wrap inside.
+    const meta = lc.locator("[data-card-meta] > *")
+    expect(await meta.count()).toBeGreaterThanOrEqual(4)
+    for (const b of await meta.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().toJSON() as DOMRect)))
+      if (b.width > 0) expect(b.x + b.width).toBeLessThanOrEqual(box.x + box.width + 0.5)
     if (shots) {
       await lc.scrollIntoViewIfNeeded()
       await settled(p)

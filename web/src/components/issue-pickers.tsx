@@ -16,6 +16,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useQuery } from "@tanstack/react-query"
 import * as api from "@/lib/api/client"
+import { ApiError } from "@/lib/api/http"
 import { ISSUE_PRIORITIES, ISSUE_STATUSES } from "@/lib/api/types"
 import { priorityLabel, statusLabel } from "@/lib/issues"
 import { cn } from "@/lib/utils"
@@ -223,8 +224,18 @@ export function IssuePicker({ project, exclude, label, placeholder, onPick, chil
     enabled: open,
     staleTime: 10_000,
   })
+  // An id typed whole is looked up by itself: among many issues it may not be in the first page of
+  // matches (WEB-1 also matches WEB-10..WEB-19 and so on).
+  const id = /^[a-z][a-z0-9]*-\d+$/i.test(words) ? words.toUpperCase() : ""
+  const exact = useQuery({
+    queryKey: ["issues", "pick-id", id],
+    queryFn: () => api.issuesGet(id, { activityLimit: 1 }).catch((e) => (e instanceof ApiError && e.status < 500 ? null : Promise.reject(e))),
+    enabled: open && id !== "",
+    staleTime: 10_000,
+  })
   const skip = new Set(exclude.map((k) => k.toUpperCase()))
-  const issues = (found.data?.issues ?? []).filter((i) => !skip.has(i.key))
+  const hit = id && exact.data?.project === project ? [exact.data] : []
+  const issues = [...hit, ...(found.data?.issues ?? []).filter((i) => i.key !== id)].filter((i) => !skip.has(i.key))
   return (
     <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end"
       // As wide as the titles need, so similar ones can be told apart; nearly full width on phones.
@@ -246,6 +257,7 @@ export function IssuePicker({ project, exclude, label, placeholder, onPick, chil
           <span className="min-w-0 truncate">{i.title}</span>
         </PickerItem>
       ))}
+      {found.data?.next && <div className="px-2 py-1.5 text-2xs text-muted-foreground" data-pick-more>More match: type more of the title, or the id</div>}
     </Picker>
   )
 }

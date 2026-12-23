@@ -6,6 +6,7 @@ import { ISSUE_PAGE, q } from "@/lib/api/queries"
 import { OPEN_STATUSES, scopeAllows, type Assignee, type Issue, type IssueDep, type IssueFilter, type IssueLink, type IssuePage, type IssuePriority, type IssueStatus, type IssueUpdate, type Project } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { useSession } from "@/lib/session"
+import { toast } from "sonner"
 
 /** Whether a login with these scopes may read the project's issues: the server's rule
  * (issues.expose, default submit). Writing needs submit as well. */
@@ -166,7 +167,14 @@ export function useIssueUpdate() {
       qc.setQueryData<Issue>(q.issue(issue.key).queryKey, (old) => old && one(old))
       return { snapshot }
     },
-    onSuccess: (r) => putIssue(qc, r),
+    onSuccess: (r, { patch }) => {
+      putIssue(qc, r)
+      // Moving a blocked issue on is allowed; it is said, never refused. From the server's answer,
+      // so a move from the board or a reopen straight into progress warns too.
+      const waits = openBlockers(r)
+      if (waits.length > 0 && (patch.status === "in_progress" || patch.status === "in_review"))
+        toast.warning(`${r.key} is still blocked`, { description: `It waits for ${waits.map((d) => d.key).join(", ")}.` })
+    },
     onError: (e, { issue }, ctx) => {
       for (const [k, d] of ctx?.snapshot ?? []) qc.setQueryData(k, d)
       toastError(e, e instanceof ApiError && e.code === "conflict" ? `${issue.key} changed since you opened it` : `Could not update ${issue.key}`)
@@ -217,7 +225,12 @@ const refreshing = new Map<string, number>()
  * stale. Correct over cheap: a change can move an issue between pages or out of a filter.
  */
 export async function refreshIssues(qc: QueryClient, keys: string[]) {
-  for (const k of new Set(keys.map((k) => k.toUpperCase()))) void qc.invalidateQueries({ queryKey: q.issue(k).queryKey })
+  const changed = new Set(keys.map((k) => k.toUpperCase()))
+  for (const k of changed) void qc.invalidateQueries({ queryKey: q.issue(k).queryKey })
+  // An issue that waits for (or blocks) a changed one shows that one's status: read it again too,
+  // so a blocker closed or reopened elsewhere updates the count on its dependent's open page.
+  const refers = (i: Issue) => [...(i.blocked_by ?? []), ...(i.blocks ?? [])].some((d) => changed.has(d.key.toUpperCase()))
+  void qc.invalidateQueries({ queryKey: ["issues", "one"], predicate: (query) => !!query.state.data && refers(query.state.data as Issue) })
   void qc.invalidateQueries({ queryKey: ["issues", "facets"] })
   await Promise.all(
     qc

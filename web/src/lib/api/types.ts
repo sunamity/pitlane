@@ -708,6 +708,7 @@ export const EVENT_TYPES = [
   "issue.updated",
   "issue.commented",
   "issue.linked",
+  "issue.ready",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
 

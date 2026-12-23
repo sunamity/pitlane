@@ -454,7 +454,8 @@ function Card({ issue: i, canEdit, onStatus, onDrag }: { issue: Issue; canEdit: 
         )}
       </div>
       <p className="mt-0.5 line-clamp-3 leading-snug font-medium text-foreground">{i.title}</p>
-      <div className="mt-2 flex min-w-0 items-center gap-1.5">
+      {/* Wraps rather than overflows: the blocked sign, two labels and the links can outgrow a phone's column. */}
+      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1" data-card-meta>
         <PriorityIcon priority={i.priority} />
         <BlockedMark issue={i} />
         {labels.slice(0, 2).map((l) => (
