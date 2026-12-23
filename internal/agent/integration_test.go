@@ -393,6 +393,7 @@ type dockerHarness struct {
 	a                     *Agent
 	stopAgent             context.CancelFunc
 	runErr                chan error
+	once                  bool // the agent runs with Once (set it in beforeStart)
 }
 
 // newDockerHarness skips without Docker; beforeStart (may be nil) runs before the agent starts.
@@ -470,6 +471,7 @@ func newDockerHarness(t *testing.T, ctx context.Context, prefix string, beforeSt
 	h.a.heartbeat = 200 * time.Millisecond
 	h.a.statsEvery = 500 * time.Millisecond
 	h.a.Grace = 2 * time.Second
+	h.a.Once = h.once
 	runCtx, stopAgent := context.WithCancel(ctx)
 	t.Cleanup(stopAgent)
 	h.stopAgent = stopAgent
@@ -1265,5 +1267,32 @@ func TestMainStartsAndStops(t *testing.T) {
 	os.WriteFile(path, []byte("server: x\n"), 0o600)
 	if err := Main(context.Background(), []string{"--config", path}); err == nil || !strings.Contains(err.Error(), "token is required") {
 		t.Fatalf("invalid config: %v", err)
+	}
+}
+
+// TestAgentOnce: with Once (a cloud bake VM), the agent runs one job, reports it and returns
+// without being stopped, leaving the second queued job alone.
+func TestAgentOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	h := newDockerHarness(t, ctx, "po", func(h *dockerHarness) { h.once = true })
+	small := api.Cost{CPUs: 0.5, Memory: "256MiB"}
+	first := h.fs.add("first", api.JobSpec{Image: "alpine:3.20", Command: "echo one", Cost: small, TimeoutSec: 60}, h.commit, nil)
+	if r := h.waitReport(first); r.ExitCode == nil || *r.ExitCode != 0 {
+		t.Fatalf("first job: %+v", r)
+	}
+	select {
+	case err := <-h.runErr:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("Run did not return after the first job")
+	}
+	second := h.fs.add("second", api.JobSpec{Image: "alpine:3.20", Command: "echo two", Cost: small, TimeoutSec: 60}, h.commit, nil)
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if second.report != nil {
+		t.Fatal("the agent ran a second job after Once")
 	}
 }

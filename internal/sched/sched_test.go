@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
 )
 
 const gib = 1 << 30
@@ -1122,5 +1124,48 @@ func TestPreemptForJobSlot(t *testing.T) {
 	s := state(Policy{PreemptAfter: time.Minute}, []Machine{m}, j)
 	if v := s.Preempt(); len(v) != 1 || v[0].JobID != "running" {
 		t.Fatalf("the urgent job needs a slot: %+v", v)
+	}
+}
+
+// TestPin: a pinned job and its pinned machine go only together; a machine that reports the
+// pin label itself does not count, and a pinned job is never overflow.
+func TestPin(t *testing.T) {
+	vm := mach("vm-1", 2, 6)
+	vm.Pinned = true
+	own := mach("a", 8, 8)
+	forged := mach("vm-2", 8, 8, api.PinLabel("vm-2")) // reports the label, but is not pinned
+	pinned := qj("warm", 0, 1, res(1, 1))
+	pinned.Requires = []string{api.PinLabel("vm-1")}
+	elsewhere := qj("warm2", 0, 2, res(1, 1))
+	elsewhere.Requires = []string{api.PinLabel("vm-2")}
+	labelled := qj("lab", 0, 3, res(1, 1))
+	labelled.Requires = []string{api.PinLabel("vm-1"), "gpu"}
+	other := qj("other", 0, 4, res(1, 1))
+	for _, tc := range []struct {
+		j    Job
+		m    Machine
+		want bool
+	}{
+		{pinned, vm, true},
+		{pinned, own, false},
+		{elsewhere, forged, false},
+		{elsewhere, vm, false},
+		{labelled, vm, false}, // its other labels still count
+		{other, vm, false},
+		{other, own, true},
+	} {
+		if got := tc.j.May(&tc.m); got != tc.want {
+			t.Errorf("%s on %s: May = %v, want %v", tc.j.ID, tc.m.Name, got, tc.want)
+		}
+	}
+	p := plain
+	p.OverflowAfter = time.Minute
+	old := pinned
+	old.Queued = t0.Add(-time.Hour)
+	if ov := state(p, []Machine{own}, old).Overflow(); len(ov) != 0 {
+		t.Fatalf("a pinned job is overflow: %v", ov)
+	}
+	if got := pickID(t, state(p, []Machine{own, vm}, other, old), "vm-1"); got != "warm" {
+		t.Fatalf("the pinned machine took %q, want its pinned job", got)
 	}
 }

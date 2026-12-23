@@ -34,7 +34,8 @@ type runningRow struct {
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
-		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at, cloud_worker
+		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at, cloud_worker,
+		coalesce((SELECT json_extract(w.body, '$.bake') FROM cloud_workers w WHERE w.org = machines.org AND w.name = machines.cloud_worker), 0)
 		FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, err
@@ -47,8 +48,9 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var labels string
 		var seen, qSince, qUntil, qWait, stateAt int64
 		var q quarantine
+		var pinned bool // the VM of an image build: it runs its one pinned job (api.PinLabel)
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
-			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker); err != nil {
+			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker, &pinned); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -66,7 +68,8 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		}
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, quar: q, sched: sched.Machine{Name: m.Name, State: m.State,
-			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels, Provisioned: m.CloudWorker != ""}}
+			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels,
+			Provisioned: m.CloudWorker != "" && !pinned, Pinned: pinned}}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {

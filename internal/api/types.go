@@ -2,7 +2,10 @@
 // exchanges. The server, the machine agent and every client import it; nothing else defines wire shapes.
 package api
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // DefaultOrg is the org of a server's resources. Every resource carries an org.
 const DefaultOrg = "default"
@@ -224,6 +227,34 @@ type ProjectSpec struct {
 	Issues *IssuesSpec `json:"issues,omitempty" yaml:"issues,omitempty"`
 	// Snapshots configures the project's snapshot cache (scopes opt in with `snapshots:`).
 	Snapshots *SnapshotSpec `json:"snapshots,omitempty" yaml:"snapshots,omitempty"`
+	// Warm names the scope that fills a prepared disk for the project's cloud workers. Optional.
+	Warm *WarmSpec `json:"warm,omitempty" yaml:"warm,omitempty"`
+}
+
+// WarmSpec is a project's warm-up for cloud workers (ProjectSpec.Warm). Scope runs once, as the
+// only job of a machine of its own, at a commit that passed on the trusted ref; what it leaves on
+// that machine's disk (images, caches, the git mirror, the snapshot copy) is what a prepared disk
+// holds. Providers that cannot prepare disks ignore it.
+type WarmSpec struct {
+	Scope string `json:"scope" yaml:"scope"`
+}
+
+// PinLabelPrefix starts the label that pins a job to one machine (PinLabel). Only the server
+// sets it: a scope may not require it, and a machine's own labels never satisfy it.
+const PinLabelPrefix = "pitlane.pin="
+
+// PinLabel is the requirement of a job pinned to machine: it runs there only, and that machine
+// (a pinned one, which the server marks) runs nothing else.
+func PinLabel(machine string) string { return PinLabelPrefix + machine }
+
+// PinnedTo is the machine a job's requirements pin it to, "" for none.
+func PinnedTo(requires []string) string {
+	for _, l := range requires {
+		if m, ok := strings.CutPrefix(l, PinLabelPrefix); ok {
+			return m
+		}
+	}
+	return ""
 }
 
 type Project struct {

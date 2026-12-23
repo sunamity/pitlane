@@ -282,16 +282,25 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return api.SubmitResult{}, err
 	}
 	spec.Snapshots = store.SnapshotAccess(p, req.Scope, sub.Snapshot)
+	if sub.Pin != "" {
+		// Its own job, run where it is pinned: it joins no active job and reuses no result.
+		spec.Requires = append(slices.Clone(spec.Requires), api.PinLabel(sub.Pin))
+		if key != "" {
+			key += "\x00" + api.PinLabel(sub.Pin)
+		}
+	}
 
 	if n, err := store.ShardCount(p.Spec.Scopes[req.Scope], req.Shards); err != nil {
 		return api.SubmitResult{}, err
+	} else if n >= 2 && sub.Pin != "" {
+		return api.SubmitResult{}, api.E(api.CodeBadRequest, "", "a job pinned to a machine has no shards")
 	} else if n >= 2 {
 		return t.submitGroup(ctx, org, sub, p, spec, key, text, n)
 	}
 
 	row := newJob{key: key, handoff: req.Handoff, profile: store.ProfileKey(req.Project, req.Scope, req.Command),
 		fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, spec, 0, 0), supersede: store.SupersedeKey(sub.Actor, req)}
-	ttl, err := t.cacheTTL(ctx, org, req.NoCache)
+	ttl, err := t.cacheTTL(ctx, org, req.NoCache || sub.Pin != "")
 	if err != nil {
 		return api.SubmitResult{}, err
 	}
