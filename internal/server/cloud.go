@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -38,6 +39,7 @@ const (
 	offQuiet       = 5 * time.Minute // off with nothing left: how often the loop still checks
 	maxActions     = 20
 	creatingGrace  = 2 * time.Minute
+	allJobs        = math.MaxInt32 // the loop reads every queued and running job, not a page
 	inviteSlack    = 5 * time.Minute
 	backoffFirst   = time.Minute
 	backoffMax     = 30 * time.Minute
@@ -65,6 +67,7 @@ type cloudState struct {
 	bg        sync.WaitGroup
 	every     time.Duration
 	actions   []api.CloudAction
+	stopping  bool            // set before shutdown waits for bg: no bake starts then
 	tidied    map[string]bool // providers whose own resources Tidy deleted while off
 	vms       map[string]int  // provider -> this server's VMs there at its last listing
 	quietTill time.Time       // off and nothing left: the next reconcile then
@@ -283,9 +286,12 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 	out.WaitExceeds, out.MaxWorkers = api.FormatWait(pol.WaitExceeds), pol.MaxWorkers
 	for _, p := range cfg.Providers {
 		pp, _ := cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)
-		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image, CredentialSet: p.Credential != "",
+		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, CredentialSet: p.Credential != "",
 			IdleTimeout: api.FormatWait(cmp.Or(pp.IdleTimeout, cloud.DefaultIdleTimeout))}
 		ps.Sizes, ps.Offered, ps.MaxCPUs = apiSizes(pp.Sizes), apiSizes(cloud.BuiltinSizes(p.Kind)), p.MaxCPUs
+		if r := cs.images[p.Name]; r.conn != nil && r.conn == cs.conns[p.Name].p {
+			ps.Image = r.image
+		}
 		for _, w := range out.Workers {
 			if w.Provider == p.Name && w.State != api.WorkerGone {
 				ps.CPUs += w.CPUs
@@ -417,17 +423,23 @@ func (s *Server) cloudConn(org string, p api.CloudProvider) (cloud.Provider, err
 func (s *Server) runCloud(ctx context.Context) {
 	t := time.NewTicker(s.cloud.every)
 	defer t.Stop()
-	defer s.cloud.bg.Wait()
-	defer s.cloud.stop()
+	defer func() {
+		s.cloud.mu.Lock()
+		s.cloud.stopping = true // under the lock startBake adds to bg with: none starts after
+		s.cloud.mu.Unlock()
+		s.cloud.stop()
+		s.cloud.bg.Wait()
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			if err := s.cloudTick(ctx, api.DefaultOrg); err != nil && ctx.Err() == nil {
-				s.log.Error("cloud", "err", err)
+				msg := cloud.Scrub(err.Error())
+				s.log.Error("cloud", "err", msg)
 				s.cloud.mu.Lock()
-				s.cloud.lastErr = err.Error()
+				s.cloud.lastErr = msg
 				s.cloud.mu.Unlock()
 			}
 		}
@@ -435,6 +447,10 @@ func (s *Server) runCloud(ctx context.Context) {
 }
 
 func (s *Server) decided(why string, notes []string) {
+	why = cloud.Scrub(why)
+	for i := range notes {
+		notes[i] = cloud.Scrub(notes[i])
+	}
 	s.cloud.mu.Lock()
 	defer s.cloud.mu.Unlock()
 	if why != s.cloud.decision && strings.Contains(why, "starting") {
@@ -641,6 +657,12 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		s.cloud.vms[lp.cfg.Name] = n
 	}
 	s.cloud.mu.Unlock()
+	if now.Sub(s.cloud.lastPrune) >= time.Hour { // the history of removed workers, on or off
+		s.cloud.lastPrune = now
+		if err := s.store.PruneCloudWorkers(ctx, org, now.Add(-cloudKeep)); err != nil {
+			return err
+		}
+	}
 	if off {
 		return s.cloudOff(ctx, org, provs, live, byWorker, notes, now)
 	}
@@ -673,7 +695,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	in.Limits = settings.Limits
 	classOf := map[string]string{}
 	if len(live) > 0 {
-		running, err := s.store.Jobs(ctx, org, api.JobFilter{States: []string{api.StateRunning}})
+		running, err := s.store.Jobs(ctx, org, api.JobFilter{States: []string{api.StateRunning}, Limit: allJobs})
 		if err != nil {
 			return err
 		}
@@ -762,17 +784,13 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		s.cloud.mu.Unlock()
 	}
 	s.decided(plan.Why, notes)
-	if now.Sub(s.cloud.lastPrune) < time.Hour {
-		return nil
-	}
-	s.cloud.lastPrune = now
-	return s.store.PruneCloudWorkers(ctx, org, now.Add(-cloudKeep))
+	return nil
 }
 
 // cloudQueue is the queue as the planner sees it: each queued job's scheduling cost, labels,
 // and whether it is an overflow job (the scheduler's prediction for the org's own machines).
 func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, error) {
-	jobs, err := s.store.Jobs(ctx, org, api.JobFilter{States: []string{api.StateQueued}})
+	jobs, err := s.store.Jobs(ctx, org, api.JobFilter{States: []string{api.StateQueued}, Limit: allJobs})
 	if err != nil {
 		return nil, err
 	}
@@ -847,6 +865,7 @@ func (s *Server) backoffProvider(name string, now time.Time, why string) {
 	bo := s.cloud.backoff[name]
 	bo.n++
 	wait := min(backoffFirst<<min(bo.n-1, 10), backoffMax)
+	why = cloud.Scrub(why)
 	bo.until, bo.err = now.Add(wait), why
 	s.cloud.backoff[name] = bo
 	s.log.Warn("cloud: provider backs off", "provider", name, "for", wait, "why", why)
@@ -870,9 +889,7 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 			w.WaitS = max(w.WaitS, n.OwnWait.Seconds())
 		}
 	}
-	s.cloud.mu.Lock()
-	w.Image = s.cloud.images[lp.cfg.Name].image
-	s.cloud.mu.Unlock()
+	w.Image = s.cloud.imageFor(lp.cfg.Name, lp.conn)
 	// The record first: a VM the provider made is never one the server does not know.
 	if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
 		return err
@@ -888,8 +905,17 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 		script = cloud.JoinScript(j)
 	}
 	vm, err := lp.conn.Provision(ctx, cloud.WorkerSpec{Name: w.Name, Size: w.Size, Image: w.Image, Script: script})
-	if err != nil {
+	switch {
+	case errors.Is(err, cloud.ErrRefused):
 		s.goneWorker(ctx, org, w, "the provider refused it: "+err.Error())
+		return err
+	case err != nil:
+		// No clear answer (a timeout): the VM may exist. The record stays, creating: the
+		// provider's list shows the VM (it goes on) or not (gone after creatingGrace).
+		w.Reason = cloud.Scrub("the provider's answer was unclear: " + err.Error())
+		if perr := s.store.PutCloudWorker(ctx, org, w, nil); perr != nil {
+			return perr
+		}
 		return err
 	}
 	w.ID, w.State = vm.ID, api.WorkerStarting
@@ -1028,6 +1054,7 @@ func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liv
 
 // act records something the loop did at a provider for cloud.status, and logs it.
 func (s *Server) act(text string) {
+	text = cloud.Scrub(text)
 	s.log.Info("cloud: " + text)
 	s.cloud.mu.Lock()
 	defer s.cloud.mu.Unlock()
@@ -1062,15 +1089,31 @@ func (s *Server) dropMachine(ctx context.Context, org, worker string, byWorker m
 
 func (s *Server) goneWorker(ctx context.Context, org string, w api.CloudWorker, why string) error {
 	now := s.now()
-	w.State, w.Reason, w.GoneAt = api.WorkerGone, why, new(now)
+	w.State, w.Reason, w.GoneAt = api.WorkerGone, cloud.Scrub(why), new(now)
+	why = w.Reason
 	hours := now.Sub(w.CreatedAt).Hours()
 	return s.store.PutCloudWorker(ctx, org, w, &api.Event{Type: api.EvCloudWorkerRemoved, Actor: cloudActor,
 		Data: map[string]any{"worker": w.Name, "provider": w.Provider, "size": w.Size, "reason": why,
 			"hours": hours, "cost": hours * w.CostPerHour, "boot_s": w.BootS}})
 }
 
-// readyImage is a provider's image for a release; the image string is the provider's own.
-type readyImage struct{ release, image string }
+// readyImage is a provider's image for a release; the image string is the provider's own. It
+// holds for the connector it was found or baked with only: a config change (another account,
+// image name or location) makes a new connector, and the image is looked up again.
+type readyImage struct {
+	release, image string
+	conn           cloud.Provider
+}
+
+// imageFor is the ready image of the provider's connector conn, "" while none is known.
+func (c *cloudState) imageFor(provider string, conn cloud.Provider) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r := c.images[provider]; r.conn == conn {
+		return r.image
+	}
+	return ""
+}
 
 // ensureImage keeps the provider's ready image for release known, and starts a bake where there
 // is none. It says why not, when it cannot.
@@ -1082,7 +1125,7 @@ func (s *Server) ensureImage(ctx context.Context, org string, lp *liveProvider, 
 		b = *p
 	}
 	s.cloud.mu.Unlock()
-	if ready.release == release && ready.image != "" {
+	if ready.release == release && ready.image != "" && ready.conn == lp.conn {
 		return ""
 	}
 	// A running bake sets the image when done; after a failure the next try waits bakeRetry.
@@ -1097,7 +1140,7 @@ func (s *Server) ensureImage(ctx context.Context, org string, lp *liveProvider, 
 		return fmt.Sprintf("provider %s: image: %v", lp.cfg.Name, err)
 	}
 	s.cloud.mu.Lock()
-	s.cloud.images[lp.cfg.Name] = readyImage{release, img}
+	s.cloud.images[lp.cfg.Name] = readyImage{release, img, lp.conn}
 	s.cloud.mu.Unlock()
 	if img != "" {
 		return ""
@@ -1130,6 +1173,9 @@ func (s *Server) startBake(org, provider string, conn cloud.Provider, force bool
 	cs := s.cloud
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.stopping {
+		return errors.New("the server is stopping")
+	}
 	b := cs.bakes[provider]
 	switch {
 	case b != nil && b.running:
@@ -1139,6 +1185,7 @@ func (s *Server) startBake(org, provider string, conn cloud.Provider, force bool
 	}
 	b = &bake{release: release, since: s.now(), running: true}
 	cs.bakes[provider] = b
+	cs.tidied[provider] = false // a bake makes the network anew: tidy again once off
 	script := cloud.BakeScript(strings.TrimRight(s.opts.PublicURL, "/"), s.opts.ServerPin, release)
 	cs.bg.Add(1)
 	go func() {
@@ -1151,15 +1198,17 @@ func (s *Server) startBake(org, provider string, conn cloud.Provider, force bool
 		b.running = false
 		data := map[string]any{"provider": provider, "release": release, "s": s.now().Sub(b.since).Seconds()}
 		if err != nil {
-			b.err, b.failed = err.Error(), s.now()
-			data["error"] = err.Error()
+			b.err, b.failed = cloud.Scrub(err.Error()), s.now()
+			data["error"] = b.err
 		} else {
-			cs.images[provider] = readyImage{release, img}
+			if cs.conns[provider].p == conn { // else the config changed meanwhile: looked up anew
+				cs.images[provider] = readyImage{release, img, conn}
+			}
 			data["image"] = img
 		}
 		cs.mu.Unlock()
 		if err != nil {
-			s.log.Error("cloud: bake failed", "provider", provider, "err", err)
+			s.log.Error("cloud: bake failed", "provider", provider, "err", b.err)
 		} else {
 			s.log.Info("cloud: worker image ready", "provider", provider, "image", img)
 		}

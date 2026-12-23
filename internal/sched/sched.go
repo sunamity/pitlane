@@ -439,8 +439,9 @@ const NoOwnMachine time.Duration = -1
 // Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter), each with how
 // long it would wait for the org's own machines: those that none of them is predicted to start
 // within OverflowAfter, by the same prediction Explain gives with the provisioned machines left
-// out, or that none of them could ever run (NoOwnMachine). A job without a prediction that one
-// of them could run is not one. Nil when OverflowAfter is 0.
+// out, or that none of them could ever run (NoOwnMachine). A job without a prediction (no
+// durations yet, or its class at its limit) becomes one once it has waited OverflowAfter. Nil
+// when OverflowAfter is 0.
 func (s *State) Overflow() map[string]time.Duration {
 	if s.Policy.OverflowAfter <= 0 || s.overflow != nil {
 		return s.overflow

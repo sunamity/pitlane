@@ -193,8 +193,11 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error {
-	if e.Status == http.StatusNotFound {
+	switch {
+	case e.Status == http.StatusNotFound:
 		return cloud.ErrNotFound
+	case e.Status >= 400 && e.Status < 500:
+		return cloud.ErrRefused
 	}
 	return nil
 }
@@ -226,7 +229,7 @@ func (c *Conn) do(ctx context.Context, method, path string, in, out any) error {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("ubicloud: %s %s: %w", method, path, err)
+		return fmt.Errorf("ubicloud: %s %s: %w", method, path, err) // the server scrubs what it keeps
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -245,7 +248,7 @@ func (c *Conn) do(ctx context.Context, method, path string, in, out any) error {
 		for _, k := range slices.Sorted(maps.Keys(e.Error.Details)) {
 			msg += fmt.Sprintf("; %s: %v", k, e.Error.Details[k])
 		}
-		return &Error{Status: resp.StatusCode, Type: e.Error.Type, Message: msg}
+		return &Error{Status: resp.StatusCode, Type: cloud.Scrub(e.Error.Type, c.token), Message: cloud.Scrub(msg, c.token)}
 	}
 	if out != nil && len(b) > 0 {
 		if err := json.Unmarshal(b, out); err != nil {
@@ -264,16 +267,27 @@ func (c *Conn) network(ctx context.Context) (string, error) {
 		return c.subnet, nil
 	}
 	var ps struct {
-		ID string `json:"id"`
+		ID        string `json:"id"`
+		Firewalls []struct {
+			Name  string `json:"name"`
+			Rules []any  `json:"firewall_rules"`
+		} `json:"firewalls"`
 	}
 	name := c.prefix + "net"
+	fwName := c.prefix + "closed"
 	err := c.do(ctx, "GET", c.path("/private-subnet/%s", name), nil, &ps)
+	if err == nil {
+		// One made before (or by someone else): used only with exactly Pitlane's closed
+		// firewall attached, still without rules.
+		if len(ps.Firewalls) != 1 || ps.Firewalls[0].Name != fwName || len(ps.Firewalls[0].Rules) > 0 {
+			return "", fmt.Errorf("subnet %s does not have only firewall %s without rules attached; Pitlane starts no worker in it (delete the subnet, or fix its firewall)", name, fwName)
+		}
+	}
 	if errors.Is(err, cloud.ErrNotFound) {
 		var fw struct {
 			ID    string `json:"id"`
 			Rules []any  `json:"firewall_rules"`
 		}
-		fwName := c.prefix + "closed"
 		err = c.do(ctx, "GET", c.path("/firewall/%s", fwName), nil, &fw)
 		if errors.Is(err, cloud.ErrNotFound) {
 			err = c.do(ctx, "POST", c.path("/firewall/%s", fwName), map[string]any{

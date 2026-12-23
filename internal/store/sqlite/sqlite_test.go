@@ -481,3 +481,33 @@ func TestUnhealthySurvivesReopen(t *testing.T) {
 		t.Fatalf("after a restart: %d unhealthy events", n)
 	}
 }
+
+// Removed workers are pruned by when they went, not when they started.
+func TestPruneCloudWorkersByGoneAt(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	s, err := Open(ctx, Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UTC()
+	put := func(name string, created, gone time.Time) {
+		w := api.CloudWorker{Name: name, Provider: "p", State: api.WorkerGone, CreatedAt: created, GoneAt: &gone}
+		if err := s.PutCloudWorker(ctx, "default", w, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("long-lived", now.Add(-30*24*time.Hour), now.Add(-time.Hour))
+	put("old", now.Add(-10*24*time.Hour), now.Add(-9*24*time.Hour+123456789))
+	if err := s.PruneCloudWorkers(ctx, "default", now.Add(-7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.CloudWorkers(ctx, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws) != 1 || ws[0].Name != "long-lived" {
+		t.Fatalf("after prune: %+v", ws)
+	}
+}

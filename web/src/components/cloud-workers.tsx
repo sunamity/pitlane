@@ -194,11 +194,17 @@ function Step({ done, label, at }: { done: boolean; label: string; at?: string }
 export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudWorker; m?: Machine; running: Job[]; limit?: string; jobs: Map<string, Job>; now: number }) {
   const qc = useQueryClient()
   const { can } = useSession()
+  // Busy by its machine's own job list (the jobs query may be loading or cut short).
+  const busy = (m?.jobs?.length ?? 0) > 0 || running.length > 0
+  const [confirming, setConfirming] = React.useState(false)
   const remove = useMutation({
-    mutationFn: () => api.cloudWorkerRemove(w.name),
-    onSuccess: () => {
+    mutationFn: (force: boolean) => api.cloudWorkerRemove(w.name, force),
+    onSuccess: (_, force) => {
+      setConfirming(false)
       void qc.invalidateQueries({ queryKey: ["machines"] })
-      toast(`Deleting ${shortName(w.name)}`, { description: "Its VM is deleted; jobs still running there go back to the queue." })
+      toast(busy && !force ? `Draining ${shortName(w.name)}` : `Deleting ${shortName(w.name)}`, {
+        description: busy && !force ? "It takes no new job and is deleted once its jobs end." : force ? "Its VM is deleted; its jobs go back to the queue." : "Its VM is deleted.",
+      })
     },
     onError: (e) => toastError(e, "Remove failed"),
   })
@@ -286,11 +292,34 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
           </div>
         )
       )}
-      {can("operate") && !booting && running.length === 0 && (
+      {can("operate") && !booting && w.state !== "draining" && !busy && (
         <div>
-          <Button size="sm" variant="outline" disabled={remove.isPending} onClick={() => remove.mutate()}>
+          <Button size="sm" variant="outline" disabled={remove.isPending} onClick={() => remove.mutate(false)}>
             Remove now
           </Button>
+        </div>
+      )}
+      {can("operate") && !booting && busy && (
+        <div className="flex flex-wrap items-center gap-2">
+          {!confirming ? (
+            <Button size="sm" variant="outline" onClick={() => setConfirming(true)}>
+              Remove…
+            </Button>
+          ) : (
+            <>
+              {w.state !== "draining" && (
+                <Button size="sm" variant="outline" disabled={remove.isPending} onClick={() => remove.mutate(false)}>
+                  After its jobs
+                </Button>
+              )}
+              <Button size="sm" variant="destructive" disabled={remove.isPending} onClick={() => remove.mutate(true)}>
+                Now, requeue {plural(Math.max(m?.jobs?.length ?? 0, running.length), "job")}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+                Cancel
+              </Button>
+            </>
+          )}
         </div>
       )}
     </article>

@@ -104,8 +104,9 @@ func (s *Store) PutCloudWorker(ctx context.Context, org string, w api.CloudWorke
 }
 
 func (s *Store) PruneCloudWorkers(ctx context.Context, org string, before time.Time) error {
+	// By when it went, not when it started: a worker that ran for days stays in the history.
 	_, err := s.db.ExecContext(ctx, `DELETE FROM cloud_workers WHERE org = ? AND json_extract(body, '$.state') = ?
-		AND json_extract(body, '$.gone_at') IS NOT NULL AND created_at < ?`, org, api.WorkerGone, ms(before))
+		AND json_extract(body, '$.gone_at') IS NOT NULL AND unixepoch(json_extract(body, '$.gone_at')) < ?`, org, api.WorkerGone, before.Unix())
 	return err
 }
 

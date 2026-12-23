@@ -37,12 +37,28 @@ export function useCloudEnable() {
   })
 }
 
-/** Every size up to the largest chosen, keeping a cost set per size; up to the largest offered: no setting. */
-function sizesUpTo(offered: CloudSize[], largest: string, had?: CloudProviderConfig["sizes"]): CloudProviderConfig["sizes"] {
+/**
+ * The sizes setting after choosing a new largest size. A list of its own keeps its names up to
+ * that size, with their costs, and gains it; without one, every size up to it (none: all).
+ */
+export function sizesUpTo(offered: CloudSize[], largest: string, had?: CloudProviderConfig["sizes"]): CloudProviderConfig["sizes"] {
   const i = offered.findIndex((s) => s.name === largest)
   if (i < 0) return had
+  const upTo = offered.slice(0, i + 1).map((s) => s.name)
+  if (had?.length) {
+    const kept = had.filter((h) => upTo.includes(h.name))
+    if (!kept.some((h) => h.name === largest)) kept.push({ name: largest })
+    return kept.sort((a, b) => upTo.indexOf(a.name) - upTo.indexOf(b.name))
+  }
   if (i === offered.length - 1) return undefined
-  return offered.slice(0, i + 1).map((s) => had?.find((h) => h.name === s.name) ?? { name: s.name })
+  return upTo.map((name) => ({ name }))
+}
+
+/** The largest size a sizes setting allows: the largest offered one it names (any, without one). */
+const largestOf = (offered: CloudSize[], sizes?: CloudProviderConfig["sizes"]) => {
+  const allowed = new Set((sizes ?? []).map((s) => s.name))
+  const ok = offered.filter((s) => allowed.size === 0 || allowed.has(s.name))
+  return ok.length ? ok[ok.length - 1].name : ""
 }
 
 /** offered: all the sizes the provider offers, smallest first (cloud.status). */
@@ -70,10 +86,7 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
     setProject(p.ubicloud?.project_id ?? "")
     setLocation(p.ubicloud?.location ?? "")
     setToken("")
-    // The largest size allowed: the largest offered one the sizes setting names (any, without one).
-    const allowed = new Set((p.sizes ?? []).map((s) => s.name))
-    const ok = offered.filter((s) => allowed.size === 0 || allowed.has(s.name))
-    setLargest(ok.length ? ok[ok.length - 1].name : "")
+    setLargest(largestOf(offered, p.sizes))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, cfg.data])
 
@@ -82,13 +95,14 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
       const c = cfg.data!
       const p = firstProvider(c)
       const n = max.trim() ? Number(max) : undefined
+      // Only what was edited changes: a provider cap of its own stays unless it was the org's.
+      const linked = p.max_workers === undefined || p.max_workers === c.max_workers
       const prov: CloudProviderConfig = {
         ...p,
-        // One cap for both: the provider's follows the org's.
-        max_workers: n,
+        max_workers: linked ? n : p.max_workers,
         max_cpus: maxCpus.trim() ? Number(maxCpus) : undefined,
         idle_timeout: idle.trim() || undefined,
-        sizes: sizesUpTo(offered, largest, p.sizes),
+        sizes: largest === largestOf(offered, p.sizes) ? p.sizes : sizesUpTo(offered, largest, p.sizes),
         credential: token.trim() || undefined,
         ubicloud: { ...p.ubicloud, project_id: project.trim(), location: location.trim() || undefined },
       }

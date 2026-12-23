@@ -268,3 +268,13 @@ func TestDecideOffline(t *testing.T) {
 		t.Fatalf("an offline worker past OfflineRetire is not retired: %+v", p)
 	}
 }
+
+func TestScrub(t *testing.T) {
+	got := Scrub("400 bad init_script: PITLANE_JOIN_CODE=plj_abc-DEF_1 x; Bearer tok123", "tok123")
+	if strings.Contains(got, "plj_abc") || strings.Contains(got, "tok123") || !strings.Contains(got, "plj_[redacted]") {
+		t.Fatalf("scrubbed: %q", got)
+	}
+	if long := Scrub(strings.Repeat("é", 1000)); len(long) > MaxErrorText+4 || !strings.HasSuffix(long, "…") {
+		t.Fatalf("not bounded: %d bytes", len(long))
+	}
+}

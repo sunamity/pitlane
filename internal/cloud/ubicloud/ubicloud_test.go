@@ -121,7 +121,12 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case parts[0] == "private-subnet" && len(parts) == 2 && r.Method == "POST":
 		allowed("firewall_id", "ipv4_range")
-		ps := map[string]any{"id": f.id("ps"), "name": parts[1], "firewall_id": body["firewall_id"]}
+		ps := map[string]any{"id": f.id("ps"), "name": parts[1], "firewall_id": body["firewall_id"], "firewalls": []any{}}
+		for _, fw := range f.firewalls {
+			if fw["id"] == body["firewall_id"] {
+				ps["firewalls"] = []any{fw}
+			}
+		}
 		f.subnets[parts[1]] = ps
 		out(ps)
 	case parts[0] == "vm" && len(parts) == 1 && r.Method == "GET":
@@ -271,6 +276,16 @@ func TestWorkerLifecycle(t *testing.T) {
 	}
 	if st, err := c.Status(ctx, w.ID); err != nil || st.State != cloud.StateGone {
 		t.Fatalf("status of a deleted worker: %+v %v", st, err)
+	}
+	// A connector that finds the subnet uses it only with the closed firewall, still without rules.
+	fw["firewall_rules"] = []any{map[string]any{"cidr": "0.0.0.0/0"}}
+	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wopen", Size: "standard-2", Script: "x"}); err == nil ||
+		!strings.Contains(err.Error(), "without rules") {
+		t.Fatalf("a subnet whose firewall has rules was used: %v", err)
+	}
+	fw["firewall_rules"] = []any{}
+	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wok", Size: "standard-2", Script: "x"}); err != nil {
+		t.Fatalf("the closed subnet found again: %v", err)
 	}
 	// Too long a script, and a name without the prefix, are refused before any request.
 	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-w3", Size: "standard-2", Script: strings.Repeat("x", 2001)}); err == nil {

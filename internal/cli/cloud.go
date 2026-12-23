@@ -221,7 +221,8 @@ func (a *App) cloudBake(ctx context.Context, args []string) int {
 }
 
 func (a *App) cloudRemove(ctx context.Context, args []string) int {
-	cf := a.newFlags("cloud remove", "NAME   (deletes the worker's VM and forgets its machine)")
+	cf := a.newFlags("cloud remove", "[--force] NAME   (deletes an idle worker's VM and forgets its machine; drains a busy one)")
+	force := cf.Bool("force", false, "delete it even while it runs jobs (they are requeued)")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
@@ -231,12 +232,18 @@ func (a *App) cloudRemove(ctx context.Context, args []string) int {
 		return a.fail(cf.c, err)
 	}
 	var st api.CloudStatus
-	if err := c.Do(ctx, "cloud.worker_remove", nil, nil, api.CloudRemoveRequest{Name: pos[0]}, &st); err != nil {
+	if err := c.Do(ctx, "cloud.worker_remove", nil, nil, api.CloudRemoveRequest{Name: pos[0], Force: *force}, &st); err != nil {
 		return a.fail(cf.c, err)
 	}
 	if cf.c.json {
 		a.printJSON(st)
 		return 0
+	}
+	for _, w := range st.Workers {
+		if w.Name == pos[0] && w.State == api.WorkerDraining {
+			fmt.Fprintf(a.Stdout, "%s drains: deleted once its jobs end (--force deletes it now)\n", pos[0])
+			return 0
+		}
 	}
 	fmt.Fprintf(a.Stdout, "%s removed\n", pos[0])
 	return 0

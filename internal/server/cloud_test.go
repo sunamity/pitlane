@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -276,12 +277,33 @@ func TestCloudBootTimeoutOrphansBackoff(t *testing.T) {
 		t.Fatalf("started during backoff: %+v", st)
 	}
 	h.clk.Add(45 * time.Second)
-	h.fake.FailNext = context.DeadlineExceeded
+	h.fake.FailNext = fmt.Errorf("%w: quota", cloud.ErrRefused)
 	st = h.tick()
 	if len(live(st)) != 0 || st.Providers[0].BackoffUntil == nil || !st.Providers[0].BackoffUntil.After(h.clk.Now().Add(time.Minute)) {
 		t.Fatalf("after a refused start: %+v", st)
 	}
 }
+
+// A start without a clear answer (a timeout) keeps the worker's record: the VM may exist. It is
+// given up only once the provider's list has not shown it for creatingGrace.
+func TestCloudUnclearStart(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick() // no demand yet: makes the connector
+	h.fake.FailNext = context.DeadlineExceeded
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	ws := live(h.tick())
+	if len(ws) != 1 || ws[0].State != api.WorkerCreating || !strings.Contains(ws[0].Reason, "unclear") {
+		t.Fatalf("after a timeout: %+v", ws)
+	}
+	name := ws[0].Name
+	h.clk.Add(creatingGrace + time.Second)
+	for _, w := range h.tick().Workers {
+		if w.Name == name && (w.State != api.WorkerGone || !strings.Contains(w.Reason, "never made it")) {
+			t.Fatalf("a VM the provider never showed: %+v", w)
+		}
+	}
+}
+
 
 // Off: nothing happens; no public TLS: no worker could join, so none starts.
 func TestCloudOffAndNoTLS(t *testing.T) {
@@ -520,6 +542,11 @@ func TestCloudBakeShutdown(t *testing.T) {
 	if vms, _ := h.fake.List(context.Background()); len(vms) != 0 {
 		t.Fatalf("bake VM left behind: %v", vms)
 	}
+	// Stopped, no bake starts any more (an API call that arrives late).
+	if err := h.srv.startBake(api.DefaultOrg, "fake1", h.fake, true); err == nil || !strings.Contains(err.Error(), "stopping") {
+		t.Fatalf("a bake started after shutdown: %v", err)
+	}
+	h.srv.cloud.stopping = false // the rest plays a fresh server
 
 	// A bake VM no running bake owns (its server was killed) is deleted.
 	if _, err := h.fake.Provision(context.Background(), cloud.WorkerSpec{Name: h.fake.Prefix + cloud.BakeTag + "old", Size: "bake"}); err != nil {
@@ -679,4 +706,66 @@ func TestCloudProviderInUse(t *testing.T) {
 	}
 	u.Providers[0].Ubicloud.APIURL = "http://elsewhere.example.com"
 	h.fail("PUT", "/v1/cloud/config", h.admin, u, api.CodeBadRequest)
+}
+
+// A bake while off (made by hand) makes the provider's network again: the loop tidies it again.
+func TestCloudBakeWhileOffTidies(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = false
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	h.tick()
+	if h.fake.Tidies != 1 {
+		t.Fatalf("tidies: %d", h.fake.Tidies)
+	}
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.srv.cloud.bg.Wait()
+	h.clk.Add(offQuiet + time.Second)
+	h.tick()
+	if h.fake.Tidies != 2 {
+		t.Fatalf("not tidied again after a bake while off: %d", h.fake.Tidies)
+	}
+}
+
+// The ready image belongs to the connector it was found with: after a config change it is
+// looked up again, not reused.
+func TestCloudImageFollowsConfig(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.tick()
+	h.srv.cloud.bg.Wait()
+	if st := h.tick(); st.Providers[0].Image == "" {
+		t.Fatalf("no image: %+v", st.Providers)
+	}
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Providers[0].Credential = "cred-other-" + t.Name() // another account: a fake without the image
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.tick()
+	h.srv.cloud.bg.Wait() // the other account bakes its own image meanwhile
+	other := cloudtest.Get("cred-other-" + t.Name())
+	for name := range other.Live() {
+		// An image there is one the other account baked itself, never one taken over.
+		if _, image := other.Script(name); image != "" && !strings.Contains(name, cloud.BakeTag) && other.Bakes == 0 {
+			t.Fatalf("a worker on the other account booted from the first account's image %q", image)
+		}
+	}
+}
+
+// The loop plans with every queued job, not a page of them.
+func TestCloudSeesWholeQueue(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(101, api.Cost{CPUs: 1, Memory: "1GiB"})
+	if st := h.tick(); !strings.HasPrefix(st.Decision, "101 jobs wait") {
+		t.Fatalf("decision: %q", st.Decision)
+	}
 }

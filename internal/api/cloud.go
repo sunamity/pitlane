@@ -9,8 +9,8 @@ import (
 // providers the server may start workers with when the queue backs up, and the rules for when.
 // Durations are Go durations ("90s", "10m"); empty means the default.
 type CloudConfig struct {
-	// Enabled turns the control loop on. Off, the server starts no worker and removes none it
-	// started (they keep running until removed with cloud.worker_remove or turned on again).
+	// Enabled turns overflow on. Off, the server starts no worker and its workers take no new
+	// job: each is deleted once the jobs it runs have ended, and then the provider's network.
 	Enabled bool `json:"enabled"`
 	// MaxWorkers caps the org's cloud workers at once, over all providers (default 2).
 	MaxWorkers int `json:"max_workers,omitempty"`

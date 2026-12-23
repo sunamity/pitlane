@@ -322,6 +322,9 @@ export interface Job {
   /** When and where a queued job is predicted to start. */
   estimated_start?: string | null
   estimated_machine?: string
+  /** Set while cloud overflow is on and the org's own machines would leave it waiting past the threshold; own_wait_s is that wait (0: none of them could run it). */
+  overflow?: boolean
+  own_wait_s?: number
   /** What the scheduler counts it as taking: min(declared, estimate), floored; frozen at lease. */
   sched_cost?: Resources | null
   /** The learned estimate of its scope. */
@@ -497,6 +500,8 @@ export interface CloudWorker {
   name: string
   provider: string
   size: string
+  /** The provider's id of its VM. */
+  id?: string
   image?: string
   state: "creating" | "starting" | "joined" | "draining" | "gone"
   /** Why it was started, drained or removed. */
@@ -509,6 +514,8 @@ export interface CloudWorker {
   first_lease_at?: string
   idle_since?: string
   gone_at?: string
+  /** The provider takes it back then (a spot interruption). */
+  ends_at?: string
   boot_s?: number
   first_lease_s?: number
   /** The queued jobs it was started for, and the longest they would wait for the org's own machines (0: none of them can run them). */

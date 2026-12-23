@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -109,6 +111,11 @@ type Config struct {
 // ErrNotFound is what connectors wrap for a worker the provider does not know.
 var ErrNotFound = errors.New("not found")
 
+// ErrRefused is what connectors wrap for the provider's definite no to a request (a 4xx answer):
+// nothing was made. Any other Provision error leaves it open whether the worker exists, so the
+// server keeps its record until the provider's list settles it.
+var ErrRefused = errors.New("refused")
+
 // Factory makes a connector.
 type Factory func(Config) (Provider, error)
 
@@ -177,4 +184,25 @@ func SelectSizes(offered []Size, want []api.CloudSize) ([]Size, error) {
 		return out[a].CPUs < out[b].CPUs || out[a].CPUs == out[b].CPUs && out[a].Mem < out[b].Mem
 	})
 	return out, nil
+}
+
+// MaxErrorText bounds a provider's error text as Pitlane keeps it (Scrub).
+const MaxErrorText = 400
+
+var joinCodeRE = regexp.MustCompile(`plj_[A-Za-z0-9_-]+`)
+
+// Scrub makes a provider's answer fit to log, record and show: secrets (a credential) and
+// join codes are masked, and it is cut to MaxErrorText. A provider may echo a request back,
+// such as a boot script with its join code.
+func Scrub(s string, secrets ...string) string {
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[redacted]")
+		}
+	}
+	s = joinCodeRE.ReplaceAllString(s, "plj_[redacted]")
+	if len(s) > MaxErrorText {
+		s = strings.ToValidUTF8(s[:MaxErrorText], "") + "…"
+	}
+	return s
 }
