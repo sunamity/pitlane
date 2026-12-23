@@ -465,6 +465,31 @@ export interface Machine {
   cloud_worker?: string
 }
 
+/** cloud.config_get / cloud.config_put. Durations like "1h", "90s"; empty means the default. */
+export interface CloudConfig {
+  enabled: boolean
+  max_workers?: number
+  scale_up_when_wait_exceeds?: string
+  cooldown?: string
+  min_lifetime?: string
+  providers: CloudProviderConfig[] | null
+}
+
+export interface CloudProviderConfig {
+  name: string
+  kind: string
+  priority?: number
+  max_workers?: number
+  idle_timeout?: string
+  boot_timeout?: string
+  labels?: string[]
+  sizes?: { name: string; cpus?: number; memory?: string; cost_per_hour?: number }[]
+  /** Write-only: empty keeps the stored one. */
+  credential?: string
+  credential_set?: boolean
+  ubicloud?: { project_id: string; location?: string; [k: string]: unknown }
+}
+
 /** A worker the server started at a cloud provider (cloud.status). */
 export interface CloudWorker {
   name: string

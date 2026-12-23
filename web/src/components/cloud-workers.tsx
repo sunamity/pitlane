@@ -1,11 +1,13 @@
 import * as React from "react"
 import { Link } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { CloudIcon } from "lucide-react"
+import { CloudIcon, MoreHorizontalIcon, PauseIcon, PlayIcon, SlidersHorizontalIcon } from "lucide-react"
 import { toast } from "sonner"
+import { CloudSettingsDialog, useCloudEnable } from "@/components/cloud-settings-dialog"
 import { DataTable } from "@/components/simple-table"
 import { StatusIcon } from "@/components/status-icon"
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import * as api from "@/lib/api/client"
 import type { CloudStatus, CloudWorker, Job, Machine } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
@@ -41,7 +43,11 @@ function Figure({ label, children }: { label: string; children: React.ReactNode 
 
 /** The cloud overflow settings and what the loop last decided, above the machines. */
 export function CloudPanel({ st }: { st: CloudStatus }) {
+  const { can } = useSession()
+  const [settings, setSettings] = React.useState(false)
+  const toggle = useCloudEnable()
   const providers = st.providers ?? []
+  const ready = providers.length > 0 && providers.every((p) => p.credential_set)
   const workers = (st.workers ?? []).filter(live)
   const p = providers[0]
   const problems = [
@@ -67,15 +73,50 @@ export function CloudPanel({ st }: { st: CloudStatus }) {
                 {p.region ? ` ${p.region}` : ""} · {p.credential_set === false ? <span className="text-st-failed">no credential</span> : "credential set"}
               </span>
             ))}
+            {providers.length === 0 && <span>· not set up</span>}
           </span>
         </div>
+        {can("admin") && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label="Actions for cloud overflow" data-cloud-menu>
+                <MoreHorizontalIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-64">
+              {st.enabled ? (
+                <DropdownMenuItem disabled={toggle.isPending} onSelect={() => toggle.mutate(false)}>
+                  <PauseIcon />
+                  <span className="grid">
+                    Turn off<span className="text-2xs text-muted-foreground">Start no workers; delete the ones there are</span>
+                  </span>
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem disabled={toggle.isPending} onSelect={() => (ready ? toggle.mutate(true) : setSettings(true))}>
+                  <PlayIcon />
+                  <span className="grid">
+                    Turn on<span className="text-2xs text-muted-foreground">{ready ? "Start workers when jobs wait too long" : "Set up the Ubicloud account first"}</span>
+                  </span>
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setSettings(true)}>
+                <SlidersHorizontalIcon />
+                <span className="grid">
+                  Edit settings…<span className="text-2xs text-muted-foreground">When workers start, how many, idle removal</span>
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
+      <CloudSettingsDialog open={settings} onOpenChange={setSettings} />
       <div className="grid grid-cols-2 gap-x-4 gap-y-2 px-4 pb-3 sm:grid-cols-4">
         <Figure label="Starts when the wait is over">{st.wait_exceeds ?? "1h"}</Figure>
         <Figure label="Workers">
           {workers.length} of {st.max_workers ?? "–"}
         </Figure>
-        <Figure label="Removed when idle for">{p?.idle_timeout ?? "10m"}</Figure>
+        <Figure label="Removed when idle for">{p?.idle_timeout ?? "1m"}</Figure>
         <Figure label="Image">{image}</Figure>
       </div>
       {problems.map((t) => (

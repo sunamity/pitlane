@@ -14,8 +14,10 @@ import (
 const (
 	DefaultMaxWorkers  = 2
 	DefaultCooldown    = 3 * time.Minute
-	DefaultMinLifetime = 10 * time.Minute
-	DefaultIdleTimeout = 10 * time.Minute
+	// A worker bills by the minute and a baked one boots in under a minute: one is not kept
+	// waiting for work that may not come. Removal waits for the loop's next pass after this.
+	DefaultMinLifetime = 0
+	DefaultIdleTimeout = time.Minute
 	DefaultBootTimeout = 10 * time.Minute
 )
 

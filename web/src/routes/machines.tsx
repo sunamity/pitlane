@@ -508,7 +508,8 @@ export function MachinesPage() {
   const goneWorkers = workers.filter((w) => w.state === "gone")
   const byWorker = new Map(allMachines.filter((m) => m.cloud_worker).map((m) => [m.cloud_worker!, m]))
   const jobById = new Map(all.map((j) => [j.id, j]))
-  const showCloud = !!cst && ((cst.providers ?? []).length > 0 || workers.length > 0)
+  // Admins see it to set it up; others once a provider is configured.
+  const showCloud = !!cst && (can("admin") || (cst.providers ?? []).length > 0 || workers.length > 0)
   const running = all.filter((j) => j.state === "running")
   const queued = all.filter((j) => j.state === "queued")
   // Machines whose room the scheduler keeps for a waiting job (others are "held for #N").

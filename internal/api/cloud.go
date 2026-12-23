@@ -18,9 +18,9 @@ type CloudConfig struct {
 	// is predicted to start it within this long, or none could run it (default 1h). Only
 	// overflow jobs start workers, and cloud workers take only overflow jobs.
 	ScaleUpWhenWaitExceeds string `json:"scale_up_when_wait_exceeds,omitempty"`
-	// Cooldown is the least time between two scale-ups (default 3m). MinLifetime is the least
-	// time a worker lives once started (default 10m): per-minute billing makes a short life
-	// cheap, but a queue that bounces must not create and delete workers over and over.
+	// Cooldown is the least time between two scale-ups (default 3m): a queue that bounces must
+	// not create and delete workers over and over. MinLifetime is the least time a worker lives
+	// once started (default 0: none).
 	Cooldown    string `json:"cooldown,omitempty"`
 	MinLifetime string `json:"min_lifetime,omitempty"`
 	// Providers, tried by priority (lower first), then by the cost of the size the demand needs.
@@ -35,7 +35,7 @@ type CloudProvider struct {
 	Priority int    `json:"priority,omitempty"`
 	// MaxWorkers caps this provider's workers at once (default: the org's max_workers).
 	MaxWorkers int `json:"max_workers,omitempty"`
-	// IdleTimeout: a worker with no job for this long is removed (default 10m). BootTimeout: a
+	// IdleTimeout: a worker with no job for this long is removed (default 1m). BootTimeout: a
 	// worker that has not joined this long after it was started is removed (default 10m).
 	IdleTimeout string `json:"idle_timeout,omitempty"`
 	BootTimeout string `json:"boot_timeout,omitempty"`

@@ -437,7 +437,7 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 
 **When a worker starts.** Every 15 s the server looks at the queued jobs a provider's workers could run (a worker has the labels `cloud`, the provider's name and the provider's `labels`; a job whose `requires` asks for something else never goes there). It counts only overflow jobs, however long the others have waited or however many wait. It fills the room of workers already starting or running first. Then it packs the rest onto as few VMs as it can, and picks the cheapest size that holds each VM's jobs. Providers are tried by `priority`, then by cost. At most `max_workers` workers run in all (default 2), and at most the provider's `max_workers` at that provider. After a start it waits `cooldown` (default `3m`) before starting more.
 
-**When it goes.** A worker idle for the provider's `idle_timeout` (default `10m`), and alive at least `min_lifetime` (default `10m`), is drained if no waiting job fits it, and deleted once its jobs are done. A worker that has not joined within `boot_timeout` (default `10m`) is deleted, and the provider backs off (1 min, doubling to 30 min). `pitlane cloud remove NAME` deletes one now.
+**When it goes.** A worker idle for the provider's `idle_timeout` (default `1m`: it bills by the minute, and a new one boots in under a minute from a baked image), and alive at least `min_lifetime` (default none), is drained if no waiting job fits it, and deleted once its jobs are done. A worker that has not joined within `boot_timeout` (default `10m`) is deleted, and the provider backs off (1 min, doubling to 30 min). `pitlane cloud remove NAME` deletes one now.
 
 **Nothing is left billing.** The loop reconciles what the provider holds with its records every pass, also after a restart or a crash: it owns the VMs whose name carries its prefix (derived from `cloud.key`), and deletes those no worker record owns, including a bake VM no running bake owns. It never deletes a VM whose machine runs a job: such a VM is left until the job ends. Turned off (`enabled: false`), it starts nothing, deletes idle workers, drains busy ones and deletes them once their jobs end, then deletes the provider's own resources (Ubicloud: the workers' subnet and firewall), and then checks again every 5 minutes. A server shutting down ends a running bake, and the bake deletes its VM. Resources without the prefix are never touched. Every deletion is listed under `deleted at the providers` in `pitlane cloud` (the last 20 since the server started) and logged.
 
@@ -449,10 +449,10 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 | `max_workers` | 2 | all providers together |
 | `scale_up_when_wait_exceeds` | `1h` | a job counts, and a cloud worker may take it, only when your machines are predicted to start it later than this |
 | `cooldown` | `3m` | |
-| `min_lifetime` | `10m` | |
+| `min_lifetime` | `0` | |
 | provider `priority` | 0 | lower first |
 | provider `max_workers` | the global cap | |
-| provider `idle_timeout`, `boot_timeout` | `10m`, `10m` | |
+| provider `idle_timeout`, `boot_timeout` | `1m`, `10m` | |
 | provider `sizes` | the provider's list | names to allow, with optional `cost_per_hour` |
 | `ubicloud.location` | `eu-central-h1` | |
 | `ubicloud.machine_image` | `pitlane-worker` | the name of the image baked per release; workers boot from `<name>@<release>` |

@@ -152,14 +152,16 @@ func TestDecideScaleDown(t *testing.T) {
 	if p := Decide(in); len(p.Drain) != 1 {
 		t.Fatalf("idle worker not drained: %+v", p)
 	}
-	in.Workers[0].IdleSince = t0.Add(-time.Minute)
+	in.Workers[0].IdleSince = t0.Add(-DefaultIdleTimeout / 2)
 	if p := Decide(in); len(p.Drain) != 0 {
 		t.Fatalf("drained before idle_timeout: %+v", p)
 	}
+	in.Policy.MinLifetime = 10 * time.Minute
 	in.Workers[0].IdleSince, in.Workers[0].Created = t0.Add(-DefaultIdleTimeout), t0.Add(-5*time.Minute)
 	if p := Decide(in); len(p.Drain) != 0 {
 		t.Fatalf("drained before min_lifetime: %+v", p)
 	}
+	in.Policy.MinLifetime = 0
 	in.Workers[0].Created = t0.Add(-time.Hour)
 	in.Queue = []Need{job("a", 1, 1)}
 	if p := Decide(in); len(p.Drain) != 0 {

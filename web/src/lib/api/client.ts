@@ -16,7 +16,7 @@ import type {
   IssuePage,
   IssueUpdate,
   CancelResult,
-  CloudStatus,
+  CloudConfig, CloudStatus,
   InviteResult,
   Group,
   Job,
@@ -125,6 +125,9 @@ export const issuesAttach = (key: string, file: Blob, o: { comment?: number; cap
 
 // ---- cloud overflow ----
 export const cloudStatus = () => json<CloudStatus>("GET", "/v1/cloud")
+export const cloudConfigGet = () => json<CloudConfig>("GET", "/v1/cloud/config")
+export const cloudConfigPut = (c: CloudConfig) => json<CloudConfig>("PUT", "/v1/cloud/config", { body: c })
+export const cloudBake = (provider: string) => json<CloudStatus>("POST", "/v1/cloud/bake", { body: { provider } })
 export const cloudWorkerRemove = (name: string) => json<CloudStatus>("POST", "/v1/cloud/workers/remove", { body: { name } })
 
 // ---- machines ----

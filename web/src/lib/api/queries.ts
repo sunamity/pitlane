@@ -17,6 +17,7 @@ export const q = {
   machines: () => queryOptions({ queryKey: ["machines"], queryFn: api.machinesList }),
   // Under "machines" too: a worker's join, jobs and removal are machine and job events.
   cloud: () => queryOptions({ queryKey: ["machines", "cloud"], queryFn: api.cloudStatus }),
+  cloudConfig: () => queryOptions({ queryKey: ["machines", "cloud", "config"], queryFn: api.cloudConfigGet }),
   // Under "machines", so every machine.* event (requested, approved, rejected, joined) refreshes it.
   machineRequests: () => queryOptions({ queryKey: ["machines", "requests"], queryFn: api.machinesRequests }),
   projects: () => queryOptions({ queryKey: ["projects"], queryFn: api.projectsList }),
