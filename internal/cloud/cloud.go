@@ -135,6 +135,32 @@ func WarmKey(org, project string) string {
 	return "w" + hex.EncodeToString(h[:5])
 }
 
+// WarmVersion is the version label of a prepared disk built at commit with release, at t:
+// "<release>-<12 hex of commit>-<UTC yyyymmddhhmm>", in the characters image labels take.
+func WarmVersion(release, commit string, t time.Time) string {
+	return label(release) + "-" + commit[:min(12, len(commit))] + "-" + t.UTC().Format("200601021504")
+}
+
+// WarmRelease is the release part of a WarmVersion label ("" for another label): a worker
+// boots only from a prepared disk built with the server's release.
+func WarmRelease(version string) string {
+	parts := strings.Split(version, "-")
+	if len(parts) < 3 || len(parts[len(parts)-1]) != 12 || len(parts[len(parts)-2]) != 12 {
+		return ""
+	}
+	return strings.Join(parts[:len(parts)-2], "-")
+}
+
+// label maps s to the characters an image version label takes.
+func label(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
+			return r
+		}
+		return '-'
+	}, s)
+}
+
 // Tidier is a Provider with resources of its own besides workers, such as their network. Tidy
 // deletes them; the server calls it once cloud overflow is off and no worker of its is left. It
 // returns what it deleted.
