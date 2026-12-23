@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -419,4 +420,33 @@ func TestCloudBakeOff(t *testing.T) {
 	if b := bakes(h.status())[0]; b.Name != name || b.State != api.WorkerGone || len(h.fake.Live()) != 0 {
 		t.Fatalf("after removing a bake's VM: %+v %v", b, h.fake.Live())
 	}
+}
+
+// A pass of the loop right after a bake's record is written, before the bake runs, leaves the
+// record and its VM to the bake.
+func TestCloudBakeStartNotTakenOver(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.offForBake()
+	h.stopLoops() // the store is swapped below
+	h.srv.cloud.mu.Lock()
+	h.srv.cloud.stopping = false
+	h.srv.cloud.life, h.srv.cloud.stop = context.WithCancel(context.Background())
+	h.srv.cloud.mu.Unlock()
+	defer h.srv.cloud.stop()
+	var once sync.Once
+	var tickErr error
+	h.srv.store = &chaosStore{Store: h.srv.store, down: new(atomic.Bool), hook: func(op string) {
+		if op == "created" {
+			once.Do(func() { tickErr = h.srv.cloudTick(context.Background(), api.DefaultOrg) })
+		}
+	}}
+	h.fake.BakeHang = true
+	h.bake("fake1")
+	waitFor(t, func() bool { b := bakes(h.status()); return len(b) == 1 && b[0].ID != "" })
+	b := bakes(h.status())[0]
+	if tickErr != nil || b.State != api.WorkerStarting || len(h.fake.Live()) != 1 {
+		t.Fatalf("a bake taken over as it started: %v %+v %v", tickErr, b, h.fake.Live())
+	}
+	h.fake.ReleaseBake()
+	h.srv.cloud.bg.Wait()
 }

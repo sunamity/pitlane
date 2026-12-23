@@ -1616,41 +1616,55 @@ func (s *Server) startBake(ctx context.Context, org string, p api.CloudProvider,
 	cs := s.cloud
 	cs.admit.Lock() // one at a time with config changes, other records and the network's tidy
 	defer cs.admit.Unlock()
-	cs.mu.Lock()
-	stopping, running := cs.stopping, cs.baking(provider)
-	cs.mu.Unlock()
-	if stopping {
-		return errors.New("the server is stopping")
-	}
-	if running {
-		return nil
-	}
 	size := sizeOf(p.Kind, baker.BakeSize())
 	now := s.now()
 	w := api.CloudWorker{Name: cs.newName(cloud.BakeTag), Provider: provider, Size: size.Name, State: api.WorkerCreating, Bake: true,
 		CPUs: size.CPUs, Memory: size.Mem, CostPerHour: size.CostPerHour, CreatedAt: now, Reason: "bake of " + release}
+	// The bake is registered before its record is written, as a worker's create is: a pass of
+	// the loop that reads the record leaves it to the bake, and a lookup proves nothing.
+	cs.mu.Lock()
+	if cs.stopping {
+		cs.mu.Unlock()
+		return errors.New("the server is stopping")
+	}
+	if cs.baking(provider) {
+		cs.mu.Unlock()
+		return nil
+	}
+	prev := cs.bakes[provider]
+	bctx, cancel := context.WithTimeout(cs.life, bakeTimeout)
+	b := &bake{release: release, worker: w.Name, since: now, running: true, conn: conn, cancel: cancel}
+	cs.bakes[provider], cs.creates[w.Name] = b, true
+	cs.mu.Unlock()
+	undo := func() {
+		cs.mu.Lock()
+		if cs.bakes[provider] == b {
+			cs.bakes[provider] = prev
+		}
+		delete(cs.creates, w.Name)
+		cs.mu.Unlock()
+		cancel()
+	}
 	// The record first, checked against the config and the caps in one step, as a worker's: a
 	// VM the provider made is never one without a record. A bake runs only while overflow is
 	// off and no worker is left, and overflow stays off until its VM is gone (cloudConfigPut).
 	if err := s.store.CreateCloudWorker(ctx, org, w, func(c api.CloudConfig, live []api.CloudWorker) error {
 		return admitBake(c, live, p, size)
 	}); err != nil {
+		undo()
 		return err
 	}
 	cs.mu.Lock()
 	if cs.stopping { // again, under the lock bg is added to with
 		cs.mu.Unlock()
+		undo()
 		if _, err := s.retire(context.WithoutCancel(ctx), org, conn, w.Name, "the server stopped before the bake started", false, true); err != nil {
 			s.log.Warn("cloud: removing a bake's record", "worker", w.Name, "err", err)
 		}
 		return errors.New("the server is stopping")
 	}
-	bctx, cancel := context.WithTimeout(cs.life, bakeTimeout)
-	b := &bake{release: release, worker: w.Name, since: now, running: true, conn: conn, cancel: cancel}
-	cs.bakes[provider] = b
 	cs.tidied[provider] = false // a bake makes the network anew: tidy again once it is gone
 	cs.quietTill = time.Time{}  // the loop follows its record from the next pass
-	cs.creates[w.Name] = true   // a lookup that finds no VM meanwhile proves nothing
 	cs.bg.Add(1)
 	cs.mu.Unlock()
 	script := cloud.BakeScript(strings.TrimRight(s.opts.PublicURL, "/"), s.opts.ServerPin, release)
