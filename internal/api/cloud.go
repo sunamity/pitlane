@@ -98,7 +98,10 @@ type CloudWorker struct {
 	State    string `json:"state"`
 	// Bake marks the VM of an image bake: it never joins or takes a job, and counts against the
 	// caps until it is gone, like a worker.
-	Bake   bool   `json:"bake,omitempty"`
+	Bake bool `json:"bake,omitempty"`
+	// Warm is the project of a prepared disk (WarmSpec): the one a bake builds it for, or the
+	// one whose disk a worker booted from (Image). "" for none.
+	Warm   string `json:"warm,omitempty"`
 	Reason string `json:"reason,omitempty"` // why it was started, drained or removed
 	// LastError is why its last lookup or delete at the provider failed: a draining worker
 	// with one still costs money; the loop retries each pass.

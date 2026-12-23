@@ -423,15 +423,20 @@ func version(release string) string {
 }
 
 type imageVersion struct {
-	Version string  `json:"version"`
-	State   *string `json:"state"`
+	Version    string  `json:"version"`
+	State      *string `json:"state"`
+	ArchiveMiB int64   `json:"archive_size_mib"`
 }
 
 func (c *Conn) versions(ctx context.Context) ([]imageVersion, error) {
+	return c.versionsOf(ctx, c.image)
+}
+
+func (c *Conn) versionsOf(ctx context.Context, image string) ([]imageVersion, error) {
 	var out struct {
 		Items []imageVersion `json:"items"`
 	}
-	err := c.do(ctx, "GET", c.path("/machine-image/%s/version", c.image), nil, &out)
+	err := c.do(ctx, "GET", c.path("/machine-image/%s/version", image), nil, &out)
 	if errors.Is(err, cloud.ErrNotFound) {
 		return nil, nil
 	}
@@ -467,8 +472,48 @@ func (c *Conn) Bake(ctx context.Context, name, release, script string, started f
 	if !strings.HasPrefix(name, c.prefix+cloud.BakeTag) {
 		return "", fmt.Errorf("ubicloud: bake VM name %q lacks %s: %w", name, c.prefix+cloud.BakeTag, cloud.ErrRefused)
 	}
-	ver := version(release)
-	v, err := c.create(ctx, name, bakeSize, "", script)
+	return c.bakeInto(ctx, name, "", script, c.image, version(release), started, nil)
+}
+
+// warmName is the machine image of a prepared disk (cloud.WarmKey).
+func (c *Conn) warmName(key string) string { return c.image + "-" + key }
+
+// WarmImages lists the versions of a prepared disk.
+func (c *Conn) WarmImages(ctx context.Context, key string) ([]cloud.WarmImage, error) {
+	vs, err := c.versionsOf(ctx, c.warmName(key))
+	var out []cloud.WarmImage
+	for _, v := range vs {
+		out = append(out, cloud.WarmImage{Ref: c.warmName(key) + "@" + v.Version, Version: v.Version,
+			Ready: v.State != nil && *v.State == "ready", MiB: v.ArchiveMiB})
+	}
+	return out, err
+}
+
+// BakeWarm builds a version of a prepared disk (cloud.WarmBaker).
+func (c *Conn) BakeWarm(ctx context.Context, b cloud.WarmBake) (string, error) {
+	if !c.bake {
+		return "", fmt.Errorf("ubicloud: bake is off for this provider: %w", cloud.ErrRefused)
+	}
+	if !strings.HasPrefix(b.Name, c.prefix+cloud.BakeTag) || b.Capture == nil || b.From == "" {
+		return "", fmt.Errorf("ubicloud: a prepared disk needs a bake VM name, its release image and a capture check: %w", cloud.ErrRefused)
+	}
+	return c.bakeInto(ctx, b.Name, b.From, b.Script, c.warmName(b.Key), version(b.Version), b.Started, b.Capture)
+}
+
+// DeleteWarm deletes a version of a prepared disk.
+func (c *Conn) DeleteWarm(ctx context.Context, key, ver string) error {
+	err := c.do(ctx, "DELETE", c.path("/machine-image/%s/version/%s", c.warmName(key), version(ver)), nil, nil)
+	if errors.Is(err, cloud.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// bakeInto runs script on VM name, booted from image from ("" the boot image), waits for it to
+// end and stop, and captures its disk as version ver of image (once capture, when given, says
+// yes). The VM is deleted either way.
+func (c *Conn) bakeInto(ctx context.Context, name, from, script, image, ver string, started func(id string), capture func(context.Context) error) (img string, err error) {
+	v, err := c.create(ctx, name, bakeSize, from, script)
 	if err != nil {
 		return "", fmt.Errorf("bake VM: %w", err)
 	}
@@ -528,23 +573,28 @@ func (c *Conn) Bake(ctx context.Context, name, release, script string, started f
 			return "", fmt.Errorf("bake VM %s did not stop: %w", name, err)
 		}
 	}
-	vs, err := c.versions(ctx)
+	if capture != nil {
+		if err := capture(ctx); err != nil {
+			return "", fmt.Errorf("not captured: %w", err)
+		}
+	}
+	vs, err := c.versionsOf(ctx, image)
 	if err != nil {
 		return "", err
 	}
 	in := map[string]any{"vm": v.ID, "destroy_source": true}
 	if vs == nil {
 		in["version"] = ver
-		err = c.do(ctx, "POST", c.path("/machine-image/%s", c.image), in, nil)
+		err = c.do(ctx, "POST", c.path("/machine-image/%s", image), in, nil)
 	} else {
-		err = c.do(ctx, "POST", c.path("/machine-image/%s/version/%s", c.image, ver), in, nil)
+		err = c.do(ctx, "POST", c.path("/machine-image/%s/version/%s", image, ver), in, nil)
 	}
 	if err != nil {
 		return "", fmt.Errorf("capturing the image: %w", err)
 	}
 	captured = true // the image's capture deletes the VM
 	for {
-		vs, err := c.versions(ctx)
+		vs, err := c.versionsOf(ctx, image)
 		if err != nil {
 			return "", err
 		}
@@ -554,13 +604,13 @@ func (c *Conn) Bake(ctx context.Context, name, release, script string, started f
 			}
 			switch *x.State {
 			case "ready":
-				return c.image + "@" + ver, nil
+				return image + "@" + ver, nil
 			case "failed", "destroying":
-				return "", fmt.Errorf("image %s@%s is %s", c.image, ver, *x.State)
+				return "", fmt.Errorf("image %s@%s is %s", image, ver, *x.State)
 			}
 		}
 		if err := sleep(ctx, c.Poll); err != nil {
-			return "", fmt.Errorf("image %s@%s not ready: %w", c.image, ver, err)
+			return "", fmt.Errorf("image %s@%s not ready: %w", image, ver, err)
 		}
 	}
 }
@@ -590,3 +640,5 @@ func consoleLines(s string) []string {
 
 // empty is a rule list the provider listed, without rules.
 func empty(rules *[]any) bool { return rules != nil && len(*rules) == 0 }
+
+var _ cloud.WarmBaker = (*Conn)(nil)
