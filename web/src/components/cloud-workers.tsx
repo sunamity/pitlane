@@ -280,7 +280,7 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
       <span className="text-xs text-muted-foreground">
         {kindName(w.provider)} · <span className="font-mono text-2xs">{w.size}</span>
         {w.cost_per_hour ? <span className="tabular"> · ${w.cost_per_hour.toFixed(2)}/h</span> : null}
-        {w.image || w.bake ? "" : " · installs at boot"}
+        {!w.bake && <span data-cloud-image> · {bootImage(w)}</span>}
       </span>
       {building ? (
         <dl className="grid grid-cols-3 gap-1.5">
@@ -391,6 +391,13 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
   )
 }
 
+/** What a worker booted from, as `pitlane cloud` says it: a project's prepared disk, the release image, or the stock image (it installs at boot). */
+function bootImage(w: CloudWorker) {
+  if (w.bake) return "–"
+  if (w.warm) return `prepared ${w.warm}`
+  return w.image ? "release" : "stock"
+}
+
 /** Workers and image builds removed in the last 7 days: how long each ran, what it cost and why it went. */
 export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) {
   if (ws.length === 0) return null
@@ -400,7 +407,7 @@ export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) 
       <h2 className="text-xs font-medium text-muted-foreground">
         Removed · last 7 days · <span className="tabular">{money(total)}</span>
       </h2>
-      <DataTable label="Removed cloud workers" head={["Worker", "Size", "Boot", "Up", "Cost", "Why removed"]}>
+      <DataTable label="Removed cloud workers" head={["Worker", "Size", "Image", "Boot", "Up", "Cost", "Why removed"]}>
         {ws.map((w) => (
           <tr key={w.name}>
             <td className="font-mono text-xs" title={w.name}>
@@ -408,6 +415,9 @@ export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) 
               <BakeTag w={w} className="ml-2 font-sans" />
             </td>
             <td className="font-mono text-xs">{w.size}</td>
+            <td className="text-xs text-muted-foreground" data-cloud-image>
+              {bootImage(w)}
+            </td>
             <td className="text-muted-foreground tabular">{w.boot_s ? formatDuration(ms(w.boot_s)) : "–"}</td>
             <td className="tabular">{short((w.gone_at ? Date.parse(w.gone_at) : now) - Date.parse(w.created_at))}</td>
             <td className="tabular">{money(costOf(w, now))}</td>

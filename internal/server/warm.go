@@ -32,8 +32,8 @@ const (
 	// warmPoll is how often a build looks at its machine and job besides their own signals
 	// (cloudState.poke): a lease that expires, say, sends none.
 	warmPoll = 10 * time.Second
-	// warmListTTL is how long a listing of the prepared disks is shown before the loop lists them
-	// again.
+	// warmListTTL is how long a listing of the prepared disks is shown, and used for boots
+	// (warmImages), before the loop lists them again.
 	warmListTTL = 10 * time.Minute
 )
 
@@ -324,8 +324,12 @@ func (s *Server) warmBuilt(ctx context.Context, org string, b *bake, img string,
 			data["note"] = "the new version is not listed yet: no other version deleted"
 		} else {
 			data["version"], data["mib"] = vs[i].Version, vs[i].MiB
-			if deleted, _ := s.deleteWarmVersions(ctx, wb, org, b.provider, b.project, vs, img); len(deleted) > 0 {
+			deleted, kept, _ := s.deleteWarmVersions(ctx, wb, org, b.provider, b.project, vs, img)
+			if len(deleted) > 0 {
 				data["deleted"] = deleted
+			}
+			if len(kept) > 0 {
+				data["kept"] = kept
 			}
 			vs, lerr = wb.WarmImages(ctx, key)
 		}
@@ -334,29 +338,52 @@ func (s *Server) warmBuilt(ctx context.Context, org string, b *bake, img string,
 }
 
 // deleteWarmVersions deletes the versions vs of project's prepared disk on provider, all but the
-// one whose ref is keep ("": none). It tries each and returns those deleted and the first failure.
-func (s *Server) deleteWarmVersions(ctx context.Context, wb cloud.WarmBaker, org, provider, project string, vs []cloud.WarmImage, keep string) ([]string, error) {
+// one whose ref is keep ("": none), and those a worker not gone booted from: it marks each first
+// (no worker boots from it after), so the loop deletes those kept and those whose delete failed
+// once no worker runs from them (dropWarms). It returns those deleted, those kept, and the first
+// failure.
+func (s *Server) deleteWarmVersions(ctx context.Context, wb cloud.WarmBaker, org, provider, project string, vs []cloud.WarmImage, keep string) (deleted, kept []string, failed error) {
 	key := cloud.WarmKey(org, project)
-	replaced := ""
+	cause, why := dropDeleted, "deleted by pitlane cloud warm delete"
 	if i := slices.IndexFunc(vs, func(v cloud.WarmImage) bool { return keep != "" && v.Ref == keep }); i >= 0 {
-		replaced = ": " + vs[i].Version + " replaces it"
+		cause, why = dropReplaced, vs[i].Version+" replaces it"
 	}
-	var deleted []string
-	var failed error
+	vs = slices.DeleteFunc(slices.Clone(vs), func(v cloud.WarmImage) bool { return keep != "" && v.Ref == keep })
+	cs := s.cloud
+	cs.mu.Lock()
 	for _, v := range vs {
-		if keep != "" && v.Ref == keep {
+		d := warmDrop{provider: provider, project: project, ref: v.Ref, version: v.Version, cause: cause, reason: why}
+		if _, ok := cs.warmDrops[d.id()]; !ok {
+			cs.warmDrops[d.id()] = d
+		}
+	}
+	cs.mu.Unlock()
+	users, err := s.warmUsers(ctx, org)
+	if err != nil {
+		for _, v := range vs {
+			kept = append(kept, v.Version)
+		}
+		return nil, kept, fmt.Errorf("reading the workers: %v; the loop deletes the versions once no worker runs from them", err)
+	}
+	for _, v := range vs {
+		id := warmDropID{provider, v.Ref}
+		if names := users[id]; len(names) > 0 {
+			kept = append(kept, v.Version)
+			s.act(fmt.Sprintf("kept version %s of the prepared disk of %s on %s while %s run from it (%s); deleted once they are gone",
+				v.Version, project, provider, strings.Join(names, ", "), why))
 			continue
 		}
 		if err := wb.DeleteWarm(ctx, key, v.Version); err != nil {
-			err = fmt.Errorf("provider %s: deleting version %s of the prepared disk of %s: %s", provider, v.Version, project, cloud.Scrub(err.Error()))
+			err = fmt.Errorf("provider %s: deleting version %s of the prepared disk of %s: %s (tried again each pass)", provider, v.Version, project, cloud.Scrub(err.Error()))
 			s.log.Warn("cloud: " + err.Error())
 			failed = cmp.Or(failed, err)
 			continue
 		}
+		cs.warmDeleted(warmDrop{provider: provider, project: project, ref: v.Ref})
 		deleted = append(deleted, v.Version)
-		s.act(fmt.Sprintf("deleted version %s of the prepared disk of %s on %s%s", v.Version, project, provider, replaced))
+		s.act(fmt.Sprintf("deleted version %s of the prepared disk of %s on %s: %s", v.Version, project, provider, why))
 	}
-	return deleted, failed
+	return deleted, kept, failed
 }
 
 // deleteWarm deletes every version of project's prepared disk on provider p (cloud.warm_delete),
@@ -378,14 +405,17 @@ func (s *Server) deleteWarm(ctx context.Context, org string, _ api.CloudConfig, 
 	if err != nil {
 		return api.E(api.CodeBadRequest, "", "provider %s: %s", p.Name, cloud.Scrub(err.Error()))
 	}
-	deleted, derr := s.deleteWarmVersions(ctx, wb, org, p.Name, project, vs, "")
-	if derr != nil {
+	deleted, kept, derr := s.deleteWarmVersions(ctx, wb, org, p.Name, project, vs, "")
+	if derr != nil || len(kept) > 0 {
 		vs, err = wb.WarmImages(ctx, key)
 		s.cloud.noteWarm(p.Name, project, conn, vs, err, s.now())
 	} else {
 		s.cloud.noteWarm(p.Name, project, conn, nil, nil, s.now())
 	}
 	data := map[string]any{"provider": p.Name, "project": project, "deleted": deleted}
+	if len(kept) > 0 {
+		data["kept"] = kept
+	}
 	if derr != nil {
 		data["error"] = derr.Error()
 	}
@@ -398,7 +428,7 @@ func (s *Server) deleteWarm(ctx context.Context, org string, _ api.CloudConfig, 
 	return nil
 }
 
-// noteWarm keeps a listing of project's prepared disk on provider for cloud.status.
+// noteWarm keeps a listing of project's prepared disk on provider for cloud.status and boots.
 func (c *cloudState) noteWarm(provider, project string, conn cloud.Provider, vs []cloud.WarmImage, err error, now time.Time) {
 	l := warmList{conn: conn, at: now, images: vs}
 	if err != nil {
@@ -406,6 +436,8 @@ func (c *cloudState) noteWarm(provider, project string, conn cloud.Provider, vs 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A listing taken before a delete may still show the version: it is left out.
+	l.images = slices.DeleteFunc(slices.Clone(l.images), func(v cloud.WarmImage) bool { return c.warmGone[warmDropID{provider, v.Ref}] })
 	c.warm[bakeID{provider, project}] = l
 }
 

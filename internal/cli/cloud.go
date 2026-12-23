@@ -19,6 +19,7 @@ const cloudUsage = `Usage: pitlane cloud                          overflow worke
        pitlane cloud bake PROVIDER            bake the provider's worker image for this server's release now
        pitlane cloud warm build PROVIDER P    build project P's prepared disk from that image (its warm scope; one version kept)
        pitlane cloud warm delete PROVIDER P   delete every version of P's prepared disk there
+       pitlane cloud starts [--limit N]       per worker, creation to its first job's command: boot, lease, setup, services
        pitlane cloud remove [--force] NAME    delete a cloud worker: an idle one now, a busy one once its jobs end (--force requeues them)`
 
 func (a *App) cmdCloud(ctx context.Context, args []string) int {
@@ -37,6 +38,8 @@ func (a *App) cmdCloud(ctx context.Context, args []string) int {
 			return a.cloudWarm(ctx, args[1:])
 		case "remove":
 			return a.cloudRemove(ctx, args[1:])
+		case "starts":
+			return a.cloudStarts(ctx, args[1:])
 		case "-h", "--help", "help":
 			fmt.Fprintln(a.Stdout, cloudUsage)
 			return 0
@@ -131,9 +134,9 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintln(a.Stdout)
 	w := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tKIND\tPROVIDER\tSIZE\tSTATE\tCREATED\tBOOT\tFIRST JOB\tREASON")
+	fmt.Fprintln(w, "NAME\tKIND\tPROVIDER\tSIZE\tIMAGE\tSTATE\tCREATED\tBOOT\tFIRST JOB\tREASON")
 	for _, x := range st.Workers {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Name, x.Kind(), x.Provider, x.Size, x.State,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Name, x.Kind(), x.Provider, x.Size, dash(x.BootImage()), x.State,
 			x.CreatedAt.Local().Format(time.DateTime), optSecs(x.BootS), optSecs(x.FirstLeaseS), x.Reason)
 	}
 	w.Flush()

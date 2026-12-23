@@ -998,6 +998,7 @@ const (
 	EvCloudWorkerJoined  = "cloud.worker_joined"
 	EvCloudWorkerRemoved = "cloud.worker_removed"
 	EvCloudBaked         = "cloud.baked"
+	EvCloudWarmDropped   = "cloud.warm_dropped" // a prepared disk's version was deleted as broken, or late (in use when replaced or deleted) (data: provider, project, version, worker, cause, reason, s, boot_timeout)
 	EvTokenCreated       = "token.created"
 	EvTokenRevoked       = "token.revoked"
 )

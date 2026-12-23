@@ -160,6 +160,23 @@ func WarmCommit(version string) string {
 	return parts[len(parts)-2]
 }
 
+// WarmBuiltWith reports whether version is a prepared disk's label (WarmVersion) built with
+// release.
+func WarmBuiltWith(version, release string) bool {
+	r := WarmRelease(version)
+	return r != "" && r == label(release)
+}
+
+// WarmBuilt is the UTC build time a WarmVersion label ends with ("yyyymmddhhmm"; "" for another
+// label): the newer of two versions has the larger one.
+func WarmBuilt(version string) string {
+	if WarmRelease(version) == "" {
+		return ""
+	}
+	parts := strings.Split(version, "-")
+	return parts[len(parts)-1]
+}
+
 // label maps s to the characters an image version label takes.
 func label(s string) string {
 	return strings.Map(func(r rune) rune {

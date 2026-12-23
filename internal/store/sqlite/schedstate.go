@@ -244,6 +244,9 @@ func (b *base) state(now time.Time, seen map[string]seenRow, waiting []string, h
 		b.views[name].quar.apply(&m, now)
 		m.Waiting = slices.Contains(waiting, name)
 		m.Warm = map[string]bool{}
+		if d := b.views[name].disk; d != "" { // a cloud worker booted from d's prepared disk
+			m.Warm[d] = true
+		}
 		for p, at := range b.warm[name] {
 			if now.Sub(at) < warmWindow {
 				m.Warm[p] = true

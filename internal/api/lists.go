@@ -12,7 +12,7 @@ var EventTypes = []string{
 	EvApprovalRequested, EvApprovalWithdrawn, EvApprovalDecided, EvAttachmentAdded, EvAttachmentDeleted, EvMachineBudget,
 	EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueLinked, EvIssueReady, EvMachineTailnetKey, EvMachineDiskLow, EvMachineDiskOK,
 	EvMachineUnhealthy, EvMachineHealthy, EvMachineQuarantined, EvMachineUnquarantined,
-	EvCloudConfigChanged, EvCloudWorkerStarted, EvCloudWorkerJoined, EvCloudWorkerRemoved, EvCloudBaked,
+	EvCloudConfigChanged, EvCloudWorkerStarted, EvCloudWorkerJoined, EvCloudWorkerRemoved, EvCloudBaked, EvCloudWarmDropped,
 }
 
 // ErrorCodes lists every stable error code.
