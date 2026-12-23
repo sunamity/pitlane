@@ -1,12 +1,14 @@
 import * as React from "react"
 import { Link, useParams } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, PencilIcon, TagIcon, TriangleAlertIcon, UnlinkIcon, UserIcon } from "lucide-react"
+import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, OctagonPauseIcon, PencilIcon, TagIcon, TriangleAlertIcon, UnlinkIcon, UserIcon } from "lucide-react"
+import { toast } from "sonner"
 import { useAppActions } from "@/components/app-actions"
 import { Evidence } from "@/components/attachments"
 import { Avatar, httpUrl, useCopy } from "@/components/bits"
 import { failedText, PendingFiles, uploadAll, useFileDrop, usePendingFiles } from "@/components/issue-composer"
 import { AssigneeAvatar, IssueLabel, IssueStatusIcon, PriorityIcon } from "@/components/issue-icons"
+import { IssueDeps } from "@/components/issue-deps"
 import { IssueLinks, LinkStatesProvider } from "@/components/issue-links"
 import { AssigneePicker, LabelsPicker, PriorityMenu, StatusMenu } from "@/components/issue-pickers"
 import { EmptyState, LoadError } from "@/components/load-error"
@@ -27,7 +29,7 @@ import type { Assignee, Attachment, Issue, IssueActivity } from "@/lib/api/types
 import { toastError } from "@/lib/errors"
 import { formatAgo, formatDateTime, plural } from "@/lib/format"
 import { useHotkeys } from "@/lib/hotkeys"
-import { assigneeName, canSeeIssues, issueKeyOf, priorityLabel, statusLabel, useIssueProjects, useIssueUpdate } from "@/lib/issues"
+import { assigneeName, blockedText, canSeeIssues, issueKeyOf, openBlockers, priorityLabel, statusLabel, useIssueProjects, useIssueUpdate } from "@/lib/issues"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
@@ -310,6 +312,21 @@ function Change({ e, now }: { e: IssueActivity; now: number }) {
       icon = <IssueStatusIcon status="done" />
       text = <>closed it with {b(asStr(d.ref).replace(/^pr:/, "#"))}</>
       break
+    case "blocked_by":
+    case "blocks": {
+      const other = <Link to="/issues/$key" params={{ key: asStr(d.issue) }} className="font-mono font-medium text-foreground hover:underline">{asStr(d.issue)}</Link>
+      icon = <OctagonPauseIcon className="size-3.5 text-muted-foreground" />
+      const removed = d.removed === true
+      text =
+        e.kind === "blocked_by" ? (
+          removed ? <>removed that it waits for {other}</> : <>marked it as blocked by {other}</>
+        ) : removed ? (
+          <>removed that {other} waits for it</>
+        ) : (
+          <>marked it as blocking {other}</>
+        )
+      break
+    }
   }
   return (
     <li className="flex min-w-0 items-start gap-2.5 py-1 text-xs text-muted-foreground" data-activity={e.kind} data-seq={e.seq}>
@@ -540,6 +557,13 @@ function Fields({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
   const { session } = useSession()
   const known = useKnown(i.project)
   const set = (patch: Parameters<typeof update.mutate>[0]["patch"]) => update.mutate({ issue: i, patch })
+  const blockers = openBlockers(i)
+  // Moving a blocked issue on is allowed; it is said, never refused.
+  const setStatus = (s: string) => {
+    if (blockers.length > 0 && (s === "in_progress" || s === "in_review"))
+      toast.warning(`${i.key} is still blocked`, { description: `It waits for ${blockers.map((d) => d.key).join(", ")}.` })
+    set({ status: s })
+  }
   const a = i.assignee
   const labels = i.labels ?? []
   const status = (
@@ -582,13 +606,19 @@ function Fields({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
     <dl className="grid grid-cols-1 gap-0.5" data-issue-fields>
       <Prop k="Status">
         {canEdit ? (
-          <StatusMenu value={i.status} onChange={(s) => set({ status: s })}>
+          <StatusMenu value={i.status} onChange={setStatus}>
             <button type="button" className={cn(valueClass, editClass)} data-field="status">
               {status}
             </button>
           </StatusMenu>
         ) : (
           <span className={valueClass}>{status}</span>
+        )}
+        {blockers.length > 0 && (
+          <p className={cn("flex items-center gap-1.5 pt-0.5 pb-1 text-xs", i.status === "in_progress" || i.status === "in_review" ? "text-st-lost" : "text-muted-foreground")} data-blocked-note>
+            {i.status === "in_progress" || i.status === "in_review" ? <TriangleAlertIcon className="size-3.5 shrink-0" /> : <OctagonPauseIcon className="size-3.5 shrink-0" />}
+            {i.status === "in_progress" || i.status === "in_review" ? `Started while ${blockedText(blockers.length).toLowerCase()}` : blockedText(blockers.length)}
+          </p>
         )}
       </Prop>
       <Prop k="Priority">
@@ -641,6 +671,7 @@ function SidePanel({ issue: i, canEdit, now }: { issue: Issue; canEdit: boolean;
       <section className="border-b px-4 py-3.5">
         <Fields issue={i} canEdit={canEdit} />
       </section>
+      <IssueDeps issue={i} canEdit={canEdit} />
       <section className="border-b px-4 py-3.5">
         <h2 className="mb-2 text-xs font-medium text-muted-foreground">Links</h2>
         <IssueLinks issue={i} now={now} />

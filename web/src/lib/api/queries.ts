@@ -32,7 +32,7 @@ export const q = {
   // count, the palette and the pickers.
   issues: (f: IssueFilter = {}) =>
     infiniteQueryOptions({
-      queryKey: ["issues", "list", { project: f.project ?? "", status: f.status ?? "open", priority: f.priority ?? "", label: f.label ?? "", assignee: f.assignee ?? "", q: f.q ?? "" }],
+      queryKey: ["issues", "list", { project: f.project ?? "", status: f.status ?? "open", priority: f.priority ?? "", label: f.label ?? "", assignee: f.assignee ?? "", q: f.q ?? "", deps: f.deps ?? "" }],
       queryFn: ({ pageParam }) => api.issuesList(f, { cursor: pageParam || undefined, limit: ISSUE_PAGE }),
       initialPageParam: "",
       getNextPageParam: (last) => last.next,

@@ -3,7 +3,7 @@ import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClie
 import * as api from "@/lib/api/client"
 import { ApiError } from "@/lib/api/http"
 import { ISSUE_PAGE, q } from "@/lib/api/queries"
-import { scopeAllows, type Assignee, type Issue, type IssueFilter, type IssueLink, type IssuePage, type IssuePriority, type IssueStatus, type IssueUpdate, type Project } from "@/lib/api/types"
+import { OPEN_STATUSES, scopeAllows, type Assignee, type Issue, type IssueDep, type IssueFilter, type IssueLink, type IssuePage, type IssuePriority, type IssueStatus, type IssueUpdate, type Project } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { useSession } from "@/lib/session"
 
@@ -134,6 +134,9 @@ function withFields(i: Issue, r: Issue): Issue {
     revision: r.revision,
     updated_at: r.updated_at,
     closed_at: r.closed_at,
+    blocked_by: r.blocked_by,
+    blocks: r.blocks,
+    blocked_by_open: r.blocked_by_open,
     ...(i.body !== undefined ? { body: r.body } : {}),
   }
 }
@@ -172,11 +175,36 @@ export function useIssueUpdate() {
   })
 }
 
+/** The open blockers of an open issue (a closed one is never blocked). */
+export function openBlockers(i: Issue): IssueDep[] {
+  if (!OPEN_STATUSES.includes(i.status)) return []
+  return (i.blocked_by ?? []).filter((d) => OPEN_STATUSES.includes(d.status))
+}
+
+/** "Blocked by 2 open issues": what the blocked sign says to a screen reader and in its tooltip. */
+export const blockedText = (n: number) => `Blocked by ${n} open ${n === 1 ? "issue" : "issues"}`
+
+/**
+ * issues.block and issues.unblock: issue waits for blocker, or no longer. The answer (the blocked
+ * issue) goes into the caches; both issues and the lists are read again, since the other side
+ * changed too. A refusal (a loop, say) is a toast with the server's message.
+ */
+export function useIssueDeps() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ issue, blocker, remove }: { issue: string; blocker: string; remove?: boolean }) =>
+      remove ? api.issuesUnblock(issue, blocker) : api.issuesBlock(issue, blocker),
+    onSuccess: (r) => putIssue(qc, r),
+    onError: (e, { issue, blocker, remove }) => toastError(e, remove ? `Could not remove ${blocker} from ${issue}` : `${issue} cannot wait for ${blocker}`),
+    onSettled: (_r, _e, { issue, blocker }) => refreshIssues(qc, [issue, blocker]),
+  })
+}
+
 /** The filter a list query was made for (its key's third element). */
 function filterOf(key: QueryKey): IssueFilter {
   const f = (key[2] ?? {}) as Record<string, string>
   const v = (k: string) => f[k] || undefined
-  return { project: v("project"), status: v("status"), priority: v("priority"), label: v("label"), assignee: v("assignee"), q: v("q") }
+  return { project: v("project"), status: v("status"), priority: v("priority"), label: v("label"), assignee: v("assignee"), q: v("q"), deps: v("deps") }
 }
 
 // The latest refresh started per list (by query hash): an older one that finishes later is dropped.
