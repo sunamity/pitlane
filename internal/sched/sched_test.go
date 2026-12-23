@@ -1166,6 +1166,9 @@ func TestPin(t *testing.T) {
 	if r := s.Explain()["warm"].Reason; !strings.Contains(r, "pinned to") {
 		t.Fatalf("a pinned job whose machine is away: %q", r)
 	}
+	if r := state(p, []Machine{vm}, other).Explain()["other"].Reason; r != "no machine online" {
+		t.Fatalf("a job whose only machine runs a pinned job: %q", r)
+	}
 	if got := pickID(t, state(p, []Machine{own, vm}, other, old), "vm-1"); got != "warm" {
 		t.Fatalf("the pinned machine took %q, want its pinned job", got)
 	}

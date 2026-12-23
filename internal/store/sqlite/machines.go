@@ -48,7 +48,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var labels string
 		var seen, qSince, qUntil, qWait, stateAt int64
 		var q quarantine
-		var pinned bool // the VM of an image build: it runs its one pinned job (api.PinLabel)
+		var pinned bool // the VM of an image build: it runs its one pinned job (api.Job.Pin)
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
 			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker, &pinned); err != nil {
 			rows.Close()

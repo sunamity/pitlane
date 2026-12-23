@@ -115,7 +115,8 @@ func (j *job) logf(format string, args ...any) {
 
 // runJob runs one leased attempt end to end: it heartbeats from the first moment, executes,
 // cleans up, flushes the log and reports (unless the lease went stale or the agent shut down).
-func (a *Agent) runJob(parent context.Context, l *api.Lease) {
+// runJob runs one attempt and reports whether the server got its result.
+func (a *Agent) runJob(parent context.Context, l *api.Lease) (reported bool) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	j := &job{
@@ -173,17 +174,17 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	switch {
 	case errors.Is(cause, errStale):
 		a.logf("job %s: lease is stale or lost; stopped without report", l.JobID)
-		return
+		return false
 	case errors.Is(cause, errShutdown):
 		a.logf("job %s: stopped by shutdown; the server will requeue it", l.JobID)
-		return
+		return false
 	}
 	fctx, fcancel := context.WithTimeout(context.Background(), time.Minute)
 	defer fcancel()
 	if err := up.flush(fctx); err != nil {
 		if errors.Is(err, errStaleLease) {
 			a.logf("job %s: lease is stale; not reporting", l.JobID)
-			return
+			return false
 		}
 		a.logf("job %s: %v", l.JobID, err)
 	}
@@ -191,9 +192,10 @@ func (a *Agent) runJob(parent context.Context, l *api.Lease) {
 	defer rcancel()
 	if err := a.report(rctx, l, *rep); err != nil {
 		a.logf("job %s: report: %v", l.JobID, err)
-		return
+		return false
 	}
 	a.logf("job %s: %s%s", l.JobID, rep.State, exitSuffix(rep.ExitCode))
+	return true
 }
 
 func exitSuffix(code *int) string {

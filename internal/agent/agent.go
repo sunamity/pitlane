@@ -48,7 +48,7 @@ func Main(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	cfgPath := fs.String("config", DefaultConfigPath(), "agent config file")
 	grace := fs.Duration("grace", 2*time.Minute, "on shutdown, how long running jobs may finish before they are stopped")
-	once := fs.Bool("once", false, "exit once the first job has ended (a cloud bake VM runs its warm job this way)")
+	once := fs.Bool("once", false, "take one job at a time and exit once the server has the result of one (a VM that builds a prepared disk)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -113,7 +113,7 @@ func Main(ctx context.Context, args []string) error {
 // Agent is one machine's job runner.
 type Agent struct {
 	Grace time.Duration // how long running jobs may finish after Run's ctx ends
-	Once  bool          // Run returns once the first job has ended
+	Once  bool          // one job at a time; Run returns once the server has the result of one
 
 	cfg              *Config
 	dk               *docker.Client
@@ -331,9 +331,8 @@ func (a *Agent) Run(ctx context.Context) error {
 			if prev != nil {
 				<-prev.done // same container and volume names: wait for its cleanup
 			}
-			a.runJob(jctx, l)
-			if a.Once {
-				stopPoll()
+			if a.runJob(jctx, l) && a.Once {
+				stopPoll() // a stale or unreported attempt is not the one: the server runs it again here
 			}
 			a.mu.Lock()
 			if a.running[l.JobID] == rj {
@@ -470,6 +469,9 @@ func (a *Agent) hasCapacity() bool {
 	}
 	if a.unavail != nil {
 		return false // its owner's pause or schedule
+	}
+	if a.Once && len(a.running) > 0 {
+		return false // one job at a time, and the first reported one ends the run
 	}
 	var cpus float64
 	var mem int64

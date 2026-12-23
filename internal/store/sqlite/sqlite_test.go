@@ -547,8 +547,11 @@ func TestPinnedJob(t *testing.T) {
 	}
 	submit := func(scope, pin string) string {
 		t.Helper()
-		r, err := s.Submit(ctx, org, store.Submission{Request: api.SubmitRequest{Project: "demo", Scope: scope, Commit: strings.Repeat("a", 40)},
-			Actor: "admin", Pin: pin, Tree: strings.Repeat("b", 40)})
+		req := api.SubmitRequest{Project: "demo", Scope: scope, Commit: strings.Repeat("a", 40)}
+		if pin == "" && scope == "warm" {
+			req.DedupeKey = new("demo/warm/" + strings.Repeat("a", 40) + "\x00pin=vm-bake-1") // what a pinned key once was
+		}
+		r, err := s.Submit(ctx, org, store.Submission{Request: req, Actor: "admin", Pin: pin, Tree: strings.Repeat("b", 40)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -588,7 +591,7 @@ func TestPinnedJob(t *testing.T) {
 		t.Fatalf("the build's machine took %q, want its pinned job %s", got, warm)
 	}
 	j, err := s.Job(ctx, org, warm)
-	if err != nil || j.Pin != "vm-bake-1" || len(j.Spec.Requires) != 0 {
+	if err != nil || j.Pin != "vm-bake-1" || len(j.Spec.Requires) != 0 || j.DedupeKey != "" {
 		t.Fatalf("pinned job: pin %q, requires %v, %v", j.Pin, j.Spec.Requires, err)
 	}
 	// A passed run is no result for a pinned job: it runs anyway, on its machine.

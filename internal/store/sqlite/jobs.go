@@ -282,8 +282,8 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return api.SubmitResult{}, err
 	}
 	spec.Snapshots = store.SnapshotAccess(p, req.Scope, sub.Snapshot)
-	if sub.Pin != "" && key != "" {
-		key += "\x00pin=" + sub.Pin // its own job: it joins no other, and no other joins it
+	if sub.Pin != "" {
+		key = "" // its own job: it joins no other, and no other joins it
 	}
 
 	if n, err := store.ShardCount(p.Spec.Scopes[req.Scope], req.Shards); err != nil {
