@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -337,6 +338,20 @@ func TestCloudWarmRefusals(t *testing.T) {
 	h.srv.onBranch = func(context.Context, api.Project, string, string) (bool, error) { return false, nil }
 	refused("web", "no commit on main with a passed job of web")
 	h.srv.onBranch = func(_ context.Context, _ api.Project, _ string, commit string) (bool, error) { return true, nil }
+
+	// The fit counts the scope's services too, as the scheduler does: 1.5 + 1 CPUs do not fit the
+	// bake VM's 2, though the job container alone would.
+	var proj api.Project
+	h.call("GET", "/v1/projects/web", h.admin, nil, &proj)
+	heavy := proj.Spec
+	heavy.Scopes = maps.Clone(proj.Spec.Scopes)
+	warm := heavy.Scopes["warm"]
+	warm.Cost = api.Cost{CPUs: 1.5, Memory: "1GiB"}
+	warm.Services = map[string]api.Service{"db": {Image: "registry.example.com/db:1", Cost: &api.Cost{CPUs: 1, Memory: "1GiB"}}}
+	heavy.Scopes["warm"] = warm
+	h.call("POST", "/v1/projects/web/apply", h.admin, api.ApplyRequest{Spec: heavy}, &api.ApplyResult{})
+	refused("web", "takes 2.5 CPUs and 2GiB with its services")
+	h.call("POST", "/v1/projects/web/apply", h.admin, api.ApplyRequest{Spec: proj.Spec}, &api.ApplyResult{})
 
 	var cfg api.CloudConfig
 	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
