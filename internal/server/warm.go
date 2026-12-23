@@ -130,7 +130,9 @@ func (s *Server) startWarm(ctx context.Context, org string, cfg api.CloudConfig,
 		return api.E(api.CodeBadRequest, "", "%v", err)
 	}
 	size := sizeOf(p.Kind, wb.BakeSize())
-	cpus, mem := spec.Total() // its services' too, as the scheduler fits it
+	// Its services count too, as the scheduler fits a job by its total; CPUs without the
+	// scheduler's overcommit, so a scope that passes is sure to lease on the VM.
+	cpus, mem := spec.Total()
 	if !cloud.Fits(size, pp.Labels, cloud.Need{CPUs: cpus, Mem: mem, Requires: spec.Requires}) {
 		return api.E(api.CodeBadRequest, "", "scope %s takes %g CPUs and %s with its services and requires labels %v: the bake VM (%s: %g CPUs, %s) of provider %s, with labels %v, cannot run it",
 			scope, cpus, api.FormatSize(mem), spec.Requires, size.Name, size.CPUs, api.FormatSize(size.Mem), p.Name, pp.Labels)
