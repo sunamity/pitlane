@@ -215,3 +215,11 @@ type CloudRemoveRequest struct {
 
 // JoinCodePrefix starts every one-time join code (machine invites and cloud workers' codes).
 const JoinCodePrefix = "plj_"
+
+// Kind says what a cloud VM is for: "worker", or "bake" for an image bake (paid time too).
+func (w CloudWorker) Kind() string {
+	if w.Bake {
+		return "bake"
+	}
+	return "worker"
+}

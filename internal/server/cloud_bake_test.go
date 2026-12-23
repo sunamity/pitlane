@@ -123,7 +123,7 @@ func TestCloudBakeCaps(t *testing.T) {
 	cfg.Providers[0].MaxCPUs = 1
 	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
 	e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest)
-	if !strings.Contains(e.Message, "max_cpus 1 leaves 1 vCPUs") || !strings.Contains(e.Message, "raise max_cpus to at least 2") {
+	if !strings.Contains(e.Message, "at its max_cpus") || !strings.Contains(e.Message, "raise that cap") {
 		t.Fatalf("bake past max_cpus: %+v", e)
 	}
 	if h.fake.Bakes != 0 || len(h.fake.Live()) != 0 || len(h.status().Workers) != 0 {
@@ -139,7 +139,7 @@ func TestCloudBakeCaps(t *testing.T) {
 	h.bake("fake1")
 	h.srv.cloud.bg.Wait()
 	e, _ = h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest)
-	if !strings.Contains(e.Message, "max_workers 1 is held by 1 bake VM(s)") || h.fake.Bakes != 1 {
+	if !strings.Contains(e.Message, "at max_workers (1)") || h.fake.Bakes != 1 {
 		t.Fatalf("bake past max_workers: %+v (bakes %d)", e, h.fake.Bakes)
 	}
 	live, _ := h.srv.store.CloudWorkers(context.Background(), api.DefaultOrg)

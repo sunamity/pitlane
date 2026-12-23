@@ -284,9 +284,6 @@ func (t *txn) joinedCloudWorker(ctx context.Context, org, worker, machine string
 	if err != nil {
 		return err
 	}
-	if w.Bake {
-		return api.E(api.CodeInviteInvalid, "", "%s is the VM of an image bake: it does not join", worker)
-	}
 	if w.State != api.WorkerCreating && w.State != api.WorkerStarting {
 		return nil
 	}

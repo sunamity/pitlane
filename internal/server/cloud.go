@@ -321,7 +321,7 @@ func (s *Server) providersEmpty(ctx context.Context, org string, in api.CloudCon
 					after = w.GoneAt.Add(lateCreate).UTC().Format(time.DateTime) + " UTC"
 				}
 				return api.E(api.CodeConflict, "turn cloud overflow off and change it after "+after,
-					"provider %s: %s %s was never confirmed by the provider, and its VM may still appear", o.Name, kindOf(w), w.Name)
+					"provider %s: %s %s was never confirmed by the provider, and its VM may still appear", o.Name, w.Kind(), w.Name)
 			}
 		}
 		if o.Credential == "" {
@@ -342,14 +342,6 @@ func (s *Server) providersEmpty(ctx context.Context, org string, in api.CloudCon
 		}
 	}
 	return nil
-}
-
-// kindOf names what a record is for, in messages.
-func kindOf(w api.CloudWorker) string {
-	if w.Bake {
-		return "the bake VM"
-	}
-	return "worker"
 }
 
 // capsHold refuses lowering max_workers, a provider's max_workers or max_cpus below what the
@@ -1079,16 +1071,25 @@ func admitWorker(c api.CloudConfig, live []api.CloudWorker, p api.CloudProvider,
 	if !slices.ContainsFunc(pp.Sizes, func(z cloud.Size) bool { return z.Name == size.Name && z.CPUs == size.CPUs }) {
 		return api.E(api.CodeConflict, "", "provider %s: size %s is not allowed any more", p.Name, size.Name)
 	}
-	h := held(live)[p.Name]
-	switch {
-	case len(live) >= pol.MaxWorkers:
-		return api.E(api.CodeConflict, "", "at max_workers (%d)", pol.MaxWorkers)
-	case h.n >= pp.MaxWorkers:
-		return api.E(api.CodeConflict, "", "provider %s is at its max_workers (%d)", p.Name, pp.MaxWorkers)
-	case pp.MaxCPUs > 0 && h.cpus+size.CPUs > pp.MaxCPUs+1e-9:
-		return api.E(api.CodeConflict, "", "provider %s is at its max_cpus (%g of %g vCPUs)", p.Name, h.cpus, pp.MaxCPUs)
+	if full := capsFull(live, pol, pp, p.Name, size); full != "" {
+		return api.E(api.CodeConflict, "", "%s", full)
 	}
 	return nil
+}
+
+// capsFull says which cap one more VM of size on provider name would go over, given the live
+// records (workers and bake VMs alike), or "" when there is room.
+func capsFull(live []api.CloudWorker, pol cloud.Policy, pp cloud.ProviderPolicy, name string, size cloud.Size) string {
+	h := held(live)[name]
+	switch {
+	case len(live) >= pol.MaxWorkers:
+		return fmt.Sprintf("at max_workers (%d)", pol.MaxWorkers)
+	case h.n >= pp.MaxWorkers:
+		return fmt.Sprintf("provider %s is at its max_workers (%d)", name, pp.MaxWorkers)
+	case pp.MaxCPUs > 0 && h.cpus+size.CPUs > pp.MaxCPUs+1e-9:
+		return fmt.Sprintf("provider %s is at its max_cpus (%g of %g vCPUs held; %s needs %g more)", name, h.cpus, pp.MaxCPUs, size.Name, size.CPUs)
+	}
+	return ""
 }
 
 // owner is the account a provider's VMs live in, however it is reached: its kind, and for
@@ -1424,6 +1425,13 @@ func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liv
 		if bakes > 0 {
 			why = fmt.Sprintf("off: %d bake(s) run, their VMs deleted when they end; %d other VMs to delete", bakes, left)
 		}
+		if left == 0 && len(notes) == 0 {
+			// Only bakes, which end on their own: no pass until one ends (runBake wakes the
+			// loop) or a while has passed, to see one past its time.
+			s.cloud.mu.Lock()
+			s.cloud.quietTill = now.Add(offQuiet)
+			s.cloud.mu.Unlock()
+		}
 		s.decided(why, notes)
 		return nil
 	}
@@ -1532,15 +1540,24 @@ func (c *cloudState) baking(provider string) bool {
 func (c *cloudState) bakeOwns(w api.CloudWorker, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	b := c.bakes[w.Provider]
-	if b == nil || !b.running || b.worker != w.Name {
-		return false
-	}
-	if now.After(w.CreatedAt.Add(bakeTimeout + creatingGrace)) {
-		b.cancel()
+	b := c.bakeOf(w)
+	if b == nil || now.After(w.CreatedAt.Add(bakeTimeout+creatingGrace)) {
+		// Past its limit the bake's context has ended it; a connector that is still not back
+		// is ended again, and the loop removes the VM.
+		if b != nil {
+			b.cancel()
+		}
 		return false
 	}
 	return true
+}
+
+// bakeOf is the bake running here whose VM w is, or nil. mu held.
+func (c *cloudState) bakeOf(w api.CloudWorker) *bake {
+	if b := c.bakes[w.Provider]; b != nil && b.running && b.worker == w.Name {
+		return b
+	}
+	return nil
 }
 
 // endBake ends the bake whose VM w is, if it runs here: its VM is deleted then. It says whether
@@ -1548,12 +1565,11 @@ func (c *cloudState) bakeOwns(w api.CloudWorker, now time.Time) bool {
 func (c *cloudState) endBake(w api.CloudWorker) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	b := c.bakes[w.Provider]
-	if b == nil || !b.running || b.worker != w.Name {
-		return false
+	b := c.bakeOf(w)
+	if b != nil {
+		b.cancel()
 	}
-	b.cancel()
-	return true
+	return b != nil
 }
 
 // imageFor is the ready image of the provider's connector conn, "" while none is known.
@@ -1694,16 +1710,8 @@ func admitBake(c api.CloudConfig, live []api.CloudWorker, p api.CloudProvider, s
 	if err != nil {
 		return err
 	}
-	h := held(live)[p.Name]
-	const wait = "wait until cloud.status shows them gone, or raise it"
-	switch {
-	case len(live) >= pol.MaxWorkers:
-		return fmt.Errorf("a bake's VM counts like a worker, and max_workers %d is held by %d bake VM(s) now: %s", pol.MaxWorkers, len(live), wait)
-	case h.n >= pp.MaxWorkers:
-		return fmt.Errorf("a bake's VM counts like a worker, and provider %s's max_workers %d is held by %d bake VM(s) now: %s", p.Name, pp.MaxWorkers, h.n, wait)
-	case pp.MaxCPUs > 0 && h.cpus+size.CPUs > pp.MaxCPUs+1e-9:
-		return fmt.Errorf("a bake's VM (%s, %g vCPUs) counts like a worker, and provider %s's max_cpus %g leaves %g vCPUs (%g held now): raise max_cpus to at least %g, or wait until the VMs there are gone",
-			size.Name, size.CPUs, p.Name, pp.MaxCPUs, pp.MaxCPUs-h.cpus, h.cpus, h.cpus+size.CPUs)
+	if full := capsFull(live, pol, pp, p.Name, size); full != "" {
+		return fmt.Errorf("a bake's VM counts like a worker, and %s: raise that cap, or wait until cloud.status shows the VMs there gone", full)
 	}
 	return nil
 }
@@ -1758,6 +1766,7 @@ func (s *Server) runBake(ctx context.Context, org string, baker cloud.Baker, b *
 	cs.mu.Lock()
 	b.running = false
 	delete(cs.creates, w.Name)
+	cs.quietTill = time.Time{} // the loop follows the record from the next pass
 	data := map[string]any{"provider": provider, "release": b.release, "s": s.now().Sub(b.since).Seconds(), "worker": w.Name}
 	if err != nil {
 		b.err, b.failed = msg, s.now()
