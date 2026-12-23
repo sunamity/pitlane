@@ -139,6 +139,14 @@ func ValidateSpec(s api.ProjectSpec) error {
 		validateVCS(bad, *s.VCS)
 	}
 	validateSnapshots(bad, s)
+	if w := s.Warm; w != nil {
+		switch sc, ok := s.Scopes[w.Scope]; {
+		case !ok:
+			bad("warm.scope %q is not a scope of the project", w.Scope)
+		case sc.Shards > 1:
+			bad("warm.scope %s has shards: one job fills a prepared disk", w.Scope)
+		}
+	}
 	if is := s.Issues; is != nil {
 		if is.Key != "" && !api.ValidIssueKey(is.Key) {
 			bad("issues.key %q must be 2-10 of A-Z and 0-9, starting with a letter", is.Key)

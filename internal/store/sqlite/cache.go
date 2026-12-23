@@ -31,12 +31,12 @@ func (t *txn) addJob(ctx context.Context, org string, sub store.Submission, p ap
 	id := newID("j")
 	_, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
 		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible,
-		title, description, branch, repo, group_id, shard, shards, fingerprint, cached_from, supersede_key)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		title, description, branch, repo, group_id, shard, shards, fingerprint, cached_from, supersede_key, pin)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, org, req.Project, req.Scope, req.Commit, p.Version, toJSON(spec), toJSON(labels), req.Priority,
 		row.key, row.handoff, api.StateQueued, sub.Actor, ms(t.now), spec.Cost.Class, cpus, mem, toJSON(spec.Requires),
 		ms(t.now), row.profile, store.FairKey(labels, sub.Actor), spec.Preemptible,
-		text.Title, text.Description, text.Branch, text.Repo, row.group, row.shard, row.shards, row.fingerprint, src.ID, row.supersede)
+		text.Title, text.Description, text.Branch, text.Repo, row.group, row.shard, row.shards, row.fingerprint, src.ID, row.supersede, sub.Pin)
 	if err != nil {
 		return id, err
 	}

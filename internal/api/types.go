@@ -224,6 +224,16 @@ type ProjectSpec struct {
 	Issues *IssuesSpec `json:"issues,omitempty" yaml:"issues,omitempty"`
 	// Snapshots configures the project's snapshot cache (scopes opt in with `snapshots:`).
 	Snapshots *SnapshotSpec `json:"snapshots,omitempty" yaml:"snapshots,omitempty"`
+	// Warm names the scope that fills a prepared disk for the project's cloud workers. Optional.
+	Warm *WarmSpec `json:"warm,omitempty" yaml:"warm,omitempty"`
+}
+
+// WarmSpec is a project's warm-up for cloud workers (ProjectSpec.Warm). Scope runs once, as the
+// only job of a machine of its own, at a commit that passed on the trusted ref; what it leaves on
+// that machine's disk (images, caches, the git mirror, the snapshot copy) is what a prepared disk
+// holds. Providers that cannot prepare disks ignore it.
+type WarmSpec struct {
+	Scope string `json:"scope" yaml:"scope"`
 }
 
 type Project struct {
@@ -550,6 +560,9 @@ type Job struct {
 	// Flaky: a job with the same fingerprint ran with the opposite result (one passed, the other
 	// failed), so the result does not follow from the inputs alone. A cache hit of such a pass carries it too.
 	Flaky bool `json:"flaky,omitempty"`
+	// Pin is the machine the server pinned the job to (it runs there only, and that machine
+	// runs nothing else), "" for none.
+	Pin string `json:"pin,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.

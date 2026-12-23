@@ -112,8 +112,15 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		}
 	}
 	if len(labelled) == 0 {
+		if j.Pin != "" {
+			return "waiting for " + j.Pin + ", the machine it is pinned to"
+		}
 		if r := s.heldBack(j); r != "" {
 			return r
+		}
+		online = slices.DeleteFunc(slices.Clone(online), func(m *Machine) bool { return m.Pinned }) // each runs its own job only
+		if len(online) == 0 {
+			return "no machine online"
 		}
 		// The machines it waits to upgrade: online, with its labels, not failed it otherwise.
 		var held []string

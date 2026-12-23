@@ -48,6 +48,7 @@ func Main(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	cfgPath := fs.String("config", DefaultConfigPath(), "agent config file")
 	grace := fs.Duration("grace", 2*time.Minute, "on shutdown, how long running jobs may finish before they are stopped")
+	once := fs.Bool("once", false, "take one job at a time and exit once the server has the result of one (a VM that builds a prepared disk)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -68,7 +69,7 @@ func Main(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	a.Grace = *grace
+	a.Grace, a.Once = *grace, *once
 	a.availFile = cfg.AvailabilityFile
 	if a.availFile == "" {
 		a.availFile = filepath.Join(filepath.Dir(*cfgPath), "availability.yaml")
@@ -112,6 +113,7 @@ func Main(ctx context.Context, args []string) error {
 // Agent is one machine's job runner.
 type Agent struct {
 	Grace time.Duration // how long running jobs may finish after Run's ctx ends
+	Once  bool          // one job at a time; Run returns once the server has the result of one
 
 	cfg              *Config
 	dk               *docker.Client
@@ -309,7 +311,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.mu.Unlock()
 
 	var wg sync.WaitGroup
-	fatal := a.poll(ctx, func(l *api.Lease) {
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
+	fatal := a.poll(pollCtx, func(l *api.Lease) {
 		jctx, jcancel := context.WithCancelCause(jobsCtx)
 		rj := &runningJob{lease: l, cancel: jcancel, done: make(chan struct{})}
 		prev := a.track(rj)
@@ -327,7 +331,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			if prev != nil {
 				<-prev.done // same container and volume names: wait for its cleanup
 			}
-			a.runJob(jctx, l)
+			if a.runJob(jctx, l) && a.Once {
+				stopPoll() // a stale or unreported attempt is not the one: the server runs it again here
+			}
 			a.mu.Lock()
 			if a.running[l.JobID] == rj {
 				delete(a.running, l.JobID)
@@ -463,6 +469,9 @@ func (a *Agent) hasCapacity() bool {
 	}
 	if a.unavail != nil {
 		return false // its owner's pause or schedule
+	}
+	if a.Once && len(a.running) > 0 {
+		return false // one job at a time, and the first reported one ends the run
 	}
 	var cpus float64
 	var mem int64

@@ -2,6 +2,8 @@ package store
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +44,23 @@ func TestValidateSpec(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should mention %q: %v", want, err)
 		}
+	}
+	warm := validSpec()
+	name := slices.Sorted(maps.Keys(warm.Scopes))[0]
+	warm.Warm = &api.WarmSpec{Scope: name}
+	if err := ValidateSpec(warm); err != nil {
+		t.Errorf("warm block on a scope rejected: %v", err)
+	}
+	warm.Warm = &api.WarmSpec{Scope: "nope"}
+	if err := ValidateSpec(warm); err == nil || !strings.Contains(err.Error(), `warm.scope "nope"`) {
+		t.Errorf("warm block on a missing scope: %v", err)
+	}
+	sharded := validSpec()
+	sc := sharded.Scopes[name]
+	sc.Shards = 3
+	sharded.Scopes[name], sharded.Warm = sc, &api.WarmSpec{Scope: name}
+	if err := ValidateSpec(sharded); err == nil || !strings.Contains(err.Error(), "has shards") {
+		t.Errorf("warm block on a sharded scope: %v", err)
 	}
 	noScopes := validSpec()
 	noScopes.Scopes = nil

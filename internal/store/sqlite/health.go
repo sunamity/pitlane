@@ -270,7 +270,7 @@ func (t *txn) anotherMachine(ctx context.Context, j api.Job, excluded []string, 
 		cpus, mem := j.Spec.Total()
 		need = &api.Resources{CPUs: cpus, Memory: mem}
 	}
-	sj := sched.Job{Requires: j.Spec.Requires, Exclude: excluded}
+	sj := sched.Job{Requires: j.Spec.Requires, Exclude: excluded, Pin: j.Pin}
 	for _, name := range slices.Sorted(maps.Keys(views)) {
 		m := views[name].sched
 		if sj.May(&m) && m.Budget.CPUs*max(overcommit, 1) >= need.CPUs-1e-9 && m.Budget.Mem >= need.Memory {

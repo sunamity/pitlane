@@ -1124,3 +1124,52 @@ func TestPreemptForJobSlot(t *testing.T) {
 		t.Fatalf("the urgent job needs a slot: %+v", v)
 	}
 }
+
+// TestPin: a pinned job and its pinned machine go only together; a pinned job is never
+// overflow, and while its machine is away it says so.
+func TestPin(t *testing.T) {
+	vm := mach("vm-1", 2, 6)
+	vm.Pinned = true
+	own := mach("a", 8, 8)
+	pinned := qj("warm", 0, 1, res(1, 1))
+	pinned.Pin = "vm-1"
+	elsewhere := qj("warm2", 0, 2, res(1, 1))
+	elsewhere.Pin = "a" // a machine that is not pinned
+	labelled := qj("lab", 0, 3, res(1, 1))
+	labelled.Pin, labelled.Requires = "vm-1", []string{"gpu"}
+	other := qj("other", 0, 4, res(1, 1))
+	for _, tc := range []struct {
+		j    Job
+		m    Machine
+		want bool
+	}{
+		{pinned, vm, true},
+		{pinned, own, false},
+		{elsewhere, own, false},
+		{elsewhere, vm, false},
+		{labelled, vm, false}, // its labels still count
+		{other, vm, false},
+		{other, own, true},
+	} {
+		if got := tc.j.May(&tc.m); got != tc.want {
+			t.Errorf("%s on %s: May = %v, want %v", tc.j.ID, tc.m.Name, got, tc.want)
+		}
+	}
+	p := plain
+	p.OverflowAfter = time.Minute
+	old := pinned
+	old.Queued = t0.Add(-time.Hour)
+	s := state(p, []Machine{own}, old)
+	if ov := s.Overflow(); len(ov) != 0 {
+		t.Fatalf("a pinned job is overflow: %v", ov)
+	}
+	if r := s.Explain()["warm"].Reason; !strings.Contains(r, "pinned to") {
+		t.Fatalf("a pinned job whose machine is away: %q", r)
+	}
+	if r := state(p, []Machine{vm}, other).Explain()["other"].Reason; r != "no machine online" {
+		t.Fatalf("a job whose only machine runs a pinned job: %q", r)
+	}
+	if got := pickID(t, state(p, []Machine{own, vm}, other, old), "vm-1"); got != "warm" {
+		t.Fatalf("the pinned machine took %q, want its pinned job", got)
+	}
+}

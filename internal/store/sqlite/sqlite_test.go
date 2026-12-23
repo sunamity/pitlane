@@ -511,3 +511,96 @@ func TestPruneCloudWorkersByGoneAt(t *testing.T) {
 		t.Fatalf("after prune: %+v", ws)
 	}
 }
+
+// TestPinnedJob: a machine joined for an image build (its cloud record is a bake) takes only the
+// job pinned to it (store.Submission.Pin), and that job goes to no other machine.
+func TestPinnedJob(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	s, err := Open(ctx, Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const org = api.DefaultOrg
+	spec := api.ProjectSpec{Project: "demo", Image: "example.org/demo:1", Scopes: map[string]api.ScopeSpec{
+		"warm": {Command: "warm", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}},
+		"test": {Command: "test", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}}}, Warm: &api.WarmSpec{Scope: "warm"}}
+	if _, err := s.ApplyProject(ctx, org, spec, false, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"base", "vm-bake-1"} {
+		if err := s.CreateInvite(ctx, org, "code-"+name, time.Now().Add(time.Hour), nil, "admin"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Join(ctx, org, "code-"+name, api.JoinRequest{Name: name, Budget: api.Budget{CPUs: 4, Memory: "8GiB"},
+			Platform: "linux/amd64", Version: "test", Labels: []string{"linux"}}, "tok-"+name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The server joins an image build's VM as its record's machine; the record is a bake.
+	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-bake-1", Provider: "p", State: api.WorkerJoined, Bake: true,
+		CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE machines SET cloud_worker = 'vm-bake-1' WHERE name = 'vm-bake-1'`); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(scope, pin string) string {
+		t.Helper()
+		// One supersede key for all: a pinned job cancels no queued job, and none cancels it.
+		req := api.SubmitRequest{Project: "demo", Scope: scope, Commit: strings.Repeat("a", 40), SupersedeKey: "branch=main"}
+		if pin == "" && scope == "warm" {
+			req.DedupeKey = new("demo/warm/" + strings.Repeat("a", 40) + "\x00pin=vm-bake-1") // what a pinned key once was
+		}
+		r, err := s.Submit(ctx, org, store.Submission{Request: req, Actor: "admin", Pin: pin, Tree: strings.Repeat("b", 40)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Job.ID
+	}
+	plain := submit("test", "")
+	leases := map[string]string{}
+	claim := func(m string) string {
+		t.Helper()
+		c, err := s.Claim(ctx, org, m, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Lease == nil {
+			return ""
+		}
+		leases[c.Lease.JobID] = c.Lease.LeaseID
+		return c.Lease.JobID
+	}
+	if got := claim("vm-bake-1"); got != "" {
+		t.Fatalf("the build's machine took %s, a job not pinned to it", got)
+	}
+	unpinned := submit("warm", "")
+	warm := submit("warm", "vm-bake-1")
+	if warm == unpinned || submit("warm", "") != unpinned {
+		t.Fatalf("a pinned submission joined an identical job, or one joined it: %s %s", warm, unpinned)
+	}
+	for _, want := range []string{plain, unpinned} {
+		if got := claim("base"); got != want {
+			t.Fatalf("base took %q, want %s", got, want)
+		}
+	}
+	if got := claim("base"); got != "" {
+		t.Fatalf("base took %s, a job pinned to another machine", got)
+	}
+	if got := claim("vm-bake-1"); got != warm {
+		t.Fatalf("the build's machine took %q, want its pinned job %s", got, warm)
+	}
+	j, err := s.Job(ctx, org, warm)
+	if err != nil || j.Pin != "vm-bake-1" || len(j.Spec.Requires) != 0 || j.DedupeKey != "" {
+		t.Fatalf("pinned job: pin %q, requires %v, %v", j.Pin, j.Spec.Requires, err)
+	}
+	// A passed run is no result for a pinned job: it runs anyway, on its machine.
+	if err := s.Report(ctx, org, "vm-bake-1", warm, leases[warm], api.Report{State: api.StatePassed, ExitCode: new(0)}); err != nil {
+		t.Fatal(err)
+	}
+	again := submit("warm", "vm-bake-1")
+	if j, err := s.Job(ctx, org, again); err != nil || j.State != api.StateQueued {
+		t.Fatalf("a pinned job after a passed run of the same: %s %v", j.State, err)
+	}
+}
