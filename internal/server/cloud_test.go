@@ -589,7 +589,7 @@ func TestCloudBakeShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.fake.BakeHang = false
-	h.srv.cloud.bakes = map[string]*bake{} // a fresh server
+	h.srv.cloud.bakes = map[bakeID]*bake{} // a fresh server
 	h.tick()
 	vms, _ := h.fake.List(context.Background())
 	for _, vm := range vms {

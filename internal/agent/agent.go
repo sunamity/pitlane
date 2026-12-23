@@ -32,7 +32,7 @@ var Version = "dev"
 const (
 	LabelAgent     = docker.LabelAgent
 	LabelInstall   = docker.LabelInstall
-	LabelJob       = "dev.pitlane.job"
+	LabelJob       = api.LabelJob
 	LabelProject   = "dev.pitlane.project"
 	LabelMirror    = "dev.pitlane.mirror"
 	LabelCache     = "dev.pitlane.cache"      // a shared cache volume (kept, pruned when unused)

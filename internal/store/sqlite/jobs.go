@@ -127,6 +127,10 @@ func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, lim
 		query += ` AND project = ?`
 		args = append(args, f.Project)
 	}
+	if f.Pin != "" {
+		query += ` AND pin = ?`
+		args = append(args, f.Pin)
+	}
 	query += ` ORDER BY seq DESC`
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -244,22 +248,21 @@ func (s *Store) Submit(ctx context.Context, org string, sub store.Submission) (a
 	return res, err
 }
 
-// pinTarget refuses a pin to anything but a live image build: the org's cloud record of that
-// name, a bake, not gone. No job is pinned to a machine that may take other work.
+// pinTarget refuses a pin to anything but an image build whose machine has joined: the org's
+// cloud record of that name, a bake, joined. No job is pinned to a machine that may take other
+// work, nor to one that is going: once its record drains, a build's remove cancels its pinned
+// jobs, and none comes after.
 func (t *txn) pinTarget(ctx context.Context, org, name string) error {
-	var bake bool
-	var state string
-	err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.bake'), 0), json_extract(body, '$.state') FROM cloud_workers
-		WHERE org = ? AND name = ?`, org, name).Scan(&bake, &state)
+	w, err := t.cloudWorker(ctx, org, name)
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	case api.IsCode(err, api.CodeNotFound):
 		return api.E(api.CodeBadRequest, "", "no cloud worker %s to pin a job to", name)
 	case err != nil:
 		return err
-	case !bake:
+	case !w.Bake:
 		return api.E(api.CodeBadRequest, "", "cloud worker %s is no image build: a job is pinned only to one", name)
-	case state == api.WorkerGone:
-		return api.E(api.CodeBadRequest, "", "cloud worker %s is gone: no job is pinned to it", name)
+	case w.State != api.WorkerJoined:
+		return api.E(api.CodeBadRequest, "", "cloud worker %s is %s: a job is pinned only to a build whose machine joined", name, w.State)
 	}
 	return nil
 }

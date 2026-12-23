@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -18,8 +17,8 @@ const cloudUsage = `Usage: pitlane cloud                          overflow worke
        pitlane cloud config set FILE          replace it (JSON; - reads stdin; a provider without credential keeps its own)
        pitlane cloud credential PROVIDER      set the provider's API token, read from stdin
        pitlane cloud bake PROVIDER            bake the provider's worker image for this server's release now
-       pitlane cloud bake PROVIDER --project P  build P's prepared disk from that image (its warm scope, one version kept)
-       pitlane cloud bake PROVIDER --project P --delete  delete P's prepared disk there
+       pitlane cloud warm build PROVIDER P    build project P's prepared disk from that image (its warm scope; one version kept)
+       pitlane cloud warm delete PROVIDER P   delete every version of P's prepared disk there
        pitlane cloud remove [--force] NAME    delete a cloud worker: an idle one now, a busy one once its jobs end (--force requeues them)`
 
 func (a *App) cmdCloud(ctx context.Context, args []string) int {
@@ -34,6 +33,8 @@ func (a *App) cmdCloud(ctx context.Context, args []string) int {
 			return a.cloudCredential(ctx, args[1:])
 		case "bake":
 			return a.cloudBake(ctx, args[1:])
+		case "warm":
+			return a.cloudWarm(ctx, args[1:])
 		case "remove":
 			return a.cloudRemove(ctx, args[1:])
 		case "-h", "--help", "help":
@@ -115,7 +116,10 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 		}
 		for _, d := range p.Warm {
 			if d.BuildError != "" {
-				fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: prepared disk of %s: %s: %s\n", p.Name, d.Project, cmp.Or(d.Build, "listing"), d.BuildError)
+				fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: prepared disk of %s: %s: %s\n", p.Name, d.Project, d.Build, d.BuildError)
+			}
+			if d.ListError != "" {
+				fmt.Fprintf(a.Stderr, "pitlane: error: provider %s: prepared disk of %s: listing: %s\n", p.Name, d.Project, d.ListError)
 			}
 		}
 	}
@@ -239,36 +243,56 @@ func (a *App) cloudCredential(ctx context.Context, args []string) int {
 }
 
 func (a *App) cloudBake(ctx context.Context, args []string) int {
-	cf := a.newFlags("cloud bake", "PROVIDER [--project P [--delete]]   (bakes in the background; pitlane cloud shows progress)")
-	project := cf.String("project", "", "build this project's prepared disk (its warm scope) from the release image")
-	del := cf.Bool("delete", false, "with --project: delete every version of its prepared disk instead")
+	cf := a.newFlags("cloud bake", "PROVIDER   (bakes in the background; pitlane cloud shows progress)")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
-	}
-	if *del && *project == "" {
-		return a.usageErr(cf, "--delete needs --project")
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	var st api.CloudStatus
-	if err := c.Do(ctx, "cloud.bake", nil, nil, api.CloudBakeRequest{Provider: pos[0], Project: *project, Delete: *del}, &st); err != nil {
+	if err := c.Do(ctx, "cloud.bake", nil, nil, api.CloudBakeRequest{Provider: pos[0]}, &st); err != nil {
 		return a.fail(cf.c, err)
 	}
 	if cf.c.json {
 		a.printJSON(st)
 		return 0
 	}
-	switch {
-	case *del:
-		fmt.Fprintf(a.Stdout, "deleted the prepared disk of %s on %s\n", *project, pos[0])
-	case *project != "":
-		fmt.Fprintf(a.Stdout, "building the prepared disk of %s on %s\n", *project, pos[0])
-	default:
-		fmt.Fprintf(a.Stdout, "baking the image of %s\n", pos[0])
+	fmt.Fprintf(a.Stdout, "baking the image of %s\n", pos[0])
+	return 0
+}
+
+// cloudWarm is pitlane cloud warm build|delete PROVIDER PROJECT: a project's prepared disk.
+func (a *App) cloudWarm(ctx context.Context, args []string) int {
+	ops := map[string]struct{ op, usage, done string }{
+		"build":  {"cloud.warm_build", "PROVIDER PROJECT   (builds in the background; pitlane cloud shows progress)", "building the prepared disk of %s on %s\n"},
+		"delete": {"cloud.warm_delete", "PROVIDER PROJECT   (deletes every version of its prepared disk there)", "deleted the prepared disk of %s on %s\n"},
 	}
+	if len(args) == 0 || ops[args[0]].op == "" {
+		fmt.Fprintln(a.Stderr, cloudUsage)
+		return ExitUsage
+	}
+	o := ops[args[0]]
+	cf := a.newFlags("cloud warm "+args[0], o.usage)
+	pos, code, ok := a.parseExact(cf, args[1:], 2)
+	if !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var st api.CloudStatus
+	if err := c.Do(ctx, o.op, nil, nil, api.CloudWarmRequest{Provider: pos[0], Project: pos[1]}, &st); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(st)
+		return 0
+	}
+	fmt.Fprintf(a.Stdout, o.done, pos[1], pos[0])
 	return 0
 }
 

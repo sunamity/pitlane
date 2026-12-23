@@ -42,8 +42,9 @@ type Fake struct {
 	Warm       map[string][]cloud.WarmImage
 	Bakes      int
 	BakeErr    error
-	BakeHang   bool // Bake keeps its VM until ctx ends or ReleaseBake, then deletes it, like a slow real bake
+	BakeHang   bool // Bake keeps its VM until ctx ends, ReleaseBake or FinishBake, like a slow real bake
 	release    chan struct{}
+	finish     chan struct{}
 	Tidies     int   // calls of Tidy
 	destroyErr error // every Destroy fails with it while set (FailDestroy)
 	listErr    error // every List fails with it while set (FailList)
@@ -312,9 +313,9 @@ func (f *Fake) bake(ctx context.Context, name, from, script string, started func
 	f.Bakes++
 	hang, bakeErr := f.BakeHang, f.BakeErr
 	if f.release == nil {
-		f.release = make(chan struct{})
+		f.release, f.finish = make(chan struct{}), make(chan struct{})
 	}
-	released := f.release
+	released, finished := f.release, f.finish
 	f.mu.Unlock()
 	if !strings.Contains(script, cloud.BakeDone) {
 		return fmt.Errorf("not a bake script: %w", cloud.ErrRefused)
@@ -331,6 +332,7 @@ func (f *Fake) bake(ctx context.Context, name, from, script string, started func
 			err = ctx.Err()
 		case <-released:
 			err = errors.New("the bake was released")
+		case <-finished: // its script ended: on to the capture
 		}
 	case bakeErr != nil:
 		err = bakeErr
@@ -366,7 +368,18 @@ func (f *Fake) ReleaseBake() {
 	if f.release != nil {
 		close(f.release)
 	}
-	f.release = nil
+	f.release, f.finish = nil, nil
+}
+
+// FinishBake ends every bake that hangs (BakeHang) now as if its script had ended: its VM stops
+// and is captured if the capture check says yes.
+func (f *Fake) FinishBake() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.finish != nil {
+		close(f.finish)
+	}
+	f.release, f.finish = nil, nil
 }
 
 // Live returns the workers that exist, by name.

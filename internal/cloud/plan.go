@@ -443,11 +443,13 @@ func jobs(n int) string {
 }
 
 func canRun(p ProviderPolicy, n Need) bool {
-	if !hasAll(p.Labels, n.Requires) {
-		return false
-	}
-	big := p.Sizes[len(p.Sizes)-1]
-	return Res{big.CPUs, big.Mem}.fits(n)
+	return Fits(p.Sizes[len(p.Sizes)-1], p.Labels, n)
+}
+
+// Fits is whether a VM of size with labels can run n: its labels hold n's requires, and its
+// CPUs and memory n's cost.
+func Fits(size Size, labels []string, n Need) bool {
+	return hasAll(labels, n.Requires) && Res{size.CPUs, size.Mem}.fits(n)
 }
 
 // smallest is the cheapest size (else the smallest) whose room holds all of ns; the largest if

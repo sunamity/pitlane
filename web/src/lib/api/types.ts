@@ -564,6 +564,7 @@ export interface WarmDisk {
   listed_at?: string
   build?: string
   build_error?: string
+  list_error?: string // why the last listing of its versions failed
 }
 
 export interface CloudSize {

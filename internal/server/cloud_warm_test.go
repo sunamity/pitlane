@@ -48,16 +48,33 @@ func newWarmHarness(t *testing.T) (h *cloudHarness, main, pr, own string) {
 	return h, main, pr, own
 }
 
+// report reports the attempt of lease l as its machine (token tok).
+func (h *cloudHarness) report(l api.Lease, tok string, r api.Report) {
+	h.t.Helper()
+	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, tok, r, nil)
+}
+
 func (h *cloudHarness) pass(l api.Lease, tok string) {
 	h.t.Helper()
-	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, tok, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
+	h.report(l, tok, api.Report{State: api.StatePassed, ExitCode: new(int)})
 }
 
 // buildWarm asks for web's prepared disk on fake1.
 func (h *cloudHarness) buildWarm() {
 	h.t.Helper()
 	h.clk.Add(time.Second)
-	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1", Project: "web"}, &api.CloudStatus{})
+	h.call("POST", "/v1/cloud/warm/build", h.admin, api.CloudWarmRequest{Provider: "fake1", Project: "web"}, &api.CloudStatus{})
+}
+
+// joinedBuild is the running build's record once its VM has joined as its machine, that
+// machine's token and the job pinned to it.
+func (h *cloudHarness) joinedBuild() (b api.CloudWorker, tok string, j api.Job) {
+	h.t.Helper()
+	b = bakes(h.status())[0]
+	waitFor(h.t, func() bool { _, ok := h.fake.Live()[b.Name]; return ok })
+	tok = h.joinWorker(b.Name)
+	waitFor(h.t, func() bool { var ok bool; j, ok = h.pinned(b.Name); return ok })
+	return b, tok, j
 }
 
 // pinned is the queued or running job pinned to machine, if any.
@@ -166,7 +183,7 @@ func TestCloudWarmBuild(t *testing.T) {
 		t.Fatalf("event: %+v", evs)
 	}
 	// Deleted by hand: every version goes.
-	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1", Project: "web", Delete: true}, &st)
+	h.call("POST", "/v1/cloud/warm/delete", h.admin, api.CloudWarmRequest{Provider: "fake1", Project: "web"}, &st)
 	if vs := h.fake.WarmOf(key); len(vs) != 0 || len(st.Providers[0].Warm[0].Versions) != 0 {
 		t.Fatalf("after delete: %v %+v", vs, st.Providers[0].Warm)
 	}
@@ -188,8 +205,7 @@ func TestCloudWarmNotCaptured(t *testing.T) {
 			tok := h.joinWorker(b.Name)
 			waitFor(t, func() bool { var ok bool; j, ok = h.pinned(b.Name); return ok })
 			if how == "failed" {
-				l := h.leaseAny(tok)
-				h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, tok, api.Report{State: api.StateFailed, ExitCode: new(int)}, nil)
+				h.report(h.leaseAny(tok), tok, api.Report{State: api.StateFailed, ExitCode: new(int)})
 			}
 		}
 		close(release)
@@ -222,7 +238,7 @@ func TestCloudWarmNotCaptured(t *testing.T) {
 // the build at once, long before its limit: VM, machine and record gone, the job not left queued.
 func TestCloudWarmEndsAtOnce(t *testing.T) {
 	h, _, _, _ := newWarmHarness(t)
-	h.fake.BakeHang = true // the VM would stay until its limit
+	h.fake.SetBakeHang(true) // the VM would stay until its limit
 	for _, rep := range []api.Report{
 		{State: api.StateFailed, ExitCode: new(1)},
 		{State: api.StateYielded}, // requeued, as a preemption is
@@ -230,13 +246,8 @@ func TestCloudWarmEndsAtOnce(t *testing.T) {
 		{State: api.StateError, Reason: "docker went away", Infra: true},
 	} {
 		h.buildWarm()
-		b := bakes(h.status())[0]
-		waitFor(t, func() bool { _, ok := h.fake.Live()[b.Name]; return ok })
-		tok := h.joinWorker(b.Name)
-		var j api.Job
-		waitFor(t, func() bool { var ok bool; j, ok = h.pinned(b.Name); return ok })
-		l := h.leaseAny(tok)
-		h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, tok, rep, nil)
+		b, tok, j := h.joinedBuild()
+		h.report(h.leaseAny(tok), tok, rep)
 		h.srv.cloud.bg.Wait() // no clock moves, no release of the fake's VM: the job's state alone ends it
 		b = bakes(h.status())[0]
 		if b.State != api.WorkerGone || !strings.Contains(b.Reason, "image build failed: its job "+j.ID) || len(h.fake.Live()) != 0 {
@@ -269,7 +280,9 @@ func TestCloudWarmCaptureCheck(t *testing.T) {
 	h.stopLoops() // the store is swapped below
 	main, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	good := api.Job{ID: "j1", Project: "web", Scope: "warm", Commit: main, State: api.StatePassed, Machine: "vm1", Pin: "vm1"}
-	b := &bake{worker: "vm1", warmBake: warmBake{project: "web", scope: "warm", commit: main, job: "j1"}}
+	b := &bake{worker: "vm1", warmBake: warmBake{project: "web", scope: "warm", commit: main}}
+	j1 := "j1"
+	b.job.Store(&j1)
 	for _, c := range []struct {
 		change func(*api.Job)
 		want   string
@@ -293,7 +306,7 @@ func TestCloudWarmCaptureCheck(t *testing.T) {
 		}
 		h.srv.store = h.srv.store.(jobStore).Store
 	}
-	b.job = ""
+	b.job.Store(nil)
 	if err := h.srv.warmPassed(context.Background(), api.DefaultOrg, b); err == nil || !strings.Contains(err.Error(), "never submitted") {
 		t.Fatalf("no job: %v", err)
 	}
@@ -306,7 +319,7 @@ func TestCloudWarmRefusals(t *testing.T) {
 	refused := func(project, want string) {
 		t.Helper()
 		bakesBefore, records := h.fake.Bakes, len(bakes(h.status()))
-		e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1", Project: project}, api.CodeBadRequest)
+		e, _ := h.fail("POST", "/v1/cloud/warm/build", h.admin, api.CloudWarmRequest{Provider: "fake1", Project: project}, api.CodeBadRequest)
 		if !strings.Contains(e.Message, want) {
 			t.Fatalf("want %q: %+v", want, e)
 		}
@@ -337,7 +350,7 @@ func TestCloudWarmRefusals(t *testing.T) {
 	h.srv.store.CancelMatching(context.Background(), api.DefaultOrg, api.JobFilter{States: []string{api.StateQueued}}, "done", "test")
 
 	// One build at a time per provider, the release image's included.
-	h.fake.BakeHang = true
+	h.fake.SetBakeHang(true)
 	h.buildWarm()
 	refused("web", "builds the prepared disk of web now")
 	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "one build at a time") {
@@ -351,13 +364,9 @@ func TestCloudWarmRefusals(t *testing.T) {
 // removes its machine and cancels its job. Overflow off and on meanwhile changes nothing of it.
 func TestCloudWarmRestart(t *testing.T) {
 	h, _, _, _ := newWarmHarness(t)
-	h.fake.BakeHang = true
+	h.fake.SetBakeHang(true)
 	h.buildWarm()
-	b := bakes(h.status())[0]
-	waitFor(t, func() bool { _, ok := h.fake.Live()[b.Name]; return ok })
-	h.joinWorker(b.Name)
-	waitFor(t, func() bool { _, ok := h.pinned(b.Name); return ok })
-	j, _ := h.pinned(b.Name)
+	b, _, j := h.joinedBuild()
 
 	h.setEnabled(false)
 	if st := h.tick(); !strings.Contains(st.Decision, "1 image build is running") || bakes(st)[0].State == api.WorkerGone {
@@ -385,12 +394,9 @@ func TestCloudWarmRestart(t *testing.T) {
 // past that the loop deletes its VM and cancels its job.
 func TestCloudWarmTimeout(t *testing.T) {
 	h, _, _, _ := newWarmHarness(t)
-	h.fake.BakeHang = true
+	h.fake.SetBakeHang(true)
 	h.buildWarm()
-	b := bakes(h.status())[0]
-	waitFor(t, func() bool { _, ok := h.fake.Live()[b.Name]; return ok })
-	h.joinWorker(b.Name)
-	waitFor(t, func() bool { _, ok := h.pinned(b.Name); return ok })
+	b, _, _ := h.joinedBuild()
 	h.clk.Add(bakeTimeout + creatingGrace + time.Minute)
 	if b := bakes(h.tick())[0]; b.State == api.WorkerGone {
 		t.Fatalf("ended at the release image's limit: %+v", b)

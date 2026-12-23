@@ -206,13 +206,16 @@ type ProviderStatus struct {
 	LastError    string     `json:"last_error,omitempty"`
 }
 
-// CloudBakeRequest is cloud.bake: bake the provider's machine image for this server's release now,
-// or with Project the project's prepared disk (WarmSpec) from that image; Delete with Project
-// deletes every version of that disk instead.
+// CloudBakeRequest is cloud.bake: bake the provider's machine image for this server's release now.
 type CloudBakeRequest struct {
 	Provider string `json:"provider"`
-	Project  string `json:"project,omitempty"`
-	Delete   bool   `json:"delete,omitempty"`
+}
+
+// CloudWarmRequest is cloud.warm_build (build the project's prepared disk, WarmSpec, at the
+// provider from its release image) and cloud.warm_delete (delete every version of that disk).
+type CloudWarmRequest struct {
+	Provider string `json:"provider"`
+	Project  string `json:"project"`
 }
 
 // WarmDisk is a project's prepared disk at a provider (ProviderStatus.Warm): its versions as last
@@ -224,6 +227,7 @@ type WarmDisk struct {
 	ListedAt   *time.Time `json:"listed_at,omitempty"`
 	Build      string     `json:"build,omitempty"` // "building <commit> since <time>", or "build of <commit> failed <time>"
 	BuildError string     `json:"build_error,omitempty"`
+	ListError  string     `json:"list_error,omitempty"` // why the last listing of its versions failed
 }
 
 // WarmDiskVersion is one version of a prepared disk.

@@ -592,14 +592,18 @@ func TestPinnedJob(t *testing.T) {
 		}
 		return r.Job.ID
 	}
-	// A pin names a live image build's record of this org, or the job is refused.
+	// A pin names a joined image build's record of this org, or the job is refused.
 	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-overflow", Provider: "p", State: api.WorkerJoined, CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-bake-0", Provider: "p", State: api.WorkerGone, Bake: true, CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
-	for pin, want := range map[string]string{"base": "no cloud worker base", "vm-overflow": "is no image build", "vm-bake-0": "is gone"} {
+	// Draining: its build ended, and retire cancels what is pinned to it; nothing may be pinned after.
+	if err := s.CreateCloudWorker(ctx, org, api.CloudWorker{Name: "vm-bake-2", Provider: "p", State: api.WorkerDraining, Bake: true, CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for pin, want := range map[string]string{"base": "no cloud worker base", "vm-overflow": "is no image build", "vm-bake-0": "is gone", "vm-bake-2": "is draining"} {
 		req := api.SubmitRequest{Project: "demo", Scope: "warm", Commit: strings.Repeat("a", 40)}
 		if _, err := s.Submit(ctx, org, store.Submission{Request: req, Actor: "admin", Pin: pin}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("pinned to %s: %v, want %q", pin, err, want)

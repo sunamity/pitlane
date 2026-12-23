@@ -58,10 +58,23 @@ const bootLog = "/var/log/pitlane-boot.log"
 // disk, so it only exchanges the code for a machine token and starts the agent. Its output ends
 // on the serial console.
 func JoinScript(j Join) string {
-	return scriptHead + "echo pitlane: joining\n" +
-		"PITLANE_JOIN_CODE=" + api.ShellQuote(j.Code) + " /usr/local/bin/pitlane machine join" + j.flags() + "\n" +
-		"tail -n 20 " + bootLog + " | con\n"
+	return scriptHead + "echo pitlane: joining\n" + joinLine(j, "") + "tail -n 20 " + bootLog + " | con\n"
 }
+
+// joinLine exchanges j's one-time code for a machine token (pitlane machine join, with extra
+// before the flags). Never traced: the code is a secret until it is used.
+func joinLine(j Join, extra string) string {
+	return "PITLANE_JOIN_CODE=" + api.ShellQuote(j.Code) + " /usr/local/bin/pitlane machine join" + extra + j.flags() + "\n"
+}
+
+// bakeEnd ends a bake's script once its disk is ready: no failure trap, no trace, BakeDone on
+// the serial console, and power off, after which the provider captures the disk.
+const bakeEnd = `sync
+trap - EXIT
+set +x
+echo ` + BakeDone + ` | con
+poweroff
+`
 
 // InstallScript joins a worker booted from a stock image: the server's installer installs Docker
 // and pitlane first (about a minute more than JoinScript).
@@ -94,12 +107,7 @@ docker load -i pitlane-base-linux-amd64.tar
 cd /; rm -rf "$D"
 cloud-init clean --logs --machine-id || cloud-init clean --logs
 rm -f ` + bootLog + `
-sync
-trap - EXIT
-set +x
-echo ` + BakeDone + ` | con
-poweroff
-`
+` + bakeEnd
 }
 
 // WarmScript builds a prepared disk on a VM booted from the release image (WarmBaker.BakeWarm).
@@ -116,24 +124,14 @@ func WarmScript(j Join) string {
 	return scriptHead + `set -eu
 trap '{ tail -n 25 ` + bootLog + `; echo ` + BakeFailed + `; } | con' EXIT
 echo pitlane: joining
-PITLANE_JOIN_CODE=` + api.ShellQuote(j.Code) + ` /usr/local/bin/pitlane machine join --no-service` + j.flags() + `
-set -x
+` + joinLine(j, " --no-service") + `set -x
 /usr/local/bin/pitlane agent --once
 rm -rf /root/.config/pitlane /root/.pitlane/agent/jobs /root/.pitlane/agent/probe /root/.pitlane/agent/image-*.tar
 docker ps -aq | xargs -r docker rm -f
-docker volume ls -qf label=` + warmJobLabel + ` | xargs -r docker volume rm
+docker volume ls -qf label=` + api.LabelJob + ` | xargs -r docker volume rm
 docker network prune -f
 journalctl --rotate --vacuum-time=1s || true
 rm -rf /var/log/journal/* /var/log/pitlane* /var/lib/cloud/instances
 cloud-init clean --logs --machine-id || { cloud-init clean --logs; : >/etc/machine-id; }
-sync
-trap - EXIT
-set +x
-echo ` + BakeDone + ` | con
-poweroff
-`
+` + bakeEnd
 }
-
-// warmJobLabel marks the agent's volumes of one job (agent.LabelJob): a prepared disk keeps the
-// mirror, cache and snapshot volumes, which do not carry it.
-const warmJobLabel = "dev.pitlane.job"

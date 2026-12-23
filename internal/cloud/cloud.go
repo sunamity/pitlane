@@ -151,6 +151,15 @@ func WarmRelease(version string) string {
 	return strings.Join(parts[:len(parts)-2], "-")
 }
 
+// WarmCommit is the commit prefix (12 hex) of a WarmVersion label ("" for another label).
+func WarmCommit(version string) string {
+	if WarmRelease(version) == "" {
+		return ""
+	}
+	parts := strings.Split(version, "-")
+	return parts[len(parts)-2]
+}
+
 // label maps s to the characters an image version label takes.
 func label(s string) string {
 	return strings.Map(func(r rune) rune {
