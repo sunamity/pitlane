@@ -50,7 +50,9 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     const drop = file("Drop the old totals table", "todo", "low", "ledger")
     const release = file("Release 2.4", "todo", "urgent", "release")
     const old = file("Keep the old totals endpoint for a month", "todo", "low", "api")
-    created.push(base, vat, dash, csv, drop, release, old)
+    const long = file("Reconcile the ledger totals with the bank statements imported before the schema change, per account and month", "todo", "medium", "ledger,reports,migration")
+    created.push(base, vat, dash, csv, drop, release, old, long)
+    asAgent(["issue", "block", long, "--by", base])
     for (const k of [vat, dash, csv]) asAgent(["issue", "block", k, "--by", base])
     asAgent(["issue", "block", release, "--by", vat, "--by", dash, "--by", csv, "--by", drop])
     asAgent(["issue", "block", dash, "--by", old])
@@ -96,6 +98,16 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     await page.locator('[data-status-option="in_progress"]').click()
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "still blocked" })).toBeVisible()
     await expect(page.locator("[data-blocked-note]")).toContainText("Started while blocked")
+    if (shots) {
+      await settled(page)
+      await page.screenshot({ path: `${shots}/deps-started-light-1280.png` })
+      await page.locator('[data-dep-add="blocked_by"]').click()
+      await page.getByPlaceholder("Waits for…").fill("ledger")
+      await expect(page.locator("[data-pick-issue]").first()).toBeVisible()
+      await page.waitForTimeout(300)
+      await page.screenshot({ path: `${shots}/deps-picker-light-1280.png` })
+      await page.keyboard.press("Escape")
+    }
     await expect.poll(async () => (await getIssue(dash)).status).toBe("in_progress")
     await expect(page.locator('[data-activity="blocked_by"]').first()).toBeVisible()
     asAgent(["issue", "update", dash, "--status", "todo"])
@@ -126,6 +138,13 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     await expect(row(page, base).locator("[data-blocked]")).toHaveCount(0)
     await page.goto(`/issues?project=${project()}&view=board`)
     await expect(card(page, release).locator("[data-blocked]")).toHaveAttribute("data-blocked", "4")
+    if (shots) {
+      await page.goto(`/issues?project=${project()}`)
+      await row(page, release).locator("[data-blocked]").hover()
+      await expect(page.getByRole("tooltip")).toContainText("Blocked by 4 open issues")
+      await page.waitForTimeout(300)
+      await page.screenshot({ path: `${shots}/deps-tooltip-light-1280.png` })
+    }
 
     // ---- filters: blocked, ready; done makes the waiting issues ready by themselves ----
     await page.goto(`/issues?project=${project()}`)
@@ -149,6 +168,26 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     asAgent(["issue", "update", base, "--status", "in_review"])
     await p.goto(`/issues/${dash}`)
     await expect(p.locator(`[data-dep-remove="${base}"]`)).toHaveCSS("opacity", "0.6")
+    if (shots) {
+      await p.locator('[data-dep-add="blocks"]').click()
+      await p.getByPlaceholder("Blocks…").fill("ledger")
+      await expect(p.locator("[data-pick-issue]").first()).toBeVisible()
+      await p.waitForTimeout(300)
+      await p.screenshot({ path: `${shots}/deps-picker-light-390.png` })
+      await p.keyboard.press("Escape")
+    }
+    // A card with a long title, three labels and the sign stays in its column.
+    await p.goto(`/issues?project=${project()}&view=board`)
+    const lc = card(p, long)
+    await expect(lc.locator("[data-blocked]")).toBeVisible()
+    const box = (await lc.boundingBox())!
+    const sign = (await lc.locator("[data-blocked]").boundingBox())!
+    expect(sign.x + sign.width).toBeLessThanOrEqual(box.x + box.width)
+    if (shots) {
+      await lc.scrollIntoViewIfNeeded()
+      await settled(p)
+      await p.screenshot({ path: `${shots}/deps-card-long-light-390.png` })
+    }
     expect(await p.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
     if (shots) {
       for (const t of ["light", "dark"] as const) {

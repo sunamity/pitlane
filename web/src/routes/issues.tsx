@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { BotIcon, ChevronDownIcon, CircleDashedIcon, CircleDotIcon, Columns3Icon, EyeOffIcon, FolderGit2Icon, ListIcon, OctagonPauseIcon, PlusIcon, SearchIcon, SignalHighIcon, TagIcon, UserIcon } from "lucide-react"
+import { BotIcon, ChevronDownIcon, CircleDashedIcon, CircleDotIcon, Columns3Icon, EyeOffIcon, FolderGit2Icon, ListIcon, LockIcon, PlusIcon, SearchIcon, SignalHighIcon, TagIcon, UserIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { Avatar } from "@/components/bits"
 import { BlockedMark } from "@/components/issue-deps"
@@ -193,7 +193,7 @@ function FilterBar({ search, facets, counts, projects, showStatus }: { search: I
           </DropdownMenuRadioGroup>
         </div>
       </FilterChip>
-      <FilterChip icon={OctagonPauseIcon} label="Dependencies" value={search.deps ? DEPS_FILTER_LABEL[search.deps] : undefined} onClear={() => set({ deps: undefined })}>
+      <FilterChip icon={LockIcon} label="Dependencies" value={search.deps ? DEPS_FILTER_LABEL[search.deps] : undefined} onClear={() => set({ deps: undefined })}>
         <DropdownMenuRadioGroup value={search.deps ?? ""} onValueChange={(v) => set({ deps: v === "blocked" || v === "ready" ? v : undefined })}>
           <DropdownMenuRadioItem value="">Any</DropdownMenuRadioItem>
           <DropdownMenuSeparator />

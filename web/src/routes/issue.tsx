@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Link, useParams } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, OctagonPauseIcon, PencilIcon, TagIcon, TriangleAlertIcon, UnlinkIcon, UserIcon } from "lucide-react"
+import { BotIcon, CircleDotIcon, CopyIcon, EyeOffIcon, HistoryIcon, LinkIcon, LockIcon, PencilIcon, TagIcon, TriangleAlertIcon, UnlinkIcon, UserIcon } from "lucide-react"
 import { toast } from "sonner"
 import { useAppActions } from "@/components/app-actions"
 import { Evidence } from "@/components/attachments"
@@ -315,7 +315,7 @@ function Change({ e, now }: { e: IssueActivity; now: number }) {
     case "blocked_by":
     case "blocks": {
       const other = <Link to="/issues/$key" params={{ key: asStr(d.issue) }} className="font-mono font-medium text-foreground hover:underline">{asStr(d.issue)}</Link>
-      icon = <OctagonPauseIcon className="size-3.5 text-muted-foreground" />
+      icon = <LockIcon className="size-3.5 text-muted-foreground" />
       const removed = d.removed === true
       text =
         e.kind === "blocked_by" ? (
@@ -616,8 +616,8 @@ function Fields({ issue: i, canEdit }: { issue: Issue; canEdit: boolean }) {
         )}
         {blockers.length > 0 && (
           <p className={cn("flex items-center gap-1.5 pt-0.5 pb-1 text-xs", i.status === "in_progress" || i.status === "in_review" ? "text-st-lost" : "text-muted-foreground")} data-blocked-note>
-            {i.status === "in_progress" || i.status === "in_review" ? <TriangleAlertIcon className="size-3.5 shrink-0" /> : <OctagonPauseIcon className="size-3.5 shrink-0" />}
-            {i.status === "in_progress" || i.status === "in_review" ? `Started while ${blockedText(blockers.length).toLowerCase()}` : blockedText(blockers.length)}
+            <LockIcon className="size-3.5 shrink-0" />
+            {i.status === "in_progress" || i.status === "in_review" ? `Started while blocked by ${blockers.length}` : blockedText(blockers.length)}
           </p>
         )}
       </Prop>

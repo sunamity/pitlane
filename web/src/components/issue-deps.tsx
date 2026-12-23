@@ -2,7 +2,7 @@
 // issues, and the issue page's lists of what it is blocked by and what it blocks.
 import type * as React from "react"
 import { Link } from "@tanstack/react-router"
-import { OctagonPauseIcon, PlusIcon, XIcon } from "lucide-react"
+import { LockIcon, PlusIcon, XIcon } from "lucide-react"
 import { IssueStatusIcon } from "@/components/issue-icons"
 import { IssuePicker } from "@/components/issue-pickers"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -18,9 +18,9 @@ export function BlockedMark({ issue: i, className }: { issue: Issue; className?:
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span role="img" aria-label={text} className={cn("inline-flex shrink-0 items-center gap-0.5 text-2xs text-muted-foreground tabular", className)} data-blocked={open.length}>
-          <OctagonPauseIcon className="size-3" aria-hidden />
-          {open.length}
+        <span className={cn("inline-flex shrink-0 items-center gap-1 text-2xs whitespace-nowrap text-muted-foreground", className)} data-blocked={open.length} role="img" aria-label={text}>
+          <LockIcon className="size-3 shrink-0" aria-hidden />
+          <span aria-hidden>Blocked by {open.length}</span>
         </span>
       </TooltipTrigger>
       <TooltipContent className="flex-col items-start gap-0.5">
@@ -70,7 +70,7 @@ function Group({ title, add, children, empty }: { title: string; add?: React.Rea
   return (
     <div>
       <div className="flex h-6 items-center gap-2">
-        <h3 className="text-xs text-muted-foreground">{title}</h3>
+        <h2 className="text-xs font-medium text-muted-foreground">{title}</h2>
         {add && <span className="ml-auto">{add}</span>}
       </div>
       {!empty && <div className="grid grid-cols-1 gap-px">{children}</div>}
