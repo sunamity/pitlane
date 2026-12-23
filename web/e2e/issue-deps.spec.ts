@@ -79,6 +79,8 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     })
     await page.locator('[data-dep-add="blocks"]').click()
     await page.getByPlaceholder("Blocks…").fill(drop)
+    await expect(page.getByText("Searching…")).toBeVisible()
+    await expect(page.getByText("Nothing matches")).toHaveCount(0)
     await expect(page.locator("[data-pick-issue]").first()).toHaveAttribute("data-pick-issue", drop)
     await page.keyboard.press("Enter")
     await expect(dep(page, drop)).toBeVisible()

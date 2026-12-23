@@ -73,7 +73,7 @@ function PickerItem({ className, ...props }: React.ComponentProps<typeof Command
 }
 
 /** A search field and a list in a popover: the assignee and label pickers. */
-function Picker({ children, trigger, open, onOpenChange, search, onSearch, placeholder, label, shouldFilter = true, align = "start", width }: {
+function Picker({ children, trigger, open, onOpenChange, search, onSearch, placeholder, label, shouldFilter = true, align = "start", width, loading }: {
   children: React.ReactNode
   trigger: React.ReactNode
   open: boolean
@@ -87,6 +87,8 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
   align?: "start" | "end"
   /** width classes in place of the default w-60 */
   width?: string
+  /** still searching: no "Nothing matches" yet */
+  loading?: boolean
 }) {
   return (
     <Popover
@@ -109,7 +111,7 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
             className="h-9 w-full border-b bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground"
           />
           <CommandPrimitive.List className="max-h-64 overflow-y-auto p-1">
-            <CommandPrimitive.Empty className="py-4 text-center text-xs text-muted-foreground">Nothing matches</CommandPrimitive.Empty>
+            {!loading && <CommandPrimitive.Empty className="py-4 text-center text-xs text-muted-foreground">Nothing matches</CommandPrimitive.Empty>}
             {children}
           </CommandPrimitive.List>
         </CommandPrimitive>
@@ -240,7 +242,7 @@ export function IssuePicker({ project, exclude, label, placeholder, onPick, chil
   const waiting = found.isPending || (id !== "" && exact.isPending)
   const issues = waiting ? [] : [...hit, ...(found.data?.issues ?? []).filter((i) => i.key !== id)].filter((i) => !skip.has(i.key))
   return (
-    <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end"
+    <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end" loading={waiting}
       // As wide as the titles need, so similar ones can be told apart; nearly full width on phones.
       width="w-[calc(100vw-1rem)] sm:w-max sm:min-w-60 sm:max-w-[360px]">
       {waiting && <div className="py-4 text-center text-xs text-muted-foreground">Searching…</div>}
