@@ -548,7 +548,7 @@ func TestCloudBakeFailureShown(t *testing.T) {
 	h.bakeWhileOff()
 	st := h.tick()
 	p := st.Providers[0]
-	if !strings.Contains(p.Bake, "bake of v1.2.3 failed") || !strings.Contains(p.BakeError, "billing_info") {
+	if !strings.Contains(p.Bake, "image build of v1.2.3 failed") || !strings.Contains(p.BakeError, "billing_info") {
 		t.Fatalf("bake status: %+v", p)
 	}
 	if !slices.ContainsFunc(st.Notes, func(n string) bool { return strings.Contains(n, "billing_info") }) {
@@ -727,7 +727,6 @@ func TestCloudProviderInUse(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{"items":[]}`)), Request: r}, nil
 	})}
-	h.clk.Add(lateCreate) // past the hour after the start, in which no provider is removed
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
 	h.tick()
 	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)

@@ -13,6 +13,7 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/cloud"
 	"github.com/sunamity/pitlane/internal/cloud/cloudtest"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 // Two providers on one account would each take the other's VMs for orphans: refused.
@@ -199,8 +200,8 @@ func TestCloudOrphanUnknownSize(t *testing.T) {
 	}
 }
 
-// A bake VM has no worker record: a bake starts only while overflow is off and no cloud worker
-// is left, and overflow is not turned on while one runs.
+// A bake starts only while overflow is off and no cloud worker is left, and overflow is not
+// turned on while one runs.
 func TestCloudBakeOnlyWhileOff(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.srv.opts.Version = "v1.2.3"
@@ -302,46 +303,96 @@ func TestCloudDuplicateAccountLeftAlone(t *testing.T) {
 	h.fail("PUT", "/v1/cloud/config", h.admin, cfg, api.CodeConflict)
 }
 
-// A bake VM has no record: after a failed bake, whose create may still land, the provider stays
-// for an hour, so the loop sees the VM.
+// A bake whose create had no clear answer is followed by a good one: the first VM may still
+// land, so the provider is not removed while its record holds, nor for lateCreate after it was
+// given up; the good bake does not end that.
 func TestCloudProviderKeptAfterFailedBake(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
-	h.clk.Add(lateCreate) // past the hour after the start
-	h.srv.opts.Version = "v1.2.3"
-	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
-		writeDownload(t, h.srv, "v1.2.3", f)
-	}
-	h.tick() // connects the fake
-	h.fake.BakeErr = errors.New("unclear answer")
-	h.setEnabled(false)
-	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.offForBake()
+	none := api.CloudConfig{Providers: []api.CloudProvider{}}
+	h.fake.Late(1000) // its VM lands much later, if at all
+	h.bake("fake1")
 	h.srv.cloud.bg.Wait()
-	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
-	if !strings.Contains(e.Message, "a bake failed there") {
+	first := bakes(h.status())[0]
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "never confirmed") || !strings.Contains(e.Message, first.Name) {
 		t.Fatalf("refusal: %+v", e)
 	}
-	// A good bake after it does not end the hold: the failed one's VM may still land.
-	h.fake.BakeErr = nil
 	h.clk.Add(time.Minute)
-	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.bake("fake1")
 	h.srv.cloud.bg.Wait()
 	if !h.fake.Baked["v1.2.3"] {
 		t.Fatal("the second bake did not finish")
 	}
-	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
+	h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict)
+	h.clk.Add(unclearHold)
+	h.tick() // the first is given up
+	if b := bakes(h.status()); b[1].Name != first.Name || b[1].State != api.WorkerGone {
+		t.Fatalf("first bake's record: %+v", b)
+	}
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "never confirmed") {
+		t.Fatalf("removal soon after it was given up: %+v", e)
+	}
 	h.clk.Add(lateCreate)
-	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, &api.CloudConfig{})
+	h.call("PUT", "/v1/cloud/config", h.admin, none, &api.CloudConfig{})
 }
 
-// For an hour after the server starts, a bake's create from before may still land: no
-// provider is removed meanwhile.
+// A restart mid-bake leaves a record, not only a VM: the provider is not removed while it is
+// there (also when its credential no longer opens), and turning overflow off stays accepted.
+// A provider is never removed unlisted while it has a credential: any connector error refuses.
 func TestCloudProviderKeptAfterStart(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
-	h.tick()
-	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
-	if !strings.Contains(e.Message, "the server started less than an hour ago") {
-		t.Fatalf("refusal: %+v", e)
+	h.offForBake()
+	none := api.CloudConfig{Providers: []api.CloudProvider{}}
+	h.fake.BakeHang = true
+	h.bake("fake1")
+	waitFor(t, func() bool { b := bakes(h.status()); return len(b) == 1 && b[0].ID != "" })
+	h.restartCloud()
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "still has") {
+		t.Fatalf("refusal after a restart mid-bake: %+v", e)
 	}
-	// Turning it off, keeping the provider, is the emergency stop: always accepted.
-	h.setEnabled(false)
+	h.setEnabled(false) // the emergency stop
+	h.tick()
+	h.fake.ReleaseBake()
+	h.srv.cloud.bg.Wait()
+	if b := bakes(h.status())[0]; b.State != api.WorkerGone || len(h.fake.Live()) != 0 {
+		t.Fatalf("after the restart: %+v %v", b, h.fake.Live())
+	}
+
+	// A record not confirmed holds even when the credential does not open any more.
+	h.clk.Add(time.Second)
+	rec := api.CloudWorker{Name: h.srv.cloud.prefix + cloud.BakeTag + "crash2", Provider: "fake1", Size: "small", State: api.WorkerCreating, Bake: true, CPUs: 2, CreatedAt: h.clk.Now()}
+	if err := h.srv.store.CreateCloudWorker(context.Background(), api.DefaultOrg, rec, nil); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := h.srv.store.CloudConfig(context.Background(), api.DefaultOrg)
+	broken := stored
+	broken.Providers = slices.Clone(stored.Providers)
+	broken.Providers[0].Credential = sealedPrefix + "bm90IHNlYWxlZCBoZXJl"
+	if _, err := h.srv.store.PutCloudConfig(context.Background(), api.DefaultOrg, broken, "test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "never confirmed") {
+		t.Fatalf("refusal with a credential that does not open: %+v", e)
+	}
+	h.clk.Add(unclearHold + lateCreate + time.Minute)
+	if _, err := h.srv.store.CloudWorkerStep(context.Background(), api.DefaultOrg, rec.Name, store.WorkerStep{Kind: store.StepDrain}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.store.CloudWorkerStep(context.Background(), api.DefaultOrg, rec.Name, store.WorkerStep{Kind: store.StepGone}); err != nil {
+		t.Fatal(err)
+	}
+	h.clk.Add(lateCreate + time.Minute)
+	// No record holds now, but the provider cannot be listed: refused, not skipped.
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "cannot check") {
+		t.Fatalf("removal unlisted: %+v", e)
+	}
+	if _, err := h.srv.store.PutCloudConfig(context.Background(), api.DefaultOrg, stored, "test", nil); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.FailList(errors.New("list failed"))
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "cannot check") {
+		t.Fatalf("removal while the provider does not list: %+v", e)
+	}
+	h.fake.FailList(nil)
+	h.call("PUT", "/v1/cloud/config", h.admin, none, &api.CloudConfig{})
 }

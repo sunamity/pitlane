@@ -283,3 +283,41 @@ func TestScrub(t *testing.T) {
 		t.Fatalf("not bounded: %d bytes", len(long))
 	}
 }
+
+// A bake's VM counts against the caps and is nothing else: no room for demand, never drained or
+// deleted by the plan.
+func TestDecideBakeHeld(t *testing.T) {
+	bake := LiveWorker{Name: "b", Provider: "ubi", State: api.WorkerStarting, CPUs: 2, Mem: 6 * gib, Created: t0, Bake: true}
+	in := input(job("a", 1, 1))
+	in.Policy.MaxWorkers = 1
+	in.Workers = []LiveWorker{bake}
+	p := Decide(in)
+	if len(p.Start) != 0 || !strings.Contains(p.Why, "at max_workers (1)") {
+		t.Fatalf("the bake took no slot, or gave room: %+v", p)
+	}
+	// Below the caps it gives no room either: demand starts a worker of its own.
+	in.Policy.MaxWorkers = 3
+	if p := Decide(in); strings.Join(sizesOf(p), ",") != "s2" {
+		t.Fatalf("bake as room: %+v", p)
+	}
+	// Its vCPUs count against max_cpus.
+	in.Providers[0].MaxCPUs = 4
+	if p := Decide(input(job("a", 3, 1))); len(p.Start) != 1 {
+		t.Fatalf("no start without the bake: %+v", p)
+	}
+	in.Queue = []Need{job("a", 3, 1)}
+	if p := Decide(in); len(p.Start) != 0 {
+		t.Fatalf("the bake's vCPUs were not counted: %+v", p)
+	}
+	// Draining or idle, the plan leaves it to its bake.
+	for _, st := range []string{api.WorkerDraining, api.WorkerJoined} {
+		b := bake
+		b.State, b.IdleSince = st, t0.Add(-time.Hour)
+		in := input()
+		in.Now = t0.Add(time.Hour)
+		in.Workers = []LiveWorker{b}
+		if p := Decide(in); len(p.Drain)+len(p.Delete) != 0 {
+			t.Fatalf("%s bake removed by the plan: %+v", st, p)
+		}
+	}
+}

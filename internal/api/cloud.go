@@ -96,7 +96,10 @@ type CloudWorker struct {
 	ID       string `json:"id,omitempty"`    // the provider's id
 	Image    string `json:"image,omitempty"` // what it booted from: a baked image, or the stock one (slower)
 	State    string `json:"state"`
-	Reason   string `json:"reason,omitempty"` // why it was started, drained or removed
+	// Bake marks the VM of an image bake: it never joins or takes a job, and counts against the
+	// caps until it is gone, like a worker.
+	Bake   bool   `json:"bake,omitempty"`
+	Reason string `json:"reason,omitempty"` // why it was started, drained or removed
 	// LastError is why its last lookup or delete at the provider failed: a draining worker
 	// with one still costs money; the loop retries each pass.
 	LastError string `json:"last_error,omitempty"`
@@ -212,3 +215,11 @@ type CloudRemoveRequest struct {
 
 // JoinCodePrefix starts every one-time join code (machine invites and cloud workers' codes).
 const JoinCodePrefix = "plj_"
+
+// Kind says what a cloud VM is for: "worker", or "bake" for an image bake (paid time too).
+func (w CloudWorker) Kind() string {
+	if w.Bake {
+		return "bake"
+	}
+	return "worker"
+}

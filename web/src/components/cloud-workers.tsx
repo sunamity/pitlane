@@ -52,10 +52,10 @@ export function CloudPanel({ st }: { st: CloudStatus }) {
   const p = providers[0]
   const problems = [
     st.last_error && `The last pass failed: ${st.last_error}`,
-    ...providers.flatMap((p) => [p.bake_error && `${p.name}: ${p.bake ?? "bake failed"}: ${p.bake_error}`, p.last_error && `${p.name}: ${p.last_error}`]),
+    ...providers.flatMap((p) => [p.bake_error && `${p.name}: ${p.bake ?? "image build failed"}: ${p.bake_error}`, p.last_error && `${p.name}: ${p.last_error}`]),
     ...(st.notes ?? []),
   ].filter((x): x is string => !!x)
-  const image = p?.image ? `${p.image.split("@").pop()} baked` : p?.bake?.startsWith("baking") ? "baking…" : "installs at boot"
+  const image = p?.image ? `${p.image.split("@").pop()} built` : p?.bake?.startsWith("baking") ? "building…" : "installs at boot"
   return (
     <section aria-label="Cloud overflow" className="mb-3 rounded-lg border bg-card" data-cloud-panel>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
@@ -208,6 +208,10 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
         toast.error(`${shortName(w.name)} is not deleted yet`, { description: `${failed}. It stays drained and the server retries.` })
         return
       }
+      if (w.bake) {
+        toast(`Stopping the image build ${shortName(w.name)}`, { description: "Its VM is deleted once the build has stopped." })
+        return
+      }
       const drains = busy && !force
       toast(`${drains ? "Draining" : "Deleting"} ${shortName(w.name)}`, {
         description: drains ? "It takes no new job and is deleted once its jobs end." : force ? "Its VM is deleted; its jobs go back to the queue." : "Its VM is deleted.",
@@ -216,9 +220,15 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
     onError: (e) => toastError(e, "Remove failed"),
   })
   const booting = w.state === "creating" || w.state === "starting"
+  const building = !!w.bake && booting
   const idleFor = w.idle_since && running.length === 0 ? now - Date.parse(w.idle_since) : 0
   const removeIn = w.remove_at ? Date.parse(w.remove_at) - now : undefined
-  const state = booting ? (
+  const state = building ? (
+    <>
+      <Dot className="bg-st-lost" />
+      Building · <span className="tabular">{formatDuration(now - Date.parse(w.created_at))}</span>
+    </>
+  ) : booting ? (
     <>
       <Dot className="bg-st-lost" />
       Starting · <span className="tabular">{formatDuration(now - Date.parse(w.created_at))}</span>
@@ -242,17 +252,26 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
   return (
     <article data-cloud-worker={w.name} className={cn("grid content-start gap-3 rounded-lg border bg-card p-4", booting && "border-dashed")}>
       <div className="flex items-center justify-between gap-2">
-        <span className="font-mono text-sm font-medium" title={w.name}>
-          {shortName(w.name)}
+        <span className="flex min-w-0 items-baseline gap-2">
+          <span className="font-mono text-sm font-medium" title={w.name}>
+            {shortName(w.name)}
+          </span>
+          {w.bake && <span className="text-xs text-muted-foreground" data-cloud-bake>image build</span>}
         </span>
         <span className="flex items-center gap-1.5 text-xs">{state}</span>
       </div>
       <span className="text-xs text-muted-foreground">
         {kindName(w.provider)} · <span className="font-mono text-2xs">{w.size}</span>
         {w.cost_per_hour ? <span className="tabular"> · ${w.cost_per_hour.toFixed(2)}/h</span> : null}
-        {w.image ? "" : " · installs at boot"}
+        {w.image || w.bake ? "" : " · installs at boot"}
       </span>
-      {booting ? (
+      {building ? (
+        <dl className="grid grid-cols-3 gap-1.5">
+          <Figure label="Up · cost">
+            {short(now - Date.parse(w.created_at))} · {money(costOf(w, now))}
+          </Figure>
+        </dl>
+      ) : booting ? (
         <ol className="grid grid-cols-3 gap-1.5">
           <Step done={w.state === "starting"} label="VM created" />
           <Step done={false} label="Joined" />
@@ -279,7 +298,9 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
           </Link>
         ))}
       </div>
-      {booting ? (
+      {building ? (
+        <span className="text-xs text-muted-foreground">Builds the image that workers boot from; it takes no job and is deleted when the build ends</span>
+      ) : booting ? (
         <span className="text-xs text-muted-foreground">{removeIn != null ? <>Given up at <span className="tabular">{clock(w.remove_at!)}</span> if it has not joined</> : "Waiting for it to join"}</span>
       ) : w.state === "draining" ? (
         w.last_error ? (
@@ -291,7 +312,10 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
             Keeps its slot until <span className="tabular">{clock(w.held_until)}</span>: the provider never confirmed its VM, which may still appear
           </span>
         ) : (
-          <span className="text-xs text-muted-foreground">Gone once its jobs end and the provider confirms the delete{w.reason ? ` (${w.reason})` : ""}</span>
+          <span className="text-xs text-muted-foreground">
+            {w.bake ? "Gone once the provider confirms the delete" : "Gone once its jobs end and the provider confirms the delete"}
+            {w.reason ? ` (${w.reason})` : ""}
+          </span>
         )
       ) : running.length > 0 || !m?.online ? (
         <span className="text-xs text-muted-foreground">{m && !m.online ? "Its agent is offline" : "The idle countdown starts when its jobs end"}</span>
@@ -308,6 +332,13 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
             </span>
           </div>
         )
+      )}
+      {can("operate") && building && (
+        <div>
+          <Button size="sm" variant="outline" disabled={remove.isPending} onClick={() => remove.mutate(false)}>
+            Stop build
+          </Button>
+        </div>
       )}
       {can("operate") && !booting && w.state !== "draining" && !busy && (
         <div>
@@ -343,7 +374,7 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
   )
 }
 
-/** Workers removed in the last 7 days: how long each ran, what it cost and why it went. */
+/** Workers and image builds removed in the last 7 days: how long each ran, what it cost and why it went. */
 export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) {
   if (ws.length === 0) return null
   const total = ws.reduce((a, w) => a + costOf(w, now), 0)
@@ -357,12 +388,16 @@ export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) 
           <tr key={w.name}>
             <td className="font-mono text-xs" title={w.name}>
               {shortName(w.name)}
+              {w.bake && <span className="ml-2 font-sans text-muted-foreground" data-cloud-bake>image build</span>}
             </td>
             <td className="font-mono text-xs">{w.size}</td>
             <td className="text-muted-foreground tabular">{w.boot_s ? formatDuration(ms(w.boot_s)) : "–"}</td>
             <td className="tabular">{short((w.gone_at ? Date.parse(w.gone_at) : now) - Date.parse(w.created_at))}</td>
             <td className="tabular">{money(costOf(w, now))}</td>
-            <td className={cn("max-w-[22rem] truncate", w.boot_s ? "text-muted-foreground" : "text-st-failed")} title={w.reason}>
+            <td
+              className={cn("max-w-[22rem] truncate", w.boot_s || (w.bake && !w.reason?.startsWith("image build failed")) ? "text-muted-foreground" : "text-st-failed")}
+              title={w.reason}
+            >
               {w.reason}
             </td>
           </tr>

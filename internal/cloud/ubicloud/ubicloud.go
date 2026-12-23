@@ -455,26 +455,33 @@ func (c *Conn) Image(ctx context.Context, release string) (string, error) {
 	return "", nil
 }
 
-// Bake makes the machine image of release: a VM runs script, which installs everything and
+// BakeSize is the size of a bake VM.
+func (c *Conn) BakeSize() string { return bakeSize }
+
+// Bake makes the machine image of release: VM name runs script, which installs everything and
 // powers off; its disk becomes version <release> of the image and the VM is deleted.
-func (c *Conn) Bake(ctx context.Context, release, script string) (string, error) {
+func (c *Conn) Bake(ctx context.Context, name, release, script string, started func(id string)) (img string, err error) {
 	if !c.bake {
-		return "", fmt.Errorf("ubicloud: bake is off for this provider")
+		return "", fmt.Errorf("ubicloud: bake is off for this provider: %w", cloud.ErrRefused)
+	}
+	if !strings.HasPrefix(name, c.prefix+cloud.BakeTag) {
+		return "", fmt.Errorf("ubicloud: bake VM name %q lacks %s: %w", name, c.prefix+cloud.BakeTag, cloud.ErrRefused)
 	}
 	ver := version(release)
-	var suffix [4]byte
-	rand.Read(suffix[:])
-	name := fmt.Sprintf("%s%s%x", c.prefix, cloud.BakeTag, suffix)
 	v, err := c.create(ctx, name, bakeSize, "", script)
 	if err != nil {
 		return "", fmt.Errorf("bake VM: %w", err)
 	}
+	started(v.ID)
 	captured := false
 	defer func() {
-		if !captured {
-			dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			c.Destroy(dctx, v.ID)
+		if captured {
+			return // the capture deletes the VM; the server confirms it is gone
+		}
+		dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if derr := c.Destroy(dctx, v.ID); derr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: deleting %s: %w", cloud.ErrCleanup, name, derr))
 		}
 	}()
 	// Wait for the script: its marker on the serial console, or the VM stopped by its poweroff.

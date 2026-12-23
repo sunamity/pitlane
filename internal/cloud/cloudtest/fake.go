@@ -4,6 +4,7 @@ package cloudtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -38,7 +39,8 @@ type Fake struct {
 	Baked      map[string]bool // releases with a ready image
 	Bakes      int
 	BakeErr    error
-	BakeHang   bool  // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
+	BakeHang   bool // Bake keeps its VM until ctx ends or ReleaseBake, then deletes it, like a slow real bake
+	release    chan struct{}
 	Tidies     int   // calls of Tidy
 	destroyErr error // every Destroy fails with it while set (FailDestroy)
 	listErr    error // every List fails with it while set (FailList)
@@ -47,9 +49,10 @@ type Fake struct {
 	pending    []pendingVM
 	slowDelete int            // a Destroy leaves the VM deleting for this many looks (SlowDelete)
 	deleting   map[string]int // id -> looks left before a deleting VM is gone
-	// Hook, when set, runs before each call (op provision, status, list, destroy; arg the name
-	// or id asked for) and once more after Provision made the VM (provisioned, its name),
-	// outside the fake's lock: a test does something there, as if the provider were slow.
+	// Hook, when set, runs before each call (op provision, status, list, destroy, tidy; arg the
+	// name or id asked for), once more after Provision made the VM (provisioned, its name), and
+	// in Bake before the capture (bake-capture, its name), outside the fake's lock: a test does
+	// something there, as if the provider were slow.
 	Hook func(op, arg string)
 }
 
@@ -277,30 +280,65 @@ func (f *Fake) Image(ctx context.Context, release string) (string, error) {
 	return "", nil
 }
 
-func (f *Fake) Bake(ctx context.Context, release, script string) (string, error) {
+// BakeSize is the size of a bake VM.
+func (f *Fake) BakeSize() string { return "small" }
+
+// Bake makes its VM through Provision (so FailProvision, Unclear and Late apply), reports its id,
+// and ends: with BakeErr after deleting the VM itself (a failed delete wraps cloud.ErrCleanup);
+// with BakeHang only once ctx ends or ReleaseBake is called; else with the image, the VM
+// deleted by the capture. Between the script and the capture it calls Hook("bake-capture",
+// name): the VM is stopped then and still there.
+func (f *Fake) Bake(ctx context.Context, name, release, script string, started func(id string)) (img string, err error) {
 	f.mu.Lock()
-	hang := f.BakeHang
-	f.mu.Unlock()
-	if hang {
-		vm, err := f.Provision(ctx, cloud.WorkerSpec{Name: f.Prefix + cloud.BakeTag + release, Size: "bake", Script: script})
-		if err != nil {
-			return "", err
-		}
-		<-ctx.Done()
-		f.Destroy(context.Background(), vm.ID)
-		return "", ctx.Err()
+	f.Bakes++
+	hang, bakeErr := f.BakeHang, f.BakeErr
+	if f.release == nil {
+		f.release = make(chan struct{})
 	}
+	released := f.release
+	f.mu.Unlock()
+	if !strings.Contains(script, cloud.BakeDone) {
+		return "", fmt.Errorf("not a bake script: %w", cloud.ErrRefused)
+	}
+	vm, err := f.Provision(ctx, cloud.WorkerSpec{Name: name, Size: f.BakeSize(), Script: script})
+	if err != nil {
+		return "", fmt.Errorf("bake VM: %w", err)
+	}
+	started(vm.ID)
+	switch {
+	case hang:
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-released:
+			err = errors.New("the bake was released")
+		}
+	case bakeErr != nil:
+		err = bakeErr
+	}
+	if err != nil {
+		if derr := f.Destroy(context.Background(), vm.ID); derr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: deleting %s: %w", cloud.ErrCleanup, name, derr))
+		}
+		return "", err
+	}
+	f.Set(name, cloud.StateStopped, nil)
+	f.hook("bake-capture", name)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Bakes++
-	if f.BakeErr != nil {
-		return "", f.BakeErr
-	}
-	if !strings.Contains(script, cloud.BakeDone) {
-		return "", fmt.Errorf("not a bake script")
-	}
+	delete(f.workers, vm.ID) // the capture deletes its source
 	f.Baked[release] = true
 	return "img@" + release, nil
+}
+
+// ReleaseBake ends every bake that hangs (BakeHang) now, with an error.
+func (f *Fake) ReleaseBake() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.release != nil {
+		close(f.release)
+	}
+	f.release = nil
 }
 
 // Live returns the workers that exist, by name.
@@ -347,6 +385,7 @@ func (f *Fake) Add(name string) {
 }
 
 func (f *Fake) Tidy(ctx context.Context) ([]string, error) {
+	f.hook("tidy", "")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Tidies++

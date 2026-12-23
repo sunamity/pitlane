@@ -77,10 +77,16 @@ type Provider interface {
 type Baker interface {
 	// Image returns the ready image for release, or "" when there is none yet.
 	Image(ctx context.Context, release string) (string, error)
-	// Bake prepares that image: it starts a worker that runs script (which installs everything,
-	// prints BakeDone to the serial console and powers off, or BakeFailed), captures its disk and
-	// deletes it. It blocks until the image is ready, minutes; ctx bounds it.
-	Bake(ctx context.Context, release, script string) (string, error)
+	// Bake prepares that image: it starts a VM named name (the server's, with Config.Prefix and
+	// BakeTag) that runs script (which installs everything, prints BakeDone to the serial console
+	// and powers off, or BakeFailed), captures its disk and deletes it. It calls started with the
+	// VM's id as soon as the provider gives one, before it returns: the server records it, so a
+	// restart finds the VM. On failure it tries to delete the VM itself, and wraps ErrCleanup
+	// into its error when that failed. It blocks until the image is ready, minutes; ctx bounds it.
+	Bake(ctx context.Context, name, release, script string, started func(id string)) (string, error)
+	// BakeSize is the size of the VM Bake starts, one of the kind's sizes: the server counts it
+	// against the caps like a worker.
+	BakeSize() string
 }
 
 // Tidier is a Provider with resources of its own besides workers, such as their network. Tidy
@@ -90,8 +96,8 @@ type Tidier interface {
 	Tidy(ctx context.Context) ([]string, error)
 }
 
-// BakeTag follows Config.Prefix in the name of a VM a Baker makes; the server leaves such a VM to
-// its running bake, and deletes it as an orphan when no bake runs.
+// BakeTag follows Config.Prefix in the name of a bake VM. The server records a bake VM like a
+// worker before it is made; one no record owns is deleted as an orphan.
 const BakeTag = "bake-"
 
 // Markers a bake script prints on the serial console.
@@ -117,6 +123,10 @@ var ErrNotFound = errors.New("not found")
 // nothing was made. Any other Provision error leaves it open whether the worker exists, so the
 // server keeps its record until the provider's list settles it.
 var ErrRefused = errors.New("refused")
+
+// ErrCleanup is what Bake wraps when it could not delete its VM after a failure: the VM may
+// still be there, billed, until the server's own delete succeeds.
+var ErrCleanup = errors.New("the bake VM was not deleted")
 
 // Factory makes a connector.
 type Factory func(Config) (Provider, error)

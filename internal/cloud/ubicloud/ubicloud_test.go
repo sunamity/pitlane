@@ -30,6 +30,7 @@ type fakeAPI struct {
 	n         int
 	calls     []string
 	onCreate  func(vm map[string]any)
+	failVMDel bool // a VM's DELETE answers 500
 }
 
 func newFake(t *testing.T) (*fakeAPI, *httptest.Server) {
@@ -160,6 +161,10 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 			notFound()
 		}
 	case parts[0] == "vm" && len(parts) == 2 && r.Method == "DELETE":
+		if f.failVMDel {
+			w.WriteHeader(500)
+			return
+		}
 		if name, v := f.byRef(parts[1]); v != nil {
 			delete(f.vms, name)
 			w.WriteHeader(204)
@@ -330,9 +335,15 @@ func TestBake(t *testing.T) {
 		f.serial[v["id"].(string)] = "+ trap 'echo " + cloud.BakeFailed + "' EXIT\r\n... docker load ...\r\n" + cloud.BakeDone + "\r\n"
 	}
 	script := cloud.BakeScript("https://p.example.com", "", "v1.2.3")
-	img, err := c.Bake(ctx, "v1.2.3", script)
+	var ids []string
+	started := func(id string) { ids = append(ids, id) }
+	img, err := c.Bake(ctx, "pitlane-abc123-bake-1", "v1.2.3", script, started)
 	if err != nil || img != "pitlane-worker@v1.2.3" {
 		t.Fatalf("bake: %q %v", img, err)
+	}
+	// The VM's id is reported as soon as it is made: the server records it.
+	if len(ids) != 1 || !strings.HasPrefix(ids[0], "vm") || c.BakeSize() != "standard-2" {
+		t.Fatalf("started: %v, size %s", ids, c.BakeSize())
 	}
 	if len(f.vms) != 0 {
 		t.Fatalf("bake VM left behind: %v", f.vms)
@@ -341,7 +352,7 @@ func TestBake(t *testing.T) {
 		t.Fatalf("image after the bake: %q", got)
 	}
 	// The next release adds a version to the same image.
-	if img, err := c.Bake(ctx, "v1.2.4", script); err != nil || img != "pitlane-worker@v1.2.4" || len(f.versions["pitlane-worker"]) != 2 {
+	if img, err := c.Bake(ctx, "pitlane-abc123-bake-2", "v1.2.4", script, started); err != nil || img != "pitlane-worker@v1.2.4" || len(f.versions["pitlane-worker"]) != 2 {
 		t.Fatalf("second bake: %q %v %v", img, err, f.versions)
 	}
 	// A failing script: the error carries the lines before the marker, not cloud-init's noise
@@ -350,16 +361,28 @@ func TestBake(t *testing.T) {
 		v["state"] = "running"
 		f.serial[v["id"].(string)] = "+ curl ...\r\ncurl: (22) 404\r\n" + cloud.BakeFailed + "\r\n[\x1b[0;1;31mFAILED\x1b[0m] Failed to start cloud-final.service\r\n"
 	}
-	_, err = c.Bake(ctx, "v1.2.5", script)
-	if err == nil || !strings.HasSuffix(err.Error(), "+ curl ...\ncurl: (22) 404") {
+	_, err = c.Bake(ctx, "pitlane-abc123-bake-3", "v1.2.5", script, started)
+	if err == nil || !strings.HasSuffix(err.Error(), "+ curl ...\ncurl: (22) 404") || errors.Is(err, cloud.ErrCleanup) {
 		t.Fatalf("failed bake: %v", err)
 	}
 	if len(f.vms) != 0 {
 		t.Fatalf("failed bake VM left behind: %v", f.vms)
 	}
+	// Its delete fails too: reported, not dropped, for the server to retry.
+	f.failVMDel = true
+	_, err = c.Bake(ctx, "pitlane-abc123-bake-4", "v1.2.5", script, started)
+	if !errors.Is(err, cloud.ErrCleanup) || !strings.Contains(err.Error(), "pitlane-abc123-bake-4") || len(f.vms) != 1 {
+		t.Fatalf("failed delete after a failed bake: %v (%d VMs)", err, len(f.vms))
+	}
+	f.failVMDel = false
+	clear(f.vms)
+	// A name the server did not make is refused before anything is made.
+	if _, err := c.Bake(ctx, "pitlane-abc123-w1", "v1.2.5", script, started); !errors.Is(err, cloud.ErrRefused) || len(f.vms) != 0 {
+		t.Fatalf("bake under a worker's name: %v", err)
+	}
 	// A script that powers off without a marker the console shows: the stopped VM counts.
 	f.onCreate = func(v map[string]any) { v["state"] = "stopped" }
-	if img, err := c.Bake(ctx, "v1.2.6", script); err != nil || img != "pitlane-worker@v1.2.6" {
+	if img, err := c.Bake(ctx, "pitlane-abc123-bake-5", "v1.2.6", script, started); err != nil || img != "pitlane-worker@v1.2.6" {
 		t.Fatalf("bake by poweroff: %q %v", img, err)
 	}
 }

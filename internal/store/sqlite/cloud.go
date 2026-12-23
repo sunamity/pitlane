@@ -212,7 +212,7 @@ func (s *Store) CloudWorkerStep(ctx context.Context, org, name string, st store.
 				w.State = api.WorkerStarting
 			}
 		case store.StepJoined:
-			if w.State != api.WorkerStarting || machine == "" {
+			if w.State != api.WorkerStarting || machine == "" || w.Bake {
 				return stepRefused(w, "not a started worker with a machine")
 			}
 			w.State = api.WorkerJoined
