@@ -129,11 +129,7 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	w := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tKIND\tPROVIDER\tSIZE\tSTATE\tCREATED\tBOOT\tFIRST JOB\tREASON")
 	for _, x := range st.Workers {
-		kind := x.Kind()
-		if x.Bake && x.Warm != "" {
-			kind += " " + x.Warm // a prepared disk's build
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Name, kind, x.Provider, x.Size, x.State,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Name, x.Kind(), x.Provider, x.Size, x.State,
 			x.CreatedAt.Local().Format(time.DateTime), optSecs(x.BootS), optSecs(x.FirstLeaseS), x.Reason)
 	}
 	w.Flush()

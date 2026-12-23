@@ -512,6 +512,40 @@ func TestPruneCloudWorkersByGoneAt(t *testing.T) {
 	}
 }
 
+// TestBakeJoin: the VM of a release image's bake never joins; a prepared disk's build joins only
+// as the machine of its record, and a refused join leaves its code unused.
+func TestBakeJoin(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	s, err := Open(ctx, Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const org = api.DefaultOrg
+	for _, w := range []api.CloudWorker{{Name: "vm-img", Bake: true}, {Name: "vm-warm", Bake: true, Warm: "demo"}} {
+		w.Provider, w.State, w.CreatedAt = "p", api.WorkerStarting, time.Now()
+		if err := s.CreateCloudWorker(ctx, org, w, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateWorkerInvite(ctx, org, "code-"+w.Name, time.Now().Add(time.Hour), w.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	join := func(code, name string) error {
+		_, err := s.Join(ctx, org, code, api.JoinRequest{Name: name, Budget: api.Budget{CPUs: 2, Memory: "4GiB"}, Platform: "linux/amd64", Version: "test"}, "tok-"+name)
+		return err
+	}
+	if err := join("code-vm-img", "vm-img"); err == nil || !strings.Contains(err.Error(), "image bake: it does not join") {
+		t.Fatalf("release image's bake VM: %v", err)
+	}
+	if err := join("code-vm-warm", "elsewhere"); err == nil || !strings.Contains(err.Error(), "joins as machine vm-warm only") {
+		t.Fatalf("a build under another name: %v", err)
+	}
+	if err := join("code-vm-warm", "vm-warm"); err != nil {
+		t.Fatalf("a build as its record's machine: %v", err)
+	}
+}
+
 // TestPinnedJob: a machine joined for an image build (its cloud record is a bake) takes only the
 // job pinned to it (store.Submission.Pin), and that job goes to no other machine.
 func TestPinnedJob(t *testing.T) {
