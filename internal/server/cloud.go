@@ -219,9 +219,11 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 	}
 	// One provider per account: two names on one account would each take the other's VMs for
 	// orphans, and delete them.
+	// Checked when turning it on only: turning it off is the emergency stop, also for a config
+	// saved before this check (the loop leaves such providers alone).
 	byAccount := map[string]string{}
 	for _, p := range in.Providers {
-		if other, ok := byAccount[owner(p)]; ok {
+		if other, ok := byAccount[owner(p)]; ok && in.Enabled {
 			return nil, api.E(api.CodeConflict, "keep one of them", "providers %s and %s are the same %s account: one provider per account", other, p.Name, p.Kind)
 		}
 		byAccount[owner(p)] = p.Name
@@ -297,6 +299,24 @@ func (s *Server) providersEmpty(ctx context.Context, org string, in api.CloudCon
 		conn, err := s.cloudConn(org, o)
 		if err != nil {
 			continue // it never had a credential: it made nothing
+		}
+		// A bake VM has no record: one whose create failed, here or before a restart, may still
+		// land, so the provider stays as long as that could happen.
+		s.cloud.mu.Lock()
+		var bakeFailed time.Time
+		if b := s.cloud.bakes[o.Name]; b != nil {
+			bakeFailed = b.failed
+		}
+		started := s.cloud.started
+		s.cloud.mu.Unlock()
+		for _, t := range []struct {
+			at  time.Time
+			why string
+		}{{bakeFailed, "a bake failed there, and its VM may still appear"}, {started, "the server started less than an hour ago, and a bake's VM from before may still appear"}} {
+			if !t.at.IsZero() && s.now().Before(t.at.Add(lateCreate)) {
+				return api.E(api.CodeConflict, "turn cloud overflow off and change it after "+t.at.Add(lateCreate).UTC().Format(time.DateTime)+" UTC",
+					"provider %s: %s", o.Name, t.why)
+			}
 		}
 		vms, err := conn.List(ctx)
 		if err != nil {

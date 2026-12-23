@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -16,20 +18,28 @@ import (
 // Two providers on one account would each take the other's VMs for orphans: refused.
 func TestCloudOneProviderPerAccount(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
+	h.clk.Add(lateCreate) // past the hour after the start, in which no provider is removed
+	h.srv.cloud.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"items":[]}`)), Request: r}, nil
+	})} // no request leaves the test
 	u := func(name string) api.CloudProvider {
 		return api.CloudProvider{Name: name, Kind: "ubicloud", Credential: "tok", Ubicloud: &api.UbicloudConfig{ProjectID: "pj1"}}
 	}
-	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), u("b")}}, api.CodeConflict)
+	on := func(ps ...api.CloudProvider) api.CloudConfig { return api.CloudConfig{Enabled: true, Providers: ps} }
+	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, on(u("a"), u("b")), api.CodeConflict)
 	if !strings.Contains(e.Message, "same ubicloud account") {
 		t.Fatalf("refusal: %+v", e)
 	}
 	// Another spelling of the API URL, or another location, is the same project: refused too.
 	b := u("b")
 	b.Ubicloud.APIURL = "https://API.ubicloud.com"
-	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, api.CodeConflict)
+	h.fail("PUT", "/v1/cloud/config", h.admin, on(u("a"), b), api.CodeConflict)
 	b = u("b")
 	b.Ubicloud.Location = "eu-north-h1"
-	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, api.CodeConflict)
+	h.fail("PUT", "/v1/cloud/config", h.admin, on(u("a"), b), api.CodeConflict)
+	// Off is the emergency stop: accepted even so (the loop leaves both alone).
+	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, &api.CloudConfig{})
 	b = u("b")
 	b.Ubicloud.ProjectID = "pj2"
 	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, &api.CloudConfig{})
@@ -279,4 +289,39 @@ func TestCloudDuplicateAccountLeftAlone(t *testing.T) {
 	if !slices.ContainsFunc(st.Notes, func(n string) bool { return strings.Contains(n, "same fake account") }) {
 		t.Fatalf("notes: %q", st.Notes)
 	}
+}
+
+// A bake VM has no record: after a failed bake, whose create may still land, the provider stays
+// for an hour, so the loop sees the VM.
+func TestCloudProviderKeptAfterFailedBake(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.clk.Add(lateCreate) // past the hour after the start
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.tick() // connects the fake
+	h.fake.BakeErr = errors.New("unclear answer")
+	h.setEnabled(false)
+	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.srv.cloud.bg.Wait()
+	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
+	if !strings.Contains(e.Message, "a bake failed there") {
+		t.Fatalf("refusal: %+v", e)
+	}
+	h.clk.Add(lateCreate)
+	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, &api.CloudConfig{})
+}
+
+// For an hour after the server starts, a bake's create from before may still land: no
+// provider is removed meanwhile.
+func TestCloudProviderKeptAfterStart(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick()
+	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
+	if !strings.Contains(e.Message, "the server started less than an hour ago") {
+		t.Fatalf("refusal: %+v", e)
+	}
+	// Turning it off, keeping the provider, is the emergency stop: always accepted.
+	h.setEnabled(false)
 }
