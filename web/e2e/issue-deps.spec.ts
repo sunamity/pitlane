@@ -95,7 +95,9 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "→" })).toBeVisible()
     expect((await getIssue(base)).blocked_by).toEqual([])
 
-    // Removing by keyboard: the remove button takes the focus and Enter.
+    // Removing by keyboard: the remove button takes the focus and Enter (once the picker has
+    // closed and handed the focus back to its trigger).
+    await expect(page.getByPlaceholder("Waits for…")).toHaveCount(0)
     await page.locator(`[data-dep-remove="${drop}"]`).focus()
     await expect(page.locator(`[data-dep-remove="${drop}"]`)).toHaveCSS("opacity", "1")
     await page.keyboard.press("Enter")
