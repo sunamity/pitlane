@@ -379,8 +379,13 @@ func (c *chaos) act(at string) {
 		}
 		c.log("%s: next create fails", at)
 	case 17: // an operator bakes the image: refused unless overflow is off and no worker is left
-		code, b := c.do("POST", "/v1/cloud/bake", c.h.admin, api.CloudBakeRequest{Provider: "fake1"})
-		c.log("%s: bake -> %d %s", at, code, bytes.TrimSpace(b))
+		// Beside the loop, like a config write: the loop may hold the lock a bake's start waits for.
+		c.writers.Add(1)
+		go func() {
+			defer c.writers.Done()
+			code, b := c.do("POST", "/v1/cloud/bake", c.h.admin, api.CloudBakeRequest{Provider: "fake1"})
+			c.log("%s: bake -> %d %s", at, code, bytes.TrimSpace(b))
+		}()
 	case 12, 13: // more work
 		c.h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
 		c.log("%s: submit", at)
@@ -497,6 +502,12 @@ func chaosRun(t *testing.T, seed int64) {
 	h.tick()
 	c.fake = cloudtest.Get(h.cred)
 	h.stopLoops() // the store is swapped below; the test drives the loop itself
+	// Stopping the loops stops the cloud's background work too: bakes start again from here.
+	h.srv.cloud.mu.Lock()
+	h.srv.cloud.stopping = false
+	h.srv.cloud.life, h.srv.cloud.stop = context.WithCancel(context.Background())
+	h.srv.cloud.mu.Unlock()
+	defer h.srv.cloud.stop()
 	h.srv.store = &chaosStore{Store: h.srv.store, hook: c.hook, down: &c.down}
 	c.fake.SetHook(c.providerHook)
 	defer func() {
