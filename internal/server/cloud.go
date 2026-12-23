@@ -235,7 +235,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 	out.WaitExceeds, out.MaxWorkers = api.FormatWait(pol.WaitExceeds), pol.MaxWorkers
 	for _, p := range cfg.Providers {
 		pp, _ := cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)
-		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image, CredentialSet: p.CredentialSet,
+		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image, CredentialSet: p.Credential != "",
 			IdleTimeout: api.FormatWait(cmp.Or(pp.IdleTimeout, cloud.DefaultIdleTimeout))}
 		if p.Ubicloud != nil {
 			ps.Region = cmp.Or(p.Ubicloud.Location, ubicloud.DefaultLocation)
