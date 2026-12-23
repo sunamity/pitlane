@@ -98,8 +98,10 @@ type Need struct {
 	Mem      int64
 	Requires []string
 	// Overflow: no machine of the org's own is predicted to start it within
-	// scale_up_when_wait_exceeds (api.Job.Overflow).
+	// scale_up_when_wait_exceeds (api.Job.Overflow). OwnWait is how long it would wait for
+	// them; 0 when none of them can run it.
 	Overflow bool
+	OwnWait  time.Duration
 }
 
 // LiveWorker is a worker of the org that is not gone, as the planner sees it.

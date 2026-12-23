@@ -20,7 +20,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/cloud"
-	_ "github.com/sunamity/pitlane/internal/cloud/ubicloud" // the Ubicloud connector
+	"github.com/sunamity/pitlane/internal/cloud/ubicloud" // the Ubicloud connector, registered by its import
 	"github.com/sunamity/pitlane/internal/sched"
 	"github.com/sunamity/pitlane/internal/store"
 )
@@ -231,8 +231,20 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 	if !cs.decidedAt.IsZero() {
 		out.DecidedAt = new(cs.decidedAt.UTC())
 	}
+	pol, _ := cloud.ParsePolicy(cfg) // defaults where the config does not parse; cloud.config_put refuses such
+	out.WaitExceeds, out.MaxWorkers = api.FormatWait(pol.WaitExceeds), pol.MaxWorkers
 	for _, p := range cfg.Providers {
-		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image}
+		pp, _ := cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)
+		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image, CredentialSet: p.CredentialSet,
+			IdleTimeout: api.FormatWait(cmp.Or(pp.IdleTimeout, cloud.DefaultIdleTimeout))}
+		if p.Ubicloud != nil {
+			ps.Region = cmp.Or(p.Ubicloud.Location, ubicloud.DefaultLocation)
+		}
+		for i, w := range out.Workers {
+			if w.Provider == p.Name {
+				out.Workers[i].RemoveAt = removeAt(w, pp, pol)
+			}
+		}
 		for _, w := range ws {
 			if w.Provider == p.Name && w.State != api.WorkerGone {
 				ps.Workers++
@@ -611,7 +623,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 	}
 	for _, st := range plan.Start {
-		if err := s.startWorker(ctx, org, provs[st.Provider], st, release); err != nil {
+		if err := s.startWorker(ctx, org, provs[st.Provider], st, in.Queue, release); err != nil {
 			notes = append(notes, fmt.Sprintf("starting a worker on %s: %v", st.Provider, err))
 			s.backoffProvider(st.Provider, now, err.Error())
 		}
@@ -644,7 +656,7 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 		if j.CancelReq {
 			continue
 		}
-		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Overflow: j.Overflow}
+		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second))}
 		if j.SchedCost != nil {
 			n.CPUs, n.Mem = j.SchedCost.CPUs, j.SchedCost.Memory
 		} else {
@@ -654,6 +666,25 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+// removeAt is when the loop removes w if nothing changes: a starting worker that has not
+// joined by its boot_timeout, an idle one at its idle_timeout (not before min_lifetime). Nil
+// for one that works, drains or is gone.
+func removeAt(w api.CloudWorker, pp cloud.ProviderPolicy, pol cloud.Policy) *time.Time {
+	var t time.Time
+	switch {
+	case w.State == api.WorkerCreating || w.State == api.WorkerStarting:
+		t = w.CreatedAt.Add(cmp.Or(pp.BootTimeout, cloud.DefaultBootTimeout))
+	case w.State == api.WorkerJoined && w.IdleSince != nil:
+		t = w.IdleSince.Add(cmp.Or(pp.IdleTimeout, cloud.DefaultIdleTimeout))
+		if until := w.CreatedAt.Add(pol.MinLifetime); t.Before(until) {
+			t = until
+		}
+	default:
+		return nil
+	}
+	return new(t.UTC())
 }
 
 // medianBoot is the median creation-to-join time of the latest workers, 0 without any.
@@ -686,7 +717,7 @@ func (s *Server) backoffProvider(name string, now time.Time, why string) {
 }
 
 // startWorker records a worker, makes its join code and asks the provider for it.
-func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, st cloud.Start, release string) error {
+func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, st cloud.Start, queue []cloud.Need, release string) error {
 	var r [workerNameRand]byte
 	rand.Read(r[:])
 	const digits = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -697,7 +728,12 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 	now := s.now()
 	w := api.CloudWorker{Name: string(name), Provider: lp.cfg.Name, Size: st.Size.Name, State: api.WorkerCreating,
 		CPUs: st.Size.CPUs, Memory: st.Size.Mem, CostPerHour: st.Size.CostPerHour, CreatedAt: now,
-		Reason: fmt.Sprintf("for %d queued jobs", len(st.Jobs))}
+		Reason: fmt.Sprintf("for %d queued jobs", len(st.Jobs)), Jobs: st.Jobs}
+	for _, n := range queue {
+		if slices.Contains(st.Jobs, n.ID) {
+			w.WaitS = max(w.WaitS, n.OwnWait.Seconds())
+		}
+	}
 	s.cloud.mu.Lock()
 	w.Image = s.cloud.images[lp.cfg.Name].image
 	s.cloud.mu.Unlock()

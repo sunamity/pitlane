@@ -82,7 +82,7 @@ func (s *Store) CloudWorkers(ctx context.Context, org string) ([]api.CloudWorker
 func (t *txn) markCloudWorker(ctx context.Context, org, machine, field string) error {
 	_, err := t.ExecContext(ctx, `UPDATE cloud_workers SET body = json_set(body, '$.'||?, ?)
 		WHERE org = ? AND name = (SELECT cloud_worker FROM machines WHERE org = ? AND name = ? AND cloud_worker != '')
-		AND json_type(body, '$.'||?) IS NULL`, field, t.now.UTC().Format(time.RFC3339Nano), org, org, machine, field)
+		AND coalesce(json_type(body, '$.'||?), 'null') = 'null'`, field, t.now.UTC().Format(time.RFC3339Nano), org, org, machine, field)
 	return err
 }
 

@@ -146,6 +146,11 @@ func TestCloudWorkerLifecycle(t *testing.T) {
 	if len(ws) != 1 || ws[0].Size != "small" || ws[0].State != api.WorkerStarting || !strings.Contains(st.Decision, "starting small on fake1 for 2 jobs") {
 		t.Fatalf("scale-up: %+v", st)
 	}
+	// What the web UI shows: the jobs it is for, when it is given up, the settings in force.
+	if w := ws[0]; len(w.Jobs) != 2 || w.WaitS != 0 || w.RemoveAt == nil || !w.RemoveAt.Equal(w.CreatedAt.Add(cloud.DefaultBootTimeout)) ||
+		st.WaitExceeds != "1h" || st.MaxWorkers != cloud.DefaultMaxWorkers || st.Providers[0].IdleTimeout != "10m" {
+		t.Fatalf("status for the UI: %+v", st)
+	}
 	name := ws[0].Name
 	if !strings.HasPrefix(name, h.srv.cloud.prefix+"w") {
 		t.Fatalf("worker name %q lacks the prefix %q", name, h.srv.cloud.prefix)
@@ -185,7 +190,7 @@ func TestCloudWorkerLifecycle(t *testing.T) {
 		t.Fatal("the worker got no job")
 	}
 	h.clk.Add(5 * time.Second)
-	if w := live(h.tick())[0]; w.FirstLeaseS != 70 || w.IdleSince != nil { // the lease itself, not the next tick
+	if w := live(h.tick())[0]; w.FirstLeaseS != 70 || w.IdleSince != nil || w.RemoveAt != nil { // the lease itself, not the next tick
 		t.Fatalf("first lease: %+v", w)
 	}
 
@@ -216,7 +221,7 @@ func TestCloudIdleScaleDown(t *testing.T) {
 	var jobs []api.Job
 	h.call("GET", "/v1/jobs?state=queued", h.admin, nil, &jobs)
 	h.call("POST", "/v1/jobs/"+jobs[0].ID+"/cancel", h.admin, map[string]any{}, &map[string]any{})
-	if w := live(h.tick())[0]; w.State != api.WorkerJoined || w.IdleSince == nil {
+	if w := live(h.tick())[0]; w.State != api.WorkerJoined || w.IdleSince == nil || w.RemoveAt == nil || !w.RemoveAt.Equal(w.IdleSince.Add(cloud.DefaultIdleTimeout)) {
 		t.Fatalf("idle: %+v", w)
 	}
 	h.clk.Add(cloud.DefaultIdleTimeout)

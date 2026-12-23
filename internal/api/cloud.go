@@ -108,14 +108,24 @@ type CloudWorker struct {
 	// BootS is seconds from its creation to its join, FirstLeaseS to its first job.
 	BootS       float64 `json:"boot_s,omitempty"`
 	FirstLeaseS float64 `json:"first_lease_s,omitempty"`
+	// Jobs are the queued jobs it was started for; WaitS the longest they would have waited for
+	// the org's own machines (0: none of those could run them).
+	Jobs  []string `json:"jobs,omitempty"`
+	WaitS float64  `json:"wait_s,omitempty"`
+	// RemoveAt (cloud.status only) is when the loop removes it if nothing changes: at its
+	// boot_timeout while it has not joined, at its idle_timeout while it is idle.
+	RemoveAt *time.Time `json:"remove_at,omitempty"`
 }
 
 // CloudStatus is cloud.status: the workers (live ones, then recently gone), each provider's bake
 // state, and what the control loop decided last.
 type CloudStatus struct {
-	Enabled   bool             `json:"enabled"`
-	Workers   []CloudWorker    `json:"workers"`
-	Providers []ProviderStatus `json:"providers"`
+	Enabled bool `json:"enabled"`
+	// WaitExceeds and MaxWorkers are the config's, defaults applied.
+	WaitExceeds string           `json:"wait_exceeds"`
+	MaxWorkers  int              `json:"max_workers"`
+	Workers     []CloudWorker    `json:"workers"`
+	Providers   []ProviderStatus `json:"providers"`
 	// Decision is the loop's last answer in words, e.g. "3 jobs need 6 cpus / 12GiB: starting
 	// standard-8 on ubicloud" or "1 job waits; the org's machines start it within scale_up_when_wait_exceeds (1h0m0s)".
 	Decision  string     `json:"decision,omitempty"`
@@ -151,9 +161,12 @@ func (c CloudConfig) WaitExceeds() (time.Duration, error) {
 
 // ProviderStatus is one provider in cloud.status.
 type ProviderStatus struct {
-	Name    string `json:"name"`
-	Kind    string `json:"kind"`
-	Workers int    `json:"workers"`
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	Region        string `json:"region,omitempty"`
+	CredentialSet bool   `json:"credential_set"`
+	IdleTimeout   string `json:"idle_timeout"` // defaults applied
+	Workers       int    `json:"workers"`
 	// Image is the baked image workers boot from now ("" while none is ready); Bake says what
 	// baking does: "", "baking <release> since <time>", or "bake of <release> failed <time>",
 	// with the provider's answer in BakeError.
