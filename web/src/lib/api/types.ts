@@ -504,6 +504,8 @@ export interface CloudWorker {
   id?: string
   image?: string
   state: "creating" | "starting" | "joined" | "draining" | "gone"
+  /** The VM of an image build (bake): it never joins or takes a job, and counts against the caps until it is gone. */
+  bake?: boolean
   /** Why it was started, drained or removed. */
   reason?: string
   /** Why its last lookup or delete at the provider failed; the loop retries each pass. */
