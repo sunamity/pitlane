@@ -198,6 +198,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if s.cloud, err = newCloudState(opts.DataDir); err != nil {
 		return nil, err
 	}
+	s.cloud.started = s.now()
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
 		LogDir:  filepath.Join(opts.DataDir, "logs"),

@@ -113,6 +113,9 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 		if x.LastError != "" && x.State != api.WorkerGone {
 			fmt.Fprintf(a.Stderr, "pitlane: error: worker %s is %s and still costs money; deleting it failed (the server retries): %s\n", x.Name, x.State, x.LastError)
 		}
+		if x.HeldUntil != nil {
+			fmt.Fprintf(a.Stdout, "%s keeps its slot until %s: the provider never confirmed its VM, which may still appear\n", x.Name, x.HeldUntil.Local().Format(time.DateTime))
+		}
 	}
 	return 0
 }
@@ -250,7 +253,7 @@ func (a *App) cloudRemove(ctx context.Context, args []string) int {
 				fmt.Fprintf(a.Stderr, "pitlane: error: %s is drained but not deleted yet (it still costs money; the server retries): %s\n", pos[0], w.LastError)
 				return 1
 			}
-			fmt.Fprintf(a.Stdout, "%s drains: deleted once its jobs end (--force deletes it now)\n", pos[0])
+			fmt.Fprintf(a.Stdout, "%s drains: gone once its jobs end and the provider confirms the delete (--force stops its jobs now)\n", pos[0])
 			return 0
 		}
 	}

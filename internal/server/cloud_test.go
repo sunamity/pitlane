@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -52,6 +53,34 @@ func (h *cloudHarness) tick() api.CloudStatus {
 	var st api.CloudStatus
 	h.call("GET", "/v1/cloud", h.admin, nil, &st)
 	return st
+}
+
+// restartCloud plays a server restart for the control loop: what it held in memory (creates in
+// flight, backoffs, images, connectors) is lost, and it starts now. The records and VMs stay.
+func (h *cloudHarness) restartCloud() {
+	h.srv.cloud.mu.Lock()
+	defer h.srv.cloud.mu.Unlock()
+	h.srv.cloud.reset(h.srv.now())
+}
+
+// setEnabled turns cloud overflow on or off, the config otherwise as it is.
+func (h *cloudHarness) setEnabled(on bool) {
+	h.t.Helper()
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = on
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+}
+
+// bakeWhileOff bakes fake1's image by hand with overflow off, as bakes run only then, waits for
+// the bake, and turns overflow on again.
+func (h *cloudHarness) bakeWhileOff() {
+	h.t.Helper()
+	h.tick() // connects the fake
+	h.setEnabled(false)
+	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.srv.cloud.bg.Wait()
+	h.setEnabled(true)
 }
 
 func (h *cloudHarness) submit(n int, cost api.Cost) { h.submitTimeout(n, cost, "") }
@@ -288,7 +317,8 @@ func TestCloudBootTimeoutOrphansBackoff(t *testing.T) {
 }
 
 // A start without a clear answer (a timeout) keeps the worker's record: the VM may exist. It is
-// given up only once the provider's list has not shown it for creatingGrace.
+// drained once the provider's list has not shown it for creatingGrace, holds its slot until
+// unclearHold, and is given up then.
 func TestCloudUnclearStart(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.tick() // no demand yet: makes the connector
@@ -300,6 +330,11 @@ func TestCloudUnclearStart(t *testing.T) {
 	}
 	name := ws[0].Name
 	h.clk.Add(creatingGrace + time.Second)
+	ws = live(h.tick())
+	if len(ws) != 1 || ws[0].State != api.WorkerDraining || ws[0].HeldUntil == nil || !ws[0].HeldUntil.Equal(ws[0].UnclearAt.Add(unclearHold)) {
+		t.Fatalf("not held after creatingGrace: %+v", ws)
+	}
+	h.clk.Add(unclearHold)
 	for _, w := range h.tick().Workers {
 		if w.Name == name && (w.State != api.WorkerGone || !strings.Contains(w.Reason, "never made it")) {
 			t.Fatalf("a VM the provider never showed: %+v", w)
@@ -375,7 +410,7 @@ func TestCloudOffReconciles(t *testing.T) {
 		texts = append(texts, a.Text)
 	}
 	got := strings.Join(texts, "\n")
-	for _, want := range []string{"deleted worker " + orphan + " on fake1: orphan VM: no worker record owns it", "deleted worker " + name + " on fake1: cloud overflow is off", "deleted network"} {
+	for _, want := range []string{"deleting worker " + orphan + " on fake1: orphan VM: no worker record owns it", "deleting worker " + name + " on fake1: cloud overflow is off", "deleted network"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("actions lack %q:\n%s", want, got)
 		}
@@ -482,8 +517,7 @@ func TestCloudBakedImage(t *testing.T) {
 	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
 		writeDownload(t, h.srv, "v1.2.3", f)
 	}
-	h.tick()
-	h.srv.cloud.bg.Wait()
+	h.bakeWhileOff()
 	if h.fake.Bakes != 1 {
 		t.Fatalf("bakes: %d", h.fake.Bakes)
 	}
@@ -511,8 +545,7 @@ func TestCloudBakeFailureShown(t *testing.T) {
 		writeDownload(t, h.srv, "v1.2.3", f)
 	}
 	h.fake.BakeErr = errors.New("400 InvalidRequest: Validation failed for following fields: billing_info")
-	h.tick()
-	h.srv.cloud.bg.Wait()
+	h.bakeWhileOff()
 	st := h.tick()
 	p := st.Providers[0]
 	if !strings.Contains(p.Bake, "bake of v1.2.3 failed") || !strings.Contains(p.BakeError, "billing_info") {
@@ -533,7 +566,8 @@ func TestCloudBakeShutdown(t *testing.T) {
 		writeDownload(t, h.srv, "v1.2.3", f)
 	}
 	h.fake.BakeHang = true
-	h.tick()
+	h.setEnabled(false)
+	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
 	waitFor(t, func() bool { vms, _ := h.fake.List(context.Background()); return len(vms) == 1 })
 	h.stopRun()
 	select {
@@ -545,7 +579,7 @@ func TestCloudBakeShutdown(t *testing.T) {
 		t.Fatalf("bake VM left behind: %v", vms)
 	}
 	// Stopped, no bake starts any more (an API call that arrives late).
-	if err := h.srv.startBake(api.DefaultOrg, "fake1", h.fake, true); err == nil || !strings.Contains(err.Error(), "stopping") {
+	if err := h.srv.startBake(context.Background(), api.DefaultOrg, api.CloudProvider{Name: "fake1", Kind: cloudtest.Kind}, h.fake); err == nil || !strings.Contains(err.Error(), "stopping") {
 		t.Fatalf("a bake started after shutdown: %v", err)
 	}
 	h.srv.cloud.stopping = false // the rest plays a fresh server
@@ -688,6 +722,11 @@ func TestCloudLateJoinRefused(t *testing.T) {
 // can. A credential is kept only for the same endpoint.
 func TestCloudProviderInUse(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
+	// The Ubicloud provider below lists no VM: removing it or moving it is checked against that.
+	h.srv.cloud.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"items":[]}`)), Request: r}, nil
+	})}
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
 	h.tick()
 	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
@@ -709,6 +748,10 @@ func TestCloudProviderInUse(t *testing.T) {
 	u.Providers[0].Ubicloud.APIURL = "http://elsewhere.example.com"
 	h.fail("PUT", "/v1/cloud/config", h.admin, u, api.CodeBadRequest)
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // A bake while off (made by hand) makes the provider's network again: the loop tidies it again.
 func TestCloudBakeWhileOffTidies(t *testing.T) {
@@ -742,8 +785,7 @@ func TestCloudImageFollowsConfig(t *testing.T) {
 	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
 		writeDownload(t, h.srv, "v1.2.3", f)
 	}
-	h.tick()
-	h.srv.cloud.bg.Wait()
+	h.bakeWhileOff()
 	if st := h.tick(); st.Providers[0].Image == "" {
 		t.Fatalf("no image: %+v", st.Providers)
 	}

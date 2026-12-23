@@ -191,7 +191,7 @@ func TestDecideMaxCPUs(t *testing.T) {
 // a drained empty one is deleted; a reclaimed one drains at once.
 func TestDecideScaleDown(t *testing.T) {
 	w := LiveWorker{Name: "w1", Provider: "ubi", State: api.WorkerJoined, CPUs: 4, Mem: 14 * gib, Labels: []string{"cloud", "ubi"},
-		Created: t0.Add(-time.Hour), IdleSince: t0.Add(-DefaultIdleTimeout)}
+		Created: t0.Add(-time.Hour), IdleSince: t0.Add(-DefaultIdleTimeout), Free: Res{4, 14 * gib}}
 	in := input()
 	in.Workers = []LiveWorker{w}
 	if p := Decide(in); len(p.Drain) != 1 {
@@ -212,6 +212,11 @@ func TestDecideScaleDown(t *testing.T) {
 	if p := Decide(in); len(p.Drain) != 0 {
 		t.Fatalf("drained while demand waits that it could take: %+v", p)
 	}
+	in.Workers[0].Free = Res{} // paused: it takes no job, so demand does not keep it
+	if p := Decide(in); len(p.Drain) != 1 {
+		t.Fatalf("a paused idle worker kept for demand: %+v", p)
+	}
+	in.Workers[0].Free = w.Free
 	in.Queue = nil
 	in.Workers[0].State = api.WorkerDraining
 	if p := Decide(in); len(p.Delete) != 1 {

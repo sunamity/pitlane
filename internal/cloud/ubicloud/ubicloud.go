@@ -179,7 +179,9 @@ func state(s string) string {
 		return cloud.StateRunning
 	case "stopped":
 		return cloud.StateStopped
-	case "deleting", "destroying", "destroyed":
+	case "deleting", "destroying":
+		return cloud.StateDeleting
+	case "destroyed":
 		return cloud.StateGone
 	case "failed":
 		return cloud.StateFailed
@@ -235,7 +237,8 @@ func (c *Conn) do(ctx context.Context, method, path string, in, out any) error {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("ubicloud: %s %s: %w", method, path, err) // the server scrubs what it keeps
+		// A transport error can quote the request (a redirect's URL, say): scrubbed of the token.
+		return errors.New(cloud.Scrub(fmt.Sprintf("ubicloud: %s %s: %v", method, path, err), c.token))
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -269,9 +272,7 @@ func (c *Conn) do(ctx context.Context, method, path string, in, out any) error {
 func (c *Conn) network(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.subnet != "" {
-		return c.subnet, nil
-	}
+	// Checked again on every create (one request): its firewall may have been changed meanwhile.
 	var ps struct {
 		ID        string `json:"id"`
 		Firewalls []struct {
@@ -499,7 +500,7 @@ func (c *Conn) Bake(ctx context.Context, release, script string) (string, error)
 		switch st.State {
 		case cloud.StateStopped:
 			done = true
-		case cloud.StateGone, cloud.StateFailed:
+		case cloud.StateGone, cloud.StateDeleting, cloud.StateFailed:
 			return "", fmt.Errorf("bake VM %s is %s", name, st.State)
 		}
 	}

@@ -108,7 +108,7 @@ func testHostStats(t *testing.T, e *env) {
 	// A sample older than a minute is stale: shown as such, and it holds nothing back. The
 	// claim that saw it holding a job back rechecks when it goes stale.
 	j4 := e.submit("unit")
-	c, err := e.s.Claim(e.ctx, org, m)
+	c, err := e.s.Claim(e.ctx, org, m, time.Time{})
 	e.must(err)
 	if c.Lease != nil || c.Recheck.IsZero() || c.Recheck.After(e.clock.Now().Add(api.HostStatsStale)) {
 		t.Fatalf("claim on a full host: lease %+v, recheck %s", c.Lease, c.Recheck)

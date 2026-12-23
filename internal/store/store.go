@@ -120,7 +120,9 @@ type Store interface {
 	ReadLog(ctx context.Context, org, id string, offset, max int64) ([]byte, api.Job, int64, error)
 
 	// Machine protocol. Claim asks the scheduler for a job for machine.
-	Claim(ctx context.Context, org, machine string) (Claimed, error)
+	// Claim leases machine a job. A machine that joined after joinedBy (not zero) is another
+	// one under the same name than the caller authenticated as: it gets nothing.
+	Claim(ctx context.Context, org, machine string, joinedBy time.Time) (Claimed, error)
 	// AppendLog stores attempt log bytes at offset and extends the lease: the job's heartbeat.
 	// mem is the memory the job's containers use now (0: not measured), phase what the attempt
 	// does now (api.Phase*; "": not reported; a change emits job.phase). The reply says whether
@@ -344,7 +346,9 @@ type Store interface {
 	// machine and the machine's jobs afresh in its transaction and refuses a step that no longer
 	// fits (conflict). The record is returned as it is after the step, or as it is on refusal.
 	CloudConfig(ctx context.Context, org string) (api.CloudConfig, error)
-	PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string, check func(old api.CloudConfig, live []api.CloudWorker) error) error
+	// PutCloudConfig writes c, or what prepare (if any) makes of it given the stored config and
+	// the workers not gone, in the same transaction; prepare's error refuses the write.
+	PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string, prepare func(old api.CloudConfig, live []api.CloudWorker) (api.CloudConfig, error)) (api.CloudConfig, error)
 	CloudWorkers(ctx context.Context, org string) ([]api.CloudWorker, error)
 	CreateCloudWorker(ctx context.Context, org string, w api.CloudWorker, admit func(c api.CloudConfig, live []api.CloudWorker) error) error
 	CloudWorkerStep(ctx context.Context, org, name string, st WorkerStep) (api.CloudWorker, error)

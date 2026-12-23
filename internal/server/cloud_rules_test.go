@@ -1,0 +1,218 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/cloud"
+	"github.com/sunamity/pitlane/internal/cloud/cloudtest"
+)
+
+// Two providers on one account would each take the other's VMs for orphans: refused.
+func TestCloudOneProviderPerAccount(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	u := func(name string) api.CloudProvider {
+		return api.CloudProvider{Name: name, Kind: "ubicloud", Credential: "tok", Ubicloud: &api.UbicloudConfig{ProjectID: "pj1"}}
+	}
+	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), u("b")}}, api.CodeConflict)
+	if !strings.Contains(e.Message, "same ubicloud account") {
+		t.Fatalf("refusal: %+v", e)
+	}
+	b := u("b")
+	b.Ubicloud.Location = "eu-north-h1" // another location is another account
+	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, &api.CloudConfig{})
+}
+
+// A cap is not lowered below the workers there, nor overflow turned on with such caps; turning
+// it off always works, whatever is stuck, draining or being made: it is the emergency stop.
+func TestCloudCapsAndEmergencyStop(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{MaxWorkers: 3, Enabled: true, Providers: []api.CloudProvider{{Name: "fake1",
+		Kind: cloudtest.Kind, Credential: "cred-" + t.Name(), Sizes: []api.CloudSize{{Name: "small"}}}}})
+	h.submit(2, api.Cost{CPUs: 2, Memory: "1GiB"})
+	if ws := live(h.tick()); len(ws) != 2 {
+		t.Fatalf("workers: %+v", ws)
+	}
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	low := cfg
+	low.MaxWorkers = 1
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &api.CloudConfig{}) // the caps as they are: fine
+	e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, low, api.CodeConflict)
+	if !strings.Contains(e.Message, "below the 2 cloud workers") || !strings.Contains(e.Next, "remove workers first") {
+		t.Fatalf("lowering max_workers: %+v", e)
+	}
+	low = cfg
+	low.Providers = append([]api.CloudProvider(nil), cfg.Providers...)
+	low.Providers[0].MaxCPUs = 2
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, low, api.CodeConflict); !strings.Contains(e.Message, "max_cpus 2 is below") {
+		t.Fatalf("lowering max_cpus: %+v", e)
+	}
+
+	// One worker stuck (its delete fails), one being made (its create hangs): off still works.
+	h.fake.FailDestroy(errors.New("delete refused for now"))
+	release := make(chan struct{})
+	h.fake.SetHook(func(op, arg string) {
+		if op == "provision" {
+			<-release
+		}
+	})
+	h.submit(1, api.Cost{CPUs: 2, Memory: "1GiB"})
+	h.clk.Add(3 * time.Minute) // past the scale-up cooldown
+	done := make(chan struct{})
+	go func() { defer close(done); h.srv.cloudTick(context.Background(), api.DefaultOrg) }()
+	waitFor(t, func() bool {
+		h.srv.cloud.mu.Lock()
+		defer h.srv.cloud.mu.Unlock()
+		return len(h.srv.cloud.creates) == 1
+	})
+	off := cfg
+	off.Enabled, off.MaxWorkers = false, 1
+	off.Providers = append([]api.CloudProvider(nil), cfg.Providers...)
+	off.Providers[0].MaxCPUs = 2
+	h.call("PUT", "/v1/cloud/config", h.admin, off, &api.CloudConfig{})
+	close(release)
+	<-done
+	h.fake.SetHook(nil)
+	st := h.tick()
+	if len(live(st)) != 3 {
+		t.Fatalf("off with a failing delete: %+v", st.Workers)
+	}
+	for _, w := range live(st) {
+		if w.State != api.WorkerDraining {
+			t.Fatalf("off: %s is %s", w.Name, w.State)
+		}
+	}
+	// On again with caps below what is still there: refused.
+	on := off
+	on.Enabled = true
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, on, api.CodeConflict); !strings.Contains(e.Message, "below") {
+		t.Fatalf("on with low caps: %+v", e)
+	}
+	h.fake.FailDestroy(nil)
+	h.tick()
+	if ws := live(h.tick()); len(ws) != 0 || len(h.fake.Live()) != 0 {
+		t.Fatalf("after the deletes work again: %+v %v", ws, h.fake.Live())
+	}
+	h.call("PUT", "/v1/cloud/config", h.admin, on, &api.CloudConfig{})
+}
+
+// A delete the provider runs a while is no proof: the worker stays draining, holding its slot,
+// until the provider shows the VM gone.
+func TestCloudSlowDelete(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	name := live(h.tick())[0].Name
+	h.fake.SlowDelete(3)
+	var st api.CloudStatus
+	h.call("POST", "/v1/cloud/workers/remove", h.admin, api.CloudRemoveRequest{Name: name}, &st)
+	if ws := live(st); len(ws) != 1 || ws[0].State != api.WorkerDraining {
+		t.Fatalf("after the delete call: %+v", ws)
+	}
+	if vm := h.fake.Live()[name]; vm.State != cloud.StateDeleting {
+		t.Fatalf("VM: %+v", vm)
+	}
+	for range 3 {
+		st = h.tick()
+	}
+	if ws := live(st); len(ws) != 0 || len(h.fake.Live()) != 0 {
+		t.Fatalf("after the provider deleted it: %+v %v", ws, h.fake.Live())
+	}
+}
+
+// The server dies while the provider makes a VM: the record stays creating, without an id. After
+// the restart it holds its slot, the VM that appears late is found by name and deleted, and
+// only then the worker is gone.
+func TestCloudRestartMidCreate(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{MaxWorkers: 1, Enabled: true,
+		Providers: []api.CloudProvider{{Name: "fake1", Kind: cloudtest.Kind, Credential: "cred-" + t.Name()}}})
+	h.tick()
+	h.fake.Late(8) // appears only after a few lists
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	ws := live(h.tick())
+	if len(ws) != 1 || ws[0].ID != "" {
+		t.Fatalf("after the lost answer: %+v", ws)
+	}
+	name := ws[0].Name
+	// As if it had died before noting the answer: nothing of the create is left in memory.
+	h.restartCloud()
+	h.clk.Add(creatingGrace + time.Second)
+	st := h.tick()
+	w := live(st)[0]
+	if w.State != api.WorkerDraining || w.HeldUntil == nil || w.HeldUntil.Before(h.clk.Now().Add(10*time.Minute)) {
+		t.Fatalf("not held after the restart: %+v", w)
+	}
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	if ws := live(h.tick()); len(ws) != 1 {
+		t.Fatalf("a held slot was taken: %+v", ws)
+	}
+	// Gone only once the VM that appeared late is deleted.
+	gone := false
+	for range 20 {
+		st = h.tick()
+		for _, w := range st.Workers {
+			gone = gone || w.Name == name && w.State == api.WorkerGone
+		}
+		if gone {
+			break
+		}
+	}
+	deleted := false
+	for _, a := range st.Actions {
+		deleted = deleted || strings.HasPrefix(a.Text, "deleting worker "+name)
+	}
+	if _, left := h.fake.Live()[name]; !gone || !deleted || left {
+		t.Fatalf("gone %v, deleted %v, VMs %v", gone, deleted, h.fake.Live())
+	}
+}
+
+// An orphan of a size the kind does not know counts as its largest against max_cpus.
+func TestCloudOrphanUnknownSize(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick()
+	h.fake.FailDestroy(errors.New("not now"))
+	h.fake.Add(h.srv.cloud.prefix + "wmystery")
+	ws := live(h.tick())
+	if len(ws) != 1 || ws[0].CPUs != 8 {
+		t.Fatalf("orphan: %+v", ws)
+	}
+}
+
+// A bake VM has no worker record: a bake starts only while overflow is off and no cloud worker
+// is left, and overflow is not turned on while one runs.
+func TestCloudBakeOnlyWhileOff(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.tick()
+	if h.fake.Bakes != 0 {
+		t.Fatalf("baked while on: %d", h.fake.Bakes)
+	}
+	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "overflow is on") {
+		t.Fatalf("bake while on: %+v", e)
+	}
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.tick()
+	h.fake.FailDestroy(errors.New("not now"))
+	h.setEnabled(false)
+	h.tick()
+	if e, _ := h.fail("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, api.CodeBadRequest); !strings.Contains(e.Message, "not gone yet") {
+		t.Fatalf("bake with a worker left: %+v", e)
+	}
+	h.fake.FailDestroy(nil)
+	h.tick()
+	h.fake.BakeHang = true
+	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = true
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, cfg, api.CodeConflict); !strings.Contains(e.Message, "a bake runs") {
+		t.Fatalf("on while baking: %+v", e)
+	}
+	h.stopRun() // ends the hanging bake
+}

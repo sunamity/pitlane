@@ -15,7 +15,7 @@ import (
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, error) {
+func (s *Store) Claim(ctx context.Context, org, machine string, joinedBy time.Time) (store.Claimed, error) {
 	var out store.Claimed
 	err := s.tx(ctx, func(t *txn) error {
 		seen, err := machinesSeen(ctx, t, org)
@@ -25,6 +25,10 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		m, ok := seen[machine]
 		if !ok {
 			return notFound("machine", machine, "pitlane machine join")
+		}
+		if !joinedBy.IsZero() && m.joined.After(joinedBy) {
+			// Removed and joined anew while the caller's poll was open: the caller is the old one.
+			return api.E(api.CodeUnauthorized, "pitlane machine join", "machine %s joined anew; this poll was the one before", machine)
 		}
 		if m.state != sched.Active {
 			return nil // drained or paused: it waits for a change of state

@@ -78,12 +78,13 @@ type fairRow struct {
 // seenRow is a machine's state and last call, read fresh for every decision (calls are not
 // scheduling changes, but they decide whether the machine is online).
 type seenRow struct {
-	state string
-	last  time.Time
+	state  string
+	last   time.Time
+	joined time.Time
 }
 
 func machinesSeen(ctx context.Context, q querier, org string) (map[string]seenRow, error) {
-	rows, err := q.QueryContext(ctx, `SELECT name, state, last_seen FROM machines WHERE org = ?`, org)
+	rows, err := q.QueryContext(ctx, `SELECT name, state, last_seen, joined_at FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, err
 	}
@@ -92,11 +93,11 @@ func machinesSeen(ctx context.Context, q querier, org string) (map[string]seenRo
 	for rows.Next() {
 		var name string
 		var r seenRow
-		var last int64
-		if err := rows.Scan(&name, &r.state, &last); err != nil {
+		var last, joined int64
+		if err := rows.Scan(&name, &r.state, &last, &joined); err != nil {
 			return nil, err
 		}
-		r.last = fromMs(last)
+		r.last, r.joined = fromMs(last), fromMs(joined)
 		out[name] = r
 	}
 	return out, rows.Err()

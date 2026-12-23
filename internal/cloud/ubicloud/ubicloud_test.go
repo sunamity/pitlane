@@ -402,3 +402,31 @@ func TestCheckAPIURL(t *testing.T) {
 		}
 	}
 }
+
+type failingTransport struct{ err error }
+
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+// A transport error that quotes the token (a proxy's answer, say) reaches no log or status with it.
+func TestTransportErrorScrubbed(t *testing.T) {
+	const token = "ubicloud-secret-token-1234"
+	p, err := New(cloud.Config{Provider: api.CloudProvider{Name: "ubi", Kind: Kind, Ubicloud: &api.UbicloudConfig{ProjectID: "pj1"}},
+		Credential: token, Prefix: "pitlane-abc123-",
+		HTTP: &http.Client{Transport: failingTransport{errors.New("proxy refused Authorization: Bearer " + token)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.List(context.Background())
+	if err == nil || strings.Contains(err.Error(), token) {
+		t.Fatalf("error: %v", err)
+	}
+}
+
+// A VM being deleted is still there, and billed: deleting, not gone.
+func TestDeletingIsNotGone(t *testing.T) {
+	for state, want := range map[string]string{"deleting": cloud.StateDeleting, "destroying": cloud.StateDeleting, "destroyed": cloud.StateGone} {
+		if got := (vm{State: state}).worker().State; got != want {
+			t.Errorf("%s: %s, want %s", state, got, want)
+		}
+	}
+}

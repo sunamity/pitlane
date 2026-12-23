@@ -124,6 +124,10 @@ type CloudWorker struct {
 	// RemoveAt (cloud.status only) is when the loop removes it if nothing changes: at its
 	// boot_timeout while it has not joined, at its idle_timeout while it is idle.
 	RemoveAt *time.Time `json:"remove_at,omitempty"`
+	// HeldUntil (cloud.status only): the provider never confirmed its VM (its create had no
+	// clear answer, or the server restarted during it). Until then a VM may still appear, so
+	// the worker keeps its slot in the caps, and it is only taken for gone after.
+	HeldUntil *time.Time `json:"held_until,omitempty"`
 }
 
 // CloudStatus is cloud.status: the workers (live ones, then recently gone), each provider's bake

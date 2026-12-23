@@ -286,8 +286,12 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
           <span className="text-xs text-st-failed" title={w.last_error}>
             Not deleted yet, still billed: {w.last_error}. Retried each pass.
           </span>
+        ) : w.held_until ? (
+          <span className="text-xs text-muted-foreground">
+            Keeps its slot until <span className="tabular">{clock(w.held_until)}</span>: the provider never confirmed its VM, which may still appear
+          </span>
         ) : (
-          <span className="text-xs text-muted-foreground">Deleted once its jobs end{w.reason ? ` (${w.reason})` : ""}</span>
+          <span className="text-xs text-muted-foreground">Gone once its jobs end and the provider confirms the delete{w.reason ? ` (${w.reason})` : ""}</span>
         )
       ) : running.length > 0 || !m?.online ? (
         <span className="text-xs text-muted-foreground">{m && !m.online ? "Its agent is offline" : "The idle countdown starts when its jobs end"}</span>

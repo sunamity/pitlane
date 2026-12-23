@@ -32,7 +32,7 @@ func testClaimConcurrent(t *testing.T, e *env) {
 			go func() {
 				defer wg.Done()
 				for {
-					c, err := e.s.Claim(e.ctx, org, m)
+					c, err := e.s.Claim(e.ctx, org, m, time.Time{})
 					l := c.Lease
 					if err != nil {
 						t.Error(err)
@@ -112,7 +112,7 @@ func testClaimRules(t *testing.T, e *env) {
 	if l := e.claim(big); l != nil && l.HeartbeatMs != 3000 {
 		t.Fatalf("heartbeat: %+v", l)
 	}
-	_, err = e.s.Claim(e.ctx, org, "ghost")
+	_, err = e.s.Claim(e.ctx, org, "ghost", time.Time{})
 	e.wantCode(err, api.CodeNotFound)
 }
 
@@ -396,5 +396,24 @@ func testReservation(t *testing.T, e *env) {
 	finish(running[0]) // m1: 4 of 8 busy: the big job fits
 	if l := e.claim(m1); l == nil || l.JobID != big.ID {
 		t.Fatalf("m1 takes the big job once it fits: %+v", l)
+	}
+}
+
+// A lease poll authenticated before its machine joined anew (removed, then joined again under
+// the same name) is the old machine's: refused, so no job goes to an agent that is gone.
+func testClaimAfterRejoin(t *testing.T, e *env) {
+	e.project()
+	e.submit("unit", handoff)
+	m := e.join("m0", 8, "16GiB")
+	polled := e.clock.Now()
+	e.clock.Advance(time.Second)
+	e.must(e.s.RemoveMachine(e.ctx, org, m, "admin"))
+	e.join("m0", 8, "16GiB")
+	if _, err := e.s.Claim(e.ctx, org, m, polled); !api.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("a poll from before the new join: %v", err)
+	}
+	c, err := e.s.Claim(e.ctx, org, m, e.clock.Now())
+	if err != nil || c.Lease == nil {
+		t.Fatalf("a poll of the new machine: %+v %v", c, err)
 	}
 }

@@ -43,10 +43,61 @@ type Fake struct {
 	destroyErr error // every Destroy fails with it while set (FailDestroy)
 	listErr    error // every List fails with it while set (FailList)
 	unclear    bool  // the next Provision makes the VM but answers with an error (Unclear)
+	late       int   // the next Provision answers unclearly and makes its VM only after this many lists (Late)
+	pending    []pendingVM
+	slowDelete int            // a Destroy leaves the VM deleting for this many looks (SlowDelete)
+	deleting   map[string]int // id -> looks left before a deleting VM is gone
 	// Hook, when set, runs before each call (op provision, status, list, destroy; arg the name
 	// or id asked for) and once more after Provision made the VM (provisioned, its name),
 	// outside the fake's lock: a test does something there, as if the provider were slow.
 	Hook func(op, arg string)
+}
+
+type pendingVM struct {
+	spec  cloud.WorkerSpec
+	lists int
+}
+
+// Late makes the next Provision answer with a timeout without a VM; the VM appears after the
+// provider was listed lists times, as a create the provider finishes late.
+func (f *Fake) Late(lists int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.late = lists
+}
+
+// SlowDelete makes every Destroy leave its VM deleting (still there) for looks further Status
+// or List calls; 0 deletes at once again.
+func (f *Fake) SlowDelete(looks int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.slowDelete = looks
+}
+
+// look ages deleting VMs and late creates by one look; with f.mu held.
+func (f *Fake) look(list bool) {
+	for id, n := range f.deleting {
+		if n <= 1 {
+			delete(f.deleting, id)
+			delete(f.workers, id)
+		} else {
+			f.deleting[id] = n - 1
+		}
+	}
+	if !list {
+		return
+	}
+	var keep []pendingVM
+	for _, p := range f.pending {
+		if p.lists--; p.lists > 0 {
+			keep = append(keep, p)
+			continue
+		}
+		f.n++
+		w := &cloud.Worker{ID: fmt.Sprintf("vm%d", f.n), Name: p.spec.Name, Size: p.spec.Size, State: cloud.StateStarting}
+		f.workers[w.ID], f.scripts[w.ID], f.images[w.ID] = w, p.spec.Script, p.spec.Image
+	}
+	f.pending = keep
 }
 
 // FailDestroy makes every Destroy fail with err from now on; nil ends that.
@@ -146,6 +197,11 @@ func (f *Fake) provision(s cloud.WorkerSpec) (cloud.Worker, error) {
 		f.FailNext = nil
 		return cloud.Worker{}, err
 	}
+	if f.late > 0 {
+		f.pending = append(f.pending, pendingVM{s, f.late})
+		f.late = 0
+		return cloud.Worker{}, fmt.Errorf("provision %s: %w", s.Name, context.DeadlineExceeded)
+	}
 	if !strings.HasPrefix(s.Name, f.Prefix) {
 		return cloud.Worker{}, fmt.Errorf("name %q lacks prefix %q", s.Name, f.Prefix)
 	}
@@ -162,6 +218,7 @@ func (f *Fake) Status(ctx context.Context, id string) (cloud.Worker, error) {
 	f.hook("status", id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.look(false)
 	if w, ok := f.workers[id]; ok {
 		return *w, nil
 	}
@@ -177,6 +234,7 @@ func (f *Fake) List(ctx context.Context) ([]cloud.Worker, error) {
 	f.hook("list", "")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.look(true)
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -195,6 +253,16 @@ func (f *Fake) Destroy(ctx context.Context, id string) error {
 	defer f.mu.Unlock()
 	if f.destroyErr != nil {
 		return f.destroyErr
+	}
+	if w, ok := f.workers[id]; ok && f.slowDelete > 0 {
+		if _, already := f.deleting[id]; !already {
+			if f.deleting == nil {
+				f.deleting = map[string]int{}
+			}
+			f.deleting[id] = f.slowDelete
+		}
+		w.State = cloud.StateDeleting
+		return nil
 	}
 	delete(f.workers, id)
 	return nil

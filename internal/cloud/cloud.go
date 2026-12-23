@@ -46,7 +46,8 @@ const (
 	StateStarting = "starting" // being created or booting
 	StateRunning  = "running"
 	StateStopped  = "stopped"
-	StateGone     = "gone" // deleted, or being deleted
+	StateDeleting = "deleting" // being deleted: still there, and still billed
+	StateGone     = "gone"     // deleted
 	StateFailed   = "failed"
 )
 

@@ -39,10 +39,17 @@ func overflowAfter(ctx context.Context, q querier, org string) (time.Duration, e
 	return d, nil
 }
 
-func (s *Store) PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string, check func(api.CloudConfig, []api.CloudWorker) error) error {
-	return s.tx(ctx, func(t *txn) error {
-		if err := t.checkCloud(ctx, org, check); err != nil {
-			return err
+func (s *Store) PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string, prepare func(api.CloudConfig, []api.CloudWorker) (api.CloudConfig, error)) (api.CloudConfig, error) {
+	err := s.tx(ctx, func(t *txn) error {
+		if prepare != nil {
+			err := t.checkCloud(ctx, org, func(old api.CloudConfig, live []api.CloudWorker) error {
+				var err error
+				c, err = prepare(old, live)
+				return err
+			})
+			if err != nil {
+				return err
+			}
 		}
 		t.sched = true // the scheduler's OverflowAfter
 		if _, err := t.ExecContext(ctx, `INSERT INTO cloud_config (org, body) VALUES (?, ?)
@@ -56,6 +63,7 @@ func (s *Store) PutCloudConfig(ctx context.Context, org string, c api.CloudConfi
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvCloudConfigChanged, Actor: actor,
 			Data: map[string]any{"enabled": c.Enabled, "providers": names}})
 	})
+	return c, err
 }
 
 func (s *Store) CloudWorkers(ctx context.Context, org string) ([]api.CloudWorker, error) {

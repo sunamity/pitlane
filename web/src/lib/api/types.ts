@@ -527,6 +527,8 @@ export interface CloudWorker {
   wait_s?: number
   /** When the loop deletes it: not joined by then (starting), or idle until then. */
   remove_at?: string
+  /** The provider never confirmed its VM: it keeps its slot until then, as one may still appear. */
+  held_until?: string
 }
 
 export interface CloudProviderStatus {
