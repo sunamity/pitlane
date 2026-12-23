@@ -438,6 +438,54 @@ func TestCloudBakeFailureShown(t *testing.T) {
 	}
 }
 
+// Shutdown does not wait for a running bake: it ends it, and the bake deletes its VM. A bake VM
+// a killed server left behind is deleted as an orphan.
+func TestCloudBakeShutdown(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.tick() // connects the fake; a "test" server bakes nothing
+	h.srv.opts.Version = "v1.2.3"
+	for _, f := range []string{"pitlane-linux-amd64", "pitlane-base-linux-amd64.tar", "SHA256SUMS", "SHA256SUMS.sig"} {
+		writeDownload(t, h.srv, "v1.2.3", f)
+	}
+	h.fake.BakeHang = true
+	h.tick()
+	waitFor(t, func() bool { vms, _ := h.fake.List(context.Background()); return len(vms) == 1 })
+	h.stopRun()
+	select {
+	case <-h.stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown still waits for the bake")
+	}
+	if vms, _ := h.fake.List(context.Background()); len(vms) != 0 {
+		t.Fatalf("bake VM left behind: %v", vms)
+	}
+
+	// A bake VM no running bake owns (its server was killed) is deleted.
+	if _, err := h.fake.Provision(context.Background(), cloud.WorkerSpec{Name: h.fake.Prefix + cloud.BakeTag + "old", Size: "bake"}); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.BakeHang = false
+	h.srv.cloud.bakes = map[string]*bake{} // a fresh server
+	h.tick()
+	vms, _ := h.fake.List(context.Background())
+	for _, vm := range vms {
+		if strings.HasSuffix(vm.Name, cloud.BakeTag+"old") {
+			t.Fatalf("orphan bake VM kept: %v", vms)
+		}
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for range 500 {
+		if ok() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out")
+}
+
 func writeDownload(t *testing.T, s *Server, version, name string) {
 	t.Helper()
 	dir := filepath.Join(s.opts.DownloadsDir, version)

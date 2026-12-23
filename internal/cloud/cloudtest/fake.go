@@ -38,6 +38,7 @@ type Fake struct {
 	Baked    map[string]bool // releases with a ready image
 	Bakes    int
 	BakeErr  error
+	BakeHang bool // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
 }
 
 var (
@@ -126,6 +127,18 @@ func (f *Fake) Image(ctx context.Context, release string) (string, error) {
 }
 
 func (f *Fake) Bake(ctx context.Context, release, script string) (string, error) {
+	f.mu.Lock()
+	hang := f.BakeHang
+	f.mu.Unlock()
+	if hang {
+		vm, err := f.Provision(ctx, cloud.WorkerSpec{Name: f.Prefix + cloud.BakeTag + release, Size: "bake", Script: script})
+		if err != nil {
+			return "", err
+		}
+		<-ctx.Done()
+		f.Destroy(context.Background(), vm.ID)
+		return "", ctx.Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Bakes++

@@ -62,6 +62,10 @@ type cloudState struct {
 	notes     []string
 	bg        sync.WaitGroup
 	every     time.Duration
+	// life ends when the server stops (stop): background work such as a bake runs under it, so
+	// shutdown does not wait for it.
+	life context.Context
+	stop context.CancelFunc
 }
 
 type cloudConn struct {
@@ -97,9 +101,10 @@ func newCloudState(dataDir string) (*cloudState, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256(append([]byte("pitlane cloud prefix "), key...))
+	life, stop := context.WithCancel(context.Background())
 	return &cloudState{gcm: gcm, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-",
 		conns: map[string]cloudConn{}, backoff: map[string]backoff{}, bakes: map[string]*bake{}, images: map[string]readyImage{},
-		every: cloudEvery}, nil
+		every: cloudEvery, life: life, stop: stop}, nil
 }
 
 // seal encrypts a credential for org's provider; open reverses it.
@@ -338,11 +343,13 @@ func (s *Server) cloudConn(org string, p api.CloudProvider) (cloud.Provider, err
 	return conn, nil
 }
 
-// runCloud runs the control loop until ctx is done.
+// runCloud runs the control loop until ctx is done, then stops the background work (a bake
+// deletes its VM) and waits for it.
 func (s *Server) runCloud(ctx context.Context) {
 	t := time.NewTicker(s.cloud.every)
 	defer t.Stop()
 	defer s.cloud.bg.Wait()
+	defer s.cloud.stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -494,10 +501,15 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 		live = append(live, w)
 	}
-	// Orphans: a VM with this server's prefix and no live record (a bake VM is the bake's).
+	// Orphans: a VM with this server's prefix and no live record. A bake VM belongs to a running
+	// bake; one left by a server that was killed mid-bake is an orphan too.
 	for _, lp := range provs {
+		s.cloud.mu.Lock()
+		b := s.cloud.bakes[lp.cfg.Name]
+		baking := b != nil && b.running
+		s.cloud.mu.Unlock()
 		for name, vm := range lp.vms {
-			if known[name] || strings.HasPrefix(name, s.cloud.prefix+cloud.BakeTag) || vm.State == cloud.StateGone {
+			if known[name] || baking && strings.HasPrefix(name, s.cloud.prefix+cloud.BakeTag) || vm.State == cloud.StateGone {
 				continue
 			}
 			s.log.Warn("cloud: deleting a VM no worker record knows", "provider", lp.cfg.Name, "vm", name)
@@ -807,7 +819,7 @@ func (s *Server) startBake(org, provider string, conn cloud.Provider, force bool
 	cs.bg.Add(1)
 	go func() {
 		defer cs.bg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), bakeTimeout)
+		ctx, cancel := context.WithTimeout(cs.life, bakeTimeout)
 		defer cancel()
 		s.log.Info("cloud: baking the worker image", "provider", provider, "release", release)
 		img, err := baker.Bake(ctx, release, script)
