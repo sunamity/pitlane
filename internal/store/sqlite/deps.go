@@ -311,19 +311,23 @@ func withDeps(ctx context.Context, q querier, org string, issues []api.Issue) er
 	if len(issues) == 0 {
 		return nil
 	}
+	type ref struct {
+		P string `json:"p"`
+		N int    `json:"n"`
+	}
 	at := map[string]int{}
-	var ids []string
+	var refs []ref
 	for i, is := range issues {
-		id := fmt.Sprintf("%s/%d", is.Project, is.Number) // project names hold no "/"
-		at[id] = i
-		ids = append(ids, id)
+		at[fmt.Sprintf("%s/%d", is.Project, is.Number)] = i // project names hold no "/"
+		refs = append(refs, ref{is.Project, is.Number})
 	}
 	for _, blockedBy := range []bool{true, false} {
-		mine := "d.project || '/' || d.number"
+		mine := "(d.project, d.number)"
 		if !blockedBy {
-			mine = "d.blocker_project || '/' || d.blocker_number"
+			mine = "(d.blocker_project, d.blocker_number)"
 		}
-		deps, err := issueDeps(ctx, q, blockedBy, `d.org = ? AND `+mine+` IN (SELECT value FROM json_each(?))`, org, toJSON(ids))
+		// A row value against the indexed columns: one index lookup per issue, not a scan of the org.
+		deps, err := issueDeps(ctx, q, blockedBy, `d.org = ? AND `+mine+` IN (SELECT json_extract(value, '$.p'), json_extract(value, '$.n') FROM json_each(?))`, org, toJSON(refs))
 		if err != nil {
 			return err
 		}

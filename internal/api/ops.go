@@ -18,9 +18,11 @@ type Op struct {
 	Summary string // one line, written for agents
 	In      any    // zero value of the JSON body type (POST/PUT), or nil
 	Query   []Param
-	Out     any    // zero value of the JSON result type, or nil for 204
-	Body    string // "json" (default), "raw" (bytes in or out), "sse"
-	MCP     bool   // exposed as an MCP tool (machine protocol and raw uploads are not)
+	// Required: query params the op refuses without (path params are always required).
+	Required []string
+	Out      any    // zero value of the JSON result type, or nil for 204
+	Body     string // "json" (default), "raw" (bytes in or out), "sse"
+	MCP      bool   // exposed as an MCP tool (machine protocol and raw uploads are not)
 	// People: only a person's web session may call it (the UI's login or an authenticating
 	// proxy), never a bearer token, which an agent may hold whatever its scope. Never an MCP tool.
 	People bool
@@ -136,7 +138,7 @@ var Ops = []Op{
 	{Name: "issues.link", Method: "POST", Path: "/v1/issues/{key}/links", Scope: ScopeSubmit, Summary: "Link an issue to a pull request (pr:<number>), a branch (branch:<name>), a job of its project (its id) or an approval (its subject). A link that exists already is returned as it is. The sync links pull requests that mention the id (title, description or head branch) by itself, and on a merge into the default branch closes the issue when one says \"Fixes WEB-12\" (fix, close, resolve and their forms) or has the id in its branch.", Query: []Param{pathIssue}, In: IssueLinkRequest{}, Out: IssueLink{}, MCP: true},
 	{Name: "issues.unlink", Method: "DELETE", Path: "/v1/issues/{key}/links", Scope: ScopeSubmit, Summary: "Remove a link of an issue (not_found when it has none such).", Query: []Param{pathIssue, {"kind", "string", "pr, branch, job or approval"}, {"ref", "string", "pr:<number>, branch:<name>, a job id or an approval subject"}}, MCP: true},
 	{Name: "issues.block", Method: "POST", Path: "/v1/issues/{key}/blocked_by", Scope: ScopeSubmit, Summary: "Record that an issue is blocked by another issue of the same project (it waits for it). Refused (conflict) when it would make a loop, directly or through other issues; the message shows the loop. A dependency that exists already is kept as it is. Blocked is derived, never a status: a done or cancelled blocker no longer blocks, and when a todo issue's last open blocker closes or is removed, an issue.ready event says it may start. Returns the blocked issue.", Query: []Param{pathIssue}, In: IssueBlockRequest{}, Out: Issue{}, MCP: true},
-	{Name: "issues.unblock", Method: "DELETE", Path: "/v1/issues/{key}/blocked_by", Scope: ScopeSubmit, Summary: "Remove the dependency of an issue on another (not_found when there is none). Returns the issue.", Query: []Param{pathIssue, {"issue", "string", "the blocker's id, e.g. WEB-3"}}, Out: Issue{}, MCP: true},
+	{Name: "issues.unblock", Method: "DELETE", Path: "/v1/issues/{key}/blocked_by", Scope: ScopeSubmit, Summary: "Remove the dependency of an issue on another (not_found when there is none). Returns the issue.", Query: []Param{pathIssue, {"issue", "string", "the blocker's id, e.g. WEB-3"}}, Required: []string{"issue"}, Out: Issue{}, MCP: true},
 	{Name: "issues.import", Method: "POST", Path: "/v1/projects/{project}/issues/import", Scope: ScopeAdmin, Summary: "Import one issue from another tracker, upserted by its external system and id: it keeps the given number (conflict when another issue has it), its author and dates, and its comments with their authors and dates (a comment imported before, by external id, is skipped). A re-import overwrites only the fields whose value at the source changed since the last import, so changes made in Pitlane since stay. The result says whether it created the issue, how many comments it added and which fields an update changed. For importers such as `pitlane issue import linear`.", Query: []Param{pathProject}, In: IssueImport{}, Out: IssueImportResult{}},
 
 	// git relay

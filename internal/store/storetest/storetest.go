@@ -122,6 +122,7 @@ func Run(t *testing.T, open Factory) {
 		{"IssueDeps", testIssueDeps},
 		{"IssueDepsState", testIssueDepsState},
 		{"IssueDepsConcurrent", testIssueDepsConcurrent},
+		{"IssueDepsSnapshot", testIssueDepsSnapshot},
 		{"CacheHit", testCacheHit},
 		{"CacheMiss", testCacheMiss},
 		{"CacheFailures", testCacheFailures},

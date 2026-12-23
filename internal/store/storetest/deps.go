@@ -275,6 +275,53 @@ func testIssueDepsConcurrent(t *testing.T, e *env) {
 	}
 }
 
+// testIssueDepsSnapshot: a list filtered as ready never shows an open blocker, and an issue's
+// two dependency directions agree, while a blocker closes and reopens alongside.
+func testIssueDepsSnapshot(t *testing.T, e *env) {
+	e.project()
+	e.issue(store.IssueInput{Title: "blocker"})
+	e.issue(store.IssueInput{Title: "dependent"})
+	e.must2(e.block(2, 1))
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() { close(done); wg.Wait() }() // also when a check fails
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			st := api.IssueDone
+			if i%2 == 1 {
+				st = api.IssueTodo
+			}
+			if _, err := e.s.UpdateIssue(e.ctx, org, "demo", 1, store.IssueChange{Status: &st}, "owner"); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	statuses, _ := store.IssueStatuses("open")
+	for range 100 {
+		l, err := e.s.Issues(e.ctx, org, store.IssueFilter{Statuses: statuses, Deps: api.DepsReady})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, is := range l.Issues {
+			if is.BlockedByOpen != 0 {
+				t.Fatalf("%s listed as ready with %d open blockers", is.Key, is.BlockedByOpen)
+			}
+		}
+		dep, blocker := e.get(2), e.get(1)
+		if open := api.IssueOpen(blocker.Status); len(dep.BlockedBy) != 1 || (dep.BlockedByOpen == 1) != api.IssueOpen(dep.BlockedBy[0].Status) {
+			t.Fatalf("dependent disagrees with itself: %+v (blocker open now: %v)", dep, open)
+		}
+	}
+}
+
 func (e *env) must2(_ api.Issue, err error) {
 	e.t.Helper()
 	e.must(err)

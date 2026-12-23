@@ -2,6 +2,7 @@ package jsonschema
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -104,6 +105,17 @@ func TestAllOpsInputs(t *testing.T) {
 				if _, dup := body[p.Name]; dup {
 					t.Errorf("%s: param %s collides with a body field", op.Name, p.Name)
 				}
+			}
+		}
+	}
+	// A query param the op refuses without is required too.
+	if req := Input(mustOp(t, "issues.unblock"))["required"].([]string); !slices.Equal(req, []string{"key", "issue"}) {
+		t.Fatalf("issues.unblock required %v", req)
+	}
+	for _, op := range api.Ops {
+		for _, name := range op.Required {
+			if !slices.ContainsFunc(op.Query, func(p api.Param) bool { return p.Name == name }) {
+				t.Errorf("%s: required %s is not one of its params", op.Name, name)
 			}
 		}
 	}
