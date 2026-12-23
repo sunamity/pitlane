@@ -72,7 +72,7 @@ function PickerItem({ className, ...props }: React.ComponentProps<typeof Command
 }
 
 /** A search field and a list in a popover: the assignee and label pickers. */
-function Picker({ children, trigger, open, onOpenChange, search, onSearch, placeholder, label, shouldFilter = true, align = "start" }: {
+function Picker({ children, trigger, open, onOpenChange, search, onSearch, placeholder, label, shouldFilter = true, align = "start", width }: {
   children: React.ReactNode
   trigger: React.ReactNode
   open: boolean
@@ -84,6 +84,8 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
   /** false: the list is already what matches the search (the server filtered it) */
   shouldFilter?: boolean
   align?: "start" | "end"
+  /** width classes in place of the default w-60 */
+  width?: string
 }) {
   return (
     <Popover
@@ -97,7 +99,7 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
       }}
     >
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-      <PopoverContent align={align} className="w-60 gap-0 p-0" aria-label={label}>
+      <PopoverContent align={align} className={cn(width ?? "w-60", "gap-0 p-0")} aria-label={label}>
         <CommandPrimitive loop shouldFilter={shouldFilter}>
           <CommandPrimitive.Input
             value={search}
@@ -224,7 +226,9 @@ export function IssuePicker({ project, exclude, label, placeholder, onPick, chil
   const skip = new Set(exclude.map((k) => k.toUpperCase()))
   const issues = (found.data?.issues ?? []).filter((i) => !skip.has(i.key))
   return (
-    <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end">
+    <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end"
+      // As wide as the titles need, so similar ones can be told apart; nearly full width on phones.
+      width="w-[calc(100vw-1rem)] sm:w-max sm:min-w-60 sm:max-w-[360px]">
       {found.isPending && <div className="py-4 text-center text-xs text-muted-foreground">Searching…</div>}
       {issues.map((i) => (
         <PickerItem
