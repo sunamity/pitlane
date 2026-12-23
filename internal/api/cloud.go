@@ -123,6 +123,15 @@ type CloudStatus struct {
 	BootS     float64    `json:"boot_median_s,omitempty"` // the median creation-to-join time of the latest workers
 	LastError string     `json:"last_error,omitempty"`
 	Notes     []string   `json:"notes,omitempty"` // config problems, e.g. no credential
+	// Actions is what the loop last deleted at the providers and why (oldest first, at most 20,
+	// since the server started): workers past their timeouts, orphan VMs, the network once off.
+	Actions []CloudAction `json:"actions,omitempty"`
+}
+
+// CloudAction is one thing the cloud loop did at a provider.
+type CloudAction struct {
+	At   time.Time `json:"at"`
+	Text string    `json:"text"`
 }
 
 // DefaultWaitExceeds is scale_up_when_wait_exceeds by default.

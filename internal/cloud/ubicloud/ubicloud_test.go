@@ -108,6 +108,17 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		} else {
 			notFound()
 		}
+	case (parts[0] == "private-subnet" || parts[0] == "firewall") && len(parts) == 2 && r.Method == "DELETE":
+		m := f.subnets
+		if parts[0] == "firewall" {
+			m = f.firewalls
+		}
+		if _, ok := m[parts[1]]; !ok {
+			notFound()
+			return
+		}
+		delete(m, parts[1])
+		w.WriteHeader(http.StatusNoContent)
 	case parts[0] == "private-subnet" && len(parts) == 2 && r.Method == "POST":
 		allowed("firewall_id", "ipv4_range")
 		ps := map[string]any{"id": f.id("ps"), "name": parts[1], "firewall_id": body["firewall_id"]}
@@ -329,6 +340,26 @@ func TestBake(t *testing.T) {
 	f.onCreate = func(v map[string]any) { v["state"] = "stopped" }
 	if img, err := c.Bake(ctx, "v1.2.6", script); err != nil || img != "pitlane-worker@v1.2.6" {
 		t.Fatalf("bake by poweroff: %q %v", img, err)
+	}
+}
+
+// Tidy deletes the workers' subnet and firewall, and a later worker makes them again.
+func TestTidy(t *testing.T) {
+	f, srv := newFake(t)
+	c := conn(t, srv)
+	ctx := context.Background()
+	if gone, err := c.Tidy(ctx); err != nil || len(gone) != 0 {
+		t.Fatalf("nothing to tidy: %v %v", gone, err)
+	}
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-w1", Size: "standard-2", Script: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	gone, err := c.Tidy(ctx)
+	if err != nil || len(gone) != 2 || len(f.subnets)+len(f.firewalls) != 0 {
+		t.Fatalf("tidy: %v %v (%v %v)", gone, err, f.subnets, f.firewalls)
+	}
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-w2", Size: "standard-2", Script: "x"}); err != nil || len(f.subnets) != 1 {
+		t.Fatalf("network after tidy: %v %v", err, f.subnets)
 	}
 }
 

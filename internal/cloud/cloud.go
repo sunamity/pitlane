@@ -79,8 +79,15 @@ type Baker interface {
 	Bake(ctx context.Context, release, script string) (string, error)
 }
 
-// BakeTag follows Config.Prefix in the name of a VM a Baker makes; the server leaves such VMs to
-// the bake rather than deleting them as orphans.
+// Tidier is a Provider with resources of its own besides workers, such as their network. Tidy
+// deletes them; the server calls it once cloud overflow is off and no worker of its is left. It
+// returns what it deleted.
+type Tidier interface {
+	Tidy(ctx context.Context) ([]string, error)
+}
+
+// BakeTag follows Config.Prefix in the name of a VM a Baker makes; the server leaves such a VM to
+// its running bake, and deletes it as an orphan when no bake runs.
 const BakeTag = "bake-"
 
 // Markers a bake script prints on the serial console.

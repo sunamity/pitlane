@@ -297,6 +297,61 @@ func TestCloudOffAndNoTLS(t *testing.T) {
 	}
 }
 
+// Off, the loop still reconciles: an orphan VM goes at once, a busy worker is drained and
+// deleted once its job ends (never while it runs one), then the provider's network goes, and
+// every deletion shows in cloud.status.
+func TestCloudOffReconciles(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "2GiB"})
+	name := live(h.tick())[0].Name
+	h.clk.Add(70 * time.Second)
+	mtok := h.joinWorker(name)
+	h.tick()
+	var l api.Lease
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "12GiB"}, WaitMs: 2000, Running: []string{}}, &l)
+	if l.JobID == "" {
+		t.Fatal("the worker got no job")
+	}
+	orphan := h.fake.Prefix + "wleftover"
+	if _, err := h.fake.Provision(context.Background(), cloud.WorkerSpec{Name: orphan, Size: "small"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = false
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	st := h.tick()
+	vms := h.fake.Live()
+	if _, ok := vms[orphan]; ok {
+		t.Fatal("orphan VM kept while off")
+	}
+	if _, ok := vms[name]; !ok || live(st)[0].State != api.WorkerDraining || !strings.HasPrefix(st.Decision, "off: 1 workers finish") {
+		t.Fatalf("busy worker while off: %+v %v", st, vms)
+	}
+
+	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, mtok, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
+	st = h.tick()
+	if len(live(st)) != 0 || len(h.fake.Live()) != 0 {
+		t.Fatalf("idle worker while off: %+v %v", st.Workers, h.fake.Live())
+	}
+	h.tick()
+	h.tick()
+	if h.fake.Tidies != 1 {
+		t.Fatalf("tidies: %d", h.fake.Tidies)
+	}
+	var texts []string
+	for _, a := range h.tick().Actions {
+		texts = append(texts, a.Text)
+	}
+	got := strings.Join(texts, "\n")
+	for _, want := range []string{"deleted VM " + orphan + " on fake1: no worker record owns it", "deleted worker " + name + " on fake1: cloud overflow is off", "deleted network"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("actions lack %q:\n%s", want, got)
+		}
+	}
+}
+
 // A cloud worker joins marked as one (the scheduler ranks the org's own machines above it, see
 // sched.TestHoldBaseOverProvisioned); a machine joined by invite is not.
 func TestCloudWorkerMarked(t *testing.T) {

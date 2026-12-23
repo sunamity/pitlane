@@ -39,6 +39,7 @@ type Fake struct {
 	Bakes    int
 	BakeErr  error
 	BakeHang bool // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
+	Tidies   int  // calls of Tidy
 }
 
 var (
@@ -193,4 +194,11 @@ func (f *Fake) Add(name string) {
 	f.n++
 	id := fmt.Sprintf("vm%d", f.n)
 	f.workers[id] = &cloud.Worker{ID: id, Name: name, State: cloud.StateRunning}
+}
+
+func (f *Fake) Tidy(ctx context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Tidies++
+	return []string{"network " + f.Prefix + "net"}, nil
 }

@@ -43,9 +43,11 @@ func curlTLS(pin string) string {
 
 // scriptHead starts a boot script: its output goes to bootLog, and con copies its stdin to the
 // serial console, which the provider keeps for debugging. The script never holds the console
-// open: the serial getty hangs it up at boot, which killed a script writing there.
+// open: the serial getty hangs it up at boot, which killed a script writing there. cloud-init
+// runs it without HOME, where the agent's config would land relative to /.
 const scriptHead = `#!/bin/sh
 trap '' HUP
+export HOME=/root
 exec >>` + bootLog + ` 2>&1
 con() { cat >/dev/ttyS0 2>/dev/null || true; }
 `

@@ -34,7 +34,9 @@ const (
 	cloudEvery     = 15 * time.Second
 	cloudKeep      = 7 * 24 * time.Hour // gone workers stay listed this long
 	bakeTimeout    = 45 * time.Minute
-	bakeRetry      = time.Hour // after a failed bake
+	bakeRetry      = time.Hour       // after a failed bake
+	offQuiet       = 5 * time.Minute // off with nothing left: how often the loop still checks
+	maxActions     = 20
 	creatingGrace  = 2 * time.Minute
 	inviteSlack    = 5 * time.Minute
 	backoffFirst   = time.Minute
@@ -62,6 +64,9 @@ type cloudState struct {
 	notes     []string
 	bg        sync.WaitGroup
 	every     time.Duration
+	actions   []api.CloudAction
+	tidied    map[string]bool // providers whose own resources Tidy deleted while off
+	quietTill time.Time       // off and nothing left: the next reconcile then
 	// life ends when the server stops (stop): background work such as a bake runs under it, so
 	// shutdown does not wait for it.
 	life context.Context
@@ -104,7 +109,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 	life, stop := context.WithCancel(context.Background())
 	return &cloudState{gcm: gcm, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-",
 		conns: map[string]cloudConn{}, backoff: map[string]backoff{}, bakes: map[string]*bake{}, images: map[string]readyImage{},
-		every: cloudEvery, life: life, stop: stop}, nil
+		tidied: map[string]bool{}, every: cloudEvery, life: life, stop: stop}, nil
 }
 
 // seal encrypts a credential for org's provider; open reverses it.
@@ -222,7 +227,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	out := api.CloudStatus{Enabled: cfg.Enabled, Workers: ws, Decision: cs.decision, LastError: cs.lastErr,
-		Notes: slices.Clone(cs.notes), BootS: medianBoot(ws).Seconds(), Providers: []api.ProviderStatus{}}
+		Notes: slices.Clone(cs.notes), Actions: slices.Clone(cs.actions), BootS: medianBoot(ws).Seconds(), Providers: []api.ProviderStatus{}}
 	if !cs.decidedAt.IsZero() {
 		out.DecidedAt = new(cs.decidedAt.UTC())
 	}
@@ -387,13 +392,21 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	if !cfg.Enabled {
-		s.decided("off (cloud.config_put enabled: true turns it on)", nil)
+	now := s.now()
+	// Off, the loop still reconciles: it deletes what is left at the providers.
+	off := !cfg.Enabled
+	s.cloud.mu.Lock()
+	quiet := off && now.Before(s.cloud.quietTill)
+	if !off {
+		s.cloud.quietTill, s.cloud.tidied = time.Time{}, map[string]bool{}
+	}
+	s.cloud.mu.Unlock()
+	if quiet || off && len(cfg.Providers) == 0 {
+		s.decided(offWhy, nil)
 		return nil
 	}
-	now := s.now()
 	pol, err := cloud.ParsePolicy(cfg)
-	if err != nil {
+	if err != nil && !off {
 		return err
 	}
 	var notes []string
@@ -512,11 +525,20 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			if known[name] || baking && strings.HasPrefix(name, s.cloud.prefix+cloud.BakeTag) || vm.State == cloud.StateGone {
 				continue
 			}
-			s.log.Warn("cloud: deleting a VM no worker record knows", "provider", lp.cfg.Name, "vm", name)
+			if m, ok := byWorker[name]; ok && len(m.Jobs) > 0 {
+				notes = append(notes, fmt.Sprintf("VM %s has no worker record but runs jobs: left until they end", name))
+				continue
+			}
 			if err := lp.conn.Destroy(ctx, vm.ID); err != nil {
 				notes = append(notes, fmt.Sprintf("deleting orphan %s: %v", name, err))
+				continue
 			}
+			delete(lp.vms, name)
+			s.act(fmt.Sprintf("deleted VM %s on %s: no worker record owns it", name, lp.cfg.Name))
 		}
+	}
+	if off {
+		return s.cloudOff(ctx, org, provs, live, byWorker, notes, now)
 	}
 
 	// Images: bake one for this release where there is none.
@@ -708,9 +730,92 @@ func (s *Server) removeWorker(ctx context.Context, org string, conn cloud.Provid
 		if err := conn.Destroy(ctx, w.ID); err != nil {
 			return fmt.Errorf("deleting %s: %w", w.Name, err)
 		}
+		s.act(fmt.Sprintf("deleted worker %s on %s: %s", w.Name, w.Provider, why))
 	}
 	s.dropMachine(ctx, org, w.Name, byWorker)
 	return s.goneWorker(ctx, org, w, why)
+}
+
+const offWhy = "off (cloud.config_put enabled: true turns it on)"
+
+// cloudOff winds down while cloud overflow is off: a worker without jobs is deleted, one with
+// jobs drained and deleted once they end; with nothing left, each provider's own resources go
+// (Tidier), and the loop looks again only every few minutes.
+func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liveProvider, live []api.CloudWorker, byWorker map[string]api.Machine, notes []string, now time.Time) error {
+	left := 0
+	for _, w := range live {
+		lp := provs[w.Provider]
+		m, joined := byWorker[w.Name]
+		switch {
+		case lp == nil:
+			left++
+		case joined && len(m.Jobs) > 0:
+			left++
+			if w.State == api.WorkerDraining {
+				continue
+			}
+			if _, err := s.store.SetMachineState(ctx, org, m.Name, sched.Draining, cloudActor); err != nil {
+				notes = append(notes, fmt.Sprintf("draining %s: %v", w.Name, err))
+				continue
+			}
+			w.State, w.Reason = api.WorkerDraining, "cloud overflow is off"
+			if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
+				return err
+			}
+		default:
+			if err := s.removeWorker(ctx, org, lp.conn, byWorker, w, "cloud overflow is off"); err != nil {
+				notes = append(notes, err.Error())
+				left++
+			}
+		}
+	}
+	if left > 0 {
+		s.decided(fmt.Sprintf("off: %d workers finish their jobs, then are deleted", left), notes)
+		return nil
+	}
+	clean := len(provs) > 0
+	for _, lp := range provs {
+		if len(lp.vms) > 0 {
+			clean = false // deleted this pass: tidy once the provider shows them gone
+			continue
+		}
+		t, ok := lp.conn.(cloud.Tidier)
+		s.cloud.mu.Lock()
+		done := s.cloud.tidied[lp.cfg.Name]
+		s.cloud.mu.Unlock()
+		if !ok || done {
+			continue
+		}
+		gone, err := t.Tidy(ctx)
+		for _, g := range gone {
+			s.act(fmt.Sprintf("deleted %s on %s: cloud overflow is off and no worker is left", g, lp.cfg.Name))
+		}
+		if err != nil {
+			notes, clean = append(notes, fmt.Sprintf("provider %s: %v", lp.cfg.Name, err)), false
+			continue
+		}
+		s.cloud.mu.Lock()
+		s.cloud.tidied[lp.cfg.Name] = true
+		s.cloud.mu.Unlock()
+	}
+	if clean && len(notes) == 0 {
+		s.cloud.mu.Lock()
+		s.cloud.quietTill = now.Add(offQuiet)
+		s.cloud.mu.Unlock()
+	}
+	s.decided(offWhy, notes)
+	return nil
+}
+
+// act records something the loop did at a provider for cloud.status, and logs it.
+func (s *Server) act(text string) {
+	s.log.Info("cloud: " + text)
+	s.cloud.mu.Lock()
+	defer s.cloud.mu.Unlock()
+	s.cloud.actions = append(s.cloud.actions, api.CloudAction{At: s.now().UTC(), Text: text})
+	if n := len(s.cloud.actions); n > maxActions {
+		s.cloud.actions = slices.Clone(s.cloud.actions[n-maxActions:])
+	}
 }
 
 // machinesByWorker is the org's cloud workers' machines by worker name.

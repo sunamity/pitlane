@@ -266,6 +266,33 @@ func (c *Conn) network(ctx context.Context) (string, error) {
 	return c.subnet, nil
 }
 
+// Tidy deletes the workers' subnet and firewall. The subnet goes first: a firewall in use
+// cannot be deleted.
+func (c *Conn) Tidy(ctx context.Context) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var gone []string
+	for _, r := range [][2]string{{"private-subnet", c.prefix + "net"}, {"firewall", c.prefix + "closed"}} {
+		path := c.path("/%s/%s", r[0], r[1])
+		var got struct {
+			ID string `json:"id"`
+		}
+		err := c.do(ctx, "GET", path, nil, &got)
+		if errors.Is(err, cloud.ErrNotFound) {
+			continue
+		}
+		if err == nil {
+			err = c.do(ctx, "DELETE", path, nil, nil)
+		}
+		if err != nil && !errors.Is(err, cloud.ErrNotFound) {
+			return gone, fmt.Errorf("deleting %s %s: %w", r[0], r[1], err)
+		}
+		gone = append(gone, r[0]+" "+r[1])
+	}
+	c.subnet = ""
+	return gone, nil
+}
+
 func (c *Conn) create(ctx context.Context, name, size, image, script string) (vm, error) {
 	if !strings.HasPrefix(name, c.prefix) || !validName.MatchString(name) {
 		return vm{}, fmt.Errorf("ubicloud: VM name %q: want %s plus lowercase letters, digits and -", name, c.prefix)

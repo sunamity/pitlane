@@ -83,6 +83,12 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	for _, n := range st.Notes {
 		fmt.Fprintf(a.Stderr, "pitlane: note: %s\n", n)
 	}
+	if len(st.Actions) > 0 {
+		fmt.Fprintln(a.Stdout, "deleted at the providers:")
+		for _, ac := range st.Actions {
+			fmt.Fprintf(a.Stdout, "  %s  %s\n", ac.At.Local().Format(time.DateTime), ac.Text)
+		}
+	}
 	// Errors last and on their own lines, so a failed bake or tick is not lost in the provider line.
 	for _, p := range st.Providers {
 		if p.BakeError != "" {
