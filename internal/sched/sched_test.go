@@ -579,10 +579,19 @@ func TestOverflow(t *testing.T) {
 	if got := pickID(t, state(p, []Machine{mach("base", 4, 8), cloud}, c), "cloud"); got != "c" {
 		t.Fatalf("a job only the cloud worker can run: %s", got)
 	}
-	// No prediction for a base machine that could run it (no durations): not overflow.
+	// No prediction for a base machine that could run it (no durations): not overflow until it
+	// has waited longer than the threshold.
 	unknown := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), 0)
 	if got := pickID(t, state(p, []Machine{unknown, cloud}, a), "cloud"); got != "" {
 		t.Fatalf("the cloud worker took a job without a prediction: %s", got)
+	}
+	old := a
+	old.Queued = t0.Add(-90 * time.Minute)
+	if ov := state(p, []Machine{unknown, cloud}, old).Overflow(); ov["a"] != 90*time.Minute {
+		t.Fatalf("a job without a prediction that waited 90m is not overflow: %v", ov)
+	}
+	if got := pickID(t, state(p, []Machine{unknown, cloud}, old), "cloud"); got != "a" {
+		t.Fatalf("the cloud worker did not take a job that waited past the threshold: %s", got)
 	}
 	// Off (no cloud workers configured): nothing is overflow.
 	if ov := state(plain, []Machine{late, cloud}, a).Overflow(); ov != nil {

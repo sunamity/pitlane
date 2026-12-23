@@ -447,7 +447,7 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 | --- | --- | --- |
 | `enabled` | `false` | |
 | `max_workers` | 2 | all providers together |
-| `scale_up_when_wait_exceeds` | `1h` | a job counts, and a cloud worker may take it, only when your machines are predicted to start it later than this |
+| `scale_up_when_wait_exceeds` | `1h` | a job counts, and a cloud worker may take it, only when your machines are predicted to start it later than this (or, with no prediction, such as a job held by its class limit, once it has waited this long) |
 | `cooldown` | `3m` | |
 | `min_lifetime` | `0` | |
 | provider `priority` | 0 | lower first |
