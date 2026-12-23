@@ -115,6 +115,12 @@ export function CloudPanel({ st }: { st: CloudStatus }) {
         <Figure label="Starts when the wait is over">{st.wait_exceeds ?? "1h"}</Figure>
         <Figure label="Workers">
           {workers.length} of {st.max_workers ?? "–"}
+          {p?.max_cpus ? (
+            <span className="text-muted-foreground">
+              {" "}
+              · {Math.round(p.cpus ?? 0)}/{p.max_cpus} vCPU
+            </span>
+          ) : null}
         </Figure>
         <Figure label="Removed when idle for">{p?.idle_timeout ?? "1m"}</Figure>
         <Figure label="Largest size">{p?.sizes?.length ? p.sizes[p.sizes.length - 1].name : "–"}</Figure>

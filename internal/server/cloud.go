@@ -237,7 +237,12 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 		pp, _ := cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)
 		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image, CredentialSet: p.Credential != "",
 			IdleTimeout: api.FormatWait(cmp.Or(pp.IdleTimeout, cloud.DefaultIdleTimeout))}
-		ps.Sizes, ps.Offered = apiSizes(pp.Sizes), apiSizes(cloud.BuiltinSizes(p.Kind))
+		ps.Sizes, ps.Offered, ps.MaxCPUs = apiSizes(pp.Sizes), apiSizes(cloud.BuiltinSizes(p.Kind)), p.MaxCPUs
+		for _, w := range out.Workers {
+			if w.Provider == p.Name && w.State != api.WorkerGone {
+				ps.CPUs += w.CPUs
+			}
+		}
 		if p.Ubicloud != nil {
 			ps.Region = cmp.Or(p.Ubicloud.Location, ubicloud.DefaultLocation)
 		}

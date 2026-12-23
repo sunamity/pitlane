@@ -165,6 +165,22 @@ func TestDecideClassLimit(t *testing.T) {
 	}
 }
 
+// max_cpus: a worker that would pass it is not asked for; a smaller size that fits is.
+func TestDecideMaxCPUs(t *testing.T) {
+	in := input(job("a", 6, 1), job("b", 6, 1))
+	in.Providers[0].MaxCPUs = 16
+	in.Workers = []LiveWorker{{Name: "w1", Provider: "ubi", State: api.WorkerJoined, CPUs: 8, Mem: 30 * gib, Labels: []string{"cloud", "ubi"},
+		Created: t0, Jobs: 1, Free: Res{0, 0}}}
+	p := Decide(in)
+	if len(p.Start) != 1 || p.Start[0].Size.CPUs > 8 || len(p.Start[0].Jobs) != 1 {
+		t.Fatalf("8 of 16 vCPUs used, two 6-CPU jobs: want one worker of at most 8 vCPUs: %+v", p)
+	}
+	in.Workers[0].CPUs = 16
+	if p := Decide(in); len(p.Start) != 0 || !strings.Contains(p.Why, "max_cpus (16 of 16 vCPUs)") {
+		t.Fatalf("at max_cpus: %+v", p)
+	}
+}
+
 // Scale down: idle past idle_timeout and min_lifetime drains; demand it could take keeps it;
 // a drained empty one is deleted; a reclaimed one drains at once.
 func TestDecideScaleDown(t *testing.T) {

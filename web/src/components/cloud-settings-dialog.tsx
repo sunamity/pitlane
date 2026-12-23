@@ -57,6 +57,7 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
   const [location, setLocation] = React.useState("")
   const [token, setToken] = React.useState("")
   const [largest, setLargest] = React.useState("")
+  const [maxCpus, setMaxCpus] = React.useState("")
   React.useEffect(() => {
     if (!open || !cfg.data) return
     const c = cfg.data
@@ -65,6 +66,7 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
     setWait(c.scale_up_when_wait_exceeds ?? "")
     setMax(c.max_workers ? String(c.max_workers) : "")
     setIdle(p.idle_timeout ?? "")
+    setMaxCpus(p.max_cpus ? String(p.max_cpus) : "")
     setProject(p.ubicloud?.project_id ?? "")
     setLocation(p.ubicloud?.location ?? "")
     setToken("")
@@ -84,6 +86,7 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
         ...p,
         // One cap for both: the provider's follows the org's.
         max_workers: n,
+        max_cpus: maxCpus.trim() ? Number(maxCpus) : undefined,
         idle_timeout: idle.trim() || undefined,
         sizes: sizesUpTo(offered, largest, p.sizes),
         credential: token.trim() || undefined,
@@ -109,7 +112,7 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
   }, [open])
 
   const hasToken = !!cfg.data && firstProvider(cfg.data).credential_set
-  const valid = okDur(wait) && okDur(idle) && okCount(max) && project.trim() !== "" && (hasToken || token.trim() !== "")
+  const valid = okDur(wait) && okDur(idle) && okCount(max) && okCount(maxCpus) && project.trim() !== "" && (hasToken || token.trim() !== "")
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] gap-0 p-0 sm:max-w-[460px]">
@@ -151,6 +154,9 @@ export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open
               </Field>
               <Field label="Workers at once, at most" hint={!okCount(max) ? "A whole number above 0." : undefined}>
                 <Input value={max} onChange={(e) => setMax(e.target.value)} inputMode="numeric" placeholder="2" className="h-8 text-sm tabular" aria-invalid={!okCount(max)} />
+              </Field>
+              <Field label="vCPUs at once, at most" className="col-span-2" hint={!okCount(maxCpus) ? "A whole number above 0, or empty for no limit." : "Your Ubicloud quota: VmVCpu under Project Settings → Quotas. Workers never pass it."}>
+                <Input value={maxCpus} onChange={(e) => setMaxCpus(e.target.value)} inputMode="numeric" placeholder="No limit" className="h-8 text-sm tabular" aria-invalid={!okCount(maxCpus)} />
               </Field>
               <Field label="Delete a worker idle for" className="col-span-2" hint={!okDur(idle) ? "A duration like 30s or 2m." : "Its VM is deleted; a new one boots in under a minute."}>
                 <Input value={idle} onChange={(e) => setIdle(e.target.value)} placeholder="1m" className="h-8 text-sm tabular" aria-invalid={!okDur(idle)} />

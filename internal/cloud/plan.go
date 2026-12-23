@@ -35,6 +35,7 @@ type ProviderPolicy struct {
 	Name        string
 	Priority    int
 	MaxWorkers  int
+	MaxCPUs     float64 // 0: no cap
 	IdleTimeout time.Duration
 	BootTimeout time.Duration
 	Labels      []string // all of its workers' labels: "cloud", its name and its own
@@ -76,7 +77,10 @@ func ParsePolicy(c api.CloudConfig) (Policy, error) {
 
 // ParseProvider applies the defaults to p, with offered the sizes its kind offers.
 func ParseProvider(p api.CloudProvider, offered []Size, maxWorkers int) (ProviderPolicy, error) {
-	pp := ProviderPolicy{Name: p.Name, Priority: p.Priority, MaxWorkers: cmp.Or(p.MaxWorkers, maxWorkers)}
+	pp := ProviderPolicy{Name: p.Name, Priority: p.Priority, MaxWorkers: cmp.Or(p.MaxWorkers, maxWorkers), MaxCPUs: float64(p.MaxCPUs)}
+	if p.MaxCPUs < 0 {
+		return pp, fmt.Errorf("max_cpus must not be negative")
+	}
 	var err error
 	if pp.IdleTimeout, err = dur(p.IdleTimeout, DefaultIdleTimeout, "idle_timeout"); err != nil {
 		return pp, err
@@ -209,8 +213,10 @@ func Decide(in Input) Plan {
 	slices.SortStableFunc(demand, func(a, b Need) int { return cmp.Or(cmp.Compare(b.Mem, a.Mem), cmp.Compare(b.CPUs, a.CPUs)) })
 	var room []*bin
 	live := map[string]int{}
+	cpus := map[string]float64{} // per provider, its live workers' vCPUs
 	for _, w := range in.Workers {
 		live[w.Provider]++
+		cpus[w.Provider] += w.CPUs
 		switch w.State {
 		case api.WorkerCreating, api.WorkerStarting:
 			room = append(room, &bin{labels: w.Labels, free: Res{w.CPUs, w.Mem}})
@@ -285,24 +291,39 @@ func Decide(in Input) Plan {
 		// the size that holds it.
 		var best *ProviderPolicy
 		var bestSize Size
+		var bestSizes []Size
+		atCPUs := ""
 		for i := range order {
 			p := &order[i]
 			if live[p.Name] >= p.MaxWorkers || !canRun(*p, rest[0]) {
 				continue
 			}
-			s := smallest(p.Sizes, []Need{rest[0]})
+			// The sizes that keep it within max_cpus; one of them must hold the job.
+			sizes := p.Sizes
+			if p.MaxCPUs > 0 {
+				sizes = slices.DeleteFunc(slices.Clone(p.Sizes), func(s Size) bool { return cpus[p.Name]+s.CPUs > p.MaxCPUs+1e-9 })
+				if len(sizes) == 0 || !(Res{sizes[len(sizes)-1].CPUs, sizes[len(sizes)-1].Mem}).fits(rest[0]) {
+					atCPUs = fmt.Sprintf("%s at its max_cpus (%d of %d vCPUs)", p.Name, int(cpus[p.Name]), int(p.MaxCPUs))
+					continue
+				}
+			}
+			s := smallest(sizes, []Need{rest[0]})
 			if best == nil || p.Priority < best.Priority || p.Priority == best.Priority && cheaper(s, bestSize) {
-				best, bestSize = p, s
+				best, bestSize, bestSizes = p, s, sizes
 			}
 		}
 		if best == nil {
-			notes = append(notes, fmt.Sprintf("%s: every provider that could run it is at its max_workers", rest[0].ID))
+			why := "at its max_workers"
+			if atCPUs != "" {
+				why = "at its max_workers or max_cpus: " + atCPUs
+			}
+			notes = append(notes, fmt.Sprintf("%s: every provider that could run it is %s", rest[0].ID, why))
 			rest = rest[1:]
 			continue
 		}
 		// Pack onto the largest size, then shrink to the smallest that holds what was packed.
 		// A class limit holds on a worker as on any machine: no more of a class than it allows.
-		big := best.Sizes[len(best.Sizes)-1]
+		big := bestSizes[len(bestSizes)-1]
 		b := &bin{free: Res{big.CPUs, big.Mem}}
 		var packed, left []Need
 		for _, n := range rest {
@@ -313,7 +334,8 @@ func Decide(in Input) Plan {
 				left = append(left, n)
 			}
 		}
-		st := Start{Provider: best.Name, Size: smallest(best.Sizes, packed)}
+		st := Start{Provider: best.Name, Size: smallest(bestSizes, packed)}
+		cpus[best.Name] += st.Size.CPUs
 		for _, n := range packed {
 			st.Jobs = append(st.Jobs, n.ID)
 		}

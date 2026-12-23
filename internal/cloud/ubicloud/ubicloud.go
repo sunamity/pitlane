@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -214,10 +215,17 @@ func (c *Conn) do(ctx context.Context, method, path string, in, out any) error {
 	}
 	if resp.StatusCode >= 300 {
 		var e struct {
-			Error struct{ Type, Message string } `json:"error"`
+			Error struct {
+				Type, Message string
+				Details       map[string]any `json:"details"` // field -> why, e.g. size -> insufficient quota
+			} `json:"error"`
 		}
 		json.Unmarshal(b, &e)
-		return &Error{Status: resp.StatusCode, Type: e.Error.Type, Message: cmp.Or(e.Error.Message, strings.TrimSpace(string(b)), resp.Status)}
+		msg := cmp.Or(e.Error.Message, strings.TrimSpace(string(b)), resp.Status)
+		for _, k := range slices.Sorted(maps.Keys(e.Error.Details)) {
+			msg += fmt.Sprintf("; %s: %v", k, e.Error.Details[k])
+		}
+		return &Error{Status: resp.StatusCode, Type: e.Error.Type, Message: msg}
 	}
 	if out != nil && len(b) > 0 {
 		if err := json.Unmarshal(b, out); err != nil {

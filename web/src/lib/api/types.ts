@@ -480,6 +480,8 @@ export interface CloudProviderConfig {
   kind: string
   priority?: number
   max_workers?: number
+  /** The vCPUs of its workers together, at most (e.g. the account's quota); 0 or absent: no cap. */
+  max_cpus?: number
   idle_timeout?: string
   boot_timeout?: string
   labels?: string[]
@@ -531,6 +533,9 @@ export interface CloudProviderStatus {
   /** The sizes its workers may have, and all its kind offers; smallest first. */
   sizes?: CloudSize[]
   offered?: CloudSize[]
+  /** Its live workers' vCPUs together, and its max_cpus (absent: no cap). */
+  cpus?: number
+  max_cpus?: number
 }
 
 export interface CloudSize {

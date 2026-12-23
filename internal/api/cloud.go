@@ -34,7 +34,10 @@ type CloudProvider struct {
 	Kind     string `json:"kind"` // "ubicloud"
 	Priority int    `json:"priority,omitempty"`
 	// MaxWorkers caps this provider's workers at once (default: the org's max_workers).
+	// MaxCPUs caps the vCPUs of its workers together, e.g. the account's quota (0: no cap):
+	// a worker that would pass it is not asked for, or a smaller size that fits is.
 	MaxWorkers int `json:"max_workers,omitempty"`
+	MaxCPUs    int `json:"max_cpus,omitempty"`
 	// IdleTimeout: a worker with no job for this long is removed (default 1m). BootTimeout: a
 	// worker that has not joined this long after it was started is removed (default 10m).
 	IdleTimeout string `json:"idle_timeout,omitempty"`
@@ -167,6 +170,9 @@ type ProviderStatus struct {
 	CredentialSet bool   `json:"credential_set"`
 	IdleTimeout   string `json:"idle_timeout"` // defaults applied
 	Workers       int    `json:"workers"`
+	// CPUs are its live workers' vCPUs together; MaxCPUs its max_cpus (0: no cap).
+	CPUs    float64 `json:"cpus,omitempty"`
+	MaxCPUs int     `json:"max_cpus,omitempty"`
 	// Sizes are the sizes its workers may have (its sizes setting, else all its kind offers),
 	// Offered all its kind offers; smallest first, memory as jobs get it.
 	Sizes   []CloudSize `json:"sizes,omitempty"`

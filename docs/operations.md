@@ -452,6 +452,7 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 | `min_lifetime` | `0` | |
 | provider `priority` | 0 | lower first |
 | provider `max_workers` | the global cap | |
+| provider `max_cpus` | none | the vCPUs of its workers together, e.g. the account's quota (Ubicloud: VmVCpu, 32 for a new project); a smaller size that fits is used, else none |
 | provider `idle_timeout`, `boot_timeout` | `1m`, `10m` | |
 | provider `sizes` | the provider's list | names to allow, with optional `cost_per_hour` |
 | `ubicloud.location` | `eu-central-h1` | |
