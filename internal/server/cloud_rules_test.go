@@ -38,8 +38,8 @@ func TestCloudOneProviderPerAccount(t *testing.T) {
 	b = u("b")
 	b.Ubicloud.Location = "eu-north-h1"
 	h.fail("PUT", "/v1/cloud/config", h.admin, on(u("a"), b), api.CodeConflict)
-	// Off is the emergency stop: accepted even so (the loop leaves both alone).
-	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, &api.CloudConfig{})
+	// Off too: only a pair stored so already is kept (TestCloudDuplicateAccountLeftAlone).
+	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, api.CodeConflict)
 	b = u("b")
 	b.Ubicloud.ProjectID = "pj2"
 	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{u("a"), b}}, &api.CloudConfig{})
@@ -289,6 +289,17 @@ func TestCloudDuplicateAccountLeftAlone(t *testing.T) {
 	if !slices.ContainsFunc(st.Notes, func(n string) bool { return strings.Contains(n, "same fake account") }) {
 		t.Fatalf("notes: %q", st.Notes)
 	}
+	// Off, the pair kept as stored: the emergency stop is accepted. On, or a new twin: refused.
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = false
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &api.CloudConfig{})
+	cfg.Enabled = true
+	h.fail("PUT", "/v1/cloud/config", h.admin, cfg, api.CodeConflict)
+	cfg.Enabled = false
+	third := cfg.Providers[1]
+	third.Name = "fake3"
+	cfg.Providers = append(cfg.Providers, third)
+	h.fail("PUT", "/v1/cloud/config", h.admin, cfg, api.CodeConflict)
 }
 
 // A bake VM has no record: after a failed bake, whose create may still land, the provider stays
@@ -309,6 +320,15 @@ func TestCloudProviderKeptAfterFailedBake(t *testing.T) {
 	if !strings.Contains(e.Message, "a bake failed there") {
 		t.Fatalf("refusal: %+v", e)
 	}
+	// A good bake after it does not end the hold: the failed one's VM may still land.
+	h.fake.BakeErr = nil
+	h.clk.Add(time.Minute)
+	h.call("POST", "/v1/cloud/bake", h.admin, api.CloudBakeRequest{Provider: "fake1"}, &api.CloudStatus{})
+	h.srv.cloud.bg.Wait()
+	if !h.fake.Baked["v1.2.3"] {
+		t.Fatal("the second bake did not finish")
+	}
+	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
 	h.clk.Add(lateCreate)
 	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, &api.CloudConfig{})
 }

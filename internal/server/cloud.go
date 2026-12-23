@@ -64,6 +64,7 @@ type cloudState struct {
 	conns     map[string]cloudConn // by provider name
 	backoff   map[string]backoff
 	bakes     map[string]*bake
+	bakeFail  map[string]time.Time  // a provider's last failed bake: a new bake does not end its hold
 	images    map[string]readyImage // provider -> its ready image
 	lastScale time.Time
 	lastPrune time.Time // only the loop's goroutine uses it
@@ -132,7 +133,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 // tests play a restart with it.
 func (c *cloudState) reset(now time.Time) {
 	c.conns, c.backoff, c.bakes, c.images = map[string]cloudConn{}, map[string]backoff{}, map[string]*bake{}, map[string]readyImage{}
-	c.tidied, c.creates = map[string]bool{}, map[string]bool{}
+	c.tidied, c.creates, c.bakeFail = map[string]bool{}, map[string]bool{}, map[string]time.Time{}
 	c.quietTill, c.lastScale, c.started = time.Time{}, time.Time{}, now
 }
 
@@ -219,15 +220,6 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 	}
 	// One provider per account: two names on one account would each take the other's VMs for
 	// orphans, and delete them.
-	// Checked when turning it on only: turning it off is the emergency stop, also for a config
-	// saved before this check (the loop leaves such providers alone).
-	byAccount := map[string]string{}
-	for _, p := range in.Providers {
-		if other, ok := byAccount[owner(p)]; ok && in.Enabled {
-			return nil, api.E(api.CodeConflict, "keep one of them", "providers %s and %s are the same %s account: one provider per account", other, p.Name, p.Kind)
-		}
-		byAccount[owner(p)] = p.Name
-	}
 	if in.Providers == nil {
 		in.Providers = []api.CloudProvider{}
 	}
@@ -250,6 +242,9 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 		if err := s.providerInUse(old, in, live); err != nil {
 			return in, err
 		}
+		if err := oneAccountEach(old, in); err != nil {
+			return in, err
+		}
 		if in.Enabled { // turning overflow off always works: it is the emergency stop
 			if s.cloud.anyBake() {
 				return in, api.E(api.CodeConflict, "wait until cloud.status shows the bake done, then turn it on", "a bake runs: its VM is outside the worker caps, so cloud overflow stays off until it ends")
@@ -264,6 +259,30 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 		return nil, err
 	}
 	return redact(out), nil
+}
+
+// oneAccountEach refuses two providers on one account: each would take the other's VMs for
+// orphans, and delete them. Only a pair stored so already (before this check) is kept, and only
+// while overflow is off: turning it off is the emergency stop. The loop leaves such a pair alone.
+func oneAccountEach(old, in api.CloudConfig) error {
+	byAccount := map[string]api.CloudProvider{}
+	for _, p := range in.Providers {
+		other, ok := byAccount[owner(p)]
+		if !ok {
+			byAccount[owner(p)] = p
+			continue
+		}
+		if in.Enabled || !storedAs(old, other) || !storedAs(old, p) {
+			return api.E(api.CodeConflict, "keep one of them", "providers %s and %s are the same %s account: one provider per account", other.Name, p.Name, p.Kind)
+		}
+	}
+	return nil
+}
+
+// storedAs reports whether old has p under its name on the same account.
+func storedAs(old api.CloudConfig, p api.CloudProvider) bool {
+	o, ok := named(old.Providers, p.Name)
+	return ok && owner(o) == owner(p)
 }
 
 // providersEmpty refuses a config that removes a provider, or changes its account, while the
@@ -303,10 +322,7 @@ func (s *Server) providersEmpty(ctx context.Context, org string, in api.CloudCon
 		// A bake VM has no record: one whose create failed, here or before a restart, may still
 		// land, so the provider stays as long as that could happen.
 		s.cloud.mu.Lock()
-		var bakeFailed time.Time
-		if b := s.cloud.bakes[o.Name]; b != nil {
-			bakeFailed = b.failed
-		}
+		bakeFailed := s.cloud.bakeFail[o.Name]
 		started := s.cloud.started
 		s.cloud.mu.Unlock()
 		for _, t := range []struct {
@@ -1572,6 +1588,7 @@ func (s *Server) startBake(ctx context.Context, org string, p api.CloudProvider,
 		data := map[string]any{"provider": provider, "release": release, "s": s.now().Sub(b.since).Seconds()}
 		if err != nil {
 			b.err, b.failed = cloud.Scrub(err.Error()), s.now()
+			cs.bakeFail[provider] = b.failed
 			data["error"] = b.err
 		} else {
 			if cs.conns[provider].p == conn { // else the config changed meanwhile: looked up anew
