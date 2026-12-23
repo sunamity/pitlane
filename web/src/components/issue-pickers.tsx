@@ -235,12 +235,15 @@ export function IssuePicker({ project, exclude, label, placeholder, onPick, chil
   })
   const skip = new Set(exclude.map((k) => k.toUpperCase()))
   const hit = id && exact.data?.project === project ? [exact.data] : []
-  const issues = [...hit, ...(found.data?.issues ?? []).filter((i) => i.key !== id)].filter((i) => !skip.has(i.key))
+  // Nothing to pick until the lookup answers: a match shown before it would keep the keyboard's
+  // selection (WEB-10, say) when the id itself arrives on top, and Enter would take the wrong one.
+  const waiting = found.isPending || (id !== "" && exact.isPending)
+  const issues = waiting ? [] : [...hit, ...(found.data?.issues ?? []).filter((i) => i.key !== id)].filter((i) => !skip.has(i.key))
   return (
     <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end"
       // As wide as the titles need, so similar ones can be told apart; nearly full width on phones.
       width="w-[calc(100vw-1rem)] sm:w-max sm:min-w-60 sm:max-w-[360px]">
-      {found.isPending && <div className="py-4 text-center text-xs text-muted-foreground">Searching…</div>}
+      {waiting && <div className="py-4 text-center text-xs text-muted-foreground">Searching…</div>}
       {issues.map((i) => (
         <PickerItem
           key={i.key}

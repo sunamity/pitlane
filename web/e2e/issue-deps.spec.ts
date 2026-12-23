@@ -67,10 +67,23 @@ test("issue dependencies: both sides, a loop, keyboard removal, blocked sign, fi
     const deps = page.locator("[data-issue-deps]")
     await expect(deps).toBeVisible()
     for (const k of [vat, dash, csv]) await expect(dep(page, k)).toBeVisible()
+    // By keyboard, an id typed whole: the list answers first with another match on top (as WEB-10
+    // would for WEB-1) and the id's own lookup later; Enter still takes the id.
+    const oldIssue = await getIssue(old)
+    const dropIssue = await getIssue(drop)
+    await page.route((u) => u.pathname === "/v1/issues" && u.searchParams.get("q") === drop, (r) =>
+      r.fulfill({ json: { issues: [oldIssue, dropIssue] } }))
+    await page.route((u) => u.pathname === `/v1/issues/${drop}`, async (r) => {
+      await new Promise((ok) => setTimeout(ok, 1000))
+      await r.continue()
+    })
     await page.locator('[data-dep-add="blocks"]').click()
     await page.getByPlaceholder("Blocks…").fill(drop)
-    await page.locator(`[data-pick-issue="${drop}"]`).click()
+    await expect(page.locator("[data-pick-issue]").first()).toHaveAttribute("data-pick-issue", drop)
+    await page.keyboard.press("Enter")
     await expect(dep(page, drop)).toBeVisible()
+    await page.unrouteAll()
+    expect((await getIssue(old)).blocked_by).toEqual([])
     await expect.poll(async () => (await getIssue(drop)).blocked_by.map((d) => d.key)).toEqual([base])
 
     // A loop is refused, and the toast names it.
