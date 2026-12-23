@@ -272,6 +272,9 @@ func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, t
 		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now), worker); err != nil {
 		return api.Machine{}, err
 	}
+	if err := t.markCloudWorker(ctx, org, name, "joined_at"); err != nil {
+		return api.Machine{}, err
+	}
 	tokName := store.MachineTokenPrefix + name
 	if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, tokName); err != nil {
 		return api.Machine{}, err

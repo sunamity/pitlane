@@ -185,7 +185,7 @@ func TestCloudWorkerLifecycle(t *testing.T) {
 		t.Fatal("the worker got no job")
 	}
 	h.clk.Add(5 * time.Second)
-	if w := live(h.tick())[0]; w.FirstLeaseS != 75 || w.IdleSince != nil {
+	if w := live(h.tick())[0]; w.FirstLeaseS != 70 || w.IdleSince != nil { // the lease itself, not the next tick
 		t.Fatalf("first lease: %+v", w)
 	}
 

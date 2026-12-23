@@ -534,6 +534,9 @@ type Job struct {
 	// to start it within scale_up_when_wait_exceeds (or none could run it): a cloud worker may
 	// take it.
 	Overflow bool `json:"overflow,omitempty"`
+	// OwnWaitS is, for an overflow job, how many seconds it would wait for the org's own
+	// machines; 0 when none of them could run it.
+	OwnWaitS float64 `json:"own_wait_s,omitempty"`
 	// SchedCost is what the scheduler counts the job as taking: min(declared, estimate), with a
 	// floor. Frozen when the job is leased; the container limit stays the declared cost.
 	SchedCost *Resources `json:"sched_cost,omitempty"`

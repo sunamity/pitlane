@@ -209,7 +209,7 @@ type State struct {
 	making map[string]bool
 	// overflow is Overflow, computed when first needed: by a provisioned machine that could
 	// otherwise take a job, or by a caller.
-	overflow map[string]bool
+	overflow map[string]time.Duration
 	waits    map[string]Wait // Explain's result
 }
 
@@ -422,14 +422,22 @@ func (s *State) everFits(m *Machine, j Job) bool {
 
 // may is j.May(m), and for a provisioned machine also that j is an overflow job.
 func (s *State) may(m *Machine, j Job) bool {
-	return j.May(m) && (!m.Provisioned || s.Policy.OverflowAfter <= 0 || s.Overflow()[j.ID])
+	if !j.May(m) || !m.Provisioned || s.Policy.OverflowAfter <= 0 {
+		return j.May(m)
+	}
+	_, ok := s.Overflow()[j.ID]
+	return ok
 }
 
-// Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter): those that no
-// machine of the org's own is predicted to start within OverflowAfter, by the same prediction
-// Explain gives with the provisioned machines left out, or that none of them could ever run. A
-// job without a prediction that one of them could run is not one. Nil when OverflowAfter is 0.
-func (s *State) Overflow() map[string]bool {
+// NoOwnMachine is an overflow job's wait when no machine of the org's own could ever run it.
+const NoOwnMachine time.Duration = -1
+
+// Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter), each with how
+// long it would wait for the org's own machines: those that none of them is predicted to start
+// within OverflowAfter, by the same prediction Explain gives with the provisioned machines left
+// out, or that none of them could ever run (NoOwnMachine). A job without a prediction that one
+// of them could run is not one. Nil when OverflowAfter is 0.
+func (s *State) Overflow() map[string]time.Duration {
 	if s.Policy.OverflowAfter <= 0 || s.overflow != nil {
 		return s.overflow
 	}
@@ -443,12 +451,14 @@ func (s *State) Overflow() map[string]bool {
 		}
 	}
 	waits := own.Explain()
-	s.overflow = map[string]bool{}
+	s.overflow = map[string]time.Duration{}
 	for _, j := range own.order {
-		able := own.anyOnline(func(m *Machine) bool { return own.everFits(m, j) })
 		w := waits[j.ID]
-		if !able || !w.Start.IsZero() && w.Start.Sub(s.Now) > s.Policy.OverflowAfter {
-			s.overflow[j.ID] = true
+		switch {
+		case !own.anyOnline(func(m *Machine) bool { return own.everFits(m, j) }):
+			s.overflow[j.ID] = NoOwnMachine
+		case !w.Start.IsZero() && w.Start.Sub(s.Now) > s.Policy.OverflowAfter:
+			s.overflow[j.ID] = w.Start.Sub(s.Now)
 		}
 	}
 	return s.overflow

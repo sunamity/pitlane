@@ -64,6 +64,9 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
 			return err
 		}
+		if err := t.markCloudWorker(ctx, org, machine, "first_lease_at"); err != nil {
+			return err
+		}
 		j, err := getJob(ctx, t, org, pick.ID)
 		if err != nil {
 			return err

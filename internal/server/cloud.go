@@ -483,8 +483,11 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 		switch {
 		case w.State == api.WorkerStarting && joined:
-			w.State, w.JoinedAt = api.WorkerJoined, new(now)
-			w.BootS = now.Sub(w.CreatedAt).Seconds()
+			w.State = api.WorkerJoined
+			if w.JoinedAt == nil { // the store records it at the join; older records lack it
+				w.JoinedAt = new(now)
+			}
+			w.BootS = w.JoinedAt.Sub(w.CreatedAt).Seconds()
 			ev = &api.Event{Type: api.EvCloudWorkerJoined, Actor: cloudActor, Machine: m.Name,
 				Data: map[string]any{"provider": w.Provider, "size": w.Size, "boot_s": w.BootS, "image": w.Image}}
 		case w.State == api.WorkerStarting && now.Sub(w.CreatedAt) > lp.pol.BootTimeout:

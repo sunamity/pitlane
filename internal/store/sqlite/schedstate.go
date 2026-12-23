@@ -549,7 +549,7 @@ func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error 
 			return err
 		}
 		var explain map[string]sched.Wait
-		var overflow map[string]bool
+		var overflow map[string]time.Duration
 		need := map[string]sched.Resources{}
 		if st != nil {
 			explain, overflow = st.Explain(), st.Overflow()
@@ -566,7 +566,9 @@ func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error 
 			if n, ok := need[j.ID]; ok {
 				j.SchedCost = apiResources(n)
 			}
-			j.Overflow = overflow[j.ID]
+			if d, ok := overflow[j.ID]; ok {
+				j.Overflow, j.OwnWaitS = true, max(d, 0).Seconds()
+			}
 			if w, ok := explain[j.ID]; ok {
 				j.WaitReason = w.Reason
 				if !w.Start.IsZero() {

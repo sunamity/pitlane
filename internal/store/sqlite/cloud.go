@@ -64,15 +64,35 @@ func (s *Store) CloudWorkers(ctx context.Context, org string) ([]api.CloudWorker
 		if err := rows.Scan(&body); err != nil {
 			return nil, err
 		}
-		out = append(out, fromJSON[api.CloudWorker](body))
+		w := fromJSON[api.CloudWorker](body)
+		if w.JoinedAt != nil {
+			w.BootS = w.JoinedAt.Sub(w.CreatedAt).Seconds()
+		}
+		if w.FirstLeaseAt != nil {
+			w.FirstLeaseS = w.FirstLeaseAt.Sub(w.CreatedAt).Seconds()
+		}
+		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// markCloudWorker records, the first time, when the cloud worker whose machine is machine
+// joined or got its first job (field joined_at or first_lease_at), as it happens rather than
+// when the cloud loop next looks.
+func (t *txn) markCloudWorker(ctx context.Context, org, machine, field string) error {
+	_, err := t.ExecContext(ctx, `UPDATE cloud_workers SET body = json_set(body, '$.'||?, ?)
+		WHERE org = ? AND name = (SELECT cloud_worker FROM machines WHERE org = ? AND name = ? AND cloud_worker != '')
+		AND json_type(body, '$.'||?) IS NULL`, field, t.now.UTC().Format(time.RFC3339Nano), org, org, machine, field)
+	return err
 }
 
 func (s *Store) PutCloudWorker(ctx context.Context, org string, w api.CloudWorker, ev *api.Event) error {
 	return s.tx(ctx, func(t *txn) error {
 		if _, err := t.ExecContext(ctx, `INSERT INTO cloud_workers (org, name, created_at, body) VALUES (?, ?, ?, ?)
-			ON CONFLICT (org, name) DO UPDATE SET body = excluded.body`, org, w.Name, ms(w.CreatedAt), toJSON(w)); err != nil {
+			ON CONFLICT (org, name) DO UPDATE SET body = json_set(excluded.body,
+				'$.joined_at', coalesce(json_extract(cloud_workers.body, '$.joined_at'), json_extract(excluded.body, '$.joined_at')),
+				'$.first_lease_at', coalesce(json_extract(cloud_workers.body, '$.first_lease_at'), json_extract(excluded.body, '$.first_lease_at')))`,
+			org, w.Name, ms(w.CreatedAt), toJSON(w)); err != nil {
 			return err
 		}
 		if ev == nil {
