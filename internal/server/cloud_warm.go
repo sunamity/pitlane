@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -19,8 +20,11 @@ import (
 // when a worker booted from it does not join by its boot_timeout (or fails at the provider
 // before), or when the provider refuses to boot from it but takes the release image: no worker
 // boots from it again, and the loop deletes it at the provider, each pass until that succeeds.
-// What is broken is held in memory: after a restart a broken version that was not deleted yet
-// costs one more boot_timeout.
+// No version is deleted while a worker that booted from it is not gone, as its disk may still
+// read from it: a broken, replaced or deleted version in use is marked the same way and deleted
+// by the loop once its workers are gone. What is marked is held in memory: after a restart a
+// broken version that was not deleted yet costs one more boot_timeout, and a replaced or
+// deleted one stays until the next build or delete.
 
 const (
 	warmListWait  = 3 * time.Second  // the longest a create waits for a listing of a prepared disk
@@ -33,7 +37,7 @@ const (
 type warmDrop struct {
 	provider, project, ref, version string
 	worker, reason                  string        // the worker that found it broken, and how
-	cause                           string        // dropBootTimeout, dropRefused or dropFailedVM
+	cause                           string        // dropBootTimeout, dropRefused, dropFailedVM, dropReplaced or dropDeleted
 	age, bootTimeout                time.Duration // the worker's, when it was found
 }
 
@@ -42,7 +46,29 @@ const (
 	dropBootTimeout = "boot_timeout" // a worker from it did not join in time: it may only have been slow
 	dropRefused     = "refused"      // the provider refused to boot from it, and took the release image
 	dropFailedVM    = "failed_vm"    // a worker's VM from it failed at the provider before it joined
+	dropReplaced    = "replaced"     // a new version was built; it was kept while workers ran from it
+	dropDeleted     = "deleted"      // pitlane cloud warm delete; it was kept while workers ran from it
 )
+
+// broken says whether d was dropped for a failure, not replaced or deleted.
+func (d warmDrop) broken() bool { return d.cause != dropReplaced && d.cause != dropDeleted }
+
+// warmUsers are, by provider and version ref, the workers not gone that booted from a prepared
+// disk: a version is not deleted under them.
+func (s *Server) warmUsers(ctx context.Context, org string) (map[warmDropID][]string, error) {
+	ws, err := s.store.CloudWorkers(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	users := map[warmDropID][]string{}
+	for _, w := range ws {
+		if w.State != api.WorkerGone && w.Warm != "" && !w.Bake {
+			id := warmDropID{w.Provider, w.Image}
+			users[id] = append(users[id], w.Name)
+		}
+	}
+	return users, nil
+}
 
 // warmDropID keys cloudState.warmDrops: a provider and a version's ref there.
 type warmDropID struct{ provider, ref string }
@@ -170,16 +196,28 @@ func (c *cloudState) warmBrokenBy(org string, w api.CloudWorker, d warmDrop) (wa
 	return d, true
 }
 
-// dropWarms deletes the versions marked broken at their providers; one that is not deleted
-// stays marked, with a note, and is tried again next pass.
+// dropWarms deletes the versions marked at their providers, those no worker runs from; one that
+// is not deleted stays marked, with a note, and is tried again next pass.
 func (s *Server) dropWarms(ctx context.Context, org string, provs map[string]*liveProvider) []string {
 	s.cloud.mu.Lock()
 	drops := slices.SortedFunc(maps.Values(s.cloud.warmDrops), func(a, b warmDrop) int {
 		return cmp.Or(cmp.Compare(a.provider, b.provider), cmp.Compare(a.ref, b.ref))
 	})
 	s.cloud.mu.Unlock()
+	if len(drops) == 0 {
+		return nil
+	}
+	users, err := s.warmUsers(ctx, org)
+	if err != nil {
+		return []string{fmt.Sprintf("no prepared disk deleted this pass: reading the workers: %v", err)}
+	}
 	var notes []string
 	for _, d := range drops {
+		if names := users[d.id()]; len(names) > 0 {
+			notes = append(notes, fmt.Sprintf("provider %s: the prepared disk %s of %s is deleted once no worker runs from it (now %s): %s",
+				d.provider, cmp.Or(d.version, d.ref), d.project, strings.Join(names, ", "), d.reason))
+			continue
+		}
 		if lp := provs[d.provider]; lp != nil { // else not reachable now: its own note says so
 			if note := s.dropWarm(ctx, org, lp, d); note != "" {
 				notes = append(notes, note)
@@ -189,7 +227,7 @@ func (s *Server) dropWarms(ctx context.Context, org string, provs map[string]*li
 	return notes
 }
 
-// dropWarm deletes the broken version d at lp (without its version, looked up by its ref: one
+// dropWarm deletes the marked version d at lp (without its version, looked up by its ref: one
 // not listed is gone), and notes and records it; else it says why not.
 func (s *Server) dropWarm(ctx context.Context, org string, lp *liveProvider, d warmDrop) string {
 	cs := s.cloud
@@ -217,8 +255,12 @@ func (s *Server) dropWarm(ctx context.Context, org string, lp *liveProvider, d w
 		cancel()
 	}
 	if err != nil {
-		return fmt.Sprintf("provider %s: deleting the broken prepared disk %s of %s failed (tried again each pass; no worker boots from it): %s",
-			lp.cfg.Name, d.ref, d.project, cloud.Scrub(err.Error()))
+		what := "the prepared disk"
+		if d.broken() {
+			what = "the broken prepared disk"
+		}
+		return fmt.Sprintf("provider %s: deleting %s %s of %s failed (tried again each pass; no worker boots from it): %s",
+			lp.cfg.Name, what, d.ref, d.project, cloud.Scrub(err.Error()))
 	}
 	cs.mu.Lock()
 	delete(cs.warmDrops, d.id())

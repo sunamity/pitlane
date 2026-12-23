@@ -391,3 +391,44 @@ func TestCloudWarmFailedVMDrops(t *testing.T) {
 		t.Fatalf("the next worker: %+v", ws)
 	}
 }
+
+// No version is deleted while a worker that booted from it is not gone: a delete by hand keeps
+// it, notes it each pass, and the loop deletes it once that worker is gone.
+func TestCloudWarmInUseKept(t *testing.T) {
+	h := newBootHarness(t, api.CloudConfig{})
+	v := prepared("demo", warmVersion(warmRelease, 1), true)
+	key := cloud.WarmKey(api.DefaultOrg, "demo")
+	h.seedWarm("demo", v)
+	h.submitTo("demo", 1, true)
+	first := live(h.tick())[0]
+	if first.Warm != "demo" {
+		t.Fatalf("first worker: %+v", first)
+	}
+	var st api.CloudStatus
+	h.call("POST", "/v1/cloud/warm/delete", h.admin, api.CloudWarmRequest{Provider: "fake1", Project: "demo"}, &st)
+	if len(h.fake.WarmOf(key)) != 1 || !slices.ContainsFunc(st.Actions, func(a api.CloudAction) bool {
+		return strings.Contains(a.Text, "kept version "+v.Version) && strings.Contains(a.Text, first.Name)
+	}) {
+		t.Fatalf("deleted under its worker: %+v, %+v", h.fake.WarmOf(key), st.Actions)
+	}
+	if evs := h.events(api.EvCloudBaked); len(evs) == 0 || evs[len(evs)-1].Data["project"] != "demo" ||
+		fmt.Sprint(evs[len(evs)-1].Data["kept"]) != "["+v.Version+"]" || evs[len(evs)-1].Data["deleted"] != nil {
+		t.Fatalf("event: %+v", evs)
+	}
+	h.clk.Add(time.Second)
+	st = h.tick()
+	if len(h.fake.WarmOf(key)) != 1 || !slices.ContainsFunc(st.Notes, func(n string) bool {
+		return strings.Contains(n, "is deleted once no worker runs from it (now "+first.Name+")")
+	}) {
+		t.Fatalf("next pass: %+v, %q", h.fake.WarmOf(key), st.Notes)
+	}
+	h.fake.Set(first.Name, cloud.StateFailed, nil)
+	for range 2 {
+		h.clk.Add(time.Second)
+		h.tick()
+	}
+	evs := h.events(api.EvCloudWarmDropped)
+	if len(h.fake.WarmOf(key)) != 0 || len(evs) != 1 || evs[0].Data["cause"] != "deleted" || evs[0].Data["version"] != v.Version {
+		t.Fatalf("not deleted once its worker is gone: %+v, %+v", h.fake.WarmOf(key), evs)
+	}
+}
