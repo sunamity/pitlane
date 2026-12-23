@@ -237,6 +237,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 		pp, _ := cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)
 		ps := api.ProviderStatus{Name: p.Name, Kind: p.Kind, Image: cs.images[p.Name].image, CredentialSet: p.Credential != "",
 			IdleTimeout: api.FormatWait(cmp.Or(pp.IdleTimeout, cloud.DefaultIdleTimeout))}
+		ps.Sizes, ps.Offered = apiSizes(pp.Sizes), apiSizes(cloud.BuiltinSizes(p.Kind))
 		if p.Ubicloud != nil {
 			ps.Region = cmp.Or(p.Ubicloud.Location, ubicloud.DefaultLocation)
 		}
@@ -666,6 +667,14 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+func apiSizes(ss []cloud.Size) []api.CloudSize {
+	var out []api.CloudSize
+	for _, s := range ss {
+		out = append(out, api.CloudSize{Name: s.Name, CPUs: s.CPUs, Memory: api.FormatMem(s.Mem), CostPerHour: s.CostPerHour})
+	}
+	return out
 }
 
 // removeAt is when the loop removes w if nothing changes: a starting worker that has not

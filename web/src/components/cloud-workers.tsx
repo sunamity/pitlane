@@ -110,13 +110,14 @@ export function CloudPanel({ st }: { st: CloudStatus }) {
           </DropdownMenu>
         )}
       </div>
-      <CloudSettingsDialog open={settings} onOpenChange={setSettings} />
-      <div className="grid grid-cols-2 gap-x-4 gap-y-2 px-4 pb-3 sm:grid-cols-4">
+      <CloudSettingsDialog open={settings} onOpenChange={setSettings} offered={p?.offered} />
+      <div className="grid grid-cols-2 gap-x-4 gap-y-2 px-4 pb-3 sm:grid-cols-5">
         <Figure label="Starts when the wait is over">{st.wait_exceeds ?? "1h"}</Figure>
         <Figure label="Workers">
           {workers.length} of {st.max_workers ?? "–"}
         </Figure>
         <Figure label="Removed when idle for">{p?.idle_timeout ?? "1m"}</Figure>
+        <Figure label="Largest size">{p?.sizes?.length ? p.sizes[p.sizes.length - 1].name : "–"}</Figure>
         <Figure label="Image">{image}</Figure>
       </div>
       {problems.map((t) => (

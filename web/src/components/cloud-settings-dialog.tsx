@@ -7,9 +7,10 @@ import { Field } from "@/components/add-machine-dialog"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
-import type { CloudConfig, CloudProviderConfig } from "@/lib/api/types"
+import type { CloudConfig, CloudProviderConfig, CloudSize } from "@/lib/api/types"
 import { toastError } from "@/lib/errors"
 import { cn } from "@/lib/utils"
 
@@ -36,7 +37,16 @@ export function useCloudEnable() {
   })
 }
 
-export function CloudSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+/** Every size up to the largest chosen, keeping a cost set per size; up to the largest offered: no setting. */
+function sizesUpTo(offered: CloudSize[], largest: string, had?: CloudProviderConfig["sizes"]): CloudProviderConfig["sizes"] {
+  const i = offered.findIndex((s) => s.name === largest)
+  if (i < 0) return had
+  if (i === offered.length - 1) return undefined
+  return offered.slice(0, i + 1).map((s) => had?.find((h) => h.name === s.name) ?? { name: s.name })
+}
+
+/** offered: all the sizes the provider offers, smallest first (cloud.status). */
+export function CloudSettingsDialog({ open, onOpenChange, offered = [] }: { open: boolean; onOpenChange: (o: boolean) => void; offered?: CloudSize[] }) {
   const qc = useQueryClient()
   const cfg = useQuery({ ...q.cloudConfig(), enabled: open })
   const [enabled, setEnabled] = React.useState(false)
@@ -46,6 +56,7 @@ export function CloudSettingsDialog({ open, onOpenChange }: { open: boolean; onO
   const [project, setProject] = React.useState("")
   const [location, setLocation] = React.useState("")
   const [token, setToken] = React.useState("")
+  const [largest, setLargest] = React.useState("")
   React.useEffect(() => {
     if (!open || !cfg.data) return
     const c = cfg.data
@@ -57,6 +68,11 @@ export function CloudSettingsDialog({ open, onOpenChange }: { open: boolean; onO
     setProject(p.ubicloud?.project_id ?? "")
     setLocation(p.ubicloud?.location ?? "")
     setToken("")
+    // The largest size allowed: the largest offered one the sizes setting names (any, without one).
+    const allowed = new Set((p.sizes ?? []).map((s) => s.name))
+    const ok = offered.filter((s) => allowed.size === 0 || allowed.has(s.name))
+    setLargest(ok.length ? ok[ok.length - 1].name : "")
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, cfg.data])
 
   const save = useMutation({
@@ -69,6 +85,7 @@ export function CloudSettingsDialog({ open, onOpenChange }: { open: boolean; onO
         // One cap for both: the provider's follows the org's.
         max_workers: n,
         idle_timeout: idle.trim() || undefined,
+        sizes: sizesUpTo(offered, largest, p.sizes),
         credential: token.trim() || undefined,
         ubicloud: { ...p.ubicloud, project_id: project.trim(), location: location.trim() || undefined },
       }
@@ -138,6 +155,26 @@ export function CloudSettingsDialog({ open, onOpenChange }: { open: boolean; onO
               <Field label="Delete a worker idle for" className="col-span-2" hint={!okDur(idle) ? "A duration like 30s or 2m." : "Its VM is deleted; a new one boots in under a minute."}>
                 <Input value={idle} onChange={(e) => setIdle(e.target.value)} placeholder="1m" className="h-8 text-sm tabular" aria-invalid={!okDur(idle)} />
               </Field>
+              {offered.length > 0 && (
+                <Field label="Largest worker size" className="col-span-2" hint="Jobs are packed onto the smallest size that holds them, never above this.">
+                  <Select value={largest} onValueChange={setLargest}>
+                    <SelectTrigger className="w-full text-sm">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {offered.map((s) => (
+                        <SelectItem key={s.name} value={s.name}>
+                          <span className="font-mono text-xs">{s.name}</span>
+                          <span className="text-muted-foreground tabular">
+                            {s.cpus} CPU · {s.memory}
+                            {s.cost_per_hour ? ` · $${s.cost_per_hour.toFixed(2)}/h` : ""}
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              )}
               <Field label="Ubicloud project ID">
                 <Input value={project} onChange={(e) => setProject(e.target.value)} placeholder="pj…" className="h-8 font-mono text-xs" aria-invalid={project.trim() === ""} />
               </Field>

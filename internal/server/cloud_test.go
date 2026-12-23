@@ -148,7 +148,8 @@ func TestCloudWorkerLifecycle(t *testing.T) {
 	}
 	// What the web UI shows: the jobs it is for, when it is given up, the settings in force.
 	if w := ws[0]; len(w.Jobs) != 2 || w.WaitS != 0 || w.RemoveAt == nil || !w.RemoveAt.Equal(w.CreatedAt.Add(cloud.DefaultBootTimeout)) ||
-		st.WaitExceeds != "1h" || st.MaxWorkers != cloud.DefaultMaxWorkers || st.Providers[0].IdleTimeout != "1m" || !st.Providers[0].CredentialSet {
+		st.WaitExceeds != "1h" || st.MaxWorkers != cloud.DefaultMaxWorkers || st.Providers[0].IdleTimeout != "1m" || !st.Providers[0].CredentialSet ||
+		len(st.Providers[0].Sizes) == 0 || len(st.Providers[0].Offered) < len(st.Providers[0].Sizes) {
 		t.Fatalf("status for the UI: %+v", st)
 	}
 	name := ws[0].Name

@@ -528,6 +528,16 @@ export interface CloudProviderStatus {
   credential_set?: boolean
   region?: string
   idle_timeout?: string
+  /** The sizes its workers may have, and all its kind offers; smallest first. */
+  sizes?: CloudSize[]
+  offered?: CloudSize[]
+}
+
+export interface CloudSize {
+  name: string
+  cpus?: number
+  memory?: string
+  cost_per_hour?: number
 }
 
 export interface CloudStatus {

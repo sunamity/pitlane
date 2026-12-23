@@ -167,6 +167,10 @@ type ProviderStatus struct {
 	CredentialSet bool   `json:"credential_set"`
 	IdleTimeout   string `json:"idle_timeout"` // defaults applied
 	Workers       int    `json:"workers"`
+	// Sizes are the sizes its workers may have (its sizes setting, else all its kind offers),
+	// Offered all its kind offers; smallest first, memory as jobs get it.
+	Sizes   []CloudSize `json:"sizes,omitempty"`
+	Offered []CloudSize `json:"offered,omitempty"`
 	// Image is the baked image workers boot from now ("" while none is ready); Bake says what
 	// baking does: "", "baking <release> since <time>", or "bake of <release> failed <time>",
 	// with the provider's answer in BakeError.
