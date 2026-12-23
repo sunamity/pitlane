@@ -935,26 +935,30 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 // those are requeued. gone is false while the worker stays; a failed delete is an error and
 // leaves the worker counted against the caps, to be tried again.
 func (s *Server) retire(ctx context.Context, org string, conn cloud.Provider, w api.CloudWorker, why string, force bool) (api.CloudWorker, bool, error) {
+	// Not joined yet: draining before the machines are read, so its code gets no machine (Join)
+	// that the read below would miss.
+	if w.State == api.WorkerCreating || w.State == api.WorkerStarting {
+		w.State, w.Reason = api.WorkerDraining, why
+		if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
+			return w, false, err
+		}
+	}
 	byWorker, err := s.machinesByWorker(ctx, org)
 	if err != nil {
 		return w, false, err
 	}
-	m, joined := byWorker[w.Name]
-	if !force {
-		busy := false
-		if joined {
-			if busy, err = s.drainedBusy(ctx, org, m); err != nil {
-				return w, false, err
-			}
+	if m, joined := byWorker[w.Name]; joined && !force {
+		busy, err := s.drainedBusy(ctx, org, m)
+		if err != nil {
+			return w, false, err
 		}
-		// Still busy, or not joined yet: draining from now, so its code gets no machine (Join).
-		if (busy || w.State == api.WorkerCreating || w.State == api.WorkerStarting) && (w.State != api.WorkerDraining || w.Reason != why) {
-			w.State, w.Reason = api.WorkerDraining, why
-			if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
-				return w, false, err
+		if busy { // the loop deletes it once its jobs end
+			if w.State != api.WorkerDraining || w.Reason != why {
+				w.State, w.Reason = api.WorkerDraining, why
+				if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
+					return w, false, err
+				}
 			}
-		}
-		if busy {
 			return w, false, nil
 		}
 	}

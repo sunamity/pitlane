@@ -17,6 +17,8 @@ import (
 	"github.com/sunamity/pitlane/internal/cloud"
 	"github.com/sunamity/pitlane/internal/cloud/cloudtest"
 	"github.com/sunamity/pitlane/internal/gitrelay/gittest"
+	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 type cloudHarness struct {
@@ -766,5 +768,57 @@ func TestCloudSeesWholeQueue(t *testing.T) {
 	h.submit(101, api.Cost{CPUs: 1, Memory: "1GiB"})
 	if st := h.tick(); !strings.HasPrefix(st.Decision, "101 jobs wait") {
 		t.Fatalf("decision: %q", st.Decision)
+	}
+}
+
+// joinOnRead joins a worker right after the nth machine read: a join that lands between the
+// loop's read and its next write.
+type joinOnRead struct {
+	store.Store
+	n    int
+	join func()
+}
+
+func (s *joinOnRead) Machines(ctx context.Context, org string) ([]api.Machine, error) {
+	ms, err := s.Store.Machines(ctx, org)
+	if s.n--; s.n == 0 {
+		s.join() // after the read: the caller does not see it
+	}
+	return ms, err
+}
+
+// A worker that joins while the loop retires it (boot timeout, or an operator's forced remove)
+// never keeps a machine on a deleted VM, whichever read the join lands behind.
+func TestCloudJoinDuringRetire(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		for n := 1; n <= 4; n++ {
+			h := newCloudHarness(t, api.CloudConfig{})
+			h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+			name := live(h.tick())[0].Name
+			script, _ := h.fake.Script(name)
+			code := codeRE.FindStringSubmatch(script)[1]
+			joined := false
+			h.srv.store = &joinOnRead{Store: h.srv.store, n: n, join: func() {
+				res, _ := h.do("POST", "/v1/machines/join", "", api.JoinRequest{Code: code, Name: name,
+					Budget: api.Budget{CPUs: 4, Memory: "12GiB"}, Platform: "linux/amd64", Version: "test"})
+				joined = res.StatusCode == http.StatusOK
+			}}
+			if force {
+				h.do("POST", "/v1/cloud/workers/remove", h.admin, api.CloudRemoveRequest{Name: name, Force: true})
+			} else {
+				h.clk.Add(cloud.DefaultBootTimeout + time.Minute)
+				h.tick()
+			}
+			ms, err := h.srv.store.Machines(context.Background(), api.DefaultOrg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, vm := h.fake.Live()[name]
+			for _, m := range ms {
+				if m.CloudWorker == name && m.State != sched.Draining && !vm {
+					t.Errorf("force %v, join at read %d (joined %v): machine %s is %s on a deleted VM", force, n, joined, m.Name, m.State)
+				}
+			}
+		}
 	}
 }
