@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { AddMachineDialog } from "@/components/add-machine-dialog"
+import { CloudPanel, CloudWorkerCard, RemovedWorkers } from "@/components/cloud-workers"
 import { MachineBudgetDialog } from "@/components/machine-budget-dialog"
 import { PendingRequests } from "@/components/pending-requests"
 import { EmptyState, LoadError } from "@/components/load-error"
@@ -28,7 +29,7 @@ import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
 import { q } from "@/lib/api/queries"
 import { jobTotal, parseSize, type HostStats, type Job, type Machine, type MachineUpgrade } from "@/lib/api/types"
-import { budgetText, formatAgo, formatBytes, formatCpus, formatDateTime, formatDiskGiB, formatDuration, formatGiB } from "@/lib/format"
+import { budgetText, plural, formatAgo, formatBytes, formatCpus, formatDateTime, formatDiskGiB, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
 import { jobLabel } from "@/components/job-name"
 import { toastError } from "@/lib/errors"
@@ -486,6 +487,7 @@ export function MachinesPage() {
   // Host stats arrive with no event: re-read them about as often as agents send them.
   const machines = useQuery({ ...q.machines(), refetchInterval: 15_000 })
   const jobs = useQuery(q.jobs({ states: ["running", "queued"], limit: 400 }))
+  const cloud = useQuery({ ...q.cloud(), refetchInterval: 15_000 })
   const { can } = useSession()
   const [adding, setAdding] = React.useState(!!search.add)
   React.useEffect(() => {
@@ -496,8 +498,17 @@ export function MachinesPage() {
     if (!o && search.add) navigate({ search: {}, replace: true })
   }
 
-  const ms = machines.data ?? []
+  const allMachines = machines.data ?? []
+  // Cloud workers show in their own section; the summary counts only the org's own machines.
+  const ms = allMachines.filter((m) => !m.cloud_worker)
   const all = jobs.data ?? []
+  const cst = cloud.data
+  const workers = cst?.workers ?? []
+  const liveWorkers = workers.filter((w) => w.state !== "gone")
+  const goneWorkers = workers.filter((w) => w.state === "gone")
+  const byWorker = new Map(allMachines.filter((m) => m.cloud_worker).map((m) => [m.cloud_worker!, m]))
+  const jobById = new Map(all.map((j) => [j.id, j]))
+  const showCloud = !!cst && ((cst.providers ?? []).length > 0 || workers.length > 0)
   const running = all.filter((j) => j.state === "running")
   const queued = all.filter((j) => j.state === "queued")
   // Machines whose room the scheduler keeps for a waiting job (others are "held for #N").
@@ -540,6 +551,7 @@ export function MachinesPage() {
             <p className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-sm text-muted-foreground tabular" data-summary>
               <span>
                 {online.length} of {ms.length} online
+                {liveWorkers.length > 0 && ` · ${plural(liveWorkers.length, "cloud worker")}`}
               </span>
               {hostParts.length > 0 && (
                 <span data-summary-host>
@@ -563,6 +575,8 @@ export function MachinesPage() {
           </Button>}
         </div>
         {can("admin") && <PendingRequests now={now} machines={ms.map((m) => m.name)} />}
+        {showCloud && <CloudPanel st={cst} />}
+        {showCloud && <h2 className="mb-2 text-xs font-medium text-muted-foreground">Your machines</h2>}
         <div className="grid grid-cols-1 gap-3">
           {machines.isError ? (
             <LoadError error={machines.error} what="machines" />
@@ -585,6 +599,18 @@ export function MachinesPage() {
             ms.map((m) => <MachineCard key={m.name} m={m} jobs={running.filter((j) => j.machine === m.name)} held={held.get(m.name)} now={now} />)
           )}
         </div>
+        {showCloud && liveWorkers.length > 0 && (
+          <section aria-label="Cloud workers" className="mt-5">
+            <h2 className="mb-2 text-xs font-medium text-muted-foreground">Cloud workers</h2>
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,300px),1fr))] gap-3">
+              {liveWorkers.map((w) => {
+                const m = byWorker.get(w.name)
+                return <CloudWorkerCard key={w.name} w={w} m={m} running={running.filter((j) => m && j.machine === m.name)} limit={cst.wait_exceeds} jobs={jobById} now={now} />
+              })}
+            </div>
+          </section>
+        )}
+        {showCloud && <RemovedWorkers ws={goneWorkers} now={now} />}
         <p className="mt-4 text-xs text-muted-foreground">
           Host is the whole machine, Pitlane's jobs and everything else on it. Machines pull work that fits their free Pitlane budget and, on Linux, the memory their host has free, choosing by priority, fair share and fit; jobs are counted at their learned cost once their scope has 3 runs. A draining machine finishes its jobs and takes no new ones.
         </p>
