@@ -130,10 +130,12 @@ func (s *Server) startWarm(ctx context.Context, org string, cfg api.CloudConfig,
 		return api.E(api.CodeBadRequest, "", "%v", err)
 	}
 	size := sizeOf(p.Kind, wb.BakeSize())
-	mem, _ := api.ParseSize(spec.Cost.Memory)
-	if !cloud.Fits(size, pp.Labels, cloud.Need{CPUs: spec.Cost.CPUs, Mem: mem, Requires: spec.Requires}) {
-		return api.E(api.CodeBadRequest, "", "scope %s takes %g CPUs and %s and requires labels %v: the bake VM (%s: %g CPUs, %s) of provider %s, with labels %v, cannot run it",
-			scope, spec.Cost.CPUs, api.FormatSize(mem), spec.Requires, size.Name, size.CPUs, api.FormatSize(size.Mem), p.Name, pp.Labels)
+	// Its services count too, as the scheduler fits a job by its total; CPUs without the
+	// scheduler's overcommit, so a scope that passes is sure to lease on the VM.
+	cpus, mem := spec.Total()
+	if !cloud.Fits(size, pp.Labels, cloud.Need{CPUs: cpus, Mem: mem, Requires: spec.Requires}) {
+		return api.E(api.CodeBadRequest, "", "scope %s takes %g CPUs and %s with its services and requires labels %v: the bake VM (%s: %g CPUs, %s) of provider %s, with labels %v, cannot run it",
+			scope, cpus, api.FormatSize(mem), spec.Requires, size.Name, size.CPUs, api.FormatSize(size.Mem), p.Name, pp.Labels)
 	}
 	b := &bake{provider: p.Name, release: release, conn: conn, made: "prepared disk",
 		limit:    store.JobTimeout(proj.Spec, proj.Spec.Scopes[scope]) + warmMargin,
