@@ -112,7 +112,7 @@ func (s *Server) issuesList(c *call) (any, error) {
 		return nil, err
 	}
 	f := store.IssueFilter{Projects: []string{}, Statuses: statuses, Priorities: priorities, Labels: list(c, "label"),
-		Assignee: strings.TrimSpace(q.Get("assignee")), Q: q.Get("q"), Limit: int(limit)}
+		Assignee: strings.TrimSpace(q.Get("assignee")), Q: q.Get("q"), Deps: strings.TrimSpace(q.Get("deps")), Limit: int(limit)}
 	if f.Assignee == "me" {
 		f.Assignee = c.p.Name
 	}
@@ -280,6 +280,61 @@ func (s *Server) issuesUnlink(c *call) (any, error) {
 	}
 	q := c.r.URL.Query()
 	return nil, s.store.UnlinkIssue(c.r.Context(), c.org(), p.Name, n, q.Get("kind"), q.Get("ref"), c.p.Name)
+}
+
+// blockerOf reads the blocker an issues.block or issues.unblock names (id), if the caller may see
+// its issues: one it may not is not_found, as by its id anywhere.
+func (s *Server) blockerOf(c *call, id string) (string, int, error) {
+	if strings.TrimSpace(id) == "" {
+		return "", 0, api.E(api.CodeBadRequest, "issues.list", "name the blocking issue: issue, e.g. WEB-3")
+	}
+	key, n, err := api.ParseIssueID(id)
+	if err != nil {
+		return "", 0, err
+	}
+	project, err := s.store.IssueProject(c.r.Context(), c.org(), key)
+	if api.IsCode(err, api.CodeNotFound) {
+		return "", 0, issueNotFound(api.IssueID(key, n))
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	p, err := s.store.Project(c.r.Context(), c.org(), project)
+	if err != nil {
+		return "", 0, err
+	}
+	if !issuesVisible(c, p) {
+		return "", 0, issueNotFound(api.IssueID(key, n))
+	}
+	return p.Name, n, nil
+}
+
+func (s *Server) issuesBlock(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	var req api.IssueBlockRequest
+	if err := decode(c, &req, maxJSON); err != nil {
+		return nil, err
+	}
+	bp, bn, err := s.blockerOf(c, req.Issue)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.BlockIssue(c.r.Context(), c.org(), p.Name, n, bp, bn, c.p.Name)
+}
+
+func (s *Server) issuesUnblock(c *call) (any, error) {
+	p, n, err := s.issueOf(c)
+	if err != nil {
+		return nil, err
+	}
+	bp, bn, err := s.blockerOf(c, c.r.URL.Query().Get("issue"))
+	if err != nil {
+		return nil, err
+	}
+	return s.store.UnblockIssue(c.r.Context(), c.org(), p.Name, n, bp, bn, c.p.Name)
 }
 
 func (s *Server) issuesImport(c *call) (any, error) {

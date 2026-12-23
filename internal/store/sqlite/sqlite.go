@@ -169,6 +169,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS issue_activity_external ON issue_activity (org
 CREATE TABLE IF NOT EXISTS issue_links (
 	org TEXT NOT NULL, project TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
 	source TEXT NOT NULL, by TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (org, project, number, kind, ref));
+-- An issue (project, number) blocked by another (blocker_project, blocker_number): one row per
+-- dependency, read from either side, so "blocked by" and "blocks" always agree.
+CREATE TABLE IF NOT EXISTS issue_deps (
+	org TEXT NOT NULL, project TEXT NOT NULL, number INTEGER NOT NULL, blocker_project TEXT NOT NULL, blocker_number INTEGER NOT NULL,
+	by TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (org, project, number, blocker_project, blocker_number));
+CREATE INDEX IF NOT EXISTS issue_deps_blocker ON issue_deps (org, blocker_project, blocker_number);
 CREATE TABLE IF NOT EXISTS run_days (
 	org TEXT NOT NULL, day TEXT NOT NULL, machine TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	jobs INTEGER NOT NULL, minutes INTEGER NOT NULL, PRIMARY KEY (org, day, machine, cpus, mem));
@@ -465,6 +471,9 @@ type txn struct {
 	changed bool
 	sched   bool // a change the scheduler decides on: drops cached snapshots, wakes lease polls
 	learned bool // measured usage or settings changed: drops cached estimates too
+	// Issues that may have become ready to start in this transaction (a blocker of theirs closed,
+	// or one was removed), by who: readyEvents checks them once all its changes are made.
+	unblocked map[issueRef]string
 }
 
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
@@ -475,6 +484,10 @@ func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
 	}
 	t := &txn{Tx: tx, s: s, now: s.now()}
 	if err := fn(t); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := t.readyEvents(ctx); err != nil {
 		tx.Rollback()
 		return err
 	}

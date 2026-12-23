@@ -49,7 +49,7 @@ func scanIssue(sc interface{ Scan(...any) error }) (issueRow, error) {
 	if extID != "" {
 		r.External = &api.IssueExternal{System: extSystem, ID: extID, URL: extURL}
 	}
-	r.Links = []api.IssueLink{}
+	r.Links, r.BlockedBy, r.Blocks = []api.IssueLink{}, []api.IssueDep{}, []api.IssueDep{}
 	return r, nil
 }
 
@@ -381,6 +381,9 @@ func (t *txn) change(ctx context.Context, org string, r *issueRow, ch store.Issu
 			case !api.IssueOpen(st) && api.IssueOpen(r.Status):
 				now := fromMs(ms(t.now))
 				r.ClosedAt = &now
+				if err := t.blockerClosed(ctx, org, *r, actor); err != nil {
+					return nil, err
+				}
 			case api.IssueOpen(st):
 				r.ClosedAt = nil
 			}
@@ -880,6 +883,11 @@ func issueView(ctx context.Context, q querier, org string, r issueRow, page stor
 	if is.Links, err = withApprovals(ctx, q, org, r.Project, is.Links); err != nil {
 		return is, err
 	}
+	one := []api.Issue{is}
+	if err := withDeps(ctx, q, org, one); err != nil {
+		return is, err
+	}
+	is = one[0]
 	limit := page.Limit
 	if limit <= 0 {
 		limit = api.ActivityPageDefault
@@ -956,6 +964,11 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 		q += ` AND i.assignee_kind = ? AND i.assignee_fold = ?`
 		args = append(args, api.AssignPerson, api.FoldName(f.Assignee))
 	}
+	deps, err := depsFilter(f.Deps)
+	if err != nil {
+		return api.IssueList{}, err
+	}
+	q += deps
 	for _, w := range strings.Fields(f.Q) {
 		q += ` AND instr(i.search, ?) > 0`
 		args = append(args, api.FoldName(w))
@@ -1010,7 +1023,7 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 			out.Issues[i].Links = append(out.Issues[i].Links, l.IssueLink)
 		}
 	}
-	return out, nil
+	return out, withDeps(ctx, s.db, org, out.Issues)
 }
 
 func (s *Store) IssueFacets(ctx context.Context, org string, projects, statuses []string) (api.IssueFacets, error) {

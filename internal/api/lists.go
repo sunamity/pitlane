@@ -10,7 +10,7 @@ var EventTypes = []string{
 	EvTokenCreated, EvTokenRevoked, EvJobPreempted, EvMachineRequested, EvMachineApproved, EvMachineRejected,
 	EvJobPhase, EvWorkUpdated, EvImageBuilt, EvImageLoaded, EvImageDeleted,
 	EvApprovalRequested, EvApprovalWithdrawn, EvApprovalDecided, EvAttachmentAdded, EvAttachmentDeleted, EvMachineBudget,
-	EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueLinked, EvMachineTailnetKey, EvMachineDiskLow, EvMachineDiskOK,
+	EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueLinked, EvIssueReady, EvMachineTailnetKey, EvMachineDiskLow, EvMachineDiskOK,
 	EvMachineUnhealthy, EvMachineHealthy, EvMachineQuarantined, EvMachineUnquarantined,
 	EvCloudConfigChanged, EvCloudWorkerStarted, EvCloudWorkerJoined, EvCloudWorkerRemoved, EvCloudBaked,
 }

@@ -47,8 +47,11 @@ type IssueFilter struct {
 	Labels     []string
 	Assignee   string
 	Q          string
-	Limit      int
-	Cursor     *IssueCursor
+	// Deps: "" any, api.DepsBlocked open issues with an open blocker, api.DepsReady todo issues
+	// with none.
+	Deps   string
+	Limit  int
+	Cursor *IssueCursor
 }
 
 // ActivityPage selects an issue's activity: the latest Limit entries (default

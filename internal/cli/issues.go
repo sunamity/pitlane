@@ -13,18 +13,21 @@ import (
 	"github.com/sunamity/pitlane/internal/client"
 )
 
-// ---- issues: issue create|list|view|update|comment|attach|link|unlink ----
+// ---- issues: issue create|list|ready|view|update|comment|attach|link|unlink|block|unblock ----
 
 const issueUsage = `Usage: pitlane issue <command> [flags]   (pitlane issue <command> --help)
 
   create   file an issue
   list     list issues (open ones by default)
+  ready    list issues ready to start: todo, with no open blocker
   view     show an issue with its body, links, attachments and activity
   update   change an issue's title, body, status, priority, labels or assignee
   comment  comment on an issue
   attach   attach screenshots, videos or preview links to an issue or a comment
   link     link an issue to a pull request, branch, job or approval
   unlink   remove such a link
+  block    record that an issue waits for others: pitlane issue block KEY --by OTHER
+  unblock  remove such a dependency
   import   import issues from Linear: pitlane issue import linear --team KEY`
 
 func (a *App) cmdIssue(ctx context.Context, args []string) int {
@@ -35,7 +38,7 @@ func (a *App) cmdIssue(ctx context.Context, args []string) int {
 	sub := map[string]func(context.Context, []string) int{
 		"create": a.issueCreate, "list": a.issueList, "view": a.issueView, "update": a.issueUpdate,
 		"comment": a.issueComment, "attach": a.issueAttach, "link": a.issueLink(false), "unlink": a.issueLink(true),
-		"import": a.issueImport,
+		"import": a.issueImport, "ready": a.issueReady, "block": a.issueBlock(false), "unblock": a.issueBlock(true),
 	}
 	if run, ok := sub[args[0]]; ok {
 		return run(ctx, args[1:])
@@ -130,7 +133,20 @@ func (a *App) issueCreate(ctx context.Context, args []string) int {
 }
 
 func (a *App) issueList(ctx context.Context, args []string) int {
-	cf := a.newFlags("issue list", "[--project P] [--status open|closed|all|S,S] [--priority P,P] [--label L]... [--assignee me|none|agent:A|NAME] [--search WORDS] [--limit N] [--cursor C | --all]")
+	return a.listIssues(ctx, "issue list", args, "")
+}
+
+// issueReady is issue list --ready.
+func (a *App) issueReady(ctx context.Context, args []string) int {
+	return a.listIssues(ctx, "issue ready", args, api.DepsReady)
+}
+
+func (a *App) listIssues(ctx context.Context, name string, args []string, deps string) int {
+	usage := "[--project P] [--status open|closed|all|S,S] [--blocked | --ready] [--priority P,P] [--label L]... [--assignee me|none|agent:A|NAME] [--search WORDS] [--limit N] [--cursor C | --all]"
+	if deps != "" {
+		usage = "[--project P] [--priority P,P] [--label L]... [--assignee me|none|agent:A|NAME] [--search WORDS] [--limit N] [--cursor C | --all]"
+	}
+	cf := a.newFlags(name, usage)
 	project := cf.String("project", "", "only this project (default: every project you may read)")
 	status := cf.String("status", "", "open (default), closed, all, or comma-separated statuses")
 	priority := cf.String("priority", "", "comma-separated priorities")
@@ -141,18 +157,31 @@ func (a *App) issueList(ctx context.Context, args []string) int {
 	limit := cf.Int("limit", 0, "issues per page (default 100, at most 500)")
 	cursor := cf.String("cursor", "", "the page after this cursor (next, from the page before)")
 	all := cf.Bool("all", false, "every page")
+	blocked, ready := new(bool), new(bool)
+	if deps == "" {
+		blocked = cf.Bool("blocked", false, "only open issues with an open blocker (issue block)")
+		ready = cf.Bool("ready", false, "only issues ready to start: todo, with no open blocker (as issue ready)")
+	}
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
 	if *all && *cursor != "" {
 		return a.usageErr(cf, "--cursor and --all are exclusive")
 	}
+	switch {
+	case *blocked && *ready:
+		return a.usageErr(cf, "--blocked and --ready are exclusive")
+	case *blocked:
+		deps = api.DepsBlocked
+	case *ready:
+		deps = api.DepsReady
+	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	q := url.Values{}
-	for k, v := range map[string]string{"project": *project, "status": *status, "priority": *priority, "assignee": api.ListAssignee(*assignee, a.Env.Getenv), "q": *search} {
+	for k, v := range map[string]string{"project": *project, "status": *status, "priority": *priority, "assignee": api.ListAssignee(*assignee, a.Env.Getenv), "q": *search, "deps": deps} {
 		if v != "" {
 			q.Set(k, v)
 		}
@@ -186,16 +215,30 @@ func (a *App) issueList(ctx context.Context, args []string) int {
 		return 0
 	}
 	tw := a.table()
-	fmt.Fprintln(tw, "ID\tSTATUS\tPRIORITY\tTITLE\tLABELS\tASSIGNEE\tUPDATED")
+	fmt.Fprintln(tw, "ID\tSTATUS\tPRIORITY\tTITLE\tLABELS\tASSIGNEE\tBLOCKED BY\tUPDATED")
 	for _, is := range list.Issues {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", is.Key, is.Status, is.Priority, truncate(is.Title, 60), dash(strings.Join(is.Labels, ",")),
-			assigneeText(is.Assignee), ago(is.UpdatedAt))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", is.Key, is.Status, is.Priority, truncate(is.Title, 60), dash(strings.Join(is.Labels, ",")),
+			assigneeText(is.Assignee), dash(strings.Join(openBlockers(is), ",")), ago(is.UpdatedAt))
 	}
 	tw.Flush()
 	if list.Next != "" {
 		fmt.Fprintf(a.Stdout, "\nmore: the same with --cursor %s, or --all\n", list.Next)
 	}
 	return 0
+}
+
+// openBlockers are the keys of an open issue's open blockers.
+func openBlockers(is api.Issue) []string {
+	var out []string
+	if !api.IssueOpen(is.Status) {
+		return nil
+	}
+	for _, d := range is.BlockedBy {
+		if d.Blocks() {
+			out = append(out, d.Key)
+		}
+	}
+	return out
 }
 
 // assigneeText is an assignee as a table shows it: a person's name, or agent/session.
@@ -261,6 +304,22 @@ func (a *App) printIssue(is api.Issue) {
 			fmt.Fprintf(w, "  %s %s (%s, by %s)\n", l.Kind, l.Ref, l.Source, l.By)
 		}
 	}
+	for _, side := range []struct {
+		what string
+		deps []api.IssueDep
+	}{{"blocked by", is.BlockedBy}, {"blocks", is.Blocks}} {
+		if len(side.deps) == 0 {
+			continue
+		}
+		head := side.what + ":"
+		if side.what == "blocked by" && is.BlockedByOpen > 0 {
+			head = fmt.Sprintf("blocked by (%d open):", is.BlockedByOpen)
+		}
+		fmt.Fprintln(w, "\n"+head)
+		for _, d := range side.deps {
+			fmt.Fprintf(w, "  %s  %s · %s\n", d.Key, d.Status, d.Title)
+		}
+	}
 	if len(is.Attachments) > 0 {
 		fmt.Fprintln(w, "\nattachments:")
 		for _, at := range is.Attachments {
@@ -316,6 +375,12 @@ func activityText(e api.IssueActivity) string {
 		return fmt.Sprintf("%s %s %s", e.Kind, str("kind"), str("ref"))
 	case api.ActClosedBy:
 		return "closed by " + str("ref")
+	case api.ActBlockedBy, api.ActBlocks:
+		verb := strings.ReplaceAll(e.Kind, "_", " ")
+		if e.Data["removed"] == true {
+			return "no longer " + verb + " " + str("issue")
+		}
+		return verb + " " + str("issue")
 	}
 	return e.Kind
 }
@@ -376,6 +441,7 @@ func (a *App) issueUpdate(ctx context.Context, args []string) int {
 		return 0
 	}
 	fmt.Fprintf(a.Stdout, "updated %s: %s · %s · %s (revision %d)\n", is.Key, is.Status, is.Priority, assigneeText(is.Assignee), is.Revision)
+	a.warnBlocked(is, req.Status)
 	return 0
 }
 
@@ -530,6 +596,66 @@ func (a *App) issueLink(remove bool) func(context.Context, []string) int {
 			a.printJSON(out)
 		} else {
 			fmt.Fprintf(a.Stdout, "linked %s to %s %s\n", pos[0], out.Kind, out.Ref)
+		}
+		return 0
+	}
+}
+
+// warnBlocked warns when an issue was moved on (in progress, in review) while it is still blocked:
+// allowed, but likely a mistake.
+func (a *App) warnBlocked(is api.Issue, status *string) {
+	if status == nil || (*status != api.IssueInProgress && *status != api.IssueInReview) || is.BlockedByOpen == 0 {
+		return
+	}
+	fmt.Fprintf(a.Stderr, "warning: %s is still blocked by %s (pitlane issue view %s)\n", is.Key, strings.Join(openBlockers(is), ", "), is.Key)
+}
+
+// issueBlock is issue block (or with remove, issue unblock).
+func (a *App) issueBlock(remove bool) func(context.Context, []string) int {
+	return func(ctx context.Context, args []string) int {
+		name, verb := "issue block", "the issue it waits for (e.g. WEB-3); repeat for several"
+		if remove {
+			name, verb = "issue unblock", "the blocker to remove; repeat for several"
+		}
+		cf := a.newFlags(name, "KEY --by OTHER [--by OTHER]...")
+		by := &multi{split: true}
+		cf.Var(by, "by", verb)
+		pos, code, ok := a.parseExact(cf, args, 1)
+		if !ok {
+			return code
+		}
+		if len(by.vals) == 0 {
+			return a.usageErr(cf, "give --by: the blocking issue")
+		}
+		c, err := a.client(cf.c)
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		var is api.Issue
+		for _, other := range by.vals {
+			if remove {
+				err = c.Do(ctx, "issues.unblock", issuePath(pos[0]), url.Values{"issue": {other}}, nil, &is)
+			} else {
+				err = c.Do(ctx, "issues.block", issuePath(pos[0]), nil, api.IssueBlockRequest{Issue: other}, &is)
+			}
+			if err != nil {
+				return a.fail(cf.c, err)
+			}
+		}
+		if cf.c.json {
+			a.printJSON(is)
+			return 0
+		}
+		if remove {
+			fmt.Fprintf(a.Stdout, "%s no longer waits for %s\n", is.Key, strings.Join(by.vals, ", "))
+		} else {
+			fmt.Fprintf(a.Stdout, "%s waits for %s\n", is.Key, strings.Join(by.vals, ", "))
+		}
+		switch open := openBlockers(is); {
+		case len(open) > 0:
+			fmt.Fprintf(a.Stdout, "blocked by %d open: %s\n", len(open), strings.Join(open, ", "))
+		case is.Status == api.IssueTodo:
+			fmt.Fprintf(a.Stdout, "%s is ready to start\n", is.Key)
 		}
 		return 0
 	}

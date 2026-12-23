@@ -311,3 +311,41 @@ func TestRerankIssues(t *testing.T) {
 		t.Fatalf("listed in the new order: %+v %v", l, err)
 	}
 }
+
+// A database from before dependencies (no issue_deps table) opens with its issues ready and
+// takes dependencies.
+func TestOpenAddsIssueDeps(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := Options{Path: filepath.Join(dir, "pitlane.db"), LogDir: filepath.Join(dir, "logs")}
+	s, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO issue_projects (org, project, key, next_number) VALUES ('default', 'web-app', 'WEB', 3)`); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 2; n++ {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO issues (org, project, number, title, body, status, priority, labels, assignee, created_by, created_at,
+			updated_at, closed_at, ext_system, ext_id, ext_url, revision, comments, seq) VALUES ('default', 'web-app', ?, 'old', '', 'todo', 'none', '[]', '',
+			'agent-tok', 1000, 1000, NULL, '', '', '', 1, 0, 1)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE issue_deps`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ready, err := s.Issues(ctx, "default", store.IssueFilter{Deps: api.DepsReady})
+	if err != nil || len(ready.Issues) != 2 {
+		t.Fatalf("ready after the upgrade: %+v %v", ready, err)
+	}
+	is, err := s.BlockIssue(ctx, "default", "web-app", 2, "web-app", 1, "owner")
+	if err != nil || is.BlockedByOpen != 1 || is.BlockedBy[0].Key != "WEB-1" {
+		t.Fatalf("blocked after the upgrade: %+v %v", is, err)
+	}
+}
