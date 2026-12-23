@@ -14,8 +14,12 @@ import (
 	"github.com/sunamity/pitlane/internal/cloud"
 )
 
-// Kind is the fake's kind.
-const Kind = "fake"
+// Kind is the fake's kind. KindPlain is the same fake as a connector that is only a Provider: no
+// image bakes, no prepared disks.
+const (
+	Kind      = "fake"
+	KindPlain = "fake-plain"
+)
 
 // Sizes are the fake's sizes.
 func Sizes() []cloud.Size {
@@ -38,8 +42,14 @@ type Fake struct {
 	n        int
 	FailNext error           // Provision fails once with it
 	Baked    map[string]bool // releases with a ready image
-	// Warm holds the prepared disks' versions by cloud.WarmKey, oldest first; tests may seed it.
+	// Warm holds the prepared disks' versions by cloud.WarmKey, oldest first; tests may seed it
+	// (SeedWarm). WarmLists counts the calls of WarmImages.
 	Warm       map[string][]cloud.WarmImage
+	WarmLists  int
+	warmErr    error           // WarmImages fails with it while set (FailWarm)
+	warmHang   bool            // WarmImages waits for its ctx to end (HangWarm)
+	delWarmErr error           // DeleteWarm fails with it while set (FailDeleteWarm)
+	refuse     map[string]bool // images Provision refuses (RefuseImage)
 	Bakes      int
 	BakeErr    error
 	BakeHang   bool // Bake keeps its VM until ctx ends, ReleaseBake or FinishBake, like a slow real bake
@@ -120,22 +130,31 @@ var (
 )
 
 func init() {
-	cloud.Register(Kind, func(c cloud.Config) (cloud.Provider, error) {
-		if c.Credential == "" {
-			return nil, fmt.Errorf("fake: no credential")
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		f := fakes[c.Credential]
-		if f == nil {
-			f = &Fake{workers: map[string]*cloud.Worker{}, scripts: map[string]string{}, images: map[string]string{}, Baked: map[string]bool{},
-				Warm: map[string][]cloud.WarmImage{}}
-			fakes[c.Credential] = f
-		}
-		f.Prefix = c.Prefix
-		return f, nil
+	cloud.Register(Kind, newFake, Sizes)
+	cloud.Register(KindPlain, func(c cloud.Config) (cloud.Provider, error) {
+		f, err := newFake(c)
+		return plain{f}, err
 	}, Sizes)
 }
+
+func newFake(c cloud.Config) (cloud.Provider, error) {
+	if c.Credential == "" {
+		return nil, fmt.Errorf("fake: no credential")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	f := fakes[c.Credential]
+	if f == nil {
+		f = &Fake{workers: map[string]*cloud.Worker{}, scripts: map[string]string{}, images: map[string]string{}, Baked: map[string]bool{},
+			Warm: map[string][]cloud.WarmImage{}, refuse: map[string]bool{}}
+		fakes[c.Credential] = f
+	}
+	f.Prefix = c.Prefix
+	return f, nil
+}
+
+// plain is a Fake that shows only Provider.
+type plain struct{ cloud.Provider }
 
 // Get returns the fake account of credential, the same one the server's connector uses.
 func Get(credential string) *Fake {
@@ -212,6 +231,9 @@ func (f *Fake) provision(s cloud.WorkerSpec) (cloud.Worker, error) {
 	}
 	if !strings.HasPrefix(s.Name, f.Prefix) {
 		return cloud.Worker{}, fmt.Errorf("name %q lacks prefix %q", s.Name, f.Prefix)
+	}
+	if f.refuse[s.Image] {
+		return cloud.Worker{}, fmt.Errorf("image %q: %w", s.Image, cloud.ErrRefused)
 	}
 	if len(s.Script) > 2000 {
 		return cloud.Worker{}, fmt.Errorf("script too long")
@@ -433,8 +455,48 @@ func (f *Fake) Tidy(ctx context.Context) ([]string, error) {
 	return []string{"network " + f.Prefix + "net"}, nil
 }
 
+// FailWarm makes every WarmImages fail with err while it is not nil.
+func (f *Fake) FailWarm(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.warmErr = err
+}
+
+// HangWarm makes every WarmImages wait until its ctx ends, as a provider that does not answer.
+func (f *Fake) HangWarm(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.warmHang = on
+}
+
+// FailDeleteWarm makes every DeleteWarm fail with err while it is not nil.
+func (f *Fake) FailDeleteWarm(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.delWarmErr = err
+}
+
+// RefuseImage makes Provision refuse every worker that boots from image (cloud.ErrRefused).
+func (f *Fake) RefuseImage(image string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refuse[image] = true
+}
+
 // WarmImages lists a prepared disk's versions (Warm).
 func (f *Fake) WarmImages(ctx context.Context, key string) ([]cloud.WarmImage, error) {
+	f.hook("warm-images", key)
+	f.mu.Lock()
+	f.WarmLists++
+	hang, err := f.warmHang, f.warmErr
+	f.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.Warm[key]), nil
@@ -463,6 +525,9 @@ func (f *Fake) BakeWarm(ctx context.Context, b cloud.WarmBake) (string, error) {
 func (f *Fake) DeleteWarm(ctx context.Context, key, version string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.delWarmErr != nil {
+		return f.delWarmErr
+	}
 	f.Warm[key] = slices.DeleteFunc(f.Warm[key], func(w cloud.WarmImage) bool { return w.Version == version })
 	return nil
 }

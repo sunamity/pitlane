@@ -332,9 +332,14 @@ func TestWarmVersion(t *testing.T) {
 		t.Fatalf("release with dashes: %q", r)
 	}
 	for _, bad := range []string{"v0.10.0", "v0.10.0-abc-202612231805", ""} {
-		if r := WarmRelease(bad); r != "" {
+		if r := WarmRelease(bad); r != "" || WarmBuiltWith(bad, "v0.10.0") || WarmBuilt(bad) != "" {
 			t.Fatalf("%q: %q", bad, r)
 		}
+	}
+	// Built with a release as the server names it: the label's mapped characters match too.
+	if !WarmBuiltWith(WarmVersion("v1.0.0-rc.1+x", "abcdef0123456789", at), "v1.0.0-rc.1+x") || WarmBuiltWith(v, "v0.10.1") ||
+		WarmBuiltWith(v, "") || WarmBuilt(v) != "202612231805" {
+		t.Fatalf("WarmBuiltWith/WarmBuilt of %q", v)
 	}
 }
 

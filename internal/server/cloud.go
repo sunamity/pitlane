@@ -87,6 +87,11 @@ type cloudState struct {
 	http       *http.Client // the connectors' (nil: the default); tests answer in memory
 	quietTill  time.Time    // off and nothing left: the next reconcile then
 	offCounted func()       // tests only: runs once an off pass has counted what is left
+
+	// Prepared disks' versions found broken that are still to delete at their providers
+	// (cloud_warm.go): no worker boots from one of those.
+	warmDrops map[warmDropID]warmDrop
+	warmWait  time.Duration // the longest a create waits for a listing (tests shorten it)
 	// life ends when the server stops (stop): background work such as a bake runs under it, so
 	// shutdown does not wait for it.
 	life context.Context
@@ -152,7 +157,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 	}
 	sum := sha256.Sum256(append([]byte("pitlane cloud prefix "), key...))
 	life, stop := context.WithCancel(context.Background())
-	c := &cloudState{gcm: gcm, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-", every: cloudEvery, life: life, stop: stop}
+	c := &cloudState{gcm: gcm, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-", every: cloudEvery, warmWait: warmListWait, life: life, stop: stop}
 	c.reset(time.Time{})
 	return c, nil
 }
@@ -161,7 +166,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 // tests play a restart with it.
 func (c *cloudState) reset(now time.Time) {
 	c.conns, c.backoff, c.bakes, c.images = map[string]cloudConn{}, map[string]backoff{}, map[bakeID]*bake{}, map[string]readyImage{}
-	c.warm, c.warmAt = map[bakeID]warmList{}, time.Time{}
+	c.warm, c.warmAt, c.warmDrops = map[bakeID]warmList{}, time.Time{}, map[warmDropID]warmDrop{}
 	c.tidied, c.creates = map[string]bool{}, map[string]bool{}
 	c.quietTill, c.lastScale, c.started = time.Time{}, time.Time{}, now
 }
@@ -829,7 +834,9 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			live = append(live, w)
 		}
 	}
-	s.listWarm(ctx, org, provs) // for cloud.status: the prepared disks there, every warmListTTL
+	s.listWarm(ctx, org, provs) // the prepared disks there, every warmListTTL: for cloud.status and for boots (warmFor)
+	// Prepared disks found broken (above, or by an earlier pass) are deleted.
+	notes = append(notes, s.dropWarms(ctx, org, provs)...)
 	if off {
 		return s.cloudOff(ctx, org, provs, live, notes, now)
 	}
@@ -873,7 +880,11 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 	}
 	for _, st := range plan.Start {
-		if err := s.startWorker(ctx, org, provs[st.Provider], st, in.Queue, release); err != nil {
+		note, err := s.startWorker(ctx, org, provs[st.Provider], st, in.Queue, release)
+		if note != "" {
+			notes = append(notes, note)
+		}
+		if err != nil {
 			notes = append(notes, fmt.Sprintf("starting a worker on %s: %v", st.Provider, err))
 			s.backoffProvider(st.Provider, now, err.Error())
 		}
@@ -882,6 +893,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		s.cloud.mu.Lock()
 		s.cloud.lastScale = now
 		s.cloud.mu.Unlock()
+		notes = append(notes, s.dropWarms(ctx, org, provs)...) // a disk refused just now
 	}
 	s.decided(plan.Why, notes)
 	return nil
@@ -970,7 +982,7 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 		if j.CancelReq {
 			continue
 		}
-		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Class: j.Spec.Cost.Class, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second))}
+		n := cloud.Need{ID: j.ID, Project: j.Project, Requires: j.Spec.Requires, Class: j.Spec.Cost.Class, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second))}
 		if j.SchedCost != nil {
 			n.CPUs, n.Mem = j.SchedCost.CPUs, j.SchedCost.Memory
 		} else {
@@ -1041,8 +1053,10 @@ func (s *Server) backoffProvider(name string, now time.Time, why string) {
 	s.log.Warn("cloud: provider backs off", "provider", name, "for", wait, "why", why)
 }
 
-// startWorker records a worker, makes its join code and asks the provider for it.
-func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, st cloud.Start, queue []cloud.Need, release string) error {
+// startWorker records a worker, makes its join code and asks the provider for it. It boots from
+// a prepared disk of its jobs' project if there is one (warmFor), else from the release image.
+// note says why it does not boot from its project's prepared disk, when that is a failure.
+func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, st cloud.Start, queue []cloud.Need, release string) (note string, err error) {
 	now := s.now()
 	w := api.CloudWorker{Name: s.cloud.newName("w"), Provider: lp.cfg.Name, Size: st.Size.Name, State: api.WorkerCreating,
 		CPUs: st.Size.CPUs, Memory: st.Size.Mem, CostPerHour: st.Size.CostPerHour, CreatedAt: now,
@@ -1053,6 +1067,11 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 		}
 	}
 	w.Image = s.cloud.imageFor(lp.cfg.Name, lp.conn)
+	relImage := w.Image
+	project, warm, note := s.warmFor(ctx, org, lp, st.Jobs, queue, release)
+	if warm.Ref != "" {
+		w.Image, w.Warm = warm.Ref, project
+	}
 	// Marked in flight before the record is there, until the provider's answer is noted: no
 	// lookup in between takes a VM not found yet for none.
 	s.creating(w.Name, true)
@@ -1061,30 +1080,46 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 	// VM the provider made is never one without a record. Under admit: not while a config
 	// change checks the provider.
 	s.cloud.admit.Lock()
-	err := s.store.CreateCloudWorker(ctx, org, w, func(c api.CloudConfig, live []api.CloudWorker) error {
+	err = s.store.CreateCloudWorker(ctx, org, w, func(c api.CloudConfig, live []api.CloudWorker) error {
 		return admitWorker(c, live, lp.cfg, st.Size)
 	})
 	s.cloud.admit.Unlock()
 	if err != nil {
-		return err
+		return note, err
 	}
 	j, err := s.workerJoin(ctx, org, w.Name, st.Size, lp.pol.Labels, lp.pol.BootTimeout)
 	if err != nil {
-		return err
+		return note, err
 	}
-	script := cloud.InstallScript(j)
-	if w.Image != "" {
-		script = cloud.JoinScript(j)
+	spec := func(image string) cloud.WorkerSpec {
+		script := cloud.InstallScript(j)
+		if image != "" { // a release image or a prepared disk: pitlane and Docker are there
+			script = cloud.JoinScript(j)
+		}
+		return cloud.WorkerSpec{Name: w.Name, Size: w.Size, Image: image, Script: script}
 	}
-	vm, err := lp.conn.Provision(ctx, cloud.WorkerSpec{Name: w.Name, Size: w.Size, Image: w.Image, Script: script})
+	vm, err := lp.conn.Provision(ctx, spec(w.Image))
+	if errors.Is(err, cloud.ErrRefused) && w.Warm != "" {
+		// The provider may refuse the prepared disk itself (deleted, or broken). Nothing was
+		// made: the same worker once more from the release image. The disk is marked broken
+		// only when that is taken (a refusal of both is the provider's own, a quota); the loop
+		// deletes it after this pass's starts, once this VM's id is recorded.
+		prepared, why := w, cloud.Scrub("the provider refused to boot worker "+w.Name+" from it: "+err.Error())
+		w.Image, w.Warm = relImage, ""
+		if _, nerr := s.store.CloudWorkerStep(ctx, org, w.Name, store.WorkerStep{Kind: store.StepNote, Note: func(r *api.CloudWorker) { r.Image, r.Warm = w.Image, w.Warm }}); nerr != nil {
+			err = errors.Join(err, nerr)
+		} else if vm, err = lp.conn.Provision(ctx, spec(w.Image)); err == nil {
+			s.cloud.warmBrokenBy(org, prepared, warmDrop{cause: dropRefused, reason: why, age: s.now().Sub(w.CreatedAt), bootTimeout: lp.pol.BootTimeout})
+		}
+	}
 	ctx = context.WithoutCancel(ctx) // the answer is noted even when the server stops meanwhile
 	switch {
 	case errors.Is(err, cloud.ErrRefused):
 		// A definite no: there is no VM.
 		if _, rerr := s.retire(ctx, org, lp.conn, w.Name, "the provider refused it: "+err.Error(), false, true); rerr != nil {
-			return errors.Join(err, rerr)
+			return note, errors.Join(err, rerr)
 		}
-		return err
+		return note, err
 	case err != nil:
 		// No clear answer (a timeout): the VM may exist. The record stays, creating: the
 		// provider's list shows the VM (it goes on), or a lookup by name says it is not there.
@@ -1092,20 +1127,22 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 		if _, nerr := s.store.CloudWorkerStep(ctx, org, w.Name, store.WorkerStep{Kind: store.StepNote, Note: func(w *api.CloudWorker) { w.Reason, w.UnclearAt = why, &at }}); nerr != nil {
 			s.log.Warn("cloud: noting an unclear create", "worker", w.Name, "err", nerr)
 		}
-		return err
+		return note, err
 	}
-	img := cmp.Or(w.Image, "stock image (installs at boot)")
+	data := map[string]any{"worker": w.Name, "provider": w.Provider, "size": w.Size, "image": cmp.Or(w.Image, "stock image (installs at boot)"), "jobs": st.Jobs}
+	if w.Warm != "" {
+		data["warm"] = w.Warm
+	}
 	got, err := s.store.CloudWorkerStep(ctx, org, w.Name, store.WorkerStep{Kind: store.StepStarted, ID: vm.ID,
-		Event: &api.Event{Type: api.EvCloudWorkerStarted, Actor: cloudActor,
-			Data: map[string]any{"worker": w.Name, "provider": w.Provider, "size": w.Size, "image": img, "jobs": st.Jobs}}})
+		Event: &api.Event{Type: api.EvCloudWorkerStarted, Actor: cloudActor, Data: data}})
 	if err != nil && got.State == api.WorkerGone {
 		// Removed before the provider answered: the VM it made gets a record of its own and goes.
-		if note := s.adoptOrphan(ctx, org, lp, vm, "made after its worker was removed"); note != "" {
-			return errors.New(note)
+		if onote := s.adoptOrphan(ctx, org, lp, vm, "made after its worker was removed"); onote != "" {
+			return note, errors.New(onote)
 		}
-		return nil
+		return note, nil
 	}
-	return err
+	return note, err
 }
 
 // workerJoin makes the one-time join code of the VM of record name, valid until its boot timeout
@@ -1256,7 +1293,14 @@ func (s *Server) reconcileWorker(ctx context.Context, org string, lp *liveProvid
 	}
 	if listed && vm.State == cloud.StateFailed {
 		s.backoffProvider(w.Provider, now, "worker "+w.Name+" failed at the provider")
-		return retire("failed at the provider", false)
+		why := "failed at the provider"
+		if w.State != api.WorkerJoined { // its prepared disk, if any, may be why: marked here, deleted after the retire
+			if d, ok := s.cloud.warmBrokenBy(org, w, warmDrop{cause: dropFailedVM, reason: "worker " + w.Name + " booted from it and failed at the provider before it joined",
+				age: now.Sub(w.CreatedAt), bootTimeout: lp.pol.BootTimeout}); ok {
+				why += fmt.Sprintf("; prepared disk %s of %s dropped", cmp.Or(d.version, d.ref), d.project)
+			}
+		}
+		return retire(why, false)
 	}
 	if listed && vm.State == cloud.StateDeleting {
 		return retire("being deleted at the provider", false)
@@ -1270,7 +1314,14 @@ func (s *Server) reconcileWorker(ctx context.Context, org string, lp *liveProvid
 		}
 	case w.State == api.WorkerStarting && now.Sub(w.CreatedAt) > lp.pol.BootTimeout:
 		s.backoffProvider(w.Provider, now, "worker "+w.Name+" did not join")
-		return retire(fmt.Sprintf("did not join within %s", lp.pol.BootTimeout), false)
+		why := fmt.Sprintf("did not join within %s", lp.pol.BootTimeout)
+		// Its prepared disk, if any, may be what failed: marked here, and deleted at the provider
+		// (dropWarms, later this pass) once the worker's own removal is under way.
+		if d, ok := s.cloud.warmBrokenBy(org, w, warmDrop{cause: dropBootTimeout, reason: "worker " + w.Name + " booted from it and " + why,
+			age: now.Sub(w.CreatedAt), bootTimeout: lp.pol.BootTimeout}); ok {
+			why += fmt.Sprintf("; prepared disk %s of %s dropped (it may only have been slow)", cmp.Or(d.version, d.ref), d.project)
+		}
+		return retire(why, false)
 	case w.State == api.WorkerJoined && !joined:
 		return retire("its machine was removed", false)
 	}

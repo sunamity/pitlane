@@ -249,6 +249,21 @@ type CloudRemoveRequest struct {
 // JoinCodePrefix starts every one-time join code (machine invites and cloud workers' codes).
 const JoinCodePrefix = "plj_"
 
+// BootImage says what a worker booted from: "prepared PROJECT" (that project's prepared disk),
+// "release" (the release image) or "stock" (the kind's own image: it installs at boot); "" for a
+// bake's VM.
+func (w CloudWorker) BootImage() string {
+	switch {
+	case w.Bake:
+		return ""
+	case w.Warm != "":
+		return "prepared " + w.Warm
+	case w.Image != "":
+		return "release"
+	}
+	return "stock"
+}
+
 // Kind says what a cloud VM is for: "worker", or "bake" for an image bake (paid time too).
 func (w CloudWorker) Kind() string {
 	if w.Bake {

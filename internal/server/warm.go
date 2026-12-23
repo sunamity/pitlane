@@ -32,8 +32,8 @@ const (
 	// warmPoll is how often a build looks at its machine and job besides their own signals
 	// (cloudState.poke): a lease that expires, say, sends none.
 	warmPoll = 10 * time.Second
-	// warmListTTL is how long a listing of the prepared disks is shown before the loop lists them
-	// again.
+	// warmListTTL is how long a listing of the prepared disks is shown, and used for boots
+	// (warmImages), before the loop lists them again.
 	warmListTTL = 10 * time.Minute
 )
 
@@ -398,7 +398,7 @@ func (s *Server) deleteWarm(ctx context.Context, org string, _ api.CloudConfig, 
 	return nil
 }
 
-// noteWarm keeps a listing of project's prepared disk on provider for cloud.status.
+// noteWarm keeps a listing of project's prepared disk on provider for cloud.status and boots.
 func (c *cloudState) noteWarm(provider, project string, conn cloud.Provider, vs []cloud.WarmImage, err error, now time.Time) {
 	l := warmList{conn: conn, at: now, images: vs}
 	if err != nil {

@@ -101,6 +101,7 @@ func ParseProvider(p api.CloudProvider, offered []Size, maxWorkers int) (Provide
 // Need is a queued job as the planner sees it.
 type Need struct {
 	ID       string
+	Project  string // a new worker boots from the prepared disk of most of its jobs' project
 	CPUs     float64
 	Mem      int64
 	Requires []string

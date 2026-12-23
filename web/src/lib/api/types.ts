@@ -506,7 +506,7 @@ export interface CloudWorker {
   state: "creating" | "starting" | "joined" | "draining" | "gone"
   /** The VM of an image build (bake): it counts against the caps until it is gone, and never joins, but for a prepared disk's build (warm), which runs only the job pinned to it. */
   bake?: boolean
-  /** The project whose prepared disk the build makes. */
+  /** The project of a prepared disk: the one a build (bake) makes it for, or the one whose disk a worker booted from (image). */
   warm?: string
   /** Why it was started, drained or removed. */
   reason?: string

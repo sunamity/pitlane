@@ -20,6 +20,7 @@ type machineView struct {
 	sched   sched.Machine
 	running []runningRow
 	quar    quarantine // health.go
+	disk    string     // a cloud worker's: the project whose prepared disk it booted from
 }
 
 // runningRow is a running job as the scheduler sees it.
@@ -33,10 +34,13 @@ type runningRow struct {
 // their scheduling cost, frozen when they were leased (the declared cost for jobs leased before
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
-	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
+	// A cloud worker's record says whether it is an image build's VM, and which project's
+	// prepared disk it booted from (a build's warm is the project it builds for: none).
+	rows, err := q.QueryContext(ctx, `SELECT m.name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
 		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at, cloud_worker,
-		coalesce((SELECT json_extract(w.body, '$.bake') FROM cloud_workers w WHERE w.org = machines.org AND w.name = machines.cloud_worker), 0)
-		FROM machines WHERE org = ?`, org)
+		coalesce(json_extract(w.body, '$.bake'), 0),
+		CASE WHEN coalesce(json_extract(w.body, '$.bake'), 0) THEN '' ELSE coalesce(json_extract(w.body, '$.warm'), '') END
+		FROM machines m LEFT JOIN cloud_workers w ON w.org = m.org AND w.name = m.cloud_worker WHERE m.org = ?`, org)
 	if err != nil {
 		return nil, err
 	}
@@ -49,8 +53,9 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var seen, qSince, qUntil, qWait, stateAt int64
 		var q quarantine
 		var pinned bool // the VM of an image build: it runs its one pinned job (api.Job.Pin)
+		var disk string
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
-			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker, &pinned); err != nil {
+			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker, &pinned, &disk); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -69,7 +74,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, quar: q, sched: sched.Machine{Name: m.Name, State: m.State,
 			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels,
-			Provisioned: m.CloudWorker != "" && !pinned, Pinned: pinned}}
+			Provisioned: m.CloudWorker != "" && !pinned, Pinned: pinned}, disk: disk}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
