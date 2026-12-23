@@ -127,6 +127,9 @@ type LiveWorker struct {
 	Classes   map[string]int // its running jobs per class
 	IdleSince time.Time      // zero while it runs a job, or has not joined
 	Ending    bool           // its provider reclaims it soon
+	// Bake is an image bake's VM: it holds its place in the caps, and nothing else (no room,
+	// never drained or deleted by the plan; the server removes it when its bake ends).
+	Bake bool
 	// Offline is how long its joined machine has not called in (0: it calls in). An offline
 	// worker is no room for demand; after OfflineRetire it is drained, and deleted once the
 	// server has requeued its jobs.
@@ -227,6 +230,9 @@ func Decide(in Input) Plan {
 	for _, w := range in.Workers {
 		live[w.Provider]++
 		cpus[w.Provider] += w.CPUs
+		if w.Bake {
+			continue
+		}
 		switch w.State {
 		case api.WorkerCreating, api.WorkerStarting:
 			room = append(room, &bin{labels: w.Labels, free: Res{w.CPUs, w.Mem}})
@@ -253,6 +259,9 @@ func Decide(in Input) Plan {
 
 	// Scale down: decided before scale-up, from demand the workers there are could take.
 	for _, w := range in.Workers {
+		if w.Bake {
+			continue
+		}
 		p, ok := prov[w.Provider]
 		idle := p.IdleTimeout
 		if !ok {

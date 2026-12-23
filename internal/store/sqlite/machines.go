@@ -222,9 +222,14 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 		}
 		if worker != "" {
 			// A cloud worker joins only while its record waits for it: one the loop gave up on
-			// (boot timeout, refused, removed) gets no machine token, whatever its code says.
+			// (boot timeout, refused, removed) gets no machine token, whatever its code says. A
+			// bake's VM never joins.
 			var state string
-			err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.state'), '') FROM cloud_workers WHERE org = ? AND name = ?`, org, worker).Scan(&state)
+			var bake bool
+			err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.state'), ''), coalesce(json_extract(body, '$.bake'), 0) FROM cloud_workers WHERE org = ? AND name = ?`, org, worker).Scan(&state, &bake)
+			if err == nil && bake {
+				return api.E(api.CodeInviteInvalid, "", "%s is the VM of an image bake: it does not join", worker)
+			}
 			if errors.Is(err, sql.ErrNoRows) || err == nil && state != api.WorkerCreating && state != api.WorkerStarting {
 				return api.E(api.CodeInviteInvalid, "", "cloud worker %s is not waiting to join (it was removed)", worker)
 			}

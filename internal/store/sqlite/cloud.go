@@ -212,7 +212,7 @@ func (s *Store) CloudWorkerStep(ctx context.Context, org, name string, st store.
 				w.State = api.WorkerStarting
 			}
 		case store.StepJoined:
-			if w.State != api.WorkerStarting || machine == "" {
+			if w.State != api.WorkerStarting || machine == "" || w.Bake {
 				return stepRefused(w, "not a started worker with a machine")
 			}
 			w.State = api.WorkerJoined
@@ -283,6 +283,9 @@ func (t *txn) joinedCloudWorker(ctx context.Context, org, worker, machine string
 	w, err := t.cloudWorker(ctx, org, worker)
 	if err != nil {
 		return err
+	}
+	if w.Bake {
+		return api.E(api.CodeInviteInvalid, "", "%s is the VM of an image bake: it does not join", worker)
 	}
 	if w.State != api.WorkerCreating && w.State != api.WorkerStarting {
 		return nil

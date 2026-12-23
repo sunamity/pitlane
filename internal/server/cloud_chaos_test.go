@@ -256,7 +256,7 @@ func (c *chaos) do(method, path, token string, body any) (int, []byte) {
 
 func (c *chaos) act(at string) {
 	prefix := c.h.srv.cloud.prefix
-	switch n := c.rng.Intn(18); n {
+	switch n := c.rng.Intn(19); n {
 	case 0, 1: // a worker's agent joins with the code in its boot script
 		for name := range c.fake.Live() {
 			if !strings.HasPrefix(name, prefix) || c.tried[name] {
@@ -378,6 +378,9 @@ func (c *chaos) act(at string) {
 			c.fake.FailProvision(errors.New("connection reset"))
 		}
 		c.log("%s: next create fails", at)
+	case 17: // an operator bakes the image: refused unless overflow is off and no worker is left
+		code, b := c.do("POST", "/v1/cloud/bake", c.h.admin, api.CloudBakeRequest{Provider: "fake1"})
+		c.log("%s: bake -> %d %s", at, code, bytes.TrimSpace(b))
 	case 12, 13: // more work
 		c.h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
 		c.log("%s: submit", at)
@@ -461,7 +464,8 @@ func (c *chaos) state() string {
 }
 
 // The loop, operators, agents and the provider act in many orders: at random points between the
-// loop's reads and writes, with failed, slow and unclear provider answers. Whatever the order: no
+// loop's reads and writes, with failed, slow and unclear provider answers, and bakes beside
+// them. Whatever the order: no
 // VM is deleted while a machine is on it (so no lease outlives its VM), every VM has a record,
 // there are never more VMs than max_workers, and once things calm down, overflow off removes
 // everything. PITLANE_CHAOS_SEED replays one seed; PITLANE_CHAOS_RUNS sets how many.
@@ -484,6 +488,7 @@ func TestCloudInterleavings(t *testing.T) {
 
 func chaosRun(t *testing.T, seed int64) {
 	h := newCloudHarness(t, api.CloudConfig{})
+	h.releaseServer() // it can bake
 	c := &chaos{h: h, base: h.srv.store, max: 3, rng: rand.New(rand.NewSource(seed)), tokens: map[string]string{},
 		tried: map[string]bool{}, tokOf: map[string]string{}, onM: map[string]string{}}
 	c.cur = c.config(true)
@@ -520,6 +525,7 @@ func chaosRun(t *testing.T, seed int64) {
 	}
 
 	// Calm: no faults, every job ends, overflow off; the loop removes everything.
+	h.srv.cloud.bg.Wait() // a bake ends: it uses the store swapped back below
 	c.fake.SetHook(nil)
 	c.fake.FailDestroy(nil)
 	c.fake.FailList(nil)

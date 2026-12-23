@@ -103,21 +103,29 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintln(a.Stdout)
 	w := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tPROVIDER\tSIZE\tSTATE\tCREATED\tBOOT\tFIRST JOB\tREASON")
+	fmt.Fprintln(w, "NAME\tKIND\tPROVIDER\tSIZE\tSTATE\tCREATED\tBOOT\tFIRST JOB\tREASON")
 	for _, x := range st.Workers {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Name, x.Provider, x.Size, x.State,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Name, workerKind(x), x.Provider, x.Size, x.State,
 			x.CreatedAt.Local().Format(time.DateTime), optSecs(x.BootS), optSecs(x.FirstLeaseS), x.Reason)
 	}
 	w.Flush()
 	for _, x := range st.Workers {
 		if x.LastError != "" && x.State != api.WorkerGone {
-			fmt.Fprintf(a.Stderr, "pitlane: error: worker %s is %s and still costs money; deleting it failed (the server retries): %s\n", x.Name, x.State, x.LastError)
+			fmt.Fprintf(a.Stderr, "pitlane: error: %s %s is %s and still costs money; deleting it failed (the server retries): %s\n", workerKind(x), x.Name, x.State, x.LastError)
 		}
 		if x.HeldUntil != nil {
 			fmt.Fprintf(a.Stdout, "%s keeps its slot until %s: the provider never confirmed its VM, which may still appear\n", x.Name, x.HeldUntil.Local().Format(time.DateTime))
 		}
 	}
 	return 0
+}
+
+// workerKind says what a cloud VM was for: a worker, or an image bake (paid time too).
+func workerKind(w api.CloudWorker) string {
+	if w.Bake {
+		return "bake"
+	}
+	return "worker"
 }
 
 func optSecs(s float64) string {
@@ -248,6 +256,10 @@ func (a *App) cloudRemove(ctx context.Context, args []string) int {
 		return 0
 	}
 	for _, w := range st.Workers {
+		if w.Name == pos[0] && w.Bake && w.State != api.WorkerDraining && w.State != api.WorkerGone {
+			fmt.Fprintf(a.Stdout, "the bake on %s stops; its VM %s is deleted then (pitlane cloud shows it)\n", w.Provider, pos[0])
+			return 0
+		}
 		if w.Name == pos[0] && w.State == api.WorkerDraining {
 			if w.LastError != "" {
 				fmt.Fprintf(a.Stderr, "pitlane: error: %s is drained but not deleted yet (it still costs money; the server retries): %s\n", pos[0], w.LastError)

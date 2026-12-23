@@ -727,7 +727,6 @@ func TestCloudProviderInUse(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{"items":[]}`)), Request: r}, nil
 	})}
-	h.clk.Add(lateCreate) // past the hour after the start, in which no provider is removed
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
 	h.tick()
 	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
