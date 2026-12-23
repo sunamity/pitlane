@@ -72,7 +72,7 @@ func joinLine(j Join, extra string) string {
 const bakeEnd = `sync
 trap - EXIT
 set +x
-echo ` + BakeDone + ` | con
+printf '\n%s\n' ` + BakeDone + ` | con
 poweroff
 `
 

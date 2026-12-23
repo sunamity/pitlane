@@ -281,7 +281,7 @@ func (c *cloudState) poke(worker string) {
 }
 
 // warmPassed is a build's capture check, from the server's own record: its pinned job passed,
-// ran (no cached result), on the build's machine, at its commit, on its last attempt.
+// ran (no cached result), on the build's machine, at its commit, on its first attempt.
 func (s *Server) warmPassed(ctx context.Context, org string, b *bake) error {
 	id := b.jobID()
 	if id == "" {

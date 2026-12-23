@@ -544,7 +544,7 @@ func (c *Conn) bakeInto(ctx context.Context, name, from, script, image, ver stri
 			if i := slices.Index(lines, cloud.BakeFailed); i >= 0 {
 				return "", fmt.Errorf("bake script failed on %s; its last lines:\n%s", name, strings.Join(lines[max(0, i-25):i], "\n"))
 			}
-			marked = slices.Contains(lines, cloud.BakeDone)
+			marked = hasMarker(lines, cloud.BakeDone)
 			done = marked
 		}
 		st, err := c.Status(ctx, v.ID)
@@ -578,15 +578,21 @@ func (c *Conn) bakeInto(ctx context.Context, name, from, script, image, ver stri
 	if capture != nil {
 		// A prepared disk is captured only after its script cleaned it: a VM that stopped
 		// without the end marker may still hold the agent's state and logs.
-		if !marked {
+		// The console is fetched in the background (a fresh fetch answers "created" with no
+		// output), so it is read again for a while after the stop before the disk is refused.
+		for i := 0; !marked; i++ {
+			if i == markerReads {
+				return "", fmt.Errorf("not captured: %s stopped without its script's end marker", name)
+			}
+			if err := sleep(ctx, c.Poll); err != nil {
+				return "", fmt.Errorf("not captured: waiting for %s's console: %w", name, err)
+			}
 			var log struct {
+				Status string  `json:"status"`
 				Output *string `json:"output"`
 			}
-			if err := c.do(ctx, "GET", c.path("/vm/%s/serial-log", v.ID)+"?refresh=true", nil, &log); err != nil {
-				return "", fmt.Errorf("not captured: reading %s's console: %w", name, err)
-			}
-			if log.Output == nil || !slices.Contains(consoleLines(*log.Output), cloud.BakeDone) {
-				return "", fmt.Errorf("not captured: %s stopped without its script's end marker", name)
+			if err := c.do(ctx, "GET", c.path("/vm/%s/serial-log", v.ID)+"?refresh=true", nil, &log); err == nil && log.Output != nil {
+				marked = hasMarker(consoleLines(*log.Output), cloud.BakeDone)
 			}
 		}
 		if err := capture(ctx); err != nil {
@@ -645,6 +651,16 @@ var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 
 // consoleLines is a serial log's lines without carriage returns, colours or surrounding blanks.
 // A marker counts only as a whole line: the script's own traced lines name the markers too.
+// markerReads is how many console reads after a prepared disk's VM stopped may look for its
+// script's end marker (with Poll 15s, about two minutes).
+const markerReads = 8
+
+// hasMarker reports whether a console line ends with the marker: the script prints it on a
+// line of its own, but a login prompt without a newline may share that line.
+func hasMarker(lines []string, marker string) bool {
+	return slices.ContainsFunc(lines, func(l string) bool { return strings.HasSuffix(l, marker) })
+}
+
 func consoleLines(s string) []string {
 	lines := strings.Split(ansiRE.ReplaceAllString(s, ""), "\n")
 	for i, l := range lines {

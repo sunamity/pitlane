@@ -358,7 +358,7 @@ func TestWarmScript(t *testing.T) {
 		"docker ps -aq | xargs -r docker rm -f", "docker volume ls -qf label=dev.pitlane.job | xargs -r docker volume rm",
 		"journalctl --rotate --vacuum-time=1s", "/var/log/pitlane*", "/var/lib/cloud/instances",
 		"cloud-init clean --logs --machine-id", ": >/etc/machine-id",
-		"echo " + BakeFailed, "echo " + BakeDone + " | con\npoweroff\n",
+		"echo " + BakeFailed, "printf '\\n%s\\n' " + BakeDone + " | con\npoweroff\n",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("warm script lacks %q:\n%s", want, s)

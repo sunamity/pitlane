@@ -28,6 +28,7 @@ type fakeAPI struct {
 	subnets   map[string]map[string]any
 	versions  map[string][]map[string]any // image name -> versions; absent: no image
 	serial    map[string]string           // vm id -> console output
+	pending   int                         // serial-log reads still answered "created", without output
 	n         int
 	calls     []string
 	onCreate  func(vm map[string]any)
@@ -183,6 +184,11 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		_, v := f.byRef(parts[1])
 		if v == nil {
 			notFound()
+			return
+		}
+		if f.pending > 0 {
+			f.pending--
+			out(map[string]any{"status": "created", "output": nil})
 			return
 		}
 		s := f.serial[v["id"].(string)]
@@ -433,7 +439,10 @@ func TestBakeWarm(t *testing.T) {
 	if vs, _ := c.WarmImages(ctx, key); len(vs) != 0 {
 		t.Fatalf("captured without the marker: %+v", vs)
 	}
-	marker = cloud.BakeDone
+	// The console is fetched in the background: reads answered "created" are retried, and a
+	// marker sharing its line with a login prompt still counts.
+	marker = "pitlane-abc123-bake-1 login: " + cloud.BakeDone
+	f.pending = 3
 	ref, err := c.BakeWarm(ctx, b)
 	if err != nil || ref != "pitlane-worker-"+key+"@v1.2.3-1" || len(f.vms) != 0 {
 		t.Fatalf("bake: %q %v", ref, err)
