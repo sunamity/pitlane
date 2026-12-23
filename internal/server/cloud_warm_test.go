@@ -274,12 +274,13 @@ func (s jobStore) Job(_ context.Context, _, id string) (api.Job, error) {
 }
 
 // The capture check reads the server's own record: the job passed, ran (no cached result),
-// pinned to the build's machine and on it, at its commit, of its scope; anything else refuses.
+// on its first attempt, pinned to the build's machine and on it, at its commit, of its scope;
+// anything else refuses.
 func TestCloudWarmCaptureCheck(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})
 	h.stopLoops() // the store is swapped below
 	main, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	good := api.Job{ID: "j1", Project: "web", Scope: "warm", Commit: main, State: api.StatePassed, Machine: "vm1", Pin: "vm1"}
+	good := api.Job{ID: "j1", Project: "web", Scope: "warm", Commit: main, State: api.StatePassed, Machine: "vm1", Pin: "vm1", Attempt: 1}
 	b := &bake{worker: "vm1", warmBake: warmBake{project: "web", scope: "warm", commit: main}}
 	j1 := "j1"
 	b.job.Store(&j1)
@@ -291,6 +292,7 @@ func TestCloudWarmCaptureCheck(t *testing.T) {
 		{func(j *api.Job) { j.State = api.StateFailed }, "is failed, not passed"},
 		{func(j *api.Job) { j.State = api.StateRunning }, "is running, not passed"},
 		{func(j *api.Job) { j.CachedFrom = "j0" }, "reused the result of j0"},
+		{func(j *api.Job) { j.Attempt = 2 }, "passed on attempt 2"},
 		{func(j *api.Job) { j.Machine = "own" }, `ran on "own", not on vm1`},
 		{func(j *api.Job) { j.Pin = "" }, "not on vm1"},
 		{func(j *api.Job) { j.Commit = other }, "at " + other[:12] + ", not web/warm at " + main[:12]},

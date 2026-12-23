@@ -405,9 +405,11 @@ func TestBakeWarm(t *testing.T) {
 	c := conn(t, srv)
 	ctx := context.Background()
 	var from string
+	marker := cloud.BakeDone
 	f.onCreate = func(v map[string]any) {
 		from, _ = v["boot_image"].(string)
 		v["state"] = "stopped"
+		f.serial[v["id"].(string)] = "+ cleanup ...\r\n" + marker + "\r\n"
 	}
 	key := cloud.WarmKey("default", "demo")
 	if vs, err := c.WarmImages(ctx, key); err != nil || len(vs) != 0 {
@@ -421,7 +423,17 @@ func TestBakeWarm(t *testing.T) {
 	if from != "pitlane-worker@v1.2.3" {
 		t.Fatalf("booted from %q", from)
 	}
-	b.Capture = func(context.Context) error { return nil }
+	// A VM that stopped without its script's end marker is not captured: it may not be clean.
+	marker = "+ poweroff"
+	captures := 0
+	b.Capture = func(context.Context) error { captures++; return nil }
+	if _, err := c.BakeWarm(ctx, b); err == nil || !strings.Contains(err.Error(), "end marker") || captures != 0 || len(f.vms) != 0 {
+		t.Fatalf("no marker: %v, %d captures, %d VMs left", err, captures, len(f.vms))
+	}
+	if vs, _ := c.WarmImages(ctx, key); len(vs) != 0 {
+		t.Fatalf("captured without the marker: %+v", vs)
+	}
+	marker = cloud.BakeDone
 	ref, err := c.BakeWarm(ctx, b)
 	if err != nil || ref != "pitlane-worker-"+key+"@v1.2.3-1" || len(f.vms) != 0 {
 		t.Fatalf("bake: %q %v", ref, err)

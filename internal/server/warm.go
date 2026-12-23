@@ -295,6 +295,8 @@ func (s *Server) warmPassed(ctx context.Context, org string, b *bake) error {
 		return fmt.Errorf("its job %s is %s, not passed", j.ID, j.State)
 	case j.CachedFrom != "":
 		return fmt.Errorf("its job %s reused the result of %s", j.ID, j.CachedFrom)
+	case j.Attempt != 1:
+		return fmt.Errorf("its job %s passed on attempt %d; the VM runs one attempt only", j.ID, j.Attempt)
 	case j.Pin != b.worker || j.Machine != b.worker:
 		return fmt.Errorf("its job %s ran on %q, not on %s", j.ID, j.Machine, b.worker)
 	case j.Commit != b.commit || j.Project != b.project || j.Scope != b.scope:

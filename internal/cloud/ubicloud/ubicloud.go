@@ -530,6 +530,7 @@ func (c *Conn) bakeInto(ctx context.Context, name, from, script, image, ver stri
 		}
 	}()
 	// Wait for the script: its marker on the serial console, or the VM stopped by its poweroff.
+	marked := false // the script's own end marker was seen
 	for done := false; !done; {
 		if err := sleep(ctx, c.Poll); err != nil {
 			return "", fmt.Errorf("bake VM %s did not finish: %w", name, err)
@@ -543,7 +544,8 @@ func (c *Conn) bakeInto(ctx context.Context, name, from, script, image, ver stri
 			if i := slices.Index(lines, cloud.BakeFailed); i >= 0 {
 				return "", fmt.Errorf("bake script failed on %s; its last lines:\n%s", name, strings.Join(lines[max(0, i-25):i], "\n"))
 			}
-			done = slices.Contains(lines, cloud.BakeDone)
+			marked = slices.Contains(lines, cloud.BakeDone)
+			done = marked
 		}
 		st, err := c.Status(ctx, v.ID)
 		if err != nil {
@@ -574,6 +576,19 @@ func (c *Conn) bakeInto(ctx context.Context, name, from, script, image, ver stri
 		}
 	}
 	if capture != nil {
+		// A prepared disk is captured only after its script cleaned it: a VM that stopped
+		// without the end marker may still hold the agent's state and logs.
+		if !marked {
+			var log struct {
+				Output *string `json:"output"`
+			}
+			if err := c.do(ctx, "GET", c.path("/vm/%s/serial-log", v.ID)+"?refresh=true", nil, &log); err != nil {
+				return "", fmt.Errorf("not captured: reading %s's console: %w", name, err)
+			}
+			if log.Output == nil || !slices.Contains(consoleLines(*log.Output), cloud.BakeDone) {
+				return "", fmt.Errorf("not captured: %s stopped without its script's end marker", name)
+			}
+		}
 		if err := capture(ctx); err != nil {
 			return "", fmt.Errorf("not captured: %w", err)
 		}
