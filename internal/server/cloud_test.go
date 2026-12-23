@@ -264,7 +264,8 @@ func TestCloudBootTimeoutOrphansBackoff(t *testing.T) {
 	}
 	h.clk.Add(cloud.DefaultBootTimeout)
 	st := h.tick()
-	if len(live(st)) != 0 || !strings.Contains(st.Workers[0].Reason, "did not join") {
+	if i := slices.IndexFunc(st.Workers, func(w api.CloudWorker) bool { return w.Name == name }); len(live(st)) != 0 || i < 0 ||
+		!strings.Contains(st.Workers[i].Reason, "did not join") {
 		t.Fatalf("boot timeout: %+v", st.Workers)
 	}
 	if _, ok := h.fake.Live()[name]; ok {
@@ -374,7 +375,7 @@ func TestCloudOffReconciles(t *testing.T) {
 		texts = append(texts, a.Text)
 	}
 	got := strings.Join(texts, "\n")
-	for _, want := range []string{"deleted VM " + orphan + " on fake1: no worker record owns it", "deleted worker " + name + " on fake1: cloud overflow is off", "deleted network"} {
+	for _, want := range []string{"deleted worker " + orphan + " on fake1: orphan VM: no worker record owns it", "deleted worker " + name + " on fake1: cloud overflow is off", "deleted network"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("actions lack %q:\n%s", want, got)
 		}
@@ -798,6 +799,7 @@ func TestCloudJoinDuringRetire(t *testing.T) {
 			script, _ := h.fake.Script(name)
 			code := codeRE.FindStringSubmatch(script)[1]
 			joined := false
+			h.stopLoops()
 			h.srv.store = &joinOnRead{Store: h.srv.store, n: n, join: func() {
 				res, _ := h.do("POST", "/v1/machines/join", "", api.JoinRequest{Code: code, Name: name,
 					Budget: api.Budget{CPUs: 4, Memory: "12GiB"}, Platform: "linux/amd64", Version: "test"})

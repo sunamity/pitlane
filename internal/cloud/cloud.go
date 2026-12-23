@@ -63,7 +63,8 @@ type Worker struct {
 type Provider interface {
 	// Provision starts a worker. It returns once the provider accepted it; the worker boots on.
 	Provision(ctx context.Context, spec WorkerSpec) (Worker, error)
-	// Status returns one worker; one the provider does not know is StateGone, not an error.
+	// Status returns one worker by its id, or by the name this server gave it; one the provider
+	// does not know is StateGone, not an error.
 	Status(ctx context.Context, id string) (Worker, error)
 	// List returns this server's workers only (by the name prefix it was made with), any state.
 	List(ctx context.Context) ([]Worker, error)

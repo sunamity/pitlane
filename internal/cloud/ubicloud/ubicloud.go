@@ -276,7 +276,7 @@ func (c *Conn) network(ctx context.Context) (string, error) {
 		ID        string `json:"id"`
 		Firewalls []struct {
 			Name  string `json:"name"`
-			Rules []any  `json:"firewall_rules"`
+			Rules *[]any `json:"firewall_rules"` // absent is not "none": it is refused`
 		} `json:"firewalls"`
 	}
 	name := c.prefix + "net"
@@ -285,14 +285,14 @@ func (c *Conn) network(ctx context.Context) (string, error) {
 	if err == nil {
 		// One made before (or by someone else): used only with exactly Pitlane's closed
 		// firewall attached, still without rules.
-		if len(ps.Firewalls) != 1 || ps.Firewalls[0].Name != fwName || len(ps.Firewalls[0].Rules) > 0 {
+		if len(ps.Firewalls) != 1 || ps.Firewalls[0].Name != fwName || !empty(ps.Firewalls[0].Rules) {
 			return "", fmt.Errorf("subnet %s does not have only firewall %s without rules attached; Pitlane starts no worker in it (delete the subnet, or fix its firewall)", name, fwName)
 		}
 	}
 	if errors.Is(err, cloud.ErrNotFound) {
 		var fw struct {
 			ID    string `json:"id"`
-			Rules []any  `json:"firewall_rules"`
+			Rules *[]any `json:"firewall_rules"`
 		}
 		err = c.do(ctx, "GET", c.path("/firewall/%s", fwName), nil, &fw)
 		if errors.Is(err, cloud.ErrNotFound) {
@@ -302,8 +302,8 @@ func (c *Conn) network(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("the workers' firewall: %w", err)
 		}
-		if len(fw.Rules) > 0 {
-			return "", fmt.Errorf("firewall %s has rules; Pitlane wants it without any (nothing inbound)", fwName)
+		if !empty(fw.Rules) {
+			return "", fmt.Errorf("firewall %s has rules, or the provider did not list them; Pitlane wants it without any (nothing inbound)", fwName)
 		}
 		err = c.do(ctx, "POST", c.path("/private-subnet/%s", name), map[string]any{"firewall_id": fw.ID}, &ps)
 	}
@@ -579,3 +579,6 @@ func consoleLines(s string) []string {
 	}
 	return lines
 }
+
+// empty is a rule list the provider listed, without rules.
+func empty(rules *[]any) bool { return rules != nil && len(*rules) == 0 }

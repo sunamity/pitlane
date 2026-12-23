@@ -77,6 +77,13 @@ func newHarnessSetup(t *testing.T, opts Options, setup func(*Server)) *harness {
 	return &harness{t: t, srv: srv, ts: ts, admin: string(secret), stopRun: cancel, stopped: reaped}
 }
 
+// stopLoops stops Run and waits for it, so a test may swap srv.store: requests and direct ticks
+// still work.
+func (h *harness) stopLoops() {
+	h.stopRun()
+	<-h.stopped
+}
+
 // do sends a request; body is nil, []byte (raw) or a value sent as JSON.
 func (h *harness) do(method, path, token string, body any) (*http.Response, []byte) {
 	h.t.Helper()

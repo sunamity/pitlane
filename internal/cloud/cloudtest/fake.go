@@ -41,6 +41,12 @@ type Fake struct {
 	BakeHang   bool  // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
 	Tidies     int   // calls of Tidy
 	destroyErr error // every Destroy fails with it while set (FailDestroy)
+	listErr    error // every List fails with it while set (FailList)
+	unclear    bool  // the next Provision makes the VM but answers with an error (Unclear)
+	// Hook, when set, runs before each call (op provision, status, list, destroy; arg the name
+	// or id asked for) and once more after Provision made the VM (provisioned, its name),
+	// outside the fake's lock: a test does something there, as if the provider were slow.
+	Hook func(op, arg string)
 }
 
 // FailDestroy makes every Destroy fail with err from now on; nil ends that.
@@ -79,7 +85,61 @@ func Get(credential string) *Fake {
 	return fakes[credential]
 }
 
+func (f *Fake) hook(op, arg string) {
+	f.mu.Lock()
+	h := f.Hook
+	f.mu.Unlock()
+	if h != nil {
+		h(op, arg)
+	}
+}
+
+// SetHook sets Hook.
+func (f *Fake) SetHook(h func(op, arg string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Hook = h
+}
+
+// FailList makes every List fail with err while it is not nil.
+func (f *Fake) FailList(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listErr = err
+}
+
+// Unclear makes the next Provision make its VM and still answer with an error that is no
+// refusal, as a timeout after the provider accepted it.
+func (f *Fake) Unclear() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unclear = true
+}
+
+// FailProvision makes the next Provision fail with err without making a VM.
+func (f *Fake) FailProvision(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.FailNext = err
+}
+
 func (f *Fake) Provision(ctx context.Context, s cloud.WorkerSpec) (cloud.Worker, error) {
+	f.hook("provision", s.Name)
+	w, err := f.provision(s)
+	if err == nil {
+		f.hook("provisioned", s.Name)
+		f.mu.Lock()
+		unclear := f.unclear
+		f.unclear = false
+		f.mu.Unlock()
+		if unclear {
+			return cloud.Worker{}, fmt.Errorf("provision %s: %w", s.Name, context.DeadlineExceeded)
+		}
+	}
+	return w, err
+}
+
+func (f *Fake) provision(s cloud.WorkerSpec) (cloud.Worker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.FailNext; err != nil {
@@ -99,17 +159,27 @@ func (f *Fake) Provision(ctx context.Context, s cloud.WorkerSpec) (cloud.Worker,
 }
 
 func (f *Fake) Status(ctx context.Context, id string) (cloud.Worker, error) {
+	f.hook("status", id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if w, ok := f.workers[id]; ok {
 		return *w, nil
 	}
+	for _, w := range f.workers { // by name, as the providers allow
+		if w.Name == id {
+			return *w, nil
+		}
+	}
 	return cloud.Worker{ID: id, State: cloud.StateGone}, nil
 }
 
 func (f *Fake) List(ctx context.Context) ([]cloud.Worker, error) {
+	f.hook("list", "")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	var out []cloud.Worker
 	for _, w := range f.workers {
 		if strings.HasPrefix(w.Name, f.Prefix) {
@@ -120,6 +190,7 @@ func (f *Fake) List(ctx context.Context) ([]cloud.Worker, error) {
 }
 
 func (f *Fake) Destroy(ctx context.Context, id string) error {
+	f.hook("destroy", id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.destroyErr != nil {

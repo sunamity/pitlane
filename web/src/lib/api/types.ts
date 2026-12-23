@@ -506,6 +506,8 @@ export interface CloudWorker {
   state: "creating" | "starting" | "joined" | "draining" | "gone"
   /** Why it was started, drained or removed. */
   reason?: string
+  /** Why its last lookup or delete at the provider failed; the loop retries each pass. */
+  last_error?: string
   cpus: number
   memory: number
   cost_per_hour?: number
@@ -514,6 +516,8 @@ export interface CloudWorker {
   first_lease_at?: string
   idle_since?: string
   gone_at?: string
+  /** When its create call answered unclearly (a timeout): the VM may still appear for a while. */
+  unclear_at?: string
   /** The provider takes it back then (a spot interruption). */
   ends_at?: string
   boot_s?: number

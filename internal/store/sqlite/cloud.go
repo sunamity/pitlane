@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/store"
 )
 
 func (s *Store) CloudConfig(ctx context.Context, org string) (api.CloudConfig, error) {
@@ -36,8 +39,11 @@ func overflowAfter(ctx context.Context, q querier, org string) (time.Duration, e
 	return d, nil
 }
 
-func (s *Store) PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string) error {
+func (s *Store) PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string, check func(api.CloudConfig, []api.CloudWorker) error) error {
 	return s.tx(ctx, func(t *txn) error {
+		if err := t.checkCloud(ctx, org, check); err != nil {
+			return err
+		}
 		t.sched = true // the scheduler's OverflowAfter
 		if _, err := t.ExecContext(ctx, `INSERT INTO cloud_config (org, body) VALUES (?, ?)
 			ON CONFLICT (org) DO UPDATE SET body = excluded.body`, org, toJSON(c)); err != nil {
@@ -86,21 +92,200 @@ func (t *txn) markCloudWorker(ctx context.Context, org, machine, field string) e
 	return err
 }
 
-func (s *Store) PutCloudWorker(ctx context.Context, org string, w api.CloudWorker, ev *api.Event) error {
+// cloudWorker reads a worker record in t.
+func (t *txn) cloudWorker(ctx context.Context, org, name string) (api.CloudWorker, error) {
+	var body string
+	err := t.QueryRowContext(ctx, `SELECT body FROM cloud_workers WHERE org = ? AND name = ?`, org, name).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.CloudWorker{}, notFound("cloud worker", name, "cloud.status")
+	}
+	return fromJSON[api.CloudWorker](body), err
+}
+
+func (t *txn) putCloudWorker(ctx context.Context, org string, w api.CloudWorker) error {
+	_, err := t.ExecContext(ctx, `UPDATE cloud_workers SET body = ? WHERE org = ? AND name = ?`, toJSON(w), org, w.Name)
+	return err
+}
+
+// liveCloudWorkers are the org's worker records that are not gone.
+func (t *txn) liveCloudWorkers(ctx context.Context, org string) ([]api.CloudWorker, error) {
+	rows, err := t.QueryContext(ctx, `SELECT body FROM cloud_workers WHERE org = ? AND json_extract(body, '$.state') != ?`, org, api.WorkerGone)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []api.CloudWorker
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		out = append(out, fromJSON[api.CloudWorker](body))
+	}
+	return out, rows.Err()
+}
+
+func (t *txn) emitCloud(ctx context.Context, org string, ev *api.Event) error {
+	if ev == nil {
+		return nil
+	}
+	ev.Org = org
+	return t.emit(ctx, *ev)
+}
+
+// checkCloud calls check, if any, with the org's config and live workers as they are in t.
+func (t *txn) checkCloud(ctx context.Context, org string, check func(api.CloudConfig, []api.CloudWorker) error) error {
+	if check == nil {
+		return nil
+	}
+	c, err := cloudConfig(ctx, t, org)
+	if err != nil {
+		return err
+	}
+	live, err := t.liveCloudWorkers(ctx, org)
+	if err != nil {
+		return err
+	}
+	return check(c, live)
+}
+
+func (s *Store) CreateCloudWorker(ctx context.Context, org string, w api.CloudWorker, admit func(api.CloudConfig, []api.CloudWorker) error) error {
 	return s.tx(ctx, func(t *txn) error {
-		if _, err := t.ExecContext(ctx, `INSERT INTO cloud_workers (org, name, created_at, body) VALUES (?, ?, ?, ?)
-			ON CONFLICT (org, name) DO UPDATE SET body = json_set(excluded.body,
-				'$.joined_at', coalesce(json_extract(cloud_workers.body, '$.joined_at'), json_extract(excluded.body, '$.joined_at')),
-				'$.first_lease_at', coalesce(json_extract(cloud_workers.body, '$.first_lease_at'), json_extract(excluded.body, '$.first_lease_at')))`,
-			org, w.Name, ms(w.CreatedAt), toJSON(w)); err != nil {
+		if err := t.checkCloud(ctx, org, admit); err != nil {
 			return err
 		}
-		if ev == nil {
-			return nil
+		res, err := t.ExecContext(ctx, `INSERT INTO cloud_workers (org, name, created_at, body) VALUES (?, ?, ?, ?) ON CONFLICT (org, name) DO NOTHING`,
+			org, w.Name, ms(w.CreatedAt), toJSON(w))
+		if err != nil {
+			return err
 		}
-		ev.Org = org
-		return t.emit(ctx, *ev)
+		if n, _ := res.RowsAffected(); n == 0 {
+			return api.E(api.CodeConflict, "", "cloud worker %s exists already", w.Name)
+		}
+		return nil
 	})
+}
+
+// stepRefused is a step that does not fit the record as it is now.
+func stepRefused(w api.CloudWorker, what string) error {
+	return api.E(api.CodeConflict, "", "cloud worker %s is %s: %s", w.Name, w.State, what)
+}
+
+func (s *Store) CloudWorkerStep(ctx context.Context, org, name string, st store.WorkerStep) (api.CloudWorker, error) {
+	var out api.CloudWorker
+	var forget string
+	err := s.tx(ctx, func(t *txn) error {
+		w, err := t.cloudWorker(ctx, org, name)
+		if err != nil {
+			return err
+		}
+		out = w
+		var machine, mstate string
+		if err := t.QueryRowContext(ctx, `SELECT name, state FROM machines WHERE org = ? AND cloud_worker = ?`, org, name).Scan(&machine, &mstate); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		was := toJSON(w)
+		if w.State == api.WorkerGone {
+			return stepRefused(w, "gone is final")
+		}
+		switch st.Kind {
+		case store.StepNote:
+			state, id, gone := w.State, w.ID, w.GoneAt
+			if st.Note != nil {
+				st.Note(&w)
+			}
+			w.State, w.ID, w.GoneAt = state, id, gone
+		case store.StepStarted:
+			if w.ID != "" && w.ID != st.ID {
+				return stepRefused(w, "it has VM "+w.ID+" already")
+			}
+			w.ID = st.ID
+			if w.State == api.WorkerCreating {
+				w.State = api.WorkerStarting
+			}
+		case store.StepJoined:
+			if w.State != api.WorkerStarting || machine == "" {
+				return stepRefused(w, "not a started worker with a machine")
+			}
+			w.State = api.WorkerJoined
+		case store.StepDrain:
+			w.State, w.Reason = api.WorkerDraining, st.Reason
+			if machine != "" && mstate != sched.Draining {
+				if err := t.setMachineState(ctx, org, machine, sched.Draining, cloudActorName); err != nil {
+					return err
+				}
+			}
+		case store.StepRelease:
+			if w.State != api.WorkerDraining {
+				return stepRefused(w, "release needs draining first")
+			}
+			if machine != "" {
+				running := 0
+				if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE org = ? AND machine = ? AND state = ?`, org, machine, api.StateRunning).Scan(&running); err != nil {
+					return err
+				}
+				if running > 0 && !st.Force {
+					return api.E(api.CodeBusy, "", "cloud worker %s runs %d job(s)", name, running)
+				}
+				if err := t.removeMachine(ctx, org, machine, cloudActorName); err != nil {
+					return err
+				}
+				forget = machine
+			}
+		case store.StepGone:
+			if w.State != api.WorkerDraining || machine != "" {
+				return stepRefused(w, "gone needs draining and its machine released first")
+			}
+			w.State, w.Reason, w.LastError, w.GoneAt = api.WorkerGone, st.Reason, "", new(t.now)
+		default:
+			return fmt.Errorf("unknown worker step %d", st.Kind)
+		}
+		out = w
+		if toJSON(w) == was && st.Event == nil {
+			return nil // nothing changed: a pass that finds a draining worker still busy writes nothing
+		}
+		if err := t.putCloudWorker(ctx, org, w); err != nil {
+			return err
+		}
+		return t.emitCloud(ctx, org, st.Event)
+	})
+	if forget != "" {
+		s.forgetHost(org, forget)
+	}
+	return out, err
+}
+
+// workerOf is the cloud worker of machine and its record's state ("" for a machine that is no
+// cloud worker; state "" when the record is missing).
+func (t *txn) workerOf(ctx context.Context, org, machine string) (worker, state string, err error) {
+	err = t.QueryRowContext(ctx, `SELECT m.cloud_worker, coalesce(json_extract(w.body, '$.state'), '') FROM machines m
+		LEFT JOIN cloud_workers w ON w.org = m.org AND w.name = m.cloud_worker WHERE m.org = ? AND m.name = ?`, org, machine).Scan(&worker, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return worker, state, err
+}
+
+// cloudActorName is the actor of what the cloud loop's steps do to machines.
+const cloudActorName = "cloud"
+
+// joinedCloudWorker marks the worker of a machine that just joined as joined, in the join's
+// transaction: the machine may take jobs at once.
+func (t *txn) joinedCloudWorker(ctx context.Context, org, worker, machine string) error {
+	w, err := t.cloudWorker(ctx, org, worker)
+	if err != nil {
+		return err
+	}
+	if w.State != api.WorkerCreating && w.State != api.WorkerStarting {
+		return nil
+	}
+	w.State, w.JoinedAt = api.WorkerJoined, new(t.now)
+	w.BootS = w.JoinedAt.Sub(w.CreatedAt).Seconds()
+	if err := t.putCloudWorker(ctx, org, w); err != nil {
+		return err
+	}
+	return t.emit(ctx, api.Event{Org: org, Type: api.EvCloudWorkerJoined, Actor: cloudActorName, Machine: machine,
+		Data: map[string]any{"provider": w.Provider, "size": w.Size, "boot_s": w.BootS, "image": w.Image}})
 }
 
 func (s *Store) PruneCloudWorkers(ctx context.Context, org string, before time.Time) error {

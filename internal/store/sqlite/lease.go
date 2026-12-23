@@ -29,6 +29,13 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if m.state != sched.Active {
 			return nil // drained or paused: it waits for a change of state
 		}
+		// A cloud worker's machine takes jobs only while its worker is joined: not once the loop
+		// started removing it, whatever happened to the machine's own state meanwhile.
+		if worker, wstate, err := t.workerOf(ctx, org, machine); err != nil {
+			return err
+		} else if worker != "" && wstate != api.WorkerJoined {
+			return nil
+		}
 		if t.s.ownerAway(org, t.now)[machine] {
 			return nil // its owner keeps it from working: it waits for the owner (SetHostStats)
 		}

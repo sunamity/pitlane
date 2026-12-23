@@ -200,9 +200,14 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
   const [confirming, setConfirming] = React.useState(false)
   const remove = useMutation({
     mutationFn: (force: boolean) => api.cloudWorkerRemove(w.name, force),
-    onSuccess: (_, force) => {
+    onSuccess: (st, force) => {
       setConfirming(false)
       void qc.invalidateQueries({ queryKey: ["machines"] })
+      const failed = st.workers?.find((x) => x.name === w.name && x.state === "draining")?.last_error
+      if (failed) {
+        toast.error(`${shortName(w.name)} is not deleted yet`, { description: `${failed}. It stays drained and the server retries.` })
+        return
+      }
       const drains = busy && !force
       toast(`${drains ? "Draining" : "Deleting"} ${shortName(w.name)}`, {
         description: drains ? "It takes no new job and is deleted once its jobs end." : force ? "Its VM is deleted; its jobs go back to the queue." : "Its VM is deleted.",
@@ -223,10 +228,10 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
       <Dot className="bg-st-lost" />
       Draining
     </>
-  ) : running.length > 0 ? (
+  ) : busy ? (
     <>
       <Dot className="bg-st-passed" />
-      Running {plural(running.length, "job")}
+      Running {plural(jobCount, "job")}
     </>
   ) : (
     <>
@@ -277,7 +282,13 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
       {booting ? (
         <span className="text-xs text-muted-foreground">{removeIn != null ? <>Given up at <span className="tabular">{clock(w.remove_at!)}</span> if it has not joined</> : "Waiting for it to join"}</span>
       ) : w.state === "draining" ? (
-        <span className="text-xs text-muted-foreground">Deleted once its jobs end{w.reason ? ` (${w.reason})` : ""}</span>
+        w.last_error ? (
+          <span className="text-xs text-st-failed" title={w.last_error}>
+            Not deleted yet, still billed: {w.last_error}. Retried each pass.
+          </span>
+        ) : (
+          <span className="text-xs text-muted-foreground">Deleted once its jobs end{w.reason ? ` (${w.reason})` : ""}</span>
+        )
       ) : running.length > 0 || !m?.online ? (
         <span className="text-xs text-muted-foreground">{m && !m.online ? "Its agent is offline" : "The idle countdown starts when its jobs end"}</span>
       ) : (

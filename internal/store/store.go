@@ -332,13 +332,22 @@ type Store interface {
 	PutSavingsConfig(ctx context.Context, org string, c api.SavingsConfig, actor string) error
 
 	// Cloud overflow. CloudConfig is the config as put (credentials as the server sealed them),
-	// zero when none was. CloudWorkers lists the org's worker records, newest first;
-	// PutCloudWorker writes one, with ev (if any) emitted in the same transaction;
-	// PruneCloudWorkers deletes gone ones that went before before.
+	// zero when none was. PutCloudConfig stores c after check (if any) passed, in the same
+	// transaction, given the config before and the workers not gone. CloudWorkers lists the
+	// org's worker records, newest first. PruneCloudWorkers deletes gone ones that went before
+	// before.
+	//
+	// A worker record moves creating → starting → joined → draining → gone, only forward, and
+	// gone is final. CreateCloudWorker writes a new record after admit (if any) passed, in the
+	// same transaction, given the config and the workers not gone: the caps are checked against
+	// what is there now. Every later change is one CloudWorkerStep, which reads the record, its
+	// machine and the machine's jobs afresh in its transaction and refuses a step that no longer
+	// fits (conflict). The record is returned as it is after the step, or as it is on refusal.
 	CloudConfig(ctx context.Context, org string) (api.CloudConfig, error)
-	PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string) error
+	PutCloudConfig(ctx context.Context, org string, c api.CloudConfig, actor string, check func(old api.CloudConfig, live []api.CloudWorker) error) error
 	CloudWorkers(ctx context.Context, org string) ([]api.CloudWorker, error)
-	PutCloudWorker(ctx context.Context, org string, w api.CloudWorker, ev *api.Event) error
+	CreateCloudWorker(ctx context.Context, org string, w api.CloudWorker, admit func(c api.CloudConfig, live []api.CloudWorker) error) error
+	CloudWorkerStep(ctx context.Context, org, name string, st WorkerStep) (api.CloudWorker, error)
 	PruneCloudWorkers(ctx context.Context, org string, before time.Time) error
 	// CloudEvent records an event of the cloud control loop (e.g. cloud.baked).
 	CloudEvent(ctx context.Context, ev api.Event) error
@@ -472,3 +481,38 @@ const (
 
 // OnlineWindow is how recently a machine must have called in to count as online.
 const OnlineWindow = 2 * time.Minute
+
+// StepKind is what a WorkerStep does to a cloud worker record.
+type StepKind int
+
+const (
+	// StepNote changes bookkeeping only (WorkerStep.Note: idle since, first lease, end time,
+	// reason); state and VM id stay. Not on a gone record.
+	StepNote StepKind = iota
+	// StepStarted records the provider's VM id (WorkerStep.ID) on a record without one; a
+	// creating record becomes starting, any other keeps its state. A gone record refuses it: the
+	// VM needs a record of its own.
+	StepStarted
+	// StepJoined moves starting to joined (Join does it itself; this is for older records).
+	StepJoined
+	// StepDrain moves creating, starting or joined to draining with WorkerStep.Reason, and drains
+	// its machine in the same transaction. A draining record keeps its state and takes the reason.
+	StepDrain
+	// StepRelease removes a draining record's machine and that machine's token: nothing on the VM
+	// leases or reports from then on. While the machine runs a job it is refused (busy), unless
+	// WorkerStep.Force: then the jobs are requeued first.
+	StepRelease
+	// StepGone moves draining, with no machine left (StepRelease), to gone with
+	// WorkerStep.Reason. Only once the VM is deleted or known absent at the provider.
+	StepGone
+)
+
+// WorkerStep is one change of a cloud worker record (Store.CloudWorkerStep).
+type WorkerStep struct {
+	Kind   StepKind
+	ID     string
+	Reason string
+	Force  bool
+	Note   func(*api.CloudWorker)
+	Event  *api.Event // emitted in the step's transaction (Org filled in)
+}

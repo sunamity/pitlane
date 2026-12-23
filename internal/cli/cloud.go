@@ -17,7 +17,7 @@ const cloudUsage = `Usage: pitlane cloud                          overflow worke
        pitlane cloud config set FILE          replace it (JSON; - reads stdin; a provider without credential keeps its own)
        pitlane cloud credential PROVIDER      set the provider's API token, read from stdin
        pitlane cloud bake PROVIDER            bake the provider's worker image for this server's release now
-       pitlane cloud remove NAME              delete a cloud worker now (its running jobs are requeued)`
+       pitlane cloud remove [--force] NAME    delete a cloud worker: an idle one now, a busy one once its jobs end (--force requeues them)`
 
 func (a *App) cmdCloud(ctx context.Context, args []string) int {
 	if len(args) > 0 {
@@ -109,6 +109,11 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 			x.CreatedAt.Local().Format(time.DateTime), optSecs(x.BootS), optSecs(x.FirstLeaseS), x.Reason)
 	}
 	w.Flush()
+	for _, x := range st.Workers {
+		if x.LastError != "" && x.State != api.WorkerGone {
+			fmt.Fprintf(a.Stderr, "pitlane: error: worker %s is %s and still costs money; deleting it failed (the server retries): %s\n", x.Name, x.State, x.LastError)
+		}
+	}
 	return 0
 }
 
@@ -241,6 +246,10 @@ func (a *App) cloudRemove(ctx context.Context, args []string) int {
 	}
 	for _, w := range st.Workers {
 		if w.Name == pos[0] && w.State == api.WorkerDraining {
+			if w.LastError != "" {
+				fmt.Fprintf(a.Stderr, "pitlane: error: %s is drained but not deleted yet (it still costs money; the server retries): %s\n", pos[0], w.LastError)
+				return 1
+			}
 			fmt.Fprintf(a.Stdout, "%s drains: deleted once its jobs end (--force deletes it now)\n", pos[0])
 			return 0
 		}

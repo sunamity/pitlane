@@ -494,7 +494,7 @@ func TestPruneCloudWorkersByGoneAt(t *testing.T) {
 	now := time.Now().UTC()
 	put := func(name string, created, gone time.Time) {
 		w := api.CloudWorker{Name: name, Provider: "p", State: api.WorkerGone, CreatedAt: created, GoneAt: &gone}
-		if err := s.PutCloudWorker(ctx, "default", w, nil); err != nil {
+		if err := s.CreateCloudWorker(ctx, "default", w, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

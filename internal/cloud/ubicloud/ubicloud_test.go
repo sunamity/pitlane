@@ -283,6 +283,12 @@ func TestWorkerLifecycle(t *testing.T) {
 		!strings.Contains(err.Error(), "without rules") {
 		t.Fatalf("a subnet whose firewall has rules was used: %v", err)
 	}
+	// An answer without the rules is not one without rules.
+	delete(fw, "firewall_rules")
+	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wnone", Size: "standard-2", Script: "x"}); err == nil ||
+		!strings.Contains(err.Error(), "without rules") {
+		t.Fatalf("a subnet whose firewall rules were not listed was used: %v", err)
+	}
 	fw["firewall_rules"] = []any{}
 	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wok", Size: "standard-2", Script: "x"}); err != nil {
 		t.Fatalf("the closed subnet found again: %v", err)

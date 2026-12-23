@@ -97,6 +97,9 @@ type CloudWorker struct {
 	Image    string `json:"image,omitempty"` // what it booted from: a baked image, or the stock one (slower)
 	State    string `json:"state"`
 	Reason   string `json:"reason,omitempty"` // why it was started, drained or removed
+	// LastError is why its last lookup or delete at the provider failed: a draining worker
+	// with one still costs money; the loop retries each pass.
+	LastError string `json:"last_error,omitempty"`
 	// The budget it joins with, and its cost per hour.
 	CPUs        float64 `json:"cpus"`
 	Memory      int64   `json:"memory"`
@@ -108,6 +111,9 @@ type CloudWorker struct {
 	IdleSince    *time.Time `json:"idle_since,omitempty"`
 	EndsAt       *time.Time `json:"ends_at,omitempty"` // the provider takes it back then (spot)
 	GoneAt       *time.Time `json:"gone_at,omitempty"`
+	// UnclearAt is when its create call answered without a clear yes or no (a timeout): the VM
+	// may still appear for a while after.
+	UnclearAt *time.Time `json:"unclear_at,omitempty"`
 	// BootS is seconds from its creation to its join, FirstLeaseS to its first job.
 	BootS       float64 `json:"boot_s,omitempty"`
 	FirstLeaseS float64 `json:"first_lease_s,omitempty"`

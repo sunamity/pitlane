@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -285,8 +286,10 @@ func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, t
 		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now), worker); err != nil {
 		return api.Machine{}, err
 	}
-	if err := t.markCloudWorker(ctx, org, name, "joined_at"); err != nil {
-		return api.Machine{}, err
+	if worker != "" { // its joined_at, boot time and state, in this transaction
+		if err := t.joinedCloudWorker(ctx, org, worker, name); err != nil {
+			return api.Machine{}, err
+		}
 	}
 	tokName := store.MachineTokenPrefix + name
 	if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, tokName); err != nil {
@@ -371,15 +374,18 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 	}
 	var out api.Machine
 	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `UPDATE machines SET state = ?, state_by = ?, state_at = ? WHERE org = ? AND name = ?`,
-			state, actor, ms(t.now), org, name)
-		if err != nil {
-			return err
+		if state != sched.Draining {
+			// A cloud worker's machine works only while its worker does: once the worker drains
+			// (it is being removed) nothing resumes it.
+			worker, wstate, err := t.workerOf(ctx, org, name)
+			if err != nil {
+				return err
+			}
+			if worker != "" && wstate != api.WorkerJoined && wstate != api.WorkerStarting {
+				return api.E(api.CodeConflict, "", "machine %s is cloud worker %s, which is %s: it is being removed", name, worker, cmp.Or(wstate, "gone"))
+			}
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return notFound("machine", name, "machines.list")
-		}
-		if err := t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}}); err != nil {
+		if err := t.setMachineState(ctx, org, name, state, actor); err != nil {
 			return err
 		}
 		if state == sched.Active { // a resume lifts a quarantine too
@@ -387,10 +393,24 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 				return err
 			}
 		}
+		var err error
 		out, err = t.s.machine(ctx, t, org, name)
 		return err
 	})
 	return out, err
+}
+
+// setMachineState sets a machine's state and emits machine.state.
+func (t *txn) setMachineState(ctx context.Context, org, name, state, actor string) error {
+	res, err := t.ExecContext(ctx, `UPDATE machines SET state = ?, state_by = ?, state_at = ? WHERE org = ? AND name = ?`,
+		state, actor, ms(t.now), org, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return notFound("machine", name, "machines.list")
+	}
+	return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}})
 }
 
 func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.BudgetUpdate, actor string) (api.Machine, error) {
@@ -448,33 +468,37 @@ func (s *Store) BudgetOverride(ctx context.Context, org, name string) (*api.Budg
 }
 
 func (s *Store) RemoveMachine(ctx context.Context, org, name, actor string) error {
-	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `DELETE FROM machines WHERE org = ? AND name = ?`, org, name)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return notFound("machine", name, "machines.list")
-		}
-		if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND machine = ?`, org, name); err != nil {
-			return err
-		}
-		jobs, err := selectJobs(ctx, t, org, api.JobFilter{States: []string{api.StateRunning}}, 0)
-		if err != nil {
-			return err
-		}
-		for _, j := range jobs {
-			if j.Machine != name {
-				continue
-			}
-			if err := t.requeue(ctx, j, name+" was removed", actor); err != nil {
-				return err
-			}
-		}
-		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineRemoved, Actor: actor, Machine: name})
-	})
+	err := s.tx(ctx, func(t *txn) error { return t.removeMachine(ctx, org, name, actor) })
 	if err == nil {
 		s.forgetHost(org, name)
 	}
 	return err
+}
+
+// removeMachine deletes a machine and its token and requeues its running jobs; the caller
+// forgets its host stats once the transaction is done.
+func (t *txn) removeMachine(ctx context.Context, org, name, actor string) error {
+	res, err := t.ExecContext(ctx, `DELETE FROM machines WHERE org = ? AND name = ?`, org, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return notFound("machine", name, "machines.list")
+	}
+	if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND machine = ?`, org, name); err != nil {
+		return err
+	}
+	jobs, err := selectJobs(ctx, t, org, api.JobFilter{States: []string{api.StateRunning}}, 0)
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if j.Machine != name {
+			continue
+		}
+		if err := t.requeue(ctx, j, name+" was removed", actor); err != nil {
+			return err
+		}
+	}
+	return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineRemoved, Actor: actor, Machine: name})
 }
