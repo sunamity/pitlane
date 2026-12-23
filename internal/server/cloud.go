@@ -282,10 +282,16 @@ func (s *Server) providersEmpty(ctx context.Context, org string, in api.CloudCon
 		}
 		// A create the provider never confirmed may still land after its slot was given up
 		// (unclearHold): the provider stays while that could happen, so the loop sees the VM.
+		// Under admit no new record starts meanwhile; one live now may go gone before the
+		// transaction, so a live one blocks too.
 		for _, w := range ws {
-			if w.Provider == o.Name && w.ID == "" && w.GoneAt != nil && s.now().Before(w.GoneAt.Add(lateCreate)) {
-				return api.E(api.CodeConflict, "turn cloud overflow off and change it after "+w.GoneAt.Add(lateCreate).UTC().Format(time.DateTime)+" UTC",
-					"provider %s: worker %s was never confirmed by the provider, and its VM may still appear until then", o.Name, w.Name)
+			if w.Provider == o.Name && w.ID == "" && (w.GoneAt == nil || s.now().Before(w.GoneAt.Add(lateCreate))) {
+				after := "an hour after it is given up (cloud.status shows when)"
+				if w.GoneAt != nil {
+					after = w.GoneAt.Add(lateCreate).UTC().Format(time.DateTime) + " UTC"
+				}
+				return api.E(api.CodeConflict, "turn cloud overflow off and change it after "+after,
+					"provider %s: worker %s was never confirmed by the provider, and its VM may still appear", o.Name, w.Name)
 			}
 		}
 		conn, err := s.cloudConn(org, o)
@@ -654,7 +660,17 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		notes = append(notes, "workers join over the public TLS listener: set tls and an https public_url in serve.yaml")
 	}
 	provs := map[string]*liveProvider{}
+	owners := map[string]int{}
 	for _, p := range cfg.Providers {
+		owners[owner(p)]++
+	}
+	for _, p := range cfg.Providers {
+		if owners[owner(p)] > 1 {
+			// A config saved before cloud.config_put refused it: each would take the other's
+			// VMs for orphans, so the loop leaves both alone until one is removed.
+			notes = append(notes, fmt.Sprintf("provider %s: another provider is the same %s account: the loop leaves both alone; keep one of them (cloud.config_put)", p.Name, p.Kind))
+			continue
+		}
 		lp := &liveProvider{cfg: p}
 		if lp.conn, err = s.cloudConn(org, p); err == nil {
 			lp.pol, err = cloud.ParseProvider(p, cloud.BuiltinSizes(p.Kind), pol.MaxWorkers)

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -233,16 +234,49 @@ func TestCloudProviderKeptAfterUnclear(t *testing.T) {
 	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
 	name := live(h.tick())[0].Name
 	h.setEnabled(false)
+	none := api.CloudConfig{Providers: []api.CloudProvider{}}
+	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "never confirmed") {
+		t.Fatalf("removal while it holds its slot: %+v", e)
+	}
 	h.clk.Add(unclearHold + time.Minute)
 	for _, w := range h.tick().Workers {
 		if w.Name == name && w.State != api.WorkerGone {
 			t.Fatalf("not given up after unclearHold: %+v", w)
 		}
 	}
-	none := api.CloudConfig{Providers: []api.CloudProvider{}}
 	if e, _ := h.fail("PUT", "/v1/cloud/config", h.admin, none, api.CodeConflict); !strings.Contains(e.Message, "never confirmed") {
 		t.Fatalf("removal soon after: %+v", e)
 	}
 	h.clk.Add(lateCreate)
 	h.call("PUT", "/v1/cloud/config", h.admin, none, &api.CloudConfig{})
+}
+
+// A config saved before two providers on one account were refused: the loop leaves both alone
+// (no orphan adoption, no delete, no start), and says so.
+func TestCloudDuplicateAccountLeftAlone(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	if len(live(h.tick())) != 1 {
+		t.Fatal("no worker")
+	}
+	vms := len(h.fake.Live())
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	full, err := h.srv.store.CloudConfig(context.Background(), api.DefaultOrg) // as stored, credential sealed
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin := full.Providers[0]
+	twin.Name = "fake2"
+	full.Providers = append(full.Providers, twin)
+	if _, err := h.srv.store.PutCloudConfig(context.Background(), api.DefaultOrg, full, "old-build", nil); err != nil {
+		t.Fatal(err)
+	}
+	st := h.tick()
+	if len(live(st)) != 1 || len(h.fake.Live()) != vms {
+		t.Fatalf("the loop acted on a duplicated account: %+v %v", st.Workers, h.fake.Live())
+	}
+	if !slices.ContainsFunc(st.Notes, func(n string) bool { return strings.Contains(n, "same fake account") }) {
+		t.Fatalf("notes: %q", st.Notes)
+	}
 }
