@@ -80,10 +80,11 @@ type cloudState struct {
 	tidied    map[string]bool // providers whose own resources Tidy deleted while off; under admit
 	// creates are the workers whose create call runs, and bakes that run: a lookup that finds no
 	// VM proves nothing.
-	creates   map[string]bool
-	started   time.Time    // when this server started: a create of an earlier one may still land
-	http      *http.Client // the connectors' (nil: the default); tests answer in memory
-	quietTill time.Time    // off and nothing left: the next reconcile then
+	creates    map[string]bool
+	started    time.Time    // when this server started: a create of an earlier one may still land
+	http       *http.Client // the connectors' (nil: the default); tests answer in memory
+	quietTill  time.Time    // off and nothing left: the next reconcile then
+	offCounted func()       // tests only: runs once an off pass has counted what is left
 	// life ends when the server stops (stop): background work such as a bake runs under it, so
 	// shutdown does not wait for it.
 	life context.Context
@@ -1420,6 +1421,9 @@ func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liv
 			}
 			left++
 		}
+	}
+	if h := s.cloud.offCounted; h != nil {
+		h() // tests: a bake may end right here
 	}
 	if left+len(bakes) > 0 {
 		why := fmt.Sprintf("off: %d workers finish their jobs, then are deleted", left)

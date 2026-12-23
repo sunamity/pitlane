@@ -450,3 +450,39 @@ func TestCloudBakeStartNotTakenOver(t *testing.T) {
 	h.fake.ReleaseBake()
 	h.srv.cloud.bg.Wait()
 }
+
+// A bake that ends during a pass, its delete failing, keeps the loop awake: the pass saw it
+// running, but must not go quiet for minutes on that, or the delete's retry waits as long.
+func TestCloudBakeEndsDuringQuietCheck(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.offForBake()
+	h.fake.BakeHang = true
+	h.bake("fake1")
+	waitFor(t, func() bool { b := bakes(h.status()); return len(b) == 1 && b[0].ID != "" })
+	b := bakes(h.status())[0]
+	ended := false
+	h.srv.cloud.offCounted = func() {
+		if ended {
+			return
+		}
+		// The pass has counted the bake as running; it ends now, its delete refused.
+		ended = true
+		h.fake.FailDestroy(errors.New("delete refused for now"))
+		if !h.srv.cloud.endBake(b) {
+			t.Error("the bake did not run")
+		}
+		h.srv.cloud.bg.Wait()
+	}
+	h.tick()
+	h.srv.cloud.offCounted = nil
+	if b := bakes(h.status())[0]; !ended || b.State != api.WorkerDraining || b.LastError == "" {
+		t.Fatalf("after its end: %+v (ended %v)", b, ended)
+	}
+	// The next pass, 15 s on, retries the delete.
+	h.fake.FailDestroy(nil)
+	h.clk.Add(15 * time.Second)
+	h.tick()
+	if b := bakes(h.status())[0]; b.State != api.WorkerGone || len(h.fake.Live()) != 0 {
+		t.Fatalf("the retry waited: %+v, VMs %v", b, h.fake.Live())
+	}
+}
