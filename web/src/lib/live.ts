@@ -21,6 +21,7 @@ function keysFor(ev: PitlaneEvent): (readonly unknown[])[] {
     return keys
   }
   if (t.startsWith("machine.")) return [["machines"], ["events"], ["jobs"]]
+  if (t.startsWith("cloud.")) return [["machines", "cloud"], ["events"]]
   if (t === "project.applied") return [["projects"], ["events"], ["work"], ["release"]]
   // A sync can ask for an approval (vcs.approval_label) or move a subject's head (stale).
   if (t === "work.updated") return [["work"], ["release"], ["events"], ["approvals"]]

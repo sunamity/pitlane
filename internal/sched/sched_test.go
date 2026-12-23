@@ -515,6 +515,98 @@ func TestHoldWarmNoPingPong(t *testing.T) {
 	}
 }
 
+// A provisioned cloud worker leaves a job to a waiting machine of the org's own, even a cold one
+// when it is warm, and takes it once no base machine has room.
+func TestHoldBaseOverProvisioned(t *testing.T) {
+	base, cloud := mach("base", 8, 32), mach("cloud", 8, 32)
+	base.Waiting, cloud.Waiting = true, true
+	cloud.Provisioned = true
+	cloud.Warm = map[string]bool{"p": true}
+	p := plain
+	p.HoldMax = 15 * time.Second
+	p.OverflowAfter = 30 * time.Minute
+	s := state(p, []Machine{base, cloud}, qj("a", 0, 1, res(2, 2)))
+	if got := pickID(t, s, "cloud"); got != "" {
+		t.Fatalf("cloud worker takes a job a waiting base machine takes: %s", got)
+	}
+	if got := pickID(t, s, "base"); got != "a" {
+		t.Fatalf("base machine takes it: %s", got)
+	}
+	// The base machine frees up within the hold: the cloud worker waits for it.
+	soon := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-time.Minute), time.Minute+10*time.Second)
+	if d := state(p, []Machine{soon, cloud}, qj("a", 0, 1, res(2, 2))).Pick("cloud"); d.OK {
+		t.Fatalf("cloud worker took a job a base machine has room for in 10s: %+v", d)
+	}
+	// The base machine is busy for long: the overflow goes to the cloud worker.
+	full := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-time.Minute), time.Hour)
+	if got := pickID(t, state(p, []Machine{full, cloud}, qj("a", 0, 1, res(2, 2))), "cloud"); got != "a" {
+		t.Fatalf("cloud worker does not take the overflow: %s", got)
+	}
+}
+
+// A cloud worker takes only overflow jobs: those no machine of the org's own is predicted to
+// start within OverflowAfter, or could ever run. Everything the org's machines get to within it
+// stays with them, however long a cloud worker waits.
+func TestOverflow(t *testing.T) {
+	cloud := mach("cloud", 8, 32, "cloud")
+	cloud.Waiting, cloud.Provisioned = true, true
+	p := plain
+	p.OverflowAfter = time.Hour
+	a := qj("a", 0, 1, res(2, 2))
+	// The base machine frees up in 50m: within the hour, so a stays with it.
+	soon := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), time.Hour)
+	s := state(p, []Machine{soon, cloud}, a)
+	if _, ok := s.Overflow()["a"]; ok {
+		t.Fatalf("a job starting in 50m on a base machine is overflow: %v", s.Overflow())
+	}
+	if got := pickID(t, s, "cloud"); got != "" {
+		t.Fatalf("the cloud worker took a job a base machine starts within the hour: %s", got)
+	}
+	// It frees up in 2h: a is overflow, and the cloud worker takes it.
+	late := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), 2*time.Hour+10*time.Minute)
+	s = state(p, []Machine{late, cloud}, a)
+	if ov := s.Overflow(); ov["a"] != 2*time.Hour {
+		t.Fatalf("a job starting in 2h on a base machine is not overflow with that wait: %v", ov)
+	}
+	if got := pickID(t, s, "cloud"); got != "a" {
+		t.Fatalf("the cloud worker did not take the overflow job: %s", got)
+	}
+	// No base machine could run it (labels): overflow at once.
+	c := qj("c", 0, 1, res(2, 2))
+	c.Requires = []string{"cloud"}
+	if ov := state(p, []Machine{mach("base", 4, 8), cloud}, c).Overflow(); ov["c"] != NoOwnMachine {
+		t.Fatalf("a job no base machine can run: %v", ov)
+	}
+	if got := pickID(t, state(p, []Machine{mach("base", 4, 8), cloud}, c), "cloud"); got != "c" {
+		t.Fatalf("a job only the cloud worker can run: %s", got)
+	}
+	// No prediction for a base machine that could run it (no durations): not overflow until it
+	// has waited longer than the threshold.
+	unknown := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), 0)
+	if got := pickID(t, state(p, []Machine{unknown, cloud}, a), "cloud"); got != "" {
+		t.Fatalf("the cloud worker took a job without a prediction: %s", got)
+	}
+	old := a
+	old.Queued = t0.Add(-90 * time.Minute)
+	if ov := state(p, []Machine{unknown, cloud}, old).Overflow(); ov["a"] != 90*time.Minute {
+		t.Fatalf("a job without a prediction that waited 90m is not overflow: %v", ov)
+	}
+	if got := pickID(t, state(p, []Machine{unknown, cloud}, old), "cloud"); got != "a" {
+		t.Fatalf("the cloud worker did not take a job that waited past the threshold: %s", got)
+	}
+	// Off (no cloud workers configured): nothing is overflow, and a cloud worker still there
+	// takes no new job, not even one only it could run.
+	if ov := state(plain, []Machine{late, cloud}, a).Overflow(); ov != nil {
+		t.Fatalf("overflow while off: %v", ov)
+	}
+	if got := pickID(t, state(plain, []Machine{late, cloud}, a), "cloud"); got != "" {
+		t.Fatalf("a cloud worker took a job while overflow is off: %s", got)
+	}
+	if got := pickID(t, state(plain, []Machine{mach("base", 4, 8), cloud}, c), "cloud"); got != "" {
+		t.Fatalf("a cloud worker took a job only it could run while overflow is off: %s", got)
+	}
+}
+
 func TestPreempt(t *testing.T) {
 	m := mach("m", 8, 32)
 	m.Running = []Running{

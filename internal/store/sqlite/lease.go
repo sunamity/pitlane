@@ -15,7 +15,7 @@ import (
 	"github.com/sunamity/pitlane/internal/store"
 )
 
-func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, error) {
+func (s *Store) Claim(ctx context.Context, org, machine, token string) (store.Claimed, error) {
 	var out store.Claimed
 	err := s.tx(ctx, func(t *txn) error {
 		seen, err := machinesSeen(ctx, t, org)
@@ -26,8 +26,26 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 		if !ok {
 			return notFound("machine", machine, "pitlane machine join")
 		}
+		if token != "" {
+			// The caller's token must still be this machine's: one removed (and maybe joined
+			// anew under its name) while the poll was open gets nothing.
+			n := 0
+			if err := t.QueryRowContext(ctx, `SELECT COUNT(*) FROM tokens WHERE org = ? AND hash = ? AND machine = ?`, org, token, machine).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return api.E(api.CodeUnauthorized, "pitlane machine join", "the token of this poll is not machine %s's any more", machine)
+			}
+		}
 		if m.state != sched.Active {
 			return nil // drained or paused: it waits for a change of state
+		}
+		// A cloud worker's machine takes jobs only while its worker is joined: not once the loop
+		// started removing it, whatever happened to the machine's own state meanwhile.
+		if worker, wstate, err := t.workerOf(ctx, org, machine); err != nil {
+			return err
+		} else if worker != "" && wstate != api.WorkerJoined {
+			return nil
 		}
 		if t.s.ownerAway(org, t.now)[machine] {
 			return nil // its owner keeps it from working: it waits for the owner (SetHostStats)
@@ -62,6 +80,9 @@ func (s *Store) Claim(ctx context.Context, org, machine string) (store.Claimed, 
 			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0, phase = '',
 			sched_cpus = ?, sched_mem = ? WHERE id = ? AND state = 'queued'`,
 			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
+			return err
+		}
+		if err := t.markCloudWorker(ctx, org, machine, "first_lease_at"); err != nil {
 			return err
 		}
 		j, err := getJob(ctx, t, org, pick.ID)

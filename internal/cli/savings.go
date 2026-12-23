@@ -129,21 +129,9 @@ func (a *App) savingsConfigSet(ctx context.Context, args []string) int {
 	if !ok {
 		return code
 	}
-	var b []byte
-	var err error
-	if pos[0] == "-" {
-		b, err = io.ReadAll(a.Stdin)
-	} else {
-		b, err = os.ReadFile(pos[0])
-	}
-	if err != nil {
-		return a.usageErr(cf, "%v", err)
-	}
 	var cfg api.SavingsConfig
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
-		return a.usageErr(cf, "%s: %v", pos[0], err)
+	if err := a.readJSONArg(pos[0], &cfg); err != nil {
+		return a.usageErr(cf, "%v", err)
 	}
 	return a.putSavingsConfig(ctx, cf, cfg)
 }
@@ -233,4 +221,24 @@ func (a *App) savingsRate(ctx context.Context, args []string) int {
 		}
 		c.Rates[cur] = r
 	})
+}
+
+// readJSONArg decodes the JSON file path (- reads stdin) into v, refusing unknown fields.
+func (a *App) readJSONArg(path string, v any) error {
+	var b []byte
+	var err error
+	if path == "-" {
+		b, err = io.ReadAll(a.Stdin)
+	} else {
+		b, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("%s: %v", path, err)
+	}
+	return nil
 }

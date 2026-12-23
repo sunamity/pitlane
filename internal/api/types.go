@@ -530,6 +530,13 @@ type Job struct {
 	EstimatedStart *time.Time `json:"estimated_start,omitempty"`
 	// EstimatedMachine is where it is predicted to start (with EstimatedStart).
 	EstimatedMachine string `json:"estimated_machine,omitempty"`
+	// Overflow is set while cloud workers are on and no machine of the org's own is predicted
+	// to start it within scale_up_when_wait_exceeds (or none could run it): a cloud worker may
+	// take it.
+	Overflow bool `json:"overflow,omitempty"`
+	// OwnWaitS is, for an overflow job, how many seconds it would wait for the org's own
+	// machines; 0 when none of them could run it.
+	OwnWaitS float64 `json:"own_wait_s,omitempty"`
 	// SchedCost is what the scheduler counts the job as taking: min(declared, estimate), with a
 	// floor. Frozen when the job is leased; the container limit stays the declared cost.
 	SchedCost *Resources `json:"sched_cost,omitempty"`
@@ -709,6 +716,10 @@ type Machine struct {
 	// when nobody has since it joined.
 	StateBy string     `json:"state_by,omitempty"`
 	StateAt *time.Time `json:"state_at,omitempty"`
+	// CloudWorker names the cloud worker the server started this machine as (cloud.status),
+	// absent for the org's own machines. Set at join from the invite, never by the machine: the
+	// scheduler ranks such a machine below the org's own.
+	CloudWorker string `json:"cloud_worker,omitempty"`
 }
 
 // Quarantine is a machine kept from jobs after infrastructure errors in a row.
@@ -961,8 +972,16 @@ const (
 	EvProjectApplied       = "project.applied"
 	EvSettingsChanged      = "settings.changed"
 	EvSavingsChanged       = "savings.changed" // savings.config_put
-	EvTokenCreated         = "token.created"
-	EvTokenRevoked         = "token.revoked"
+	// Cloud overflow: the config was put; a worker was started at a provider, its machine joined,
+	// and it was removed (data: provider, size, reason, boot_s); a machine image was baked or a
+	// bake failed (data: provider, release, image or error).
+	EvCloudConfigChanged = "cloud.config_changed"
+	EvCloudWorkerStarted = "cloud.worker_started"
+	EvCloudWorkerJoined  = "cloud.worker_joined"
+	EvCloudWorkerRemoved = "cloud.worker_removed"
+	EvCloudBaked         = "cloud.baked"
+	EvTokenCreated       = "token.created"
+	EvTokenRevoked       = "token.revoked"
 )
 
 // Event is one line of the stream (SSE `GET /v1/events?since=`; `id:` is Seq) and of the audit log.

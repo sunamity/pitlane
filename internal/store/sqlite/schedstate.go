@@ -290,6 +290,9 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 	}
 	b := &base{settings: st, set: store.SchedSettings(st), declared: map[string]sched.Resources{},
 		warm: map[string]map[string]time.Time{}, ended: map[string]fairRow{}}
+	if b.set.OverflowAfter, err = overflowAfter(ctx, t, org); err != nil {
+		return nil, err
+	}
 	views, err := machineViews(ctx, t, org)
 	if err != nil {
 		return nil, err
@@ -546,9 +549,10 @@ func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error 
 			return err
 		}
 		var explain map[string]sched.Wait
+		var overflow map[string]time.Duration
 		need := map[string]sched.Resources{}
 		if st != nil {
-			explain = st.Explain()
+			explain, overflow = st.Explain(), st.Overflow()
 			for _, q := range st.Queue {
 				need[q.ID] = q.Need
 			}
@@ -561,6 +565,9 @@ func (s *Store) Annotate(ctx context.Context, org string, jobs []api.Job) error 
 			}
 			if n, ok := need[j.ID]; ok {
 				j.SchedCost = apiResources(n)
+			}
+			if d, ok := overflow[j.ID]; ok {
+				j.Overflow, j.OwnWaitS = true, max(d, 0).Seconds()
 			}
 			if w, ok := explain[j.ID]; ok {
 				j.WaitReason = w.Reason

@@ -66,7 +66,7 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	code := newSecret("plj_")
+	code := newSecret(api.JoinCodePrefix)
 	inv := api.Invite{Code: code, ExpiresAt: s.now().Add(ttl).UTC().Truncate(time.Second), Labels: emptyIfNil(req.Labels)}
 	if err := s.store.CreateInvite(c.r.Context(), c.org(), hashSecret(code), inv.ExpiresAt, inv.Labels, c.p.Name); err != nil {
 		return nil, err
@@ -98,24 +98,24 @@ func oneToken(s string) bool {
 func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteRequest) api.InviteResult {
 	shareLink := req.ShareLink
 	// The code goes in the environment, not on a command line other processes can read (ps).
-	code := "PITLANE_JOIN_CODE=" + shellQuote(inv.Code)
-	args := " --server " + shellQuote(server)
+	code := "PITLANE_JOIN_CODE=" + api.ShellQuote(inv.Code)
+	args := " --server " + api.ShellQuote(server)
 	pin := s.pinFor(server)
 	fetch := "curl -fsSL "
 	if pin != "" {
 		// A self-signed certificate: curl skips the CA check (-k) and checks the key's pin instead.
-		args += " --pin " + shellQuote(pin)
-		fetch = "curl -fsSLk --pinnedpubkey " + shellQuote(pin) + " "
+		args += " --pin " + api.ShellQuote(pin)
+		fetch = "curl -fsSLk --pinnedpubkey " + api.ShellQuote(pin) + " "
 	}
 	direct := s.direct(server)
 	if req.CPUs > 0 {
 		args += " --cpus " + strconv.FormatFloat(req.CPUs, 'f', -1, 64)
 	}
 	if req.Memory != "" {
-		args += " --memory " + shellQuote(req.Memory)
+		args += " --memory " + api.ShellQuote(req.Memory)
 	}
 	res := api.InviteResult{Invite: inv, Server: server, ServerPin: pin, PublicTLS: direct,
-		InstallCommand: fetch + shellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
+		InstallCommand: fetch + api.ShellQuote(server+"/install.sh") + " | " + code + " sh -s --" + args,
 		JoinCommand:    code + " pitlane machine join" + args,
 	}
 	if s.opts.ReleaseRepo != "" {
@@ -125,9 +125,9 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		}
 		gh := args
 		if shareLink != "" {
-			gh += " --share-link " + shellQuote(shareLink)
+			gh += " --share-link " + api.ShellQuote(shareLink)
 		}
-		res.GHInstallCommand = "gh release download" + tag + " -R " + shellQuote(s.opts.ReleaseRepo) + " -p install.sh -O - | " + code + " sh -s --" + gh
+		res.GHInstallCommand = "gh release download" + tag + " -R " + api.ShellQuote(s.opts.ReleaseRepo) + " -p install.sh -O - | " + code + " sh -s --" + gh
 	}
 	if direct {
 		// The server answers over TLS from anywhere: no network to join first.
@@ -140,12 +140,12 @@ func (s *Server) inviteResult(inv api.Invite, server string, req api.InviteReque
 		j := s.opts.JoinURL
 		res.JoinLink = s.joinLink(inv, req)
 		res.TailnetKeys = s.tailscale != nil && !direct
-		res.PublicInstallCommand = "curl -fsSL " + shellQuote(j+"/join/install.sh") + " | " + code + " PITLANE_JOIN_URL=" + shellQuote(j) + " sh -s --" + args
+		res.PublicInstallCommand = "curl -fsSL " + api.ShellQuote(j+"/join/install.sh") + " | " + code + " PITLANE_JOIN_URL=" + api.ShellQuote(j) + " sh -s --" + args
 		ps := "$env:PITLANE_SERVER=" + psQuote(server) + "; $env:PITLANE_JOIN_URL=" + psQuote(j) + "; $env:PITLANE_JOIN_CODE=" + psQuote(inv.Code) + ";"
 		if pin != "" {
 			ps += " $env:PITLANE_SERVER_PIN=" + psQuote(pin) + ";"
 		}
-		if a := strings.TrimSpace(strings.Replace(strings.Replace(args, " --server "+shellQuote(server), "", 1), " --pin "+shellQuote(pin), "", 1)); a != "" {
+		if a := strings.TrimSpace(strings.Replace(strings.Replace(args, " --server "+api.ShellQuote(server), "", 1), " --pin "+api.ShellQuote(pin), "", 1)); a != "" {
 			ps += " $env:PITLANE_INSTALL_ARGS=" + psQuote(a) + ";"
 		}
 		// Windows PowerShell 5.1 may default to TLS 1.0, which tunnels refuse: add TLS 1.2 (3072).
@@ -245,14 +245,6 @@ const psTLS = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointMa
 
 // psQuote quotes s for PowerShell (a single-quoted string: ” stands for ').
 func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-
-// shellQuote quotes s for sh when it holds anything but plain URL and token characters.
-func shellQuote(s string) string {
-	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@%+=,") == "" {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
 
 // publicURL is the server URL for invites: public_url, else the tailnet address the server
 // listens on, else the URL the request came in on.
@@ -478,7 +470,7 @@ func (s *Server) lease(c *call) (any, error) {
 	var lease *api.Lease
 	// Only a scheduling change or a threshold of the scheduler's rules can change the answer.
 	err := s.pollUntil(ctx, wait, s.store.SchedChanges, func() (bool, time.Time, error) {
-		c, err := s.store.Claim(ctx, org, machine)
+		c, err := s.store.Claim(ctx, org, machine, c.hash) // its token still: not a machine joined anew under its name
 		lease = c.Lease
 		return lease != nil, c.Recheck, err
 	})

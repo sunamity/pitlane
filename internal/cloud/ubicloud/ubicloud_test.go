@@ -1,0 +1,432 @@
+package ubicloud
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/cloud"
+)
+
+// fakeAPI is the slice of Ubicloud's API the connector uses, in memory, checked against the
+// request shapes of openapi.yml (additionalProperties: false on every body).
+type fakeAPI struct {
+	t  *testing.T
+	mu sync.Mutex
+
+	vms       map[string]map[string]any // by name
+	firewalls map[string]map[string]any
+	subnets   map[string]map[string]any
+	versions  map[string][]map[string]any // image name -> versions; absent: no image
+	serial    map[string]string           // vm id -> console output
+	n         int
+	calls     []string
+	onCreate  func(vm map[string]any)
+}
+
+func newFake(t *testing.T) (*fakeAPI, *httptest.Server) {
+	f := &fakeAPI{t: t, vms: map[string]map[string]any{}, firewalls: map[string]map[string]any{}, subnets: map[string]map[string]any{},
+		versions: map[string][]map[string]any{}, serial: map[string]string{}}
+	srv := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(srv.Close)
+	return f, srv
+}
+
+func (f *fakeAPI) id(prefix string) string {
+	f.n++
+	return fmt.Sprintf("%s%024d", prefix, f.n)
+}
+
+func (f *fakeAPI) byRef(ref string) (string, map[string]any) {
+	for name, v := range f.vms {
+		if name == ref || v["id"] == ref {
+			return name, v
+		}
+	}
+	return "", nil
+}
+
+func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer tok" {
+		w.WriteHeader(401)
+		fmt.Fprint(w, `{"error":{"code":401,"type":"InvalidCredentials","message":"There was an error logging in"}}`)
+		return
+	}
+	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	var body map[string]any
+	if r.Body != nil {
+		json.NewDecoder(r.Body).Decode(&body)
+	}
+	allowed := func(keys ...string) {
+		for k := range body {
+			found := false
+			for _, a := range keys {
+				found = found || k == a
+			}
+			if !found {
+				f.t.Errorf("%s %s: field %q is not in the API", r.Method, r.URL.Path, k)
+			}
+		}
+	}
+	out := func(v any) { json.NewEncoder(w).Encode(v) }
+	notFound := func() {
+		w.WriteHeader(404)
+		fmt.Fprint(w, `{"error":{"code":404,"type":"ResourceNotFound","message":"Sorry, we couldn’t find the resource you’re looking for."}}`)
+	}
+	const base = "/project/pj1/location/eu-central-h1"
+	p, ok := strings.CutPrefix(r.URL.Path, base)
+	if !ok {
+		notFound()
+		return
+	}
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	switch {
+	case parts[0] == "firewall" && len(parts) == 2 && r.Method == "GET":
+		if fw, ok := f.firewalls[parts[1]]; ok {
+			out(fw)
+		} else {
+			notFound()
+		}
+	case parts[0] == "firewall" && len(parts) == 2 && r.Method == "POST":
+		allowed("description")
+		fw := map[string]any{"id": f.id("fw"), "name": parts[1], "firewall_rules": []any{}, "location": "eu-central-h1", "description": body["description"]}
+		f.firewalls[parts[1]] = fw
+		out(fw)
+	case parts[0] == "private-subnet" && len(parts) == 2 && r.Method == "GET":
+		if ps, ok := f.subnets[parts[1]]; ok {
+			out(ps)
+		} else {
+			notFound()
+		}
+	case (parts[0] == "private-subnet" || parts[0] == "firewall") && len(parts) == 2 && r.Method == "DELETE":
+		m := f.subnets
+		if parts[0] == "firewall" {
+			m = f.firewalls
+		}
+		if _, ok := m[parts[1]]; !ok {
+			notFound()
+			return
+		}
+		delete(m, parts[1])
+		w.WriteHeader(http.StatusNoContent)
+	case parts[0] == "private-subnet" && len(parts) == 2 && r.Method == "POST":
+		allowed("firewall_id", "ipv4_range")
+		ps := map[string]any{"id": f.id("ps"), "name": parts[1], "firewall_id": body["firewall_id"], "firewalls": []any{}}
+		for _, fw := range f.firewalls {
+			if fw["id"] == body["firewall_id"] {
+				ps["firewalls"] = []any{fw}
+			}
+		}
+		f.subnets[parts[1]] = ps
+		out(ps)
+	case parts[0] == "vm" && len(parts) == 1 && r.Method == "GET":
+		items := []any{}
+		for _, v := range f.vms {
+			items = append(items, v)
+		}
+		out(map[string]any{"items": items, "count": len(items)})
+	case parts[0] == "vm" && len(parts) == 2 && r.Method == "POST":
+		allowed("boot_image", "init_script", "enable_ip4", "private_subnet_id", "public_key", "size", "storage_size", "gpu", "unix_user")
+		if _, taken := f.vms[parts[1]]; taken {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":{"code":400,"type":"InvalidRequest","message":"name taken"}}`)
+			return
+		}
+		if s, _ := body["init_script"].(string); len(s) > MaxScript {
+			w.WriteHeader(400)
+			return
+		}
+		v := map[string]any{"id": f.id("vm"), "name": parts[1], "state": "creating", "size": body["size"], "boot_image": body["boot_image"],
+			"init_script": body["init_script"], "private_subnet_id": body["private_subnet_id"], "public_key": body["public_key"]}
+		f.vms[parts[1]] = v
+		if f.onCreate != nil {
+			f.onCreate(v)
+		}
+		out(v)
+	case parts[0] == "vm" && len(parts) == 2 && r.Method == "GET":
+		if _, v := f.byRef(parts[1]); v != nil {
+			out(v)
+		} else {
+			notFound()
+		}
+	case parts[0] == "vm" && len(parts) == 2 && r.Method == "DELETE":
+		if name, v := f.byRef(parts[1]); v != nil {
+			delete(f.vms, name)
+			w.WriteHeader(204)
+		} else {
+			notFound()
+		}
+	case parts[0] == "vm" && len(parts) == 3 && parts[2] == "stop":
+		if _, v := f.byRef(parts[1]); v != nil {
+			v["state"] = "stopped"
+			out(v)
+		} else {
+			notFound()
+		}
+	case parts[0] == "vm" && len(parts) == 3 && parts[2] == "serial-log":
+		_, v := f.byRef(parts[1])
+		if v == nil {
+			notFound()
+			return
+		}
+		s := f.serial[v["id"].(string)]
+		out(map[string]any{"status": "succeeded", "output": s, "timestamp": time.Now()})
+	case parts[0] == "machine-image" && len(parts) == 3 && parts[2] == "version" && r.Method == "GET":
+		vs, ok := f.versions[parts[1]]
+		if !ok {
+			notFound()
+			return
+		}
+		out(map[string]any{"items": vs, "count": len(vs)})
+	case parts[0] == "machine-image" && (len(parts) == 2 || len(parts) == 4) && r.Method == "POST":
+		name := parts[1]
+		if len(parts) == 2 {
+			allowed("vm", "version", "destroy_source")
+			if _, ok := f.versions[name]; ok {
+				w.WriteHeader(400)
+				return
+			}
+			f.versions[name] = []map[string]any{}
+		} else {
+			allowed("vm", "destroy_source")
+			body["version"] = parts[3]
+		}
+		vmName, v := f.byRef(body["vm"].(string))
+		if v == nil || v["state"] != "stopped" {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":{"code":400,"type":"InvalidRequest","message":"VM must be stopped"}}`)
+			return
+		}
+		if body["destroy_source"] == true {
+			delete(f.vms, vmName)
+		}
+		f.versions[name] = append(f.versions[name], map[string]any{"id": f.id("mv"), "version": body["version"], "state": "ready", "latest": true})
+		out(map[string]any{"id": f.id("m1"), "name": name})
+	default:
+		f.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		notFound()
+	}
+}
+
+func conn(t *testing.T, srv *httptest.Server) *Conn {
+	p, err := New(cloud.Config{Provider: api.CloudProvider{Name: "ubi", Kind: Kind,
+		Ubicloud: &api.UbicloudConfig{ProjectID: "pj1", APIURL: srv.URL}}, Credential: "tok", Prefix: "pitlane-abc123-", HTTP: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.(*Conn)
+	c.Poll = time.Millisecond
+	return c
+}
+
+func TestWorkerLifecycle(t *testing.T) {
+	f, srv := newFake(t)
+	c := conn(t, srv)
+	ctx := context.Background()
+	w, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wone", Size: "standard-4", Script: "#!/bin/sh\necho hi\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.State != cloud.StateStarting || w.Name != "pitlane-abc123-wone" {
+		t.Fatalf("worker: %+v", w)
+	}
+	// The VM went into the workers' subnet, whose firewall has no rules.
+	v := f.vms["pitlane-abc123-wone"]
+	ps := f.subnets["pitlane-abc123-net"]
+	fw := f.firewalls["pitlane-abc123-closed"]
+	if ps == nil || fw == nil || v["private_subnet_id"] != ps["id"] || ps["firewall_id"] != fw["id"] {
+		t.Fatalf("network: vm %v subnet %v firewall %v", v, ps, fw)
+	}
+	if v["boot_image"] != DefaultBootImage || !strings.HasPrefix(v["public_key"].(string), "ssh-ed25519 ") {
+		t.Fatalf("vm: %v", v)
+	}
+	// A second worker reuses the network.
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wtwo", Size: "standard-2", Image: "pitlane-worker@v1.0.0", Script: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.vms["pitlane-abc123-wtwo"]["boot_image"] != "pitlane-worker@v1.0.0" || len(f.subnets) != 1 {
+		t.Fatalf("second: %v", f.vms["pitlane-abc123-wtwo"])
+	}
+	// List: only this server's prefix.
+	f.vms["someone-else"] = map[string]any{"id": "vmx", "name": "someone-else", "state": "running"}
+	ws, err := c.List(ctx)
+	if err != nil || len(ws) != 2 {
+		t.Fatalf("list: %+v %v", ws, err)
+	}
+	f.vms["pitlane-abc123-wone"]["state"] = "running"
+	st, err := c.Status(ctx, w.ID)
+	if err != nil || st.State != cloud.StateRunning {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+	if err := c.Destroy(ctx, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Destroy(ctx, w.ID); err != nil {
+		t.Fatalf("destroying a gone worker: %v", err)
+	}
+	if st, err := c.Status(ctx, w.ID); err != nil || st.State != cloud.StateGone {
+		t.Fatalf("status of a deleted worker: %+v %v", st, err)
+	}
+	// A connector that finds the subnet uses it only with the closed firewall, still without rules.
+	fw["firewall_rules"] = []any{map[string]any{"cidr": "0.0.0.0/0"}}
+	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wopen", Size: "standard-2", Script: "x"}); err == nil ||
+		!strings.Contains(err.Error(), "without rules") {
+		t.Fatalf("a subnet whose firewall has rules was used: %v", err)
+	}
+	// An answer without the rules is not one without rules.
+	delete(fw, "firewall_rules")
+	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wnone", Size: "standard-2", Script: "x"}); err == nil ||
+		!strings.Contains(err.Error(), "without rules") {
+		t.Fatalf("a subnet whose firewall rules were not listed was used: %v", err)
+	}
+	fw["firewall_rules"] = []any{}
+	if _, err := conn(t, srv).Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-wok", Size: "standard-2", Script: "x"}); err != nil {
+		t.Fatalf("the closed subnet found again: %v", err)
+	}
+	// Too long a script, and a name without the prefix, are refused before any request.
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-w3", Size: "standard-2", Script: strings.Repeat("x", 2001)}); err == nil {
+		t.Fatal("2001-byte script accepted")
+	}
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "other-w3", Size: "standard-2"}); err == nil {
+		t.Fatal("name without the prefix accepted")
+	}
+}
+
+func TestBadToken(t *testing.T) {
+	_, srv := newFake(t)
+	c := conn(t, srv)
+	c.token = "wrong"
+	_, err := c.List(context.Background())
+	var e *Error
+	if !errors.As(err, &e) || e.Status != 401 || !strings.Contains(err.Error(), "InvalidCredentials") {
+		t.Fatalf("bad token: %v", err)
+	}
+}
+
+func TestBake(t *testing.T) {
+	f, srv := newFake(t)
+	c := conn(t, srv)
+	ctx := context.Background()
+	if img, err := c.Image(ctx, "v1.2.3"); err != nil || img != "" {
+		t.Fatalf("no image yet: %q %v", img, err)
+	}
+	// The bake VM prints its marker and keeps running: the connector stops it, then captures it.
+	// The traced script names both markers; only a marker on a line of its own counts.
+	f.onCreate = func(v map[string]any) {
+		if !strings.Contains(v["init_script"].(string), cloud.BakeDone) {
+			t.Errorf("bake VM without the bake script")
+		}
+		v["state"] = "running"
+		f.serial[v["id"].(string)] = "+ trap 'echo " + cloud.BakeFailed + "' EXIT\r\n... docker load ...\r\n" + cloud.BakeDone + "\r\n"
+	}
+	script := cloud.BakeScript("https://p.example.com", "", "v1.2.3")
+	img, err := c.Bake(ctx, "v1.2.3", script)
+	if err != nil || img != "pitlane-worker@v1.2.3" {
+		t.Fatalf("bake: %q %v", img, err)
+	}
+	if len(f.vms) != 0 {
+		t.Fatalf("bake VM left behind: %v", f.vms)
+	}
+	if got, _ := c.Image(ctx, "v1.2.3"); got != img {
+		t.Fatalf("image after the bake: %q", got)
+	}
+	// The next release adds a version to the same image.
+	if img, err := c.Bake(ctx, "v1.2.4", script); err != nil || img != "pitlane-worker@v1.2.4" || len(f.versions["pitlane-worker"]) != 2 {
+		t.Fatalf("second bake: %q %v %v", img, err, f.versions)
+	}
+	// A failing script: the error carries the lines before the marker, not cloud-init's noise
+	// after it, and the VM is deleted.
+	f.onCreate = func(v map[string]any) {
+		v["state"] = "running"
+		f.serial[v["id"].(string)] = "+ curl ...\r\ncurl: (22) 404\r\n" + cloud.BakeFailed + "\r\n[\x1b[0;1;31mFAILED\x1b[0m] Failed to start cloud-final.service\r\n"
+	}
+	_, err = c.Bake(ctx, "v1.2.5", script)
+	if err == nil || !strings.HasSuffix(err.Error(), "+ curl ...\ncurl: (22) 404") {
+		t.Fatalf("failed bake: %v", err)
+	}
+	if len(f.vms) != 0 {
+		t.Fatalf("failed bake VM left behind: %v", f.vms)
+	}
+	// A script that powers off without a marker the console shows: the stopped VM counts.
+	f.onCreate = func(v map[string]any) { v["state"] = "stopped" }
+	if img, err := c.Bake(ctx, "v1.2.6", script); err != nil || img != "pitlane-worker@v1.2.6" {
+		t.Fatalf("bake by poweroff: %q %v", img, err)
+	}
+}
+
+// Tidy deletes the workers' subnet and firewall, and a later worker makes them again.
+func TestTidy(t *testing.T) {
+	f, srv := newFake(t)
+	c := conn(t, srv)
+	ctx := context.Background()
+	if gone, err := c.Tidy(ctx); err != nil || len(gone) != 0 {
+		t.Fatalf("nothing to tidy: %v %v", gone, err)
+	}
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-w1", Size: "standard-2", Script: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	gone, err := c.Tidy(ctx)
+	if err != nil || len(gone) != 2 || len(f.subnets)+len(f.firewalls) != 0 {
+		t.Fatalf("tidy: %v %v (%v %v)", gone, err, f.subnets, f.firewalls)
+	}
+	if _, err := c.Provision(ctx, cloud.WorkerSpec{Name: "pitlane-abc123-w2", Size: "standard-2", Script: "x"}); err != nil || len(f.subnets) != 1 {
+		t.Fatalf("network after tidy: %v %v", err, f.subnets)
+	}
+}
+
+func TestSizes(t *testing.T) {
+	s := Sizes()
+	if s[2].Name != "standard-8" || s[2].CPUs != 8 || s[2].Mem != 30*gib || s[2].CostPerHour < 0.25 || s[2].CostPerHour > 0.26 {
+		t.Fatalf("standard-8: %+v", s[2])
+	}
+}
+
+func TestCheckAPIURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://api.ubicloud.com": true, "http://127.0.0.1:8080": true, "http://localhost:1": true,
+		"http://api.ubicloud.com": false, "http://10.0.0.1": false, "ftp://x": false, "nope": false,
+		"https://user:pw@api.ubicloud.com": false,
+	} {
+		if err := checkAPIURL(raw); (err == nil) != ok {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+}
+
+type failingTransport struct{ err error }
+
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+// A transport error that quotes the token (a proxy's answer, say) reaches no log or status with it.
+func TestTransportErrorScrubbed(t *testing.T) {
+	const token = "ubicloud-secret-token-1234"
+	p, err := New(cloud.Config{Provider: api.CloudProvider{Name: "ubi", Kind: Kind, Ubicloud: &api.UbicloudConfig{ProjectID: "pj1"}},
+		Credential: token, Prefix: "pitlane-abc123-",
+		HTTP: &http.Client{Transport: failingTransport{errors.New("proxy refused Authorization: Bearer " + token)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.List(context.Background())
+	if err == nil || strings.Contains(err.Error(), token) {
+		t.Fatalf("error: %v", err)
+	}
+}
+
+// A VM being deleted is still there, and billed: deleting, not gone.
+func TestDeletingIsNotGone(t *testing.T) {
+	for state, want := range map[string]string{"deleting": cloud.StateDeleting, "destroying": cloud.StateDeleting, "destroyed": cloud.StateGone} {
+		if got := (vm{State: state}).worker().State; got != want {
+			t.Errorf("%s: %s, want %s", state, got, want)
+		}
+	}
+}

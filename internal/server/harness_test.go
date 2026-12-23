@@ -20,6 +20,10 @@ type harness struct {
 	srv   *Server
 	ts    *httptest.Server
 	admin string
+	// stopRun ends the server's background loops (Run) as a shutdown does; stopped is closed when
+	// Run has returned.
+	stopRun context.CancelFunc
+	stopped chan struct{}
 }
 
 func newHarness(t *testing.T) *harness { return newHarnessWith(t, Options{}) }
@@ -70,7 +74,14 @@ func newHarnessSetup(t *testing.T, opts Options, setup func(*Server)) *harness {
 		<-reaped
 		srv.Close()
 	})
-	return &harness{t: t, srv: srv, ts: ts, admin: string(secret)}
+	return &harness{t: t, srv: srv, ts: ts, admin: string(secret), stopRun: cancel, stopped: reaped}
+}
+
+// stopLoops stops Run and waits for it, so a test may swap srv.store: requests and direct ticks
+// still work.
+func (h *harness) stopLoops() {
+	h.stopRun()
+	<-h.stopped
 }
 
 // do sends a request; body is nil, []byte (raw) or a value sent as JSON.

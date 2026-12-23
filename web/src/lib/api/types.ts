@@ -322,6 +322,9 @@ export interface Job {
   /** When and where a queued job is predicted to start. */
   estimated_start?: string | null
   estimated_machine?: string
+  /** Set while cloud overflow is on and the org's own machines would leave it waiting past the threshold; own_wait_s is that wait (0: none of them could run it). */
+  overflow?: boolean
+  own_wait_s?: number
   /** What the scheduler counts it as taking: min(declared, estimate), floored; frozen at lease. */
   sched_cost?: Resources | null
   /** The learned estimate of its scope. */
@@ -461,6 +464,114 @@ export interface Machine {
   /** Who last paused, resumed or drained it, and when. */
   state_by?: string
   state_at?: string
+  /** The cloud worker the server started this machine as (cloud.status). */
+  cloud_worker?: string
+}
+
+/** cloud.config_get / cloud.config_put. Durations like "1h", "90s"; empty means the default. */
+export interface CloudConfig {
+  enabled: boolean
+  max_workers?: number
+  scale_up_when_wait_exceeds?: string
+  cooldown?: string
+  min_lifetime?: string
+  providers: CloudProviderConfig[] | null
+}
+
+export interface CloudProviderConfig {
+  name: string
+  kind: string
+  priority?: number
+  max_workers?: number
+  /** The vCPUs of its workers together, at most (e.g. the account's quota); 0 or absent: no cap. */
+  max_cpus?: number
+  idle_timeout?: string
+  boot_timeout?: string
+  labels?: string[]
+  sizes?: { name: string; cpus?: number; memory?: string; cost_per_hour?: number }[]
+  /** Write-only: empty keeps the stored one. */
+  credential?: string
+  credential_set?: boolean
+  ubicloud?: { project_id: string; location?: string; [k: string]: unknown }
+}
+
+/** A worker the server started at a cloud provider (cloud.status). */
+export interface CloudWorker {
+  name: string
+  provider: string
+  size: string
+  /** The provider's id of its VM. */
+  id?: string
+  image?: string
+  state: "creating" | "starting" | "joined" | "draining" | "gone"
+  /** Why it was started, drained or removed. */
+  reason?: string
+  /** Why its last lookup or delete at the provider failed; the loop retries each pass. */
+  last_error?: string
+  cpus: number
+  memory: number
+  cost_per_hour?: number
+  created_at: string
+  joined_at?: string
+  first_lease_at?: string
+  idle_since?: string
+  gone_at?: string
+  /** When its create call answered unclearly (a timeout): the VM may still appear for a while. */
+  unclear_at?: string
+  /** The provider takes it back then (a spot interruption). */
+  ends_at?: string
+  boot_s?: number
+  first_lease_s?: number
+  /** The queued jobs it was started for, and the longest they would wait for the org's own machines (0: none of them can run them). */
+  jobs?: string[]
+  wait_s?: number
+  /** When the loop deletes it: not joined by then (starting), or idle until then. */
+  remove_at?: string
+  /** The provider never confirmed its VM: it keeps its slot until then, as one may still appear. */
+  held_until?: string
+}
+
+export interface CloudProviderStatus {
+  name: string
+  kind: string
+  workers: number
+  image?: string
+  bake?: string
+  bake_error?: string
+  backoff_until?: string
+  last_error?: string
+  credential_set?: boolean
+  region?: string
+  idle_timeout?: string
+  /** The sizes its workers may have, and all its kind offers; smallest first. */
+  sizes?: CloudSize[]
+  offered?: CloudSize[]
+  /** Its live workers' vCPUs together, and its max_cpus (absent: no cap). */
+  cpus?: number
+  max_cpus?: number
+}
+
+export interface CloudSize {
+  name: string
+  cpus?: number
+  memory?: string
+  cost_per_hour?: number
+}
+
+export interface CloudStatus {
+  enabled: boolean
+  workers: CloudWorker[] | null
+  providers: CloudProviderStatus[] | null
+  decision?: string
+  decided_at?: string
+  boot_median_s?: number
+  last_error?: string
+  notes?: string[]
+  /** scale_up_when_wait_exceeds, resolved; and the cap on workers at once. */
+  wait_exceeds?: string
+  max_workers?: number
+  /** What the loop deleted at the providers lately, and why (oldest first). */
+  actions?: { at: string; text: string }[]
 }
 
 export interface Quarantine {

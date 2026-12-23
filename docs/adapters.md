@@ -39,7 +39,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `agents.list` | `GET /v1/agents?hours=24` | read |
 | `work.list` | `GET /v1/work?project=` | the project's `vcs.expose` (default operate) |
 | `releases.next` | `GET /v1/projects/{project}/release` | the project's `vcs.expose` (default operate) |
-| `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` (by verification code only) / `machines.reject` / `machines.reject_source` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `savings.*`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
+| `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` (by verification code only) / `machines.reject` / `machines.reject_source` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `savings.*`, `cloud.*`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
 
 `logs.get` returns the raw bytes from `offset` and these headers: `X-Pitlane-State`, `X-Pitlane-Attempt`, `X-Pitlane-Machine`, `X-Pitlane-Log-Size`. Next request: `offset` += bytes received. Stop when the state is final and no bytes came back.
 
@@ -100,6 +100,9 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 | `project.applied` | a new project version | `version` |
 | `settings.changed` | settings replaced | `limits`, `lease_ttl`, `max_attempts`, `log_max`, `retention`, `reserve_after` and the scheduling knobs (architecture §3) |
 | `savings.changed` | the savings config (prices, machine costs, rates) was replaced | |
+| `cloud.config_changed` | the cloud overflow config was replaced (never the credentials) | |
+| `cloud.worker_started`, `cloud.worker_joined`, `cloud.worker_removed` | a cloud overflow worker was started, joined as a machine, or deleted | `provider`, `size`; started: `worker`, `image`, `jobs`; joined (the event's `machine` is the worker): `boot_s`, `image`; removed: `worker`, `reason`, `hours`, `cost`, `boot_s` |
+| `cloud.baked` | a provider's worker image for a release was baked, or the bake failed | `provider`, `release`, `s` (seconds it took), `image` or `error` |
 | `token.created`, `token.revoked` | token changes (never the secret) | `name`, `scopes` |
 | `work.updated` | a VCS sync changed a project's stored pull requests or release state (the event's `project` names it; nothing is emitted when a sync finds no change) | `repo`, `prs` (how many changed), `release` (whether the release state did) |
 | `approval.requested`, `approval.withdrawn`, `approval.decided`, `attachment.added`, `attachment.deleted` | an approval was requested, withdrawn, decided, or got or lost an attachment (architecture §11); no text, so read `approvals.get` for it | `approval` (an opaque id), `attachment`, `decision`, `request`, `round`; an issue's attachment carries `issue` (its key) instead of `approval` |

@@ -51,6 +51,7 @@ func Run(t *testing.T, open Factory) {
 		{"RequestID", testRequestID},
 		{"ClaimConcurrent", testClaimConcurrent},
 		{"ClaimRules", testClaimRules},
+		{"ClaimAfterRejoin", testClaimAfterRejoin},
 		{"LogAndFencing", testLogAndFencing},
 		{"HeartbeatExtends", testHeartbeatExtends},
 		{"ReaperRequeueThenLost", testReaperRequeueThenLost},
@@ -269,7 +270,7 @@ func (e *env) submit(scope string, opts ...sub) api.Job {
 
 func (e *env) claim(machine string) *api.Lease {
 	e.t.Helper()
-	c, err := e.s.Claim(e.ctx, org, machine)
+	c, err := e.s.Claim(e.ctx, org, machine, "")
 	e.must(err)
 	return c.Lease
 }

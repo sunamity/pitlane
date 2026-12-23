@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -33,7 +34,7 @@ type runningRow struct {
 // costs were learned).
 func machineViews(ctx context.Context, q querier, org string) (map[string]*machineView, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
-		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at
+		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at, cloud_worker
 		FROM machines WHERE org = ?`, org)
 	if err != nil {
 		return nil, err
@@ -47,7 +48,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var seen, qSince, qUntil, qWait, stateAt int64
 		var q quarantine
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
-			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt); err != nil {
+			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -65,7 +66,7 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		}
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, quar: q, sched: sched.Machine{Name: m.Name, State: m.State,
-			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels}}
+			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels, Provisioned: m.CloudWorker != ""}}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -177,11 +178,20 @@ func (s *Store) machine(ctx context.Context, q querier, org, name string) (api.M
 	return s.export(org, v, s.now(), store.MinFreeDisk(set)), nil
 }
 
+func (s *Store) CreateWorkerInvite(ctx context.Context, org, hash string, expires time.Time, worker string) error {
+	return s.tx(ctx, func(t *txn) error { return insertInvite(ctx, t, org, hash, expires, nil, "cloud", worker) })
+}
+
+func insertInvite(ctx context.Context, t *txn, org, hash string, expires time.Time, labels []string, actor, worker string) error {
+	_, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by, cloud_worker) VALUES (?, ?, ?, ?, ?, ?)`,
+		hash, org, ms(expires), toJSON(emptyIfNil(labels)), actor, worker)
+	return err
+}
+
 func (s *Store) CreateInvite(ctx context.Context, org, hash string, expires time.Time, labels []string, actor string) error {
 	labels = emptyIfNil(labels)
 	return s.tx(ctx, func(t *txn) error {
-		if _, err := t.ExecContext(ctx, `INSERT INTO invites (hash, org, expires_at, labels, created_by) VALUES (?, ?, ?, ?, ?)`,
-			hash, org, ms(expires), toJSON(labels), actor); err != nil {
+		if err := insertInvite(ctx, t, org, hash, expires, labels, actor, ""); err != nil {
 			return err
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineInvited, Actor: actor,
@@ -201,20 +211,32 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 	err = s.tx(ctx, func(t *txn) error {
 		var expires int64
 		var used sql.NullInt64
-		var inviteLabels string
-		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, labels FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
-			Scan(&expires, &used, &inviteLabels)
+		var inviteLabels, worker string
+		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, labels, cloud_worker FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
+			Scan(&expires, &used, &inviteLabels, &worker)
 		if errors.Is(err, sql.ErrNoRows) || used.Valid || (err == nil && ms(t.now) >= expires) {
 			return api.E(api.CodeInviteInvalid, "ask an admin for a new code (machines.invite)", "the join code is unknown, used or expired")
 		}
 		if err != nil {
 			return err
 		}
+		if worker != "" {
+			// A cloud worker joins only while its record waits for it: one the loop gave up on
+			// (boot timeout, refused, removed) gets no machine token, whatever its code says.
+			var state string
+			err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.state'), '') FROM cloud_workers WHERE org = ? AND name = ?`, org, worker).Scan(&state)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && state != api.WorkerCreating && state != api.WorkerStarting {
+				return api.E(api.CodeInviteInvalid, "", "cloud worker %s is not waiting to join (it was removed)", worker)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE invites SET used_at = ? WHERE hash = ?`, ms(t.now), codeHash); err != nil {
 			return err
 		}
 		req.Name, req.Labels = name, append(slices.Clone(req.Labels), fromJSON[[]string](inviteLabels)...)
-		out, err = t.addMachine(ctx, org, req, tokenHash)
+		out, err = t.addMachine(ctx, org, req, tokenHash, worker)
 		return err
 	})
 	return out, err
@@ -225,7 +247,8 @@ func (s *Store) TailnetKey(ctx context.Context, org, codeHash string, max int) e
 		var expires int64
 		var used sql.NullInt64
 		var keys int
-		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, tailnet_keys FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
+		// A cloud worker's code joins over the public listener only: it gets no Tailscale key.
+		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, tailnet_keys FROM invites WHERE hash = ? AND org = ? AND cloud_worker = ''`, codeHash, org).
 			Scan(&expires, &used, &keys)
 		if errors.Is(err, sql.ErrNoRows) || used.Valid || (err == nil && ms(t.now) >= expires) {
 			return api.E(api.CodeInviteInvalid, "ask an admin for a new join link (machines.invite)", "the join code is unknown, used or expired")
@@ -252,16 +275,21 @@ func (s *Store) UntailnetKey(ctx context.Context, org, codeHash string) error {
 
 // addMachine creates a joined machine and its token, under req.Name or the next free variant of
 // it, and emits machine.joined: the end of an invite join and of an approved join request.
-func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, tokenHash string) (api.Machine, error) {
+func (t *txn) addMachine(ctx context.Context, org string, req api.JoinRequest, tokenHash, worker string) (api.Machine, error) {
 	name, err := t.freeMachineName(ctx, org, req.Name)
 	if err != nil {
 		return api.Machine{}, err
 	}
 	labels := emptyIfNil(slices.Compact(slices.Sorted(slices.Values(req.Labels))))
-	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, job_limit, labels, platform, version, state, last_seen, joined_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, req.Budget.Jobs, toJSON(labels),
-		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now)); err != nil {
+	if _, err := t.ExecContext(ctx, `INSERT INTO machines (org, name, cpus, memory, job_limit, labels, platform, version, state, last_seen, joined_at, cloud_worker)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, org, name, req.Budget.CPUs, req.Budget.Memory, req.Budget.Jobs, toJSON(labels),
+		req.Platform, req.Version, sched.Active, ms(t.now), ms(t.now), worker); err != nil {
 		return api.Machine{}, err
+	}
+	if worker != "" { // its joined_at, boot time and state, in this transaction
+		if err := t.joinedCloudWorker(ctx, org, worker, name); err != nil {
+			return api.Machine{}, err
+		}
 	}
 	tokName := store.MachineTokenPrefix + name
 	if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, tokName); err != nil {
@@ -346,15 +374,18 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 	}
 	var out api.Machine
 	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `UPDATE machines SET state = ?, state_by = ?, state_at = ? WHERE org = ? AND name = ?`,
-			state, actor, ms(t.now), org, name)
-		if err != nil {
-			return err
+		if state != sched.Draining {
+			// A cloud worker's machine works only while its worker does: once the worker drains
+			// (it is being removed) nothing resumes it.
+			worker, wstate, err := t.workerOf(ctx, org, name)
+			if err != nil {
+				return err
+			}
+			if worker != "" && wstate != api.WorkerJoined && wstate != api.WorkerStarting {
+				return api.E(api.CodeConflict, "", "machine %s is cloud worker %s, which is %s: it is being removed", name, worker, cmp.Or(wstate, "gone"))
+			}
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return notFound("machine", name, "machines.list")
-		}
-		if err := t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}}); err != nil {
+		if err := t.setMachineState(ctx, org, name, state, actor); err != nil {
 			return err
 		}
 		if state == sched.Active { // a resume lifts a quarantine too
@@ -362,10 +393,24 @@ func (s *Store) SetMachineState(ctx context.Context, org, name, state, actor str
 				return err
 			}
 		}
+		var err error
 		out, err = t.s.machine(ctx, t, org, name)
 		return err
 	})
 	return out, err
+}
+
+// setMachineState sets a machine's state and emits machine.state.
+func (t *txn) setMachineState(ctx context.Context, org, name, state, actor string) error {
+	res, err := t.ExecContext(ctx, `UPDATE machines SET state = ?, state_by = ?, state_at = ? WHERE org = ? AND name = ?`,
+		state, actor, ms(t.now), org, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return notFound("machine", name, "machines.list")
+	}
+	return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineState, Actor: actor, Machine: name, Data: map[string]any{"state": state}})
 }
 
 func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.BudgetUpdate, actor string) (api.Machine, error) {
@@ -423,33 +468,37 @@ func (s *Store) BudgetOverride(ctx context.Context, org, name string) (*api.Budg
 }
 
 func (s *Store) RemoveMachine(ctx context.Context, org, name, actor string) error {
-	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.ExecContext(ctx, `DELETE FROM machines WHERE org = ? AND name = ?`, org, name)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return notFound("machine", name, "machines.list")
-		}
-		if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND machine = ?`, org, name); err != nil {
-			return err
-		}
-		jobs, err := selectJobs(ctx, t, org, api.JobFilter{States: []string{api.StateRunning}}, 0)
-		if err != nil {
-			return err
-		}
-		for _, j := range jobs {
-			if j.Machine != name {
-				continue
-			}
-			if err := t.requeue(ctx, j, name+" was removed", actor); err != nil {
-				return err
-			}
-		}
-		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineRemoved, Actor: actor, Machine: name})
-	})
+	err := s.tx(ctx, func(t *txn) error { return t.removeMachine(ctx, org, name, actor) })
 	if err == nil {
 		s.forgetHost(org, name)
 	}
 	return err
+}
+
+// removeMachine deletes a machine and its token and requeues its running jobs; the caller
+// forgets its host stats once the transaction is done.
+func (t *txn) removeMachine(ctx context.Context, org, name, actor string) error {
+	res, err := t.ExecContext(ctx, `DELETE FROM machines WHERE org = ? AND name = ?`, org, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return notFound("machine", name, "machines.list")
+	}
+	if _, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND machine = ?`, org, name); err != nil {
+		return err
+	}
+	jobs, err := selectJobs(ctx, t, org, api.JobFilter{States: []string{api.StateRunning}}, 0)
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if j.Machine != name {
+			continue
+		}
+		if err := t.requeue(ctx, j, name+" was removed", actor); err != nil {
+			return err
+		}
+	}
+	return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineRemoved, Actor: actor, Machine: name})
 }

@@ -32,7 +32,7 @@ func testClaimConcurrent(t *testing.T, e *env) {
 			go func() {
 				defer wg.Done()
 				for {
-					c, err := e.s.Claim(e.ctx, org, m)
+					c, err := e.s.Claim(e.ctx, org, m, "")
 					l := c.Lease
 					if err != nil {
 						t.Error(err)
@@ -112,7 +112,7 @@ func testClaimRules(t *testing.T, e *env) {
 	if l := e.claim(big); l != nil && l.HeartbeatMs != 3000 {
 		t.Fatalf("heartbeat: %+v", l)
 	}
-	_, err = e.s.Claim(e.ctx, org, "ghost")
+	_, err = e.s.Claim(e.ctx, org, "ghost", "")
 	e.wantCode(err, api.CodeNotFound)
 }
 
@@ -396,5 +396,24 @@ func testReservation(t *testing.T, e *env) {
 	finish(running[0]) // m1: 4 of 8 busy: the big job fits
 	if l := e.claim(m1); l == nil || l.JobID != big.ID {
 		t.Fatalf("m1 takes the big job once it fits: %+v", l)
+	}
+}
+
+// A lease poll whose token is no longer its machine's (removed, then joined anew under the same
+// name, even within the same millisecond) gets nothing, so no job goes to an agent that is gone.
+func testClaimAfterRejoin(t *testing.T, e *env) {
+	e.project()
+	e.submit("unit", handoff)
+	first := "tok-code-m0" + fmt.Sprint(e.commits) // what join names the token it makes
+	m := e.join("m0", 8, "16GiB")
+	e.must(e.s.RemoveMachine(e.ctx, org, m, "admin"))
+	second := "tok-code-m0" + fmt.Sprint(e.commits)
+	e.join("m0", 8, "16GiB")
+	if _, err := e.s.Claim(e.ctx, org, m, first); !api.IsCode(err, api.CodeUnauthorized) {
+		t.Fatalf("a poll with the removed machine's token: %v", err)
+	}
+	c, err := e.s.Claim(e.ctx, org, m, second)
+	if err != nil || c.Lease == nil {
+		t.Fatalf("a poll of the new machine: %+v %v", c, err)
 	}
 }

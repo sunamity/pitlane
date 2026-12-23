@@ -100,6 +100,8 @@ type Server struct {
 	gitSlots   chan struct{}
 	uploadWait time.Duration // uploadSlotWait; tests shorten it
 
+	cloud *cloudState // cloud overflow workers (cloud.go)
+
 	// cop refuses cross-origin state-changing requests authenticated by the session cookie.
 	cop *http.CrossOriginProtection
 	// csrfKey keys the CSRF tokens of people the proxy logs in (proxyCSRF).
@@ -193,6 +195,10 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("the CSRF key: %w", err)
 	}
 	s.csrfKey = key
+	if s.cloud, err = newCloudState(opts.DataDir); err != nil {
+		return nil, err
+	}
+	s.cloud.started = s.now()
 	st, err := sqlite.Open(ctx, sqlite.Options{
 		Path:    filepath.Join(opts.DataDir, "pitlane.db"),
 		LogDir:  filepath.Join(opts.DataDir, "logs"),
@@ -259,6 +265,11 @@ func (s *Server) Run(ctx context.Context) {
 	go func() {
 		defer pass.Done()
 		s.vcs.Run(ctx)
+	}()
+	pass.Add(1)
+	go func() {
+		defer pass.Done()
+		s.runCloud(ctx)
 	}()
 	for {
 		select {

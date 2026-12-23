@@ -107,7 +107,11 @@ type Machine struct {
 	// Waiting is set while the machine has an open lease poll.
 	Waiting bool
 	Warm    map[string]bool // projects it ran recently (cache warmth)
-	Running []Running
+	// Provisioned is set for a worker the server started at a cloud provider for overflow. It
+	// takes only overflow jobs (Policy.OverflowAfter), and a machine of the org's own stands
+	// above it for every job (machine choice).
+	Provisioned bool
+	Running     []Running
 	// HostMem is the memory its host has available by its latest fresh sample, everything
 	// running there counted (Pitlane's jobs and other work); nil: unknown, or jobs run in a VM
 	// the host's numbers do not describe. Used only with Policy.HostMemory.
@@ -177,6 +181,10 @@ type Policy struct {
 	PreemptAfter  time.Duration  // 0: no preemption
 	Backfill      bool           // duration-aware (EASY) backfill
 	HostMemory    bool           // a job's memory must also fit what the host has left (HostMem)
+	// OverflowAfter makes a job an overflow job when no machine of the org's own (not
+	// Provisioned) is predicted to start it within this long, or none could ever run it.
+	// Provisioned machines take only overflow jobs. 0: no overflow (cloud workers are off).
+	OverflowAfter time.Duration
 }
 
 // State is a snapshot to decide from. Build it, then call its methods; do not change it after
@@ -199,6 +207,10 @@ type State struct {
 	// making is every queued job some preemption is making room for.
 	served map[string]string
 	making map[string]bool
+	// overflow is Overflow, computed when first needed: by a provisioned machine that could
+	// otherwise take a job, or by a caller.
+	overflow map[string]time.Duration
+	waits    map[string]Wait // Explain's result
 }
 
 // Decision is what a polling machine gets.
@@ -370,7 +382,7 @@ func (s *State) fits(m *Machine, j Job) bool {
 
 // fitsBudget is fits without the host: Pitlane's own accounting only.
 func (s *State) fitsBudget(m *Machine, j Job) bool {
-	return m.State == Active && j.May(m) && m.hasSlot(len(m.Running)) &&
+	return m.State == Active && s.may(m, j) && m.hasSlot(len(m.Running)) &&
 		fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
 }
 
@@ -405,7 +417,60 @@ func (s *State) hostRoom(m *Machine) (room int64, ok bool) {
 
 // everFits reports whether m could take j once idle: active, online, labels, budget.
 func (s *State) everFits(m *Machine, j Job) bool {
-	return m.State == Active && m.Online && j.May(m) && fitsIn(s.capacity(m), j.Need)
+	return m.State == Active && m.Online && s.may(m, j) && fitsIn(s.capacity(m), j.Need)
+}
+
+// may is j.May(m), and for a provisioned machine also that j is an overflow job: with overflow
+// off (OverflowAfter 0) a provisioned machine takes no new job, it only finishes its own.
+func (s *State) may(m *Machine, j Job) bool {
+	if !m.Provisioned {
+		return j.May(m)
+	}
+	if !j.May(m) || s.Policy.OverflowAfter <= 0 {
+		return false
+	}
+	_, ok := s.Overflow()[j.ID]
+	return ok
+}
+
+// NoOwnMachine is an overflow job's wait when no machine of the org's own could ever run it.
+const NoOwnMachine time.Duration = -1
+
+// Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter), each with how
+// long it would wait for the org's own machines: those that none of them is predicted to start
+// within OverflowAfter, by the same prediction Explain gives with the provisioned machines left
+// out, or that none of them could ever run (NoOwnMachine). A job without a prediction (no
+// durations yet, or its class at its limit) becomes one once it has waited OverflowAfter. Nil
+// when OverflowAfter is 0.
+func (s *State) Overflow() map[string]time.Duration {
+	if s.Policy.OverflowAfter <= 0 || s.overflow != nil {
+		return s.overflow
+	}
+	own := s // without provisioned machines, its own prediction
+	if slices.ContainsFunc(s.Machines, func(m Machine) bool { return m.Provisioned }) {
+		own = &State{Now: s.Now, Queue: s.Queue, Fair: s.Fair, Policy: s.Policy}
+		for _, m := range s.Machines {
+			if !m.Provisioned {
+				own.Machines = append(own.Machines, m)
+			}
+		}
+	}
+	waits := own.Explain()
+	s.overflow = map[string]time.Duration{}
+	for _, j := range own.order {
+		w := waits[j.ID]
+		switch {
+		case !own.anyOnline(func(m *Machine) bool { return own.everFits(m, j) }):
+			s.overflow[j.ID] = NoOwnMachine
+		case !w.Start.IsZero() && w.Start.Sub(s.Now) > s.Policy.OverflowAfter:
+			s.overflow[j.ID] = w.Start.Sub(s.Now)
+		case w.Start.IsZero() && s.Now.Sub(j.Queued) > s.Policy.OverflowAfter:
+			// No prediction (no durations, or its class at its limit): it has waited longer than
+			// the threshold already, which is the most a prediction could have said.
+			s.overflow[j.ID] = s.Now.Sub(j.Queued)
+		}
+	}
+	return s.overflow
 }
 
 // classOpen reports whether j's class may start on some machine that could take it: no limit,
@@ -560,17 +625,21 @@ func (s *State) score(m *Machine, j Job, i, n int) float64 {
 	return fit + weightAge*age + weightOrder*order + weightWarm*warm
 }
 
-// standing is how good a machine is for a job when choosing between machines: one that is not
-// the only one able to fit some other queued job (plenty) beats one that is, then a machine that
-// ran the project lately (warm) beats one that did not.
-type standing struct{ plenty, warm bool }
+// standing is how good a machine is for a job when choosing between machines: one of the org's
+// own (base) beats a provisioned cloud worker, then one that is not the only one able to fit
+// some other queued job (plenty) beats one that is, then a machine that ran the project lately
+// (warm) beats one that did not.
+type standing struct{ base, plenty, warm bool }
 
 func (a standing) above(b standing) bool {
+	if a.base != b.base {
+		return a.base
+	}
 	return a.plenty && !b.plenty || a.plenty == b.plenty && a.warm && !b.warm
 }
 
 func (s *State) standing(m *Machine, j Job) standing {
-	return standing{plenty: !s.scarce(m, j), warm: m.Warm[j.Project]}
+	return standing{base: !m.Provisioned, plenty: !s.scarce(m, j), warm: m.Warm[j.Project]}
 }
 
 // scarce reports whether giving j to m would stand in the way of another queued job that only
@@ -588,7 +657,8 @@ func (s *State) scarce(m *Machine, j Job) bool {
 // holdFor reports whether m should leave j to a better machine, and which one, at most until
 // hold_max after j was queued. The better machine must stand strictly higher (so two machines
 // never defer to each other) and either be waiting now and take j itself, or (when m is scarce
-// and it is not) be predicted to have room for j before the hold ends.
+// and it is not, or m is provisioned and it is not) be predicted to have room for j before the
+// hold ends.
 func (s *State) holdFor(m *Machine, j Job) (string, bool) {
 	if s.Policy.HoldMax <= 0 {
 		return "", false
@@ -615,7 +685,9 @@ func (s *State) holdFor(m *Machine, j Job) (string, bool) {
 			}
 			continue
 		}
-		if !mine.plenty && theirs.plenty { // m is scarce, w is not: wait for w to free up
+		// m is scarce and w is not, or m is a cloud worker and w a machine of the org's own:
+		// wait for w to free up.
+		if !mine.plenty && theirs.plenty || !mine.base && theirs.base {
 			if at, _, ok := s.roomAt(w, w.Used, s.releases(w), j.Need); ok && !at.After(until) {
 				return w.Name, true
 			}

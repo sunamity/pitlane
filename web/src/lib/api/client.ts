@@ -16,6 +16,7 @@ import type {
   IssuePage,
   IssueUpdate,
   CancelResult,
+  CloudConfig, CloudStatus,
   InviteResult,
   Group,
   Job,
@@ -121,6 +122,14 @@ export const issuesComment = (key: string, body: string) => json<IssueActivity>(
 /** issues.attach: a file for the issue's body, or with comment (its seq) for one of its comments. */
 export const issuesAttach = (key: string, file: Blob, o: { comment?: number; caption?: string } = {}) =>
   upload<Attachment>(`${issuePath(key)}/attachments`, file, { comment: o.comment, caption: o.caption })
+
+// ---- cloud overflow ----
+export const cloudStatus = () => json<CloudStatus>("GET", "/v1/cloud")
+export const cloudConfigGet = () => json<CloudConfig>("GET", "/v1/cloud/config")
+export const cloudConfigPut = (c: CloudConfig) => json<CloudConfig>("PUT", "/v1/cloud/config", { body: c })
+export const cloudBake = (provider: string) => json<CloudStatus>("POST", "/v1/cloud/bake", { body: { provider } })
+/** Without force a busy worker drains and goes once its jobs end; with it, they are requeued. */
+export const cloudWorkerRemove = (name: string, force = false) => json<CloudStatus>("POST", "/v1/cloud/workers/remove", { body: { name, force } })
 
 // ---- machines ----
 export const machinesList = () => json<Machine[] | null>("GET", "/v1/machines").then((m) => m ?? [])

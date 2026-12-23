@@ -81,7 +81,7 @@ func testCacheHit(t *testing.T, e *env) {
 	}
 	again := e.submit("unit", tree("t1"))
 	e.wantHit(again, ran.ID)
-	if c, err := e.s.Claim(e.ctx, org, m); err != nil || c.Lease != nil {
+	if c, err := e.s.Claim(e.ctx, org, m, ""); err != nil || c.Lease != nil {
 		t.Fatalf("a hit queues nothing: %+v %v", c, err)
 	}
 }

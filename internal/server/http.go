@@ -178,11 +178,12 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op)
 		if !ok || strings.TrimSpace(secret) == "" {
 			return who{}, api.E(api.CodeUnauthorized, "send Authorization: Bearer <token>", "malformed Authorization header")
 		}
-		p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hashSecret(strings.TrimSpace(secret)))
+		hash := hashSecret(strings.TrimSpace(secret))
+		p, err := s.store.Authenticate(r.Context(), api.DefaultOrg, hash)
 		if err != nil {
 			return who{}, err
 		}
-		return who{p: p, auth: "bearer"}, authorize(p, op)
+		return who{p: p, auth: "bearer", hash: hash}, authorize(p, op)
 	}
 	wh, err := s.browserCaller(w, r)
 	if err != nil {
@@ -203,6 +204,7 @@ type who struct {
 	csrf string // for session and proxy callers
 	sess *Session
 	via  string // the proxy's name, for auth "proxy"
+	hash string // the bearer token's hash, for auth "bearer"
 }
 
 // personCaller allows a people operation (api.Op.People): never a bearer token, which an agent
