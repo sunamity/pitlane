@@ -14,6 +14,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { useQuery } from "@tanstack/react-query"
+import * as api from "@/lib/api/client"
+import { ApiError } from "@/lib/api/http"
 import { ISSUE_PRIORITIES, ISSUE_STATUSES } from "@/lib/api/types"
 import { priorityLabel, statusLabel } from "@/lib/issues"
 import { cn } from "@/lib/utils"
@@ -70,7 +73,7 @@ function PickerItem({ className, ...props }: React.ComponentProps<typeof Command
 }
 
 /** A search field and a list in a popover: the assignee and label pickers. */
-function Picker({ children, trigger, open, onOpenChange, search, onSearch, placeholder, label }: {
+function Picker({ children, trigger, open, onOpenChange, search, onSearch, placeholder, label, shouldFilter = true, align = "start", width, loading }: {
   children: React.ReactNode
   trigger: React.ReactNode
   open: boolean
@@ -79,6 +82,13 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
   onSearch: (s: string) => void
   placeholder: string
   label: string
+  /** false: the list is already what matches the search (the server filtered it) */
+  shouldFilter?: boolean
+  align?: "start" | "end"
+  /** width classes in place of the default w-60 */
+  width?: string
+  /** still searching: no "Nothing matches" yet */
+  loading?: boolean
 }) {
   return (
     <Popover
@@ -92,8 +102,8 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
       }}
     >
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-      <PopoverContent align="start" className="w-60 gap-0 p-0" aria-label={label}>
-        <CommandPrimitive loop>
+      <PopoverContent align={align} className={cn(width ?? "w-60", "gap-0 p-0")} aria-label={label}>
+        <CommandPrimitive loop shouldFilter={shouldFilter}>
           <CommandPrimitive.Input
             value={search}
             onValueChange={onSearch}
@@ -101,7 +111,7 @@ function Picker({ children, trigger, open, onOpenChange, search, onSearch, place
             className="h-9 w-full border-b bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground"
           />
           <CommandPrimitive.List className="max-h-64 overflow-y-auto p-1">
-            <CommandPrimitive.Empty className="py-4 text-center text-xs text-muted-foreground">Nothing matches</CommandPrimitive.Empty>
+            {!loading && <CommandPrimitive.Empty className="py-4 text-center text-xs text-muted-foreground">Nothing matches</CommandPrimitive.Empty>}
             {children}
           </CommandPrimitive.List>
         </CommandPrimitive>
@@ -191,6 +201,68 @@ export function LabelsPicker({ value, known, onToggle, children }: { value: stri
           </span>
         </PickerItem>
       )}
+    </Picker>
+  )
+}
+
+/**
+ * Another issue of a project, found by its id or words of its title (issues.list, every status):
+ * the dependencies' Add. exclude are keys not offered (the issue itself, those listed already).
+ */
+export function IssuePicker({ project, exclude, label, placeholder, onPick, children }: {
+  project: string
+  exclude: string[]
+  label: string
+  placeholder: string
+  onPick: (key: string) => void
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = React.useState(false)
+  const [search, setSearch] = React.useState("")
+  const words = search.trim()
+  const found = useQuery({
+    queryKey: ["issues", "pick", project, words],
+    queryFn: () => api.issuesList({ project, status: "all", q: words || undefined }, { limit: 20 }),
+    enabled: open,
+    staleTime: 10_000,
+  })
+  // An id typed whole is looked up by itself: among many issues it may not be in the first page of
+  // matches (WEB-1 also matches WEB-10..WEB-19 and so on).
+  const id = /^[a-z][a-z0-9]*-\d+$/i.test(words) ? words.toUpperCase() : ""
+  const exact = useQuery({
+    queryKey: ["issues", "pick-id", id],
+    queryFn: () => api.issuesGet(id, { activityLimit: 1 }).catch((e) => (e instanceof ApiError && e.status < 500 ? null : Promise.reject(e))),
+    enabled: open && id !== "",
+    staleTime: 10_000,
+  })
+  const skip = new Set(exclude.map((k) => k.toUpperCase()))
+  const hit = id && exact.data?.project === project ? [exact.data] : []
+  // Nothing to pick until the lookup answers: a match shown before it would keep the keyboard's
+  // selection (WEB-10, say) when the id itself arrives on top, and Enter would take the wrong one.
+  const waiting = found.isPending || (id !== "" && exact.isPending)
+  const issues = waiting ? [] : [...hit, ...(found.data?.issues ?? []).filter((i) => i.key !== id)].filter((i) => !skip.has(i.key))
+  return (
+    <Picker trigger={children} open={open} onOpenChange={setOpen} search={search} onSearch={setSearch} placeholder={placeholder} label={label} shouldFilter={false} align="end" loading={waiting}
+      // As wide as the titles need, so similar ones can be told apart; nearly full width on phones.
+      width="w-[calc(100vw-1rem)] sm:w-max sm:min-w-60 sm:max-w-[360px]">
+      {waiting && <div className="py-4 text-center text-xs text-muted-foreground">Searching…</div>}
+      {issues.map((i) => (
+        <PickerItem
+          key={i.key}
+          value={i.key}
+          onSelect={() => {
+            setOpen(false)
+            setSearch("")
+            onPick(i.key)
+          }}
+          data-pick-issue={i.key}
+        >
+          <IssueStatusIcon status={i.status} />
+          <span className="shrink-0 font-mono text-2xs text-muted-foreground">{i.key}</span>
+          <span className="min-w-0 truncate">{i.title}</span>
+        </PickerItem>
+      ))}
+      {found.data?.next && <div className="px-2 py-1.5 text-2xs text-muted-foreground" data-pick-more>More match: type more of the title, or the id</div>}
     </Picker>
   )
 }

@@ -183,3 +183,79 @@ func TestSubmitIssue(t *testing.T) {
 		t.Fatalf("an unknown issue: %d", code)
 	}
 }
+
+// issue block and unblock send one request per --by; view shows both directions; list --blocked,
+// --ready and issue ready filter; moving a blocked issue on warns and still updates.
+func TestIssueDepCommands(t *testing.T) {
+	f := clienttest.New()
+	defer f.Close()
+	blocked := cannedIssue()
+	blocked.BlockedBy = []api.IssueDep{{Key: "WEB-3", Number: 3, Title: "Merge the base", Status: api.IssueInReview},
+		{Key: "WEB-4", Number: 4, Title: "Old route", Status: api.IssueCancelled}}
+	blocked.Blocks = []api.IssueDep{{Key: "WEB-20", Number: 20, Title: "Release", Status: api.IssueTodo}}
+	blocked.BlockedByOpen = 1
+	blocked.Activity = append(blocked.Activity, api.IssueActivity{Seq: 4, Kind: api.ActBlockedBy, By: "coder-tok", Data: map[string]any{"issue": "WEB-3"}},
+		api.IssueActivity{Seq: 5, Kind: api.ActBlockedBy, By: "coder-tok", Data: map[string]any{"issue": "WEB-9", "removed": true}})
+	f.Canned["issues.block"] = blocked
+	f.Canned["issues.unblock"] = cannedIssue()
+	f.Canned["issues.get"] = blocked
+	f.Canned["issues.update"] = blocked
+	f.Canned["issues.list"] = api.IssueList{Issues: []api.Issue{blocked}}
+
+	ta := newTestApp(t, f)
+	if code := ta.run("issue", "block", "WEB-12", "--by", "WEB-3", "--by", "WEB-4"); code != 0 ||
+		!strings.Contains(ta.out.String(), "WEB-12 waits for WEB-3, WEB-4") || !strings.Contains(ta.out.String(), "blocked by 1 open: WEB-3") {
+		t.Fatalf("block: %d %s %s", code, ta.out.String(), ta.errb.String())
+	}
+	calls := f.CallsOf("issues.block")
+	var br api.IssueBlockRequest
+	if json.Unmarshal(calls[1].Body, &br); len(calls) != 2 || calls[0].Path["key"] != "WEB-12" || br.Issue != "WEB-4" {
+		t.Fatalf("block requests: %+v", calls)
+	}
+	ta = newTestApp(t, f)
+	if code := ta.run("issue", "unblock", "WEB-12", "--by", "WEB-3"); code != 0 || f.CallsOf("issues.unblock")[0].Query["issue"][0] != "WEB-3" {
+		t.Fatalf("unblock: %d %s", code, ta.errb.String())
+	}
+	if code := newTestApp(t, f).run("issue", "block", "WEB-12"); code != ExitUsage {
+		t.Errorf("block without --by: %d", code)
+	}
+
+	ta = newTestApp(t, f)
+	if code := ta.run("issue", "view", "WEB-12"); code != 0 {
+		t.Fatal(code)
+	}
+	for _, want := range []string{"blocked by (1 open):", "WEB-3  in_review · Merge the base", "WEB-4  cancelled · Old route", "blocks:", "WEB-20  todo · Release",
+		"blocked by WEB-3", "no longer blocked by WEB-9"} {
+		if !strings.Contains(ta.out.String(), want) {
+			t.Errorf("view lacks %q: %s", want, ta.out.String())
+		}
+	}
+	ta = newTestApp(t, f)
+	if code := ta.run("issue", "view", "WEB-12", "--json"); code != 0 || !strings.Contains(ta.out.String(), `"blocked_by_open": 1`) {
+		t.Fatalf("view --json: %s", ta.out.String())
+	}
+
+	ta = newTestApp(t, f)
+	if code := ta.run("issue", "list", "--blocked"); code != 0 || !strings.Contains(ta.out.String(), "BLOCKED BY") || !strings.Contains(ta.out.String(), "WEB-3") ||
+		strings.Contains(ta.out.String(), "WEB-4") {
+		t.Fatalf("list --blocked: %d %s", code, ta.out.String())
+	}
+	if code := newTestApp(t, f).run("issue", "list", "--ready"); code != 0 {
+		t.Fatal(code)
+	}
+	if code := newTestApp(t, f).run("issue", "ready", "--project", "web-app"); code != 0 {
+		t.Fatal(code)
+	}
+	ls := f.CallsOf("issues.list")
+	if ls[0].Query["deps"][0] != api.DepsBlocked || ls[1].Query["deps"][0] != api.DepsReady || ls[2].Query["deps"][0] != api.DepsReady || ls[2].Query["project"][0] != "web-app" {
+		t.Fatalf("list queries: %+v", ls)
+	}
+	if code := newTestApp(t, f).run("issue", "list", "--blocked", "--ready"); code != ExitUsage {
+		t.Errorf("--blocked with --ready: %d", code)
+	}
+
+	ta = newTestApp(t, f)
+	if code := ta.run("issue", "update", "WEB-12", "--status", "in_progress"); code != 0 || !strings.Contains(ta.errb.String(), "warning: WEB-12 is still blocked by WEB-3") {
+		t.Fatalf("update of a blocked issue: %d %q", code, ta.errb.String())
+	}
+}

@@ -1,6 +1,7 @@
 package jsonschema
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -23,7 +24,7 @@ func Input(op api.Op) Schema {
 	}
 	for _, p := range op.Query {
 		props[p.Name] = Schema{"type": p.Type, "description": p.Doc}
-		if IsPathParam(op, p.Name) {
+		if IsPathParam(op, p.Name) || slices.Contains(op.Required, p.Name) {
 			req = append(req, p.Name)
 		}
 	}
@@ -48,7 +49,11 @@ func Document(version string) map[string]any {
 			if IsPathParam(op, p.Name) {
 				in = "path"
 			}
-			params = append(params, map[string]any{"name": p.Name, "type": p.Type, "doc": p.Doc, "in": in})
+			param := map[string]any{"name": p.Name, "type": p.Type, "doc": p.Doc, "in": in}
+			if in == "query" && slices.Contains(op.Required, p.Name) {
+				param["required"] = true
+			}
+			params = append(params, param)
 		}
 		body := op.Body
 		if body == "" {

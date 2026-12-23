@@ -65,6 +65,7 @@ const issues = createRoute({
     label: str(s.label),
     assignee: str(s.assignee),
     q: str(s.q),
+    deps: s.deps === "blocked" || s.deps === "ready" ? s.deps : undefined,
   }),
 })
 const issue = createRoute({ getParentRoute: () => app, path: "/issues/$key", component: IssuePage })

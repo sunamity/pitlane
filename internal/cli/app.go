@@ -161,7 +161,7 @@ func commands() []command {
 		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
 		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
 		{"attachment", "get ID [--decision SEQ] -o FILE: save an attachment, or a screenshot marked by a decision; delete ID: remove one", (*App).cmdAttachment},
-		{"issue", "create | list | view | update | comment | attach | link | unlink | import: the projects' issues", (*App).cmdIssue},
+		{"issue", "create | list | ready | view | update | comment | attach | link | unlink | block | unblock | import: the projects' issues", (*App).cmdIssue},
 		{"doctor", "Check the local setup and the server", (*App).cmdDoctor},
 		{"login", "Save the server address and token", (*App).cmdLogin},
 		{"mcp", "Serve the MCP protocol on stdin/stdout", (*App).cmdMCP},

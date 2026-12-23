@@ -1,9 +1,10 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { BotIcon, ChevronDownIcon, CircleDashedIcon, CircleDotIcon, Columns3Icon, EyeOffIcon, FolderGit2Icon, ListIcon, PlusIcon, SearchIcon, SignalHighIcon, TagIcon, UserIcon } from "lucide-react"
+import { BotIcon, ChevronDownIcon, CircleDashedIcon, CircleDotIcon, Columns3Icon, EyeOffIcon, FolderGit2Icon, ListIcon, LockIcon, PlusIcon, SearchIcon, SignalHighIcon, TagIcon, UserIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { Avatar } from "@/components/bits"
+import { BlockedMark } from "@/components/issue-deps"
 import { AssigneeAvatar, IssueLabel, IssueStatusIcon, PriorityIcon } from "@/components/issue-icons"
 import { LinkStatesProvider, LinkSummary } from "@/components/issue-links"
 import { StatusMenu } from "@/components/issue-pickers"
@@ -36,9 +37,12 @@ export interface IssuesSearch {
   /** me, none, a person's name, or agent:<agent> */
   assignee?: string
   q?: string
+  /** blocked (waits for open issues) or ready (todo, waits for none) */
+  deps?: "blocked" | "ready"
 }
 
 const STATUS_FILTER_LABEL: Record<string, string> = { closed: "Closed", all: "All" }
+const DEPS_FILTER_LABEL: Record<string, string> = { blocked: "Blocked", ready: "Ready to start" }
 
 /** The value after it has stopped changing for ms: the text filter asks the server once typing pauses. */
 function useDebounced<T>(v: T, ms = 250): T {
@@ -189,6 +193,20 @@ function FilterBar({ search, facets, counts, projects, showStatus }: { search: I
           </DropdownMenuRadioGroup>
         </div>
       </FilterChip>
+      <FilterChip icon={LockIcon} label="Dependencies" value={search.deps ? DEPS_FILTER_LABEL[search.deps] : undefined} onClear={() => set({ deps: undefined })}>
+        <DropdownMenuRadioGroup value={search.deps ?? ""} onValueChange={(v) => set({ deps: v === "blocked" || v === "ready" ? v : undefined })}>
+          <DropdownMenuRadioItem value="">Any</DropdownMenuRadioItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuRadioItem value="blocked" data-deps-filter="blocked">
+            Blocked
+            <span className="ml-auto text-2xs text-muted-foreground">waits for open issues</span>
+          </DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="ready" data-deps-filter="ready">
+            Ready to start
+            <span className="ml-auto text-2xs text-muted-foreground">todo, waits for none</span>
+          </DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
+      </FilterChip>
       <div className="relative flex h-7 min-w-0 basis-full items-center sm:ml-1 sm:max-w-64 sm:basis-auto sm:flex-1">
         <SearchIcon className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
         <input
@@ -250,6 +268,7 @@ function Row({ issue: i, now, phone, selected }: { issue: Issue; now: number; ph
         <div className="mt-1 flex min-w-0 items-center gap-2 pl-[22px]">
           <PriorityIcon priority={i.priority} size={12} />
           <span className="shrink-0 font-mono text-2xs text-muted-foreground">{i.key}</span>
+          <BlockedMark issue={i} />
           {labels.slice(0, 1).map((l) => (
             <IssueLabel key={l} label={l} className="max-w-24" />
           ))}
@@ -290,7 +309,8 @@ function Row({ issue: i, now, phone, selected }: { issue: Issue; now: number; ph
         ))}
         {labels.length > 3 && <span className="shrink-0 text-2xs text-muted-foreground">+{labels.length - 3}</span>}
       </span>
-      <span role="cell" className="flex min-w-0 justify-end">
+      <span role="cell" className="flex min-w-0 items-center justify-end gap-2.5">
+        <BlockedMark issue={i} />
         <LinkSummary issue={i} />
       </span>
       <span role="cell" className="flex justify-end">
@@ -434,8 +454,10 @@ function Card({ issue: i, canEdit, onStatus, onDrag }: { issue: Issue; canEdit: 
         )}
       </div>
       <p className="mt-0.5 line-clamp-3 leading-snug font-medium text-foreground">{i.title}</p>
-      <div className="mt-2 flex min-w-0 items-center gap-1.5">
+      {/* Wraps rather than overflows: the blocked sign, two labels and the links can outgrow a phone's column. */}
+      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1" data-card-meta>
         <PriorityIcon priority={i.priority} />
+        <BlockedMark issue={i} />
         {labels.slice(0, 2).map((l) => (
           <IssueLabel key={l} label={l} className="max-w-24" />
         ))}
@@ -594,7 +616,7 @@ export function IssuesPage() {
   const board = search.view === "board"
   // Every filter applies on the server; the text once typing pauses.
   const words = useDebounced(search.q ?? "")
-  const filter = { project: search.project, priority: search.priority, label: search.label, assignee: search.assignee, q: words || undefined }
+  const filter = { project: search.project, priority: search.priority, label: search.label, assignee: search.assignee, q: words || undefined, deps: search.deps }
   const status = board || !search.status ? "open" : search.status
   const open = useIssueList({ ...filter, status: "open" })
   const other = useIssueList({ ...filter, status }, status !== "open")
@@ -636,7 +658,7 @@ export function IssuesPage() {
     [newIssue, search.project, board, selected, selIndex, flat.length],
   )
 
-  const filteredBy = !!(search.priority || search.label || search.assignee || search.q || search.status)
+  const filteredBy = !!(search.priority || search.label || search.assignee || search.q || search.status || search.deps)
   const setView = (b: boolean) => navigate({ search: (s) => ({ ...s, view: b ? "board" : undefined, ...(b ? { status: undefined } : {}) }), replace: true })
   const canEdit = can("submit")
   const projectNames = (projects ?? []).map((p) => p.name).sort((a, b) => a.localeCompare(b))

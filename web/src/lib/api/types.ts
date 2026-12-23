@@ -708,6 +708,7 @@ export const EVENT_TYPES = [
   "issue.updated",
   "issue.commented",
   "issue.linked",
+  "issue.ready",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number] | (string & {})
 
@@ -1117,7 +1118,7 @@ export interface IssueLink {
 
 export interface IssueActivity {
   seq: number
-  kind: "created" | "comment" | "status" | "priority" | "assignee" | "labels" | "title" | "body_edited" | "linked" | "unlinked" | "closed_by" | (string & {})
+  kind: "created" | "comment" | "status" | "priority" | "assignee" | "labels" | "title" | "body_edited" | "linked" | "unlinked" | "closed_by" | "blocked_by" | "blocks" | (string & {})
   by: string
   at: string
   body?: string
@@ -1144,6 +1145,11 @@ export interface Issue {
   revision: number
   comments: number
   links: IssueLink[] | null
+  /** The issues this one waits for, and the issues that wait for it (same project), oldest first. */
+  blocked_by?: IssueDep[] | null
+  blocks?: IssueDep[] | null
+  /** Open blockers of an open issue (0 for a closed one). Ready to start: todo and 0. */
+  blocked_by_open?: number
   /** issues.get only: the latest changes and comments, oldest first. */
   activity?: IssueActivity[] | null
   /** issues.get: there are entries before the first one in activity (read them with before). */
@@ -1151,6 +1157,17 @@ export interface Issue {
   /** issues.get only: round 0 is the body, a comment's seq one of its comments. */
   attachments?: Attachment[] | null
   notice?: string
+}
+
+/** The other side of a dependency: that issue's key, title and status now. */
+export interface IssueDep {
+  project: string
+  number: number
+  key: string
+  title: string
+  status: IssueStatus
+  by: string
+  created_at: string
 }
 
 /** issues.list's filters; all of them apply on the server. */
@@ -1164,6 +1181,8 @@ export interface IssueFilter {
   assignee?: string
   /** words that must all appear in the title, key or labels */
   q?: string
+  /** blocked (open issues with an open blocker) or ready (todo, no open blocker) */
+  deps?: string
 }
 
 /** issues.facets: labels and assignees with how many issues have each, most first. */

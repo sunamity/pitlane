@@ -109,7 +109,7 @@ const issuePath = (key: string) => `/v1/issues/${enc(key)}`
 /** issues.list: one page, from cursor; next is the cursor of the page after it. */
 export const issuesList = (f: IssueFilter = {}, o: { cursor?: string; limit?: number } = {}) =>
   json<IssuePage>("GET", "/v1/issues", {
-    query: { project: f.project, status: f.status, priority: f.priority, label: f.label, assignee: f.assignee, q: f.q, cursor: o.cursor, limit: o.limit },
+    query: { project: f.project, status: f.status, priority: f.priority, label: f.label, assignee: f.assignee, q: f.q, deps: f.deps, cursor: o.cursor, limit: o.limit },
   }).then((r): IssuePage => ({ issues: r.issues ?? [], next: r.next || undefined }))
 /** issues.get; with before, the activity entries before that seq (the latest activityLimit of them). */
 export const issuesGet = (key: string, o: { before?: number; activityLimit?: number } = {}) =>
@@ -122,6 +122,10 @@ export const issuesComment = (key: string, body: string) => json<IssueActivity>(
 /** issues.attach: a file for the issue's body, or with comment (its seq) for one of its comments. */
 export const issuesAttach = (key: string, file: Blob, o: { comment?: number; caption?: string } = {}) =>
   upload<Attachment>(`${issuePath(key)}/attachments`, file, { comment: o.comment, caption: o.caption })
+
+/** issues.block: key waits for blocker (same project); a loop is refused (conflict). */
+export const issuesBlock = (key: string, blocker: string) => json<Issue>("POST", `${issuePath(key)}/blocked_by`, { body: { issue: blocker } })
+export const issuesUnblock = (key: string, blocker: string) => json<Issue>("DELETE", `${issuePath(key)}/blocked_by`, { query: { issue: blocker } })
 
 // ---- cloud overflow ----
 export const cloudStatus = () => json<CloudStatus>("GET", "/v1/cloud")

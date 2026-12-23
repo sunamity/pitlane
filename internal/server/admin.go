@@ -121,6 +121,8 @@ func (s *Server) handlers() map[string]handler {
 		"issues.attach":           s.issuesAttach,
 		"issues.link":             s.issuesLink,
 		"issues.unlink":           s.issuesUnlink,
+		"issues.block":            s.issuesBlock,
+		"issues.unblock":          s.issuesUnblock,
 		"issues.import":           s.issuesImport,
 	}
 	for name, state := range machineStates {

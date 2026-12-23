@@ -302,6 +302,14 @@ type Store interface {
 	// one that exists. UnlinkIssue removes one (not_found when there is none).
 	LinkIssue(ctx context.Context, org, project string, number int, l api.IssueLink) (api.IssueLink, error)
 	UnlinkIssue(ctx context.Context, org, project string, number int, kind, ref, actor string) error
+	// BlockIssue records that an issue is blocked by another of the same project (bad_request
+	// across projects or for itself; conflict when it would close a loop, or past
+	// api.IssueBlockersMax) and returns the blocked issue; one that exists is kept. UnblockIssue
+	// removes one (not_found when there is none). Both record activity on both issues and
+	// issue.linked events; an issue.ready event goes for a todo issue whose last open blocker
+	// closed or was removed, once per transaction.
+	BlockIssue(ctx context.Context, org, project string, number int, blockerProject string, blockerNumber int, actor string) (api.Issue, error)
+	UnblockIssue(ctx context.Context, org, project string, number int, blockerProject string, blockerNumber int, actor string) (api.Issue, error)
 	// AttachIssue stores an attachment's row on an issue's body (Round 0) or one of its comments
 	// (Round: the comment's seq), within the limits Attach applies.
 	AttachIssue(ctx context.Context, org string, a api.Attachment, lim AttachLimits) (api.Attachment, error)

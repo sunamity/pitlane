@@ -49,7 +49,7 @@ func scanIssue(sc interface{ Scan(...any) error }) (issueRow, error) {
 	if extID != "" {
 		r.External = &api.IssueExternal{System: extSystem, ID: extID, URL: extURL}
 	}
-	r.Links = []api.IssueLink{}
+	r.Links, r.BlockedBy, r.Blocks = []api.IssueLink{}, []api.IssueDep{}, []api.IssueDep{}
 	return r, nil
 }
 
@@ -381,6 +381,9 @@ func (t *txn) change(ctx context.Context, org string, r *issueRow, ch store.Issu
 			case !api.IssueOpen(st) && api.IssueOpen(r.Status):
 				now := fromMs(ms(t.now))
 				r.ClosedAt = &now
+				if err := t.blockerClosed(ctx, org, *r, actor); err != nil {
+					return nil, err
+				}
 			case api.IssueOpen(st):
 				r.ClosedAt = nil
 			}
@@ -817,11 +820,16 @@ func importClosedAt(in api.IssueImport, status string) *time.Time {
 }
 
 func (s *Store) Issue(ctx context.Context, org, project string, number int, page store.ActivityPage) (api.Issue, error) {
-	r, err := getIssue(ctx, s.db, org, project, number)
+	conn, err := s.db.Conn(ctx) // one snapshot: no write commits between the issue and its dependencies
 	if err != nil {
 		return api.Issue{}, err
 	}
-	return issueView(ctx, s.db, org, r, page)
+	defer conn.Close()
+	r, err := getIssue(ctx, conn, org, project, number)
+	if err != nil {
+		return api.Issue{}, err
+	}
+	return issueView(ctx, conn, org, r, page)
 }
 
 // fullIssue reads an issue back in a transaction, as Issue does with the default page.
@@ -880,6 +888,11 @@ func issueView(ctx context.Context, q querier, org string, r issueRow, page stor
 	if is.Links, err = withApprovals(ctx, q, org, r.Project, is.Links); err != nil {
 		return is, err
 	}
+	one := []api.Issue{is}
+	if err := withDeps(ctx, q, org, one); err != nil {
+		return is, err
+	}
+	is = one[0]
 	limit := page.Limit
 	if limit <= 0 {
 		limit = api.ActivityPageDefault
@@ -956,6 +969,11 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 		q += ` AND i.assignee_kind = ? AND i.assignee_fold = ?`
 		args = append(args, api.AssignPerson, api.FoldName(f.Assignee))
 	}
+	deps, err := depsFilter(f.Deps)
+	if err != nil {
+		return api.IssueList{}, err
+	}
+	q += deps
 	for _, w := range strings.Fields(f.Q) {
 		q += ` AND instr(i.search, ?) > 0`
 		args = append(args, api.FoldName(w))
@@ -967,7 +985,14 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 	}
 	q += ` ORDER BY i.status_rank, i.priority_rank, i.updated_at DESC, i.project, i.number DESC LIMIT ?`
 	args = append(args, limit+1)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	// The store's one connection, held for the page, its links and its dependencies, so no write
+	// commits between them (a page filtered as ready shows no open blocker).
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return api.IssueList{}, err
+	}
+	defer conn.Close()
+	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return api.IssueList{}, err
 	}
@@ -1001,7 +1026,7 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 		at[id] = i
 		ids = append(ids, id)
 	}
-	links, err := issueLinks(ctx, s.db, `WHERE org = ? AND project || '/' || number IN (SELECT value FROM json_each(?))`, org, toJSON(ids))
+	links, err := issueLinks(ctx, conn, `WHERE org = ? AND project || '/' || number IN (SELECT value FROM json_each(?))`, org, toJSON(ids))
 	if err != nil {
 		return out, err
 	}
@@ -1010,7 +1035,7 @@ func (s *Store) Issues(ctx context.Context, org string, f store.IssueFilter) (ap
 			out.Issues[i].Links = append(out.Issues[i].Links, l.IssueLink)
 		}
 	}
-	return out, nil
+	return out, withDeps(ctx, conn, org, out.Issues)
 }
 
 func (s *Store) IssueFacets(ctx context.Context, org string, projects, statuses []string) (api.IssueFacets, error) {
