@@ -189,7 +189,7 @@ func SelectSizes(offered []Size, want []api.CloudSize) ([]Size, error) {
 // MaxErrorText bounds a provider's error text as Pitlane keeps it (Scrub).
 const MaxErrorText = 400
 
-var joinCodeRE = regexp.MustCompile(`plj_[A-Za-z0-9_-]+`)
+var joinCodeRE = regexp.MustCompile(regexp.QuoteMeta(api.JoinCodePrefix) + `[A-Za-z0-9_-]+`)
 
 // Scrub makes a provider's answer fit to log, record and show: secrets (a credential) and
 // join codes are masked, and it is cut to MaxErrorText. A provider may echo a request back,
@@ -200,7 +200,7 @@ func Scrub(s string, secrets ...string) string {
 			s = strings.ReplaceAll(s, sec, "[redacted]")
 		}
 	}
-	s = joinCodeRE.ReplaceAllString(s, "plj_[redacted]")
+	s = joinCodeRE.ReplaceAllString(s, api.JoinCodePrefix+"[redacted]")
 	if len(s) > MaxErrorText {
 		s = strings.ToValidUTF8(s[:MaxErrorText], "") + "…"
 	}

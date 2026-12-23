@@ -29,17 +29,17 @@ func Sizes() []cloud.Size {
 type Fake struct {
 	Prefix string
 
-	mu       sync.Mutex
-	workers  map[string]*cloud.Worker // by id
-	scripts  map[string]string        // by id
-	images   map[string]string        // by id
-	n        int
-	FailNext error           // Provision fails once with it
-	Baked    map[string]bool // releases with a ready image
-	Bakes    int
-	BakeErr  error
-	BakeHang bool // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
-	Tidies   int  // calls of Tidy
+	mu         sync.Mutex
+	workers    map[string]*cloud.Worker // by id
+	scripts    map[string]string        // by id
+	images     map[string]string        // by id
+	n          int
+	FailNext   error           // Provision fails once with it
+	Baked      map[string]bool // releases with a ready image
+	Bakes      int
+	BakeErr    error
+	BakeHang   bool  // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
+	Tidies     int   // calls of Tidy
 	destroyErr error // every Destroy fails with it while set (FailDestroy)
 }
 

@@ -304,7 +304,6 @@ func TestCloudUnclearStart(t *testing.T) {
 	}
 }
 
-
 // Off: nothing happens; no public TLS: no worker could join, so none starts.
 func TestCloudOffAndNoTLS(t *testing.T) {
 	h := newCloudHarness(t, api.CloudConfig{})

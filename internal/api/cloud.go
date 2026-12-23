@@ -199,3 +199,6 @@ type CloudRemoveRequest struct {
 	// drained and deleted once its jobs end.
 	Force bool `json:"force,omitempty"`
 }
+
+// JoinCodePrefix starts every one-time join code (machine invites and cloud workers' codes).
+const JoinCodePrefix = "plj_"

@@ -195,15 +195,17 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
   const qc = useQueryClient()
   const { can } = useSession()
   // Busy by its machine's own job list (the jobs query may be loading or cut short).
-  const busy = (m?.jobs?.length ?? 0) > 0 || running.length > 0
+  const jobCount = Math.max(m?.jobs?.length ?? 0, running.length)
+  const busy = jobCount > 0
   const [confirming, setConfirming] = React.useState(false)
   const remove = useMutation({
     mutationFn: (force: boolean) => api.cloudWorkerRemove(w.name, force),
     onSuccess: (_, force) => {
       setConfirming(false)
       void qc.invalidateQueries({ queryKey: ["machines"] })
-      toast(busy && !force ? `Draining ${shortName(w.name)}` : `Deleting ${shortName(w.name)}`, {
-        description: busy && !force ? "It takes no new job and is deleted once its jobs end." : force ? "Its VM is deleted; its jobs go back to the queue." : "Its VM is deleted.",
+      const drains = busy && !force
+      toast(`${drains ? "Draining" : "Deleting"} ${shortName(w.name)}`, {
+        description: drains ? "It takes no new job and is deleted once its jobs end." : force ? "Its VM is deleted; its jobs go back to the queue." : "Its VM is deleted.",
       })
     },
     onError: (e) => toastError(e, "Remove failed"),
@@ -313,7 +315,7 @@ export function CloudWorkerCard({ w, m, running, limit, jobs, now }: { w: CloudW
                 </Button>
               )}
               <Button size="sm" variant="destructive" disabled={remove.isPending} onClick={() => remove.mutate(true)}>
-                Now, requeue {plural(Math.max(m?.jobs?.length ?? 0, running.length), "job")}
+                Now, requeue {plural(jobCount, "job")}
               </Button>
               <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
                 Cancel

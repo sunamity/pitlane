@@ -271,10 +271,7 @@ func Decide(in Input) Plan {
 			in.Now.Sub(w.IdleSince) >= idle && in.Now.Sub(w.Created) >= in.Policy.MinLifetime:
 			wanted := false
 			for _, n := range demand {
-				if w.Offline > 0 {
-					break
-				}
-				if hasAll(w.Labels, n.Requires) && (Res{w.CPUs, w.Mem}).fits(n) {
+				if w.Offline == 0 && hasAll(w.Labels, n.Requires) && (Res{w.CPUs, w.Mem}).fits(n) {
 					wanted = true
 				}
 			}

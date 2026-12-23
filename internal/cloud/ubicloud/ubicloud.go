@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/cloud"
 )
 
@@ -105,7 +106,7 @@ func New(cfg cloud.Config) (cloud.Provider, error) {
 	if cfg.Credential == "" {
 		return nil, fmt.Errorf("ubicloud: no credential (a personal access token)")
 	}
-	c := &Conn{api: strings.TrimRight(cmp.Or(u.APIURL, DefaultAPIURL), "/"), token: cfg.Credential, project: u.ProjectID,
+	c := &Conn{api: APIURL(*u), token: cfg.Credential, project: u.ProjectID,
 		location: cmp.Or(u.Location, DefaultLocation), bootImage: cmp.Or(u.BootImage, DefaultBootImage),
 		image: cmp.Or(u.MachineImage, DefaultImage), bake: u.Bake == nil || *u.Bake, prefix: cfg.Prefix, http: cfg.HTTP,
 		Poll: 15 * time.Second}
@@ -128,12 +129,17 @@ func New(cfg cloud.Config) (cloud.Provider, error) {
 	return c, nil
 }
 
+// APIURL is where a provider's requests go, and its token with them: api_url, else the default.
+func APIURL(u api.UbicloudConfig) string {
+	return strings.TrimRight(cmp.Or(u.APIURL, DefaultAPIURL), "/")
+}
+
 // checkAPIURL accepts https, and plain http only to this host (a test's fake): the token goes
 // in every request.
 func checkAPIURL(raw string) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("ubicloud: api_url %q is not a URL", raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("ubicloud: api_url %q is not a URL without credentials", raw)
 	}
 	if u.Scheme == "https" {
 		return nil

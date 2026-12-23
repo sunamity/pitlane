@@ -66,7 +66,7 @@ func (s *Server) machinesInvite(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	code := newSecret("plj_")
+	code := newSecret(api.JoinCodePrefix)
 	inv := api.Invite{Code: code, ExpiresAt: s.now().Add(ttl).UTC().Truncate(time.Second), Labels: emptyIfNil(req.Labels)}
 	if err := s.store.CreateInvite(c.r.Context(), c.org(), hashSecret(code), inv.ExpiresAt, inv.Labels, c.p.Name); err != nil {
 		return nil, err

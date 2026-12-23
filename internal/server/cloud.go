@@ -222,7 +222,7 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 // endpoint is where a provider's credential is sent.
 func endpoint(p api.CloudProvider) string {
 	if p.Ubicloud != nil {
-		return cmp.Or(strings.TrimRight(p.Ubicloud.APIURL, "/"), ubicloud.DefaultAPIURL)
+		return ubicloud.APIURL(*p.Ubicloud)
 	}
 	return ""
 }
@@ -250,13 +250,17 @@ func (s *Server) keepsInUse(ctx context.Context, org string, old, in api.CloudCo
 		if vms == 0 && workers == 0 && !baking {
 			continue
 		}
+		bakeNote := ""
+		if baking {
+			bakeNote = " and a bake"
+		}
 		i := slices.IndexFunc(in.Providers, func(p api.CloudProvider) bool { return p.Name == o.Name })
 		if i >= 0 && in.Providers[i].Kind == o.Kind && reflect.DeepEqual(in.Providers[i].Ubicloud, o.Ubicloud) {
 			continue
 		}
 		return api.E(api.CodeConflict, "turn cloud overflow off, wait until cloud.status shows no worker or bake there, then change it",
 			"provider %s still has %d worker(s), %d VM(s)%s: removing it or changing its kind or account settings now would leave them running unmanaged",
-			o.Name, workers, vms, map[bool]string{true: " and a bake", false: ""}[baking])
+			o.Name, workers, vms, bakeNote)
 	}
 	return nil
 }
@@ -664,7 +668,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 	}
 	if off {
-		return s.cloudOff(ctx, org, provs, live, byWorker, notes, now)
+		return s.cloudOff(ctx, org, provs, live, notes, now)
 	}
 
 	// Images: bake one for this release where there is none.
@@ -713,7 +717,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			lw.Jobs, lw.Free = len(m.Jobs), cloud.Res{CPUs: m.FreeCPUs, Mem: m.FreeMem}
 			lw.Labels = m.Labels
 			if silent := now.Sub(m.LastSeen); silent >= store.OnlineWindow {
-				lw.Offline, lw.Free = silent, cloud.Res{}
+				lw.Offline = silent // no room for the planner
 			}
 			for _, id := range m.Jobs {
 				if c := classOf[id]; c != "" {
@@ -894,7 +898,7 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 	if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
 		return err
 	}
-	code := newSecret("plj_")
+	code := newSecret(api.JoinCodePrefix)
 	if err := s.store.CreateWorkerInvite(ctx, org, hashSecret(code), now.Add(lp.pol.BootTimeout+inviteSlack), w.Name); err != nil {
 		return err
 	}
@@ -931,32 +935,27 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 // those are requeued. gone is false while the worker stays; a failed delete is an error and
 // leaves the worker counted against the caps, to be tried again.
 func (s *Server) retire(ctx context.Context, org string, conn cloud.Provider, w api.CloudWorker, why string, force bool) (api.CloudWorker, bool, error) {
+	byWorker, err := s.machinesByWorker(ctx, org)
+	if err != nil {
+		return w, false, err
+	}
+	m, joined := byWorker[w.Name]
 	if !force {
-		if w.State == api.WorkerCreating || w.State == api.WorkerStarting {
-			// Not waiting to join any more: from now its code gets no machine (Join).
+		busy := false
+		if joined {
+			if busy, err = s.drainedBusy(ctx, org, m); err != nil {
+				return w, false, err
+			}
+		}
+		// Still busy, or not joined yet: draining from now, so its code gets no machine (Join).
+		if (busy || w.State == api.WorkerCreating || w.State == api.WorkerStarting) && (w.State != api.WorkerDraining || w.Reason != why) {
 			w.State, w.Reason = api.WorkerDraining, why
 			if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
 				return w, false, err
 			}
 		}
-		byWorker, err := s.machinesByWorker(ctx, org)
-		if err != nil {
-			return w, false, err
-		}
-		if m, ok := byWorker[w.Name]; ok {
-			busy, err := s.drainedBusy(ctx, org, m)
-			if err != nil {
-				return w, false, err
-			}
-			if busy {
-				if w.State != api.WorkerDraining || w.Reason != why {
-					w.State, w.Reason = api.WorkerDraining, why
-					if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
-						return w, false, err
-					}
-				}
-				return w, false, nil
-			}
+		if busy {
+			return w, false, nil
 		}
 	}
 	if w.ID != "" {
@@ -964,10 +963,6 @@ func (s *Server) retire(ctx context.Context, org string, conn cloud.Provider, w 
 			return w, false, fmt.Errorf("deleting %s: %w", w.Name, err)
 		}
 		s.act(fmt.Sprintf("deleted worker %s on %s: %s", w.Name, w.Provider, why))
-	}
-	byWorker, err := s.machinesByWorker(ctx, org)
-	if err != nil {
-		return w, false, err
 	}
 	s.dropMachine(ctx, org, w.Name, byWorker)
 	return w, true, s.goneWorker(ctx, org, w, why)
@@ -977,20 +972,13 @@ func (s *Server) retire(ctx context.Context, org string, conn cloud.Provider, w 
 // runs a job, read afresh after the drain.
 func (s *Server) drainedBusy(ctx context.Context, org string, m api.Machine) (bool, error) {
 	if m.State != sched.Draining {
-		if _, err := s.store.SetMachineState(ctx, org, m.Name, sched.Draining, cloudActor); err != nil {
+		// Drained in the same transaction that reads its jobs: none can start after.
+		var err error
+		if m, err = s.store.SetMachineState(ctx, org, m.Name, sched.Draining, cloudActor); err != nil {
 			return false, fmt.Errorf("draining %s: %w", m.Name, err)
 		}
 	}
-	ms, err := s.store.Machines(ctx, org)
-	if err != nil {
-		return false, err
-	}
-	for _, x := range ms {
-		if x.Name == m.Name {
-			return len(x.Jobs) > 0, nil
-		}
-	}
-	return false, nil
+	return len(m.Jobs) > 0, nil
 }
 
 const offWhy = "off (cloud.config_put enabled: true turns it on)"
@@ -998,7 +986,7 @@ const offWhy = "off (cloud.config_put enabled: true turns it on)"
 // cloudOff winds down while cloud overflow is off: a worker without jobs is deleted, one with
 // jobs drained and deleted once they end; with nothing left, each provider's own resources go
 // (Tidier), and the loop looks again only every few minutes.
-func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liveProvider, live []api.CloudWorker, byWorker map[string]api.Machine, notes []string, now time.Time) error {
+func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liveProvider, live []api.CloudWorker, notes []string, now time.Time) error {
 	left := 0
 	for _, w := range live {
 		lp := provs[w.Provider]
