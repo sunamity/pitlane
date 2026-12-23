@@ -436,6 +436,8 @@ func (c *cloudState) noteWarm(provider, project string, conn cloud.Provider, vs 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A listing taken before a delete may still show the version: it is left out.
+	l.images = slices.DeleteFunc(slices.Clone(l.images), func(v cloud.WarmImage) bool { return c.warmGone[warmDropID{provider, v.Ref}] })
 	c.warm[bakeID{provider, project}] = l
 }
 

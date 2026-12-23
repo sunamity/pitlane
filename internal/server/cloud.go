@@ -91,7 +91,10 @@ type cloudState struct {
 	// Prepared disks' versions found broken that are still to delete at their providers
 	// (cloud_warm.go): no worker boots from one of those.
 	warmDrops map[warmDropID]warmDrop
-	warmWait  time.Duration // the longest a create waits for a listing (tests shorten it)
+	// Versions deleted while the server runs: never chosen again, though a listing taken before
+	// the delete may still show one (versions are never reused).
+	warmGone map[warmDropID]bool
+	warmWait time.Duration // the longest a create waits for a listing (tests shorten it)
 	// life ends when the server stops (stop): background work such as a bake runs under it, so
 	// shutdown does not wait for it.
 	life context.Context
@@ -166,7 +169,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 // tests play a restart with it.
 func (c *cloudState) reset(now time.Time) {
 	c.conns, c.backoff, c.bakes, c.images = map[string]cloudConn{}, map[string]backoff{}, map[bakeID]*bake{}, map[string]readyImage{}
-	c.warm, c.warmAt, c.warmDrops = map[bakeID]warmList{}, time.Time{}, map[warmDropID]warmDrop{}
+	c.warm, c.warmAt, c.warmDrops, c.warmGone = map[bakeID]warmList{}, time.Time{}, map[warmDropID]warmDrop{}, map[warmDropID]bool{}
 	c.tidied, c.creates = map[string]bool{}, map[string]bool{}
 	c.quietTill, c.lastScale, c.started = time.Time{}, time.Time{}, now
 }
@@ -1087,14 +1090,15 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 	if err != nil {
 		return note, err
 	}
-	// A delete marks a version before it reads the workers that booted from it (deleteWarmVersions);
-	// this worker's record is there now, so a mark set after warmFor chose the version is seen
-	// here: it boots from the release image instead.
-	if w.Warm != "" && s.cloud.warmMarked(w.Provider, w.Image) {
+	// A delete marks a version before it reads the workers that booted from it, and a version
+	// deleted stays barred (deleteWarmVersions, warmDeleted); this worker's record is there now,
+	// so a delete begun after warmFor chose the version is seen here, running or done: it boots
+	// from the release image instead.
+	if w.Warm != "" && s.cloud.warmBarred(w.Provider, w.Image) {
 		note = fmt.Sprintf("provider %s: worker %s boots from the release image: the prepared disk of %s it was given is being deleted", w.Provider, w.Name, w.Warm)
 		w.Image, w.Warm = relImage, ""
 		if _, err := s.store.CloudWorkerStep(ctx, org, w.Name, store.WorkerStep{Kind: store.StepNote, Note: func(r *api.CloudWorker) { r.Image, r.Warm = w.Image, w.Warm }}); err != nil {
-			return note, err // the record stays creating, with no VM: the loop's lookup by name retires it
+			return note, err // the record stays creating, with no VM: the loop retires it after creatingGrace
 		}
 	}
 	j, err := s.workerJoin(ctx, org, w.Name, st.Size, lp.pol.Labels, lp.pol.BootTimeout)

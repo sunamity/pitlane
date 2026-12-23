@@ -434,42 +434,74 @@ func TestCloudWarmInUseKept(t *testing.T) {
 	}
 }
 
-// A version marked to be deleted after a start chose it, but before that worker's record was
-// there (a delete by hand or after a build, beside the loop), is not booted from: the worker
-// boots from the release image, as the delete did not see its record.
-func TestCloudWarmMarkedWhileStarting(t *testing.T) {
-	h := newBootHarness(t, api.CloudConfig{})
+// A version a delete takes up after a start chose it, but before that worker's record was there
+// (a delete by hand or after a build, beside the loop), is not booted from, whether the delete
+// still runs (the version marked) or is done (gone): the worker boots from the release image.
+// Nor is a deleted version booted from when a listing taken before its delete is noted after it.
+func TestCloudWarmDeletedWhileStarting(t *testing.T) {
 	v := prepared("demo", warmVersion(warmRelease, 1), true)
-	h.seedWarm("demo", v)
-	h.submitTo("demo", 1, true)
-	cs := h.srv.cloud
-	cs.admit.Lock()
-	done := make(chan error, 1)
-	go func() { done <- h.srv.cloudTick(context.Background(), api.DefaultOrg) }()
-	for { // the start chose its version and waits for admit
-		cs.mu.Lock()
-		n := len(cs.creates)
-		cs.mu.Unlock()
-		if n > 0 {
-			break
+	key := cloud.WarmKey(api.DefaultOrg, "demo")
+	fromRelease := func(h *cloudHarness) {
+		t.Helper()
+		h.fake = cloudtest.Get(h.cred)
+		var st api.CloudStatus
+		h.call("GET", "/v1/cloud", h.admin, nil, &st)
+		ws := live(st)
+		if len(ws) != 1 || ws[0].Image != relImage || ws[0].Warm != "" {
+			t.Fatalf("worker: %+v (%q)", ws, st.Notes)
 		}
-		time.Sleep(time.Millisecond)
+		if _, image := h.fake.Script(ws[0].Name); image != relImage {
+			t.Fatalf("booted from %q", image)
+		}
 	}
-	cs.mu.Lock()
-	cs.warmDrops[warmDropID{"fake1", v.Ref}] = warmDrop{provider: "fake1", project: "demo", ref: v.Ref, version: v.Version, cause: dropDeleted, reason: "deleted"}
-	cs.mu.Unlock()
-	cs.admit.Unlock()
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	for _, done := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete done %v", done), func(t *testing.T) {
+			h := newBootHarness(t, api.CloudConfig{})
+			h.seedWarm("demo", v)
+			h.submitTo("demo", 1, true)
+			cs := h.srv.cloud
+			cs.admit.Lock()
+			ticked := make(chan error, 1)
+			go func() { ticked <- h.srv.cloudTick(context.Background(), api.DefaultOrg) }()
+			for deadline := time.Now().Add(10 * time.Second); ; { // the start chose its version and waits for admit
+				cs.mu.Lock()
+				n := len(cs.creates)
+				cs.mu.Unlock()
+				if n > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					cs.admit.Unlock()
+					t.Fatal("no start")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if done {
+				h.call("POST", "/v1/cloud/warm/delete", h.admin, api.CloudWarmRequest{Provider: "fake1", Project: "demo"}, &api.CloudStatus{})
+				if len(h.fake.WarmOf(key)) != 0 {
+					cs.admit.Unlock()
+					t.Fatalf("not deleted: %+v", h.fake.WarmOf(key))
+				}
+			} else {
+				cs.mu.Lock()
+				cs.warmDrops[warmDropID{"fake1", v.Ref}] = warmDrop{provider: "fake1", project: "demo", ref: v.Ref, version: v.Version, cause: dropDeleted, reason: "deleted"}
+				cs.mu.Unlock()
+			}
+			cs.admit.Unlock()
+			if err := <-ticked; err != nil {
+				t.Fatal(err)
+			}
+			fromRelease(h)
+		})
 	}
-	h.fake = cloudtest.Get(h.cred)
-	var st api.CloudStatus
-	h.call("GET", "/v1/cloud", h.admin, nil, &st)
-	ws := live(st)
-	if len(ws) != 1 || ws[0].Image != relImage || ws[0].Warm != "" {
-		t.Fatalf("worker: %+v (%q)", ws, st.Notes)
-	}
-	if _, image := h.fake.Script(ws[0].Name); image != relImage {
-		t.Fatalf("booted from %q", image)
-	}
+	t.Run("stale listing", func(t *testing.T) {
+		h := newBootHarness(t, api.CloudConfig{})
+		h.seedWarm("demo", v)
+		h.tick() // the provider's connector is held
+		h.call("POST", "/v1/cloud/warm/delete", h.admin, api.CloudWarmRequest{Provider: "fake1", Project: "demo"}, &api.CloudStatus{})
+		h.srv.cloud.noteWarm("fake1", "demo", h.srv.cloud.conns["fake1"].p, []cloud.WarmImage{v}, nil, h.clk.Now())
+		h.submitTo("demo", 1, true)
+		h.tick()
+		fromRelease(h)
+	})
 }

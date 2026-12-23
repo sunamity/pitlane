@@ -50,24 +50,31 @@ const (
 	dropDeleted     = "deleted"      // pitlane cloud warm delete; it was kept while workers ran from it
 )
 
-// warmDeleted ends d's mark once it is deleted at its provider, and takes it out of the held
-// listing in the same step: no start chooses it from there after (cloud.status shows it gone).
+// warmDeleted ends d's mark once it is deleted at its provider, bars it for good, and takes it
+// out of the held listing in the same step: no start chooses it after (cloud.status shows it
+// gone).
 func (c *cloudState) warmDeleted(d warmDrop) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.warmDrops, d.id())
+	c.warmGone[d.id()] = true
 	if l, ok := c.warm[bakeID{d.provider, d.project}]; ok {
 		l.images = slices.DeleteFunc(slices.Clone(l.images), func(v cloud.WarmImage) bool { return v.Ref == d.ref })
 		c.warm[bakeID{d.provider, d.project}] = l
 	}
 }
 
-// warmMarked says whether the version ref at provider is marked to be deleted.
-func (c *cloudState) warmMarked(provider, ref string) bool {
+// warmBarredLocked says whether no worker may boot from the version ref at provider: it is marked to
+// be deleted, or was deleted. Callers hold c.mu, or use warmBarred.
+func (c *cloudState) warmBarredLocked(provider, ref string) bool {
+	_, marked := c.warmDrops[warmDropID{provider, ref}]
+	return marked || c.warmGone[warmDropID{provider, ref}]
+}
+
+func (c *cloudState) warmBarred(provider, ref string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.warmDrops[warmDropID{provider, ref}]
-	return ok
+	return c.warmBarredLocked(provider, ref)
 }
 
 // broken says whether d was dropped for a failure, not replaced or deleted.
@@ -125,7 +132,7 @@ func (s *Server) warmFor(ctx context.Context, org string, lp *liveProvider, jobs
 	}
 	s.cloud.mu.Lock()
 	defer s.cloud.mu.Unlock()
-	img, ok = newestWarm(imgs, release, func(ref string) bool { _, broken := s.cloud.warmDrops[warmDropID{lp.cfg.Name, ref}]; return broken })
+	img, ok = newestWarm(imgs, release, func(ref string) bool { return s.cloud.warmBarredLocked(lp.cfg.Name, ref) })
 	if !ok {
 		return "", cloud.WarmImage{}, ""
 	}
