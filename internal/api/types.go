@@ -2,10 +2,7 @@
 // exchanges. The server, the machine agent and every client import it; nothing else defines wire shapes.
 package api
 
-import (
-	"strings"
-	"time"
-)
+import "time"
 
 // DefaultOrg is the org of a server's resources. Every resource carries an org.
 const DefaultOrg = "default"
@@ -237,24 +234,6 @@ type ProjectSpec struct {
 // holds. Providers that cannot prepare disks ignore it.
 type WarmSpec struct {
 	Scope string `json:"scope" yaml:"scope"`
-}
-
-// PinLabelPrefix starts the label that pins a job to one machine (PinLabel). Only the server
-// sets it: a scope may not require it, and a machine's own labels never satisfy it.
-const PinLabelPrefix = "pitlane.pin="
-
-// PinLabel is the requirement of a job pinned to machine: it runs there only, and that machine
-// (a pinned one, which the server marks) runs nothing else.
-func PinLabel(machine string) string { return PinLabelPrefix + machine }
-
-// PinnedTo is the machine a job's requirements pin it to, "" for none.
-func PinnedTo(requires []string) string {
-	for _, l := range requires {
-		if m, ok := strings.CutPrefix(l, PinLabelPrefix); ok {
-			return m
-		}
-	}
-	return ""
 }
 
 type Project struct {
@@ -581,6 +560,9 @@ type Job struct {
 	// Flaky: a job with the same fingerprint ran with the opposite result (one passed, the other
 	// failed), so the result does not follow from the inputs alone. A cache hit of such a pass carries it too.
 	Flaky bool `json:"flaky,omitempty"`
+	// Pin is the machine the server pinned the job to (it runs there only, and that machine
+	// runs nothing else), "" for none.
+	Pin string `json:"pin,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.

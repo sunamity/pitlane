@@ -62,13 +62,6 @@ func TestValidateSpec(t *testing.T) {
 	if err := ValidateSpec(sharded); err == nil || !strings.Contains(err.Error(), "has shards") {
 		t.Errorf("warm block on a sharded scope: %v", err)
 	}
-	pin := validSpec()
-	sc = pin.Scopes[name]
-	sc.Requires = []string{"linux", api.PinLabel("vm-1")}
-	pin.Scopes[name] = sc
-	if err := ValidateSpec(pin); err == nil || !strings.Contains(err.Error(), "are the server's") {
-		t.Errorf("a scope requiring a pin label: %v", err)
-	}
 	noScopes := validSpec()
 	noScopes.Scopes = nil
 	if err := ValidateSpec(noScopes); err == nil || !strings.Contains(err.Error(), "at least one scope") {

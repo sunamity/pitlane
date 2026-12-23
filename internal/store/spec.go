@@ -69,11 +69,6 @@ func ValidateSpec(s api.ProjectSpec) error {
 		if sc.Command == "" && !sc.AllowCommand {
 			bad("scope %s: needs command or allow_command", name)
 		}
-		for _, l := range sc.Requires {
-			if strings.HasPrefix(l, api.PinLabelPrefix) {
-				bad("scope %s: requires %q: labels starting with %s are the server's", name, l, api.PinLabelPrefix)
-			}
-		}
 		if !checkImage(bad, "scope "+name, sc.Image, sc.Build) && !projectImage {
 			bad("scope %s: needs an image or a build (here or on the project)", name)
 		}

@@ -36,8 +36,8 @@ type Submission struct {
 	// Snapshot is whether the job may write the project's snapshot cache (SnapshotAccess),
 	// decided by the server from the commit, the submission's env and the token.
 	Snapshot SnapshotGrant
-	// Pin runs the job on the machine of that name only (api.PinLabel), which must be a pinned
-	// one (sched.Machine.Pinned). Only the server sets it.
+	// Pin runs the job on the machine of that name only, which must be a pinned one
+	// (sched.Machine.Pinned): api.Job.Pin. Only the server sets it.
 	Pin string
 }
 

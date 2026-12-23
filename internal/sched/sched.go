@@ -31,10 +31,7 @@ package sched
 import (
 	"cmp"
 	"slices"
-	"strings"
 	"time"
-
-	"github.com/sunamity/pitlane/internal/api"
 )
 
 // Machine states that matter here; anything but Active takes no new jobs.
@@ -114,8 +111,8 @@ type Machine struct {
 	// takes only overflow jobs (Policy.OverflowAfter), and a machine of the org's own stands
 	// above it for every job (machine choice).
 	Provisioned bool
-	// Pinned is set for a machine the server started for one job pinned to it (api.PinLabel):
-	// it takes that job only, and that job runs nowhere else.
+	// Pinned is set for a machine the server started for one job pinned to it (Job.Pin): it
+	// takes that job only.
 	Pinned  bool
 	Running []Running
 	// HostMem is the memory its host has available by its latest fresh sample, everything
@@ -159,7 +156,9 @@ type Job struct {
 	Exclude []string
 	// Held is the machines it waits to upgrade: their release may not build its image
 	// (api.YieldRelease), so it goes to them again only once they run another release.
-	Held    []string
+	Held []string
+	// Pin is the machine it is pinned to: it runs there only, if that machine is Pinned.
+	Pin     string
 	Queued  time.Time // when it (last) entered the queue
 	Project string
 	Fair    string        // fairness key: the requester label, else the submitting token
@@ -464,7 +463,7 @@ func (s *State) Overflow() map[string]time.Duration {
 	waits := own.Explain()
 	s.overflow = map[string]time.Duration{}
 	for _, j := range own.order {
-		if api.PinnedTo(j.Requires) != "" {
+		if j.Pin != "" {
 			continue // only its own machine runs it: no cloud worker could
 		}
 		w := waits[j.ID]
@@ -748,17 +747,15 @@ func HeartbeatInterval(ttl time.Duration) time.Duration {
 // infrastructure error and does not have to upgrade for it first. A pinned job and its machine
 // go only together (Machine.Pinned).
 func (j Job) May(m *Machine) bool {
-	if pin := api.PinnedTo(j.Requires); pin != "" || m.Pinned {
-		if pin != m.Name || !m.Pinned {
-			return false
-		}
+	if (j.Pin != "" || m.Pinned) && (j.Pin != m.Name || !m.Pinned) {
+		return false
 	}
 	return hasLabels(m.Labels, j.Requires) && !slices.Contains(j.Exclude, m.Name) && !slices.Contains(j.Held, m.Name)
 }
 
 func hasLabels(have, need []string) bool {
 	for _, l := range need {
-		if !slices.Contains(have, l) && !strings.HasPrefix(l, api.PinLabelPrefix) { // a pin: May
+		if !slices.Contains(have, l) {
 			return false
 		}
 	}

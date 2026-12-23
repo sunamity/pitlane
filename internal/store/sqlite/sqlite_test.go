@@ -588,8 +588,8 @@ func TestPinnedJob(t *testing.T) {
 		t.Fatalf("the build's machine took %q, want its pinned job %s", got, warm)
 	}
 	j, err := s.Job(ctx, org, warm)
-	if err != nil || !slices.Contains(j.Spec.Requires, api.PinLabel("vm-bake-1")) {
-		t.Fatalf("pinned job's requires: %v %v", j.Spec.Requires, err)
+	if err != nil || j.Pin != "vm-bake-1" || len(j.Spec.Requires) != 0 {
+		t.Fatalf("pinned job: pin %q, requires %v, %v", j.Pin, j.Spec.Requires, err)
 	}
 	// A passed run is no result for a pinned job: it runs anyway, on its machine.
 	if err := s.Report(ctx, org, "vm-bake-1", warm, leases[warm], api.Report{State: api.StatePassed, ExitCode: new(0)}); err != nil {

@@ -15,7 +15,7 @@ import (
 const jobCols = `id, org, seq, project, scope, commit_sha, project_ver, spec, labels, priority, dedupe_key, handoff,
 	state, attempt, machine, exit_code, reason, submitted_by, created_at, started_at, finished_at, stop,
 	preemptible, preemptions, sched_cpus, sched_mem, usage, profile_key, oom_retries,
-	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from, infra_retries, infra_excluded, flaky`
+	title, description, branch, repo, phase, image, group_id, shard, shards, fingerprint, cached_from, infra_retries, infra_excluded, flaky, pin`
 
 func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var j api.Job
@@ -25,7 +25,7 @@ func scanJob(sc interface{ Scan(...any) error }) (api.Job, error) {
 	var schedCPUs float64
 	err := sc.Scan(&j.ID, &j.Org, &j.Seq, &j.Project, &j.Scope, &j.Commit, &j.ProjectVer, &spec, &labels, &j.Priority,
 		&j.DedupeKey, &j.Handoff, &j.State, &j.Attempt, &j.Machine, &exit, &j.Reason, &j.SubmittedBy, &created,
-		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom, &j.InfraRetries, &excluded, &j.Flaky)
+		&started, &finished, &stop, &j.Preemptible, &j.Preemptions, &schedCPUs, &schedMem, &usage, &j.ProfileKey, &j.OOMRetries, &j.Title, &j.Description, &j.Branch, &j.Repo, &j.Phase, &image, &j.Group, &j.Shard, &j.Shards, &j.Fingerprint, &j.CachedFrom, &j.InfraRetries, &excluded, &j.Flaky, &j.Pin)
 	if err != nil {
 		return j, err
 	}
@@ -282,12 +282,8 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		return api.SubmitResult{}, err
 	}
 	spec.Snapshots = store.SnapshotAccess(p, req.Scope, sub.Snapshot)
-	if sub.Pin != "" {
-		// Its own job, run where it is pinned: it joins no active job and reuses no result.
-		spec.Requires = append(slices.Clone(spec.Requires), api.PinLabel(sub.Pin))
-		if key != "" {
-			key += "\x00" + api.PinLabel(sub.Pin)
-		}
+	if sub.Pin != "" && key != "" {
+		key += "\x00pin=" + sub.Pin // its own job: it joins no other, and no other joins it
 	}
 
 	if n, err := store.ShardCount(p.Spec.Scopes[req.Scope], req.Shards); err != nil {
@@ -300,7 +296,10 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 
 	row := newJob{key: key, handoff: req.Handoff, profile: store.ProfileKey(req.Project, req.Scope, req.Command),
 		fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, spec, 0, 0), supersede: store.SupersedeKey(sub.Actor, req)}
-	ttl, err := t.cacheTTL(ctx, org, req.NoCache || sub.Pin != "")
+	if sub.Pin != "" {
+		row.fingerprint = "" // it reuses no result, and none reuses its
+	}
+	ttl, err := t.cacheTTL(ctx, org, req.NoCache)
 	if err != nil {
 		return api.SubmitResult{}, err
 	}

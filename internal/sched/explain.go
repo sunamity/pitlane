@@ -112,6 +112,9 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		}
 	}
 	if len(labelled) == 0 {
+		if j.Pin != "" {
+			return "waiting for " + j.Pin + ", the machine it is pinned to"
+		}
 		if r := s.heldBack(j); r != "" {
 			return r
 		}

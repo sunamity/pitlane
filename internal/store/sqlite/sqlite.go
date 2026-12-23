@@ -342,6 +342,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// 1: another submission joined the job (dedupe), so a supersede by its first submitter
 	// leaves it: someone else waits for it.
 	{"jobs", "shared", "INTEGER NOT NULL DEFAULT 0", ""},
+	// The machine the server pinned the job to (api.Job.Pin), '' for none.
+	{"jobs", "pin", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
