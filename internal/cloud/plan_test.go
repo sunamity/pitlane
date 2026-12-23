@@ -142,6 +142,29 @@ func TestDecideProviderOrder(t *testing.T) {
 	}
 }
 
+// A class limit holds per worker: 4 e2e jobs (limit 2) need two workers, each sized for 2,
+// not one big one that would only ever run 2; a joined worker at the limit has no room for it.
+func TestDecideClassLimit(t *testing.T) {
+	var q []Need
+	for _, id := range []string{"a", "b", "c", "d"} {
+		n := job(id, 1, 1)
+		n.Class = "e2e"
+		q = append(q, n)
+	}
+	in := input(q...)
+	in.Limits = map[string]int{"e2e": 2}
+	p := Decide(in)
+	if len(p.Start) != 2 || len(p.Start[0].Jobs) != 2 || len(p.Start[1].Jobs) != 2 {
+		t.Fatalf("class limit 2, 4 jobs: %+v", p.Start)
+	}
+	in.Workers = []LiveWorker{{Name: "w1", Provider: "ubi", State: api.WorkerJoined, CPUs: 8, Mem: 30 * gib, Labels: []string{"cloud", "ubi"},
+		Created: t0, Jobs: 2, Free: Res{6, 28 * gib}, Classes: map[string]int{"e2e": 2}}}
+	in.Queue = q[:1]
+	if p := Decide(in); len(p.Start) != 1 {
+		t.Fatalf("a worker at its class limit counted as room: %+v", p)
+	}
+}
+
 // Scale down: idle past idle_timeout and min_lifetime drains; demand it could take keeps it;
 // a drained empty one is deleted; a reclaimed one drains at once.
 func TestDecideScaleDown(t *testing.T) {

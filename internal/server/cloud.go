@@ -577,6 +577,22 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		}
 	}
 	s.cloud.mu.Unlock()
+	// Class limits hold on workers too: the planner counts each worker's running jobs per class.
+	settings, err := s.store.Settings(ctx, org)
+	if err != nil {
+		return err
+	}
+	in.Limits = settings.Limits
+	classOf := map[string]string{}
+	if len(live) > 0 {
+		running, err := s.store.Jobs(ctx, org, api.JobFilter{States: []string{api.StateRunning}})
+		if err != nil {
+			return err
+		}
+		for _, j := range running {
+			classOf[j.ID] = j.Spec.Cost.Class
+		}
+	}
 	for _, w := range live {
 		lw := cloud.LiveWorker{Name: w.Name, Provider: w.Provider, State: w.State, CPUs: w.CPUs, Mem: w.Memory,
 			Created: w.CreatedAt, Ending: w.EndsAt != nil}
@@ -586,6 +602,14 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		if m, ok := byWorker[w.Name]; ok {
 			lw.Jobs, lw.Free = len(m.Jobs), cloud.Res{CPUs: m.FreeCPUs, Mem: m.FreeMem}
 			lw.Labels = m.Labels
+			for _, id := range m.Jobs {
+				if c := classOf[id]; c != "" {
+					if lw.Classes == nil {
+						lw.Classes = map[string]int{}
+					}
+					lw.Classes[c]++
+				}
+			}
 		}
 		if w.IdleSince != nil {
 			lw.IdleSince = *w.IdleSince
@@ -657,7 +681,7 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 		if j.CancelReq {
 			continue
 		}
-		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second))}
+		n := cloud.Need{ID: j.ID, Requires: j.Spec.Requires, Class: j.Spec.Cost.Class, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second))}
 		if j.SchedCost != nil {
 			n.CPUs, n.Mem = j.SchedCost.CPUs, j.SchedCost.Memory
 		} else {

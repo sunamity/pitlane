@@ -3,6 +3,7 @@ package cloud
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -99,6 +100,7 @@ type Need struct {
 	CPUs     float64
 	Mem      int64
 	Requires []string
+	Class    string // its cost class: at most Input.Limits[Class] of it run on one worker
 	// Overflow: no machine of the org's own is predicted to start it within
 	// scale_up_when_wait_exceeds (api.Job.Overflow). OwnWait is how long it would wait for
 	// them; 0 when none of them can run it.
@@ -118,8 +120,9 @@ type LiveWorker struct {
 	// Jobs and Free are its machine's running jobs and free budget once joined.
 	Jobs      int
 	Free      Res
-	IdleSince time.Time // zero while it runs a job, or has not joined
-	Ending    bool      // its provider reclaims it soon
+	Classes   map[string]int // its running jobs per class
+	IdleSince time.Time      // zero while it runs a job, or has not joined
+	Ending    bool           // its provider reclaims it soon
 }
 
 // Res is CPU and memory.
@@ -137,7 +140,8 @@ type Input struct {
 	Providers []ProviderPolicy // usable ones: a credential, not backing off
 	Queue     []Need
 	Workers   []LiveWorker
-	LastScale time.Time // the last scale-up
+	LastScale time.Time      // the last scale-up
+	Limits    map[string]int // class -> the most of it running on one machine (settings limits)
 }
 
 // Start is a worker to start.
@@ -203,20 +207,16 @@ func Decide(in Input) Plan {
 
 	// Room of the workers there are: starting ones in full, joined ones what they have free.
 	slices.SortStableFunc(demand, func(a, b Need) int { return cmp.Or(cmp.Compare(b.Mem, a.Mem), cmp.Compare(b.CPUs, a.CPUs)) })
-	type bin struct {
-		labels []string
-		free   Res
-	}
 	var room []*bin
 	live := map[string]int{}
 	for _, w := range in.Workers {
 		live[w.Provider]++
 		switch w.State {
 		case api.WorkerCreating, api.WorkerStarting:
-			room = append(room, &bin{w.Labels, Res{w.CPUs, w.Mem}})
+			room = append(room, &bin{labels: w.Labels, free: Res{w.CPUs, w.Mem}})
 		case api.WorkerJoined:
 			if !w.Ending {
-				room = append(room, &bin{w.Labels, w.Free})
+				room = append(room, &bin{labels: w.Labels, free: w.Free, classes: maps.Clone(w.Classes)})
 			}
 		}
 	}
@@ -224,9 +224,8 @@ func Decide(in Input) Plan {
 	for _, n := range demand {
 		placed := false
 		for _, b := range room {
-			if hasAll(b.labels, n.Requires) && b.free.fits(n) {
-				b.free.CPUs -= n.CPUs
-				b.free.Mem -= n.Mem
+			if hasAll(b.labels, n.Requires) && b.takes(n, in.Limits) {
+				b.add(n)
 				placed = true
 				break
 			}
@@ -302,13 +301,13 @@ func Decide(in Input) Plan {
 			continue
 		}
 		// Pack onto the largest size, then shrink to the smallest that holds what was packed.
+		// A class limit holds on a worker as on any machine: no more of a class than it allows.
 		big := best.Sizes[len(best.Sizes)-1]
-		free := Res{big.CPUs, big.Mem}
+		b := &bin{free: Res{big.CPUs, big.Mem}}
 		var packed, left []Need
 		for _, n := range rest {
-			if canRun(*best, n) && free.fits(n) {
-				free.CPUs -= n.CPUs
-				free.Mem -= n.Mem
+			if canRun(*best, n) && b.takes(n, in.Limits) {
+				b.add(n)
 				packed = append(packed, n)
 			} else {
 				left = append(left, n)
@@ -338,6 +337,32 @@ func Decide(in Input) Plan {
 		plan.Why += "; " + strings.Join(notes, "; ")
 	}
 	return plan
+}
+
+// bin is a worker's room as demand is placed: what it has free, and its jobs per class.
+type bin struct {
+	labels  []string
+	free    Res
+	classes map[string]int
+}
+
+func (b *bin) takes(n Need, limits map[string]int) bool {
+	if !b.free.fits(n) {
+		return false
+	}
+	limit, ok := limits[n.Class]
+	return n.Class == "" || !ok || b.classes[n.Class] < limit
+}
+
+func (b *bin) add(n Need) {
+	b.free.CPUs -= n.CPUs
+	b.free.Mem -= n.Mem
+	if n.Class != "" {
+		if b.classes == nil {
+			b.classes = map[string]int{}
+		}
+		b.classes[n.Class]++
+	}
 }
 
 func whyNoDemand(queued, cands, demand int, in Input) string {
