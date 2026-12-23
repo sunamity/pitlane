@@ -98,7 +98,7 @@ func TestCloudBakeRecord(t *testing.T) {
 	h.fake.ReleaseBake()
 	h.srv.cloud.bg.Wait()
 	b = bakes(h.status())[0]
-	if b.State != api.WorkerGone || !strings.HasPrefix(b.Reason, "bake failed") || len(h.fake.Live()) != 0 {
+	if b.State != api.WorkerGone || !strings.HasPrefix(b.Reason, "image build failed") || len(h.fake.Live()) != 0 {
 		t.Fatalf("after the bake: %+v %v", b, h.fake.Live())
 	}
 
@@ -107,7 +107,7 @@ func TestCloudBakeRecord(t *testing.T) {
 	h.bake("fake1")
 	h.srv.cloud.bg.Wait()
 	b = bakes(h.status())[0]
-	if b.State != api.WorkerGone || b.Reason != "bake done: image img@v1.2.3" || b.GoneAt == nil {
+	if b.State != api.WorkerGone || b.Reason != "image build done: image img@v1.2.3" || b.GoneAt == nil {
 		t.Fatalf("after a good bake: %+v", b)
 	}
 	h.setEnabled(true) // nothing of the bake is left
@@ -153,7 +153,7 @@ func TestCloudBakeCaps(t *testing.T) {
 	h.tick()
 	h.bake("fake1") // the slot is free again
 	h.srv.cloud.bg.Wait()
-	if b := bakes(h.status()); len(b) != 2 || b[0].Reason != "bake done: image img@v1.2.3" {
+	if b := bakes(h.status()); len(b) != 2 || b[0].Reason != "image build done: image img@v1.2.3" {
 		t.Fatalf("no bake once the slot was free: %+v", b)
 	}
 }
@@ -210,7 +210,7 @@ func TestCloudBakeUnclearCreate(t *testing.T) {
 	h.srv.cloud.bg.Wait()
 	// The bake's removal looked its VM up by name, found it and deleted it.
 	b := bakes(h.status())[0]
-	if b.State != api.WorkerGone || b.ID == "" || b.UnclearAt == nil || !strings.Contains(b.Reason, "bake failed") || len(h.fake.Live()) != 0 {
+	if b.State != api.WorkerGone || b.ID == "" || b.UnclearAt == nil || !strings.Contains(b.Reason, "image build failed") || len(h.fake.Live()) != 0 {
 		t.Fatalf("after an unclear create: %+v %v", b, h.fake.Live())
 	}
 

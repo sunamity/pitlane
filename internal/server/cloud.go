@@ -495,7 +495,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 			case b.running:
 				ps.Bake = fmt.Sprintf("baking %s since %s", b.release, b.since.UTC().Format(time.RFC3339))
 			case b.err != "":
-				ps.Bake = fmt.Sprintf("bake of %s failed %s", b.release, b.failed.UTC().Format(time.RFC3339))
+				ps.Bake = fmt.Sprintf("image build of %s failed %s", b.release, b.failed.UTC().Format(time.RFC3339))
 				ps.BakeError = b.err
 			}
 		}
@@ -1397,7 +1397,8 @@ const offWhy = "off (cloud.config_put enabled: true turns it on)"
 // jobs drained and deleted once they end, a bake's VM once its bake ends; with nothing left, each
 // provider's own resources go (Tidier), and the loop looks again only every few minutes.
 func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liveProvider, live []api.CloudWorker, notes []string, now time.Time) error {
-	left, bakes := 0, 0
+	left := 0
+	var bakes []api.CloudWorker
 	for _, w := range live {
 		lp := provs[w.Provider]
 		if lp == nil {
@@ -1405,7 +1406,7 @@ func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liv
 			continue
 		}
 		if w.Bake && s.cloud.bakeOwns(w, now) {
-			bakes++ // its bake deletes it when it ends
+			bakes = append(bakes, w) // its bake deletes it when it ends
 			continue
 		}
 		why := "cloud overflow is off"
@@ -1420,16 +1421,26 @@ func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liv
 			left++
 		}
 	}
-	if left+bakes > 0 {
+	if left+len(bakes) > 0 {
 		why := fmt.Sprintf("off: %d workers finish their jobs, then are deleted", left)
-		if bakes > 0 {
-			why = fmt.Sprintf("off: %d bake(s) run, their VMs deleted when they end; %d other VMs to delete", bakes, left)
+		switch {
+		case len(bakes) == 1 && left == 0:
+			why = "off: 1 image build is running, its VM is deleted when it ends"
+		case len(bakes) > 0:
+			why = fmt.Sprintf("off: %d image build(s) running, their VMs deleted when they end; %d other VMs to delete", len(bakes), left)
 		}
 		if left == 0 && len(notes) == 0 {
 			// Only bakes, which end on their own: no pass until one ends (runBake wakes the
-			// loop) or a while has passed, to see one past its time.
+			// loop) or a while has passed, to see one past its time. Each is checked again
+			// under the lock: one that ended meanwhile has woken the loop, which stays awake.
 			s.cloud.mu.Lock()
-			s.cloud.quietTill = now.Add(offQuiet)
+			running := true
+			for _, w := range bakes {
+				running = running && s.cloud.bakeOf(w) != nil
+			}
+			if running {
+				s.cloud.quietTill = now.Add(offQuiet)
+			}
 			s.cloud.mu.Unlock()
 		}
 		s.decided(why, notes)
@@ -1635,7 +1646,7 @@ func (s *Server) startBake(ctx context.Context, org string, p api.CloudProvider,
 	size := sizeOf(p.Kind, baker.BakeSize())
 	now := s.now()
 	w := api.CloudWorker{Name: cs.newName(cloud.BakeTag), Provider: provider, Size: size.Name, State: api.WorkerCreating, Bake: true,
-		CPUs: size.CPUs, Memory: size.Mem, CostPerHour: size.CostPerHour, CreatedAt: now, Reason: "bake of " + release}
+		CPUs: size.CPUs, Memory: size.Mem, CostPerHour: size.CostPerHour, CreatedAt: now, Reason: "image build of " + release}
 	// The bake is registered before its record is written, as a worker's create is: a pass of
 	// the loop that reads the record leaves it to the bake, and a lookup proves nothing.
 	cs.mu.Lock()
@@ -1736,10 +1747,10 @@ func (s *Server) runBake(ctx context.Context, org string, baker cloud.Baker, b *
 	// The rest is bounded on its own: the bake's time may be up, or the server stopping.
 	end, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	why, msg, absent := "bake done: image "+img, "", false
+	why, msg, absent := "image build done: image "+img, "", false
 	if err != nil {
 		msg = cloud.Scrub(err.Error())
-		why = "bake failed: " + msg
+		why = "image build failed: " + msg
 		// No VM id and a definite no: nothing was made. No id and no clear answer: the VM may
 		// still appear, so its record holds its slot a while (heldUntil), looked up by name.
 		absent = !started.Load() && errors.Is(err, cloud.ErrRefused)

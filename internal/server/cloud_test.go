@@ -548,7 +548,7 @@ func TestCloudBakeFailureShown(t *testing.T) {
 	h.bakeWhileOff()
 	st := h.tick()
 	p := st.Providers[0]
-	if !strings.Contains(p.Bake, "bake of v1.2.3 failed") || !strings.Contains(p.BakeError, "billing_info") {
+	if !strings.Contains(p.Bake, "image build of v1.2.3 failed") || !strings.Contains(p.BakeError, "billing_info") {
 		t.Fatalf("bake status: %+v", p)
 	}
 	if !slices.ContainsFunc(st.Notes, func(n string) bool { return strings.Contains(n, "billing_info") }) {
