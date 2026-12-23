@@ -547,7 +547,8 @@ func TestPinnedJob(t *testing.T) {
 	}
 	submit := func(scope, pin string) string {
 		t.Helper()
-		req := api.SubmitRequest{Project: "demo", Scope: scope, Commit: strings.Repeat("a", 40)}
+		// One supersede key for all: a pinned job cancels no queued job, and none cancels it.
+		req := api.SubmitRequest{Project: "demo", Scope: scope, Commit: strings.Repeat("a", 40), SupersedeKey: "branch=main"}
 		if pin == "" && scope == "warm" {
 			req.DedupeKey = new("demo/warm/" + strings.Repeat("a", 40) + "\x00pin=vm-bake-1") // what a pinned key once was
 		}

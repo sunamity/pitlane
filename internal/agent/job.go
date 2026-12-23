@@ -115,7 +115,7 @@ func (j *job) logf(format string, args ...any) {
 
 // runJob runs one leased attempt end to end: it heartbeats from the first moment, executes,
 // cleans up, flushes the log and reports (unless the lease went stale or the agent shut down).
-// runJob runs one attempt and reports whether the server got its result.
+// It returns whether the server accepted the result.
 func (a *Agent) runJob(parent context.Context, l *api.Lease) (reported bool) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)

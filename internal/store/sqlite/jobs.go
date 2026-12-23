@@ -298,6 +298,7 @@ func (t *txn) submit(ctx context.Context, org string, sub store.Submission) (api
 		fingerprint: store.Fingerprint(p, req.Scope, sub.Tree, spec, 0, 0), supersede: store.SupersedeKey(sub.Actor, req)}
 	if sub.Pin != "" {
 		row.fingerprint = "" // it reuses no result, and none reuses its
+		row.supersede = ""   // it cancels no job, and none cancels it
 	}
 	ttl, err := t.cacheTTL(ctx, org, req.NoCache)
 	if err != nil {
