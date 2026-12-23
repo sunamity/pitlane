@@ -1087,6 +1087,16 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 	if err != nil {
 		return note, err
 	}
+	// A delete marks a version before it reads the workers that booted from it (deleteWarmVersions);
+	// this worker's record is there now, so a mark set after warmFor chose the version is seen
+	// here: it boots from the release image instead.
+	if w.Warm != "" && s.cloud.warmMarked(w.Provider, w.Image) {
+		note = fmt.Sprintf("provider %s: worker %s boots from the release image: the prepared disk of %s it was given is being deleted", w.Provider, w.Name, w.Warm)
+		w.Image, w.Warm = relImage, ""
+		if _, err := s.store.CloudWorkerStep(ctx, org, w.Name, store.WorkerStep{Kind: store.StepNote, Note: func(r *api.CloudWorker) { r.Image, r.Warm = w.Image, w.Warm }}); err != nil {
+			return note, err // the record stays creating, with no VM: the loop's lookup by name retires it
+		}
+	}
 	j, err := s.workerJoin(ctx, org, w.Name, st.Size, lp.pol.Labels, lp.pol.BootTimeout)
 	if err != nil {
 		return note, err
@@ -1316,7 +1326,7 @@ func (s *Server) reconcileWorker(ctx context.Context, org string, lp *liveProvid
 		s.backoffProvider(w.Provider, now, "worker "+w.Name+" did not join")
 		why := fmt.Sprintf("did not join within %s", lp.pol.BootTimeout)
 		// Its prepared disk, if any, may be what failed: marked here, and deleted at the provider
-		// (dropWarms, later this pass) once the worker's own removal is under way.
+		// (dropWarms) once no worker that booted from it is left, this one included.
 		if d, ok := s.cloud.warmBrokenBy(org, w, warmDrop{cause: dropBootTimeout, reason: "worker " + w.Name + " booted from it and " + why,
 			age: now.Sub(w.CreatedAt), bootTimeout: lp.pol.BootTimeout}); ok {
 			why += fmt.Sprintf("; prepared disk %s of %s dropped (it may only have been slow)", cmp.Or(d.version, d.ref), d.project)

@@ -50,6 +50,26 @@ const (
 	dropDeleted     = "deleted"      // pitlane cloud warm delete; it was kept while workers ran from it
 )
 
+// warmDeleted ends d's mark once it is deleted at its provider, and takes it out of the held
+// listing in the same step: no start chooses it from there after (cloud.status shows it gone).
+func (c *cloudState) warmDeleted(d warmDrop) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.warmDrops, d.id())
+	if l, ok := c.warm[bakeID{d.provider, d.project}]; ok {
+		l.images = slices.DeleteFunc(slices.Clone(l.images), func(v cloud.WarmImage) bool { return v.Ref == d.ref })
+		c.warm[bakeID{d.provider, d.project}] = l
+	}
+}
+
+// warmMarked says whether the version ref at provider is marked to be deleted.
+func (c *cloudState) warmMarked(provider, ref string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.warmDrops[warmDropID{provider, ref}]
+	return ok
+}
+
 // broken says whether d was dropped for a failure, not replaced or deleted.
 func (d warmDrop) broken() bool { return d.cause != dropReplaced && d.cause != dropDeleted }
 
@@ -262,20 +282,16 @@ func (s *Server) dropWarm(ctx context.Context, org string, lp *liveProvider, d w
 		return fmt.Sprintf("provider %s: deleting %s %s of %s failed (tried again each pass; no worker boots from it): %s",
 			lp.cfg.Name, what, d.ref, d.project, cloud.Scrub(err.Error()))
 	}
-	cs.mu.Lock()
-	delete(cs.warmDrops, d.id())
-	if l, ok := cs.warm[bakeID{lp.cfg.Name, d.project}]; ok { // cloud.status shows it gone at once
-		l.images = slices.DeleteFunc(slices.Clone(l.images), func(v cloud.WarmImage) bool { return v.Ref == d.ref })
-		cs.warm[bakeID{lp.cfg.Name, d.project}] = l
-	}
-	cs.mu.Unlock()
+	cs.warmDeleted(d)
 	if version == "" {
 		return "" // gone already
 	}
 	s.act(fmt.Sprintf("deleted prepared disk %s of %s on %s: %s", version, d.project, lp.cfg.Name, d.reason))
-	if err := s.store.CloudEvent(context.WithoutCancel(ctx), api.Event{Org: org, Type: api.EvCloudWarmDropped, Actor: cloudActor, Project: d.project,
-		Data: map[string]any{"provider": lp.cfg.Name, "project": d.project, "version": version, "reason": d.reason, "worker": d.worker,
-			"cause": d.cause, "s": d.age.Seconds(), "boot_timeout": api.FormatWait(d.bootTimeout)}}); err != nil {
+	data := map[string]any{"provider": lp.cfg.Name, "project": d.project, "version": version, "reason": d.reason, "cause": d.cause}
+	if d.broken() { // a worker found it broken
+		data["worker"], data["s"], data["boot_timeout"] = d.worker, d.age.Seconds(), api.FormatWait(d.bootTimeout)
+	}
+	if err := s.store.CloudEvent(context.WithoutCancel(ctx), api.Event{Org: org, Type: api.EvCloudWarmDropped, Actor: cloudActor, Project: d.project, Data: data}); err != nil {
 		s.log.Error("cloud: recording a dropped prepared disk", "err", err)
 	}
 	return fmt.Sprintf("provider %s: dropped the prepared disk %s of %s (%s); workers boot from another ready version or the release image",

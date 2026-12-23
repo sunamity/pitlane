@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -430,5 +431,45 @@ func TestCloudWarmInUseKept(t *testing.T) {
 	evs := h.events(api.EvCloudWarmDropped)
 	if len(h.fake.WarmOf(key)) != 0 || len(evs) != 1 || evs[0].Data["cause"] != "deleted" || evs[0].Data["version"] != v.Version {
 		t.Fatalf("not deleted once its worker is gone: %+v, %+v", h.fake.WarmOf(key), evs)
+	}
+}
+
+// A version marked to be deleted after a start chose it, but before that worker's record was
+// there (a delete by hand or after a build, beside the loop), is not booted from: the worker
+// boots from the release image, as the delete did not see its record.
+func TestCloudWarmMarkedWhileStarting(t *testing.T) {
+	h := newBootHarness(t, api.CloudConfig{})
+	v := prepared("demo", warmVersion(warmRelease, 1), true)
+	h.seedWarm("demo", v)
+	h.submitTo("demo", 1, true)
+	cs := h.srv.cloud
+	cs.admit.Lock()
+	done := make(chan error, 1)
+	go func() { done <- h.srv.cloudTick(context.Background(), api.DefaultOrg) }()
+	for { // the start chose its version and waits for admit
+		cs.mu.Lock()
+		n := len(cs.creates)
+		cs.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cs.mu.Lock()
+	cs.warmDrops[warmDropID{"fake1", v.Ref}] = warmDrop{provider: "fake1", project: "demo", ref: v.Ref, version: v.Version, cause: dropDeleted, reason: "deleted"}
+	cs.mu.Unlock()
+	cs.admit.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	h.fake = cloudtest.Get(h.cred)
+	var st api.CloudStatus
+	h.call("GET", "/v1/cloud", h.admin, nil, &st)
+	ws := live(st)
+	if len(ws) != 1 || ws[0].Image != relImage || ws[0].Warm != "" {
+		t.Fatalf("worker: %+v (%q)", ws, st.Notes)
+	}
+	if _, image := h.fake.Script(ws[0].Name); image != relImage {
+		t.Fatalf("booted from %q", image)
 	}
 }

@@ -379,9 +379,7 @@ func (s *Server) deleteWarmVersions(ctx context.Context, wb cloud.WarmBaker, org
 			failed = cmp.Or(failed, err)
 			continue
 		}
-		cs.mu.Lock()
-		delete(cs.warmDrops, id)
-		cs.mu.Unlock()
+		cs.warmDeleted(warmDrop{provider: provider, project: project, ref: v.Ref})
 		deleted = append(deleted, v.Version)
 		s.act(fmt.Sprintf("deleted version %s of the prepared disk of %s on %s: %s", v.Version, project, provider, why))
 	}
