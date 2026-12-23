@@ -195,4 +195,7 @@ type CloudBakeRequest struct {
 // CloudRemoveRequest is cloud.worker_remove.
 type CloudRemoveRequest struct {
 	Name string `json:"name"`
+	// Force deletes it even while it runs jobs (they are requeued). Without it a busy worker is
+	// drained and deleted once its jobs end.
+	Force bool `json:"force,omitempty"`
 }

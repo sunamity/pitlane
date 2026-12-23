@@ -369,3 +369,14 @@ func TestSizes(t *testing.T) {
 		t.Fatalf("standard-8: %+v", s[2])
 	}
 }
+
+func TestCheckAPIURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://api.ubicloud.com": true, "http://127.0.0.1:8080": true, "http://localhost:1": true,
+		"http://api.ubicloud.com": false, "http://10.0.0.1": false, "ftp://x": false, "nope": false,
+	} {
+		if err := checkAPIURL(raw); (err == nil) != ok {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+}

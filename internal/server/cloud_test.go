@@ -557,3 +557,126 @@ func writeDownload(t *testing.T, s *Server, version, name string) {
 		t.Fatal(err)
 	}
 }
+
+// joinedBusy starts one worker for one job, joins it and leases it the job: the worker's name,
+// its machine token and the lease.
+func (h *cloudHarness) joinedBusy() (string, string, api.Lease) {
+	h.t.Helper()
+	h.submit(1, api.Cost{CPUs: 1, Memory: "2GiB"})
+	name := live(h.tick())[0].Name
+	h.clk.Add(30 * time.Second)
+	mtok := h.joinWorker(name)
+	h.tick()
+	var l api.Lease
+	h.call("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "12GiB"}, WaitMs: 2000, Running: []string{}}, &l)
+	if l.JobID == "" {
+		h.t.Fatal("the worker got no job")
+	}
+	return name, mtok, l
+}
+
+// Overflow off: a worker that is still there takes no new job, and is deleted only once the
+// job it runs has ended.
+func TestCloudOffTakesNoNewJob(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	name, mtok, l := h.joinedBusy()
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"}) // only a cloud worker could run it
+	var cfg api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &cfg)
+	cfg.Enabled = false
+	h.call("PUT", "/v1/cloud/config", h.admin, cfg, &cfg)
+	if res, body := h.do("POST", "/v1/machine/lease", mtok, api.LeaseRequest{Budget: api.BudgetUpdate{CPUs: 4, Memory: "12GiB"}, WaitMs: 200,
+		Running: []string{l.JobID}}); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("a cloud worker took a new job while overflow is off: %d %s", res.StatusCode, body)
+	}
+	h.tick()
+	if _, ok := h.fake.Live()[name]; !ok {
+		t.Fatal("a worker running a job was deleted")
+	}
+	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, mtok, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
+	h.tick()
+	if _, ok := h.fake.Live()[name]; ok {
+		t.Fatal("the worker was not deleted once its job ended")
+	}
+}
+
+// A VM the provider reports failed is deleted only once its machine runs no job (the lease
+// times out, or the job ends); until then it drains.
+func TestCloudFailedVMWithLease(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	name, mtok, l := h.joinedBusy()
+	h.fake.Set(name, cloud.StateFailed, nil)
+	st := h.tick()
+	if _, ok := h.fake.Live()[name]; !ok || len(live(st)) != 1 || live(st)[0].State != api.WorkerDraining {
+		t.Fatalf("a failed VM with a running job: %+v", st.Workers)
+	}
+	h.call("POST", "/v1/jobs/"+l.JobID+"/attempt/report?lease="+l.LeaseID, mtok, api.Report{State: api.StatePassed, ExitCode: new(int)}, nil)
+	h.tick()
+	if _, ok := h.fake.Live()[name]; ok {
+		t.Fatal("the failed VM was not deleted once its job ended")
+	}
+}
+
+// A delete the provider refuses leaves the worker counted: with max_workers 1, no second worker
+// starts beside it, and status says why.
+func TestCloudFailedDeleteHoldsStarts(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{Enabled: true, MaxWorkers: 1, Providers: []api.CloudProvider{{Name: "fake1", Kind: cloudtest.Kind, Credential: "cred-" + t.Name()}}})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	name := live(h.tick())[0].Name
+	h.fake.FailDestroy(errors.New("provider says no"))
+	h.clk.Add(cloud.DefaultBootTimeout + time.Minute) // never joins: given up
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	st := h.tick()
+	h.clk.Add(10 * time.Minute)
+	st = h.tick()
+	if n := len(h.fake.Live()); n != 1 {
+		t.Fatalf("%d VMs with max_workers 1 after a refused delete", n)
+	}
+	if len(live(st)) != 1 || live(st)[0].Name != name || !strings.Contains(strings.Join(st.Notes, "\n"), "provider says no") {
+		t.Fatalf("a refused delete: %+v", st)
+	}
+	h.fake.FailDestroy(nil)
+	h.tick()
+	if _, ok := h.fake.Live()[name]; ok {
+		t.Fatal("the delete was not tried again")
+	}
+}
+
+// A worker the loop gave up on gets no machine with its join code.
+func TestCloudLateJoinRefused(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	name := live(h.tick())[0].Name
+	script, _ := h.fake.Script(name)
+	h.clk.Add(cloud.DefaultBootTimeout + time.Minute)
+	h.tick()
+	code := codeRE.FindStringSubmatch(script)[1]
+	h.fail("POST", "/v1/machines/join", "", api.JoinRequest{Code: code, Name: name, Budget: api.Budget{CPUs: 4, Memory: "12GiB"},
+		Platform: "linux/amd64", Version: "test"}, api.CodeInviteInvalid)
+}
+
+// A provider with a worker cannot be removed or moved to another account; once it has none it
+// can. A credential is kept only for the same endpoint.
+func TestCloudProviderInUse(t *testing.T) {
+	h := newCloudHarness(t, api.CloudConfig{})
+	h.submit(1, api.Cost{CPUs: 1, Memory: "1GiB"})
+	h.tick()
+	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, api.CodeConflict)
+	h.fail("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{{Name: "fake1", Kind: "ubicloud",
+		Ubicloud: &api.UbicloudConfig{ProjectID: "pjother"}}}}, api.CodeConflict)
+	h.clk.Add(cloud.DefaultBootTimeout + time.Minute)
+	h.tick() // never joined: deleted
+	var got api.CloudConfig
+	h.call("PUT", "/v1/cloud/config", h.admin, api.CloudConfig{Providers: []api.CloudProvider{}}, &got)
+
+	u := api.CloudConfig{Providers: []api.CloudProvider{{Name: "u", Kind: "ubicloud", Credential: "tok", Ubicloud: &api.UbicloudConfig{ProjectID: "pj1"}}}}
+	h.call("PUT", "/v1/cloud/config", h.admin, u, &got)
+	u.Providers[0].Credential = ""
+	u.Providers[0].Ubicloud.APIURL = "https://elsewhere.example.com"
+	h.call("PUT", "/v1/cloud/config", h.admin, u, &got)
+	if got.Providers[0].CredentialSet {
+		t.Fatal("the credential was kept for another endpoint")
+	}
+	u.Providers[0].Ubicloud.APIURL = "http://elsewhere.example.com"
+	h.fail("PUT", "/v1/cloud/config", h.admin, u, api.CodeBadRequest)
+}

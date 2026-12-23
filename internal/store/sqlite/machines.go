@@ -219,6 +219,18 @@ func (s *Store) Join(ctx context.Context, org, codeHash string, req api.JoinRequ
 		if err != nil {
 			return err
 		}
+		if worker != "" {
+			// A cloud worker joins only while its record waits for it: one the loop gave up on
+			// (boot timeout, refused, removed) gets no machine token, whatever its code says.
+			var state string
+			err := t.QueryRowContext(ctx, `SELECT coalesce(json_extract(body, '$.state'), '') FROM cloud_workers WHERE org = ? AND name = ?`, org, worker).Scan(&state)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && state != api.WorkerCreating && state != api.WorkerStarting {
+				return api.E(api.CodeInviteInvalid, "", "cloud worker %s is not waiting to join (it was removed)", worker)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE invites SET used_at = ? WHERE hash = ?`, ms(t.now), codeHash); err != nil {
 			return err
 		}
@@ -234,7 +246,8 @@ func (s *Store) TailnetKey(ctx context.Context, org, codeHash string, max int) e
 		var expires int64
 		var used sql.NullInt64
 		var keys int
-		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, tailnet_keys FROM invites WHERE hash = ? AND org = ?`, codeHash, org).
+		// A cloud worker's code joins over the public listener only: it gets no Tailscale key.
+		err := t.QueryRowContext(ctx, `SELECT expires_at, used_at, tailnet_keys FROM invites WHERE hash = ? AND org = ? AND cloud_worker = ''`, codeHash, org).
 			Scan(&expires, &used, &keys)
 		if errors.Is(err, sql.ErrNoRows) || used.Valid || (err == nil && ms(t.now) >= expires) {
 			return api.E(api.CodeInviteInvalid, "ask an admin for a new join link (machines.invite)", "the join code is unknown, used or expired")

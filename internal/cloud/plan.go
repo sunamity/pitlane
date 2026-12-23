@@ -127,7 +127,14 @@ type LiveWorker struct {
 	Classes   map[string]int // its running jobs per class
 	IdleSince time.Time      // zero while it runs a job, or has not joined
 	Ending    bool           // its provider reclaims it soon
+	// Offline is how long its joined machine has not called in (0: it calls in). An offline
+	// worker is no room for demand; after OfflineRetire it is drained, and deleted once the
+	// server has requeued its jobs.
+	Offline time.Duration
 }
+
+// OfflineRetire is how long a joined worker's agent may stay silent before the worker is retired.
+const OfflineRetire = 5 * time.Minute
 
 // Res is CPU and memory.
 type Res struct {
@@ -198,6 +205,9 @@ func Decide(in Input) Plan {
 	}
 	var cands []Need
 	for _, n := range in.Queue {
+		if limit, ok := in.Limits[n.Class]; n.Class != "" && ok && limit <= 0 {
+			continue // its class is paused: no machine runs it, a new worker would not either
+		}
 		if runnable(n) {
 			cands = append(cands, n)
 		}
@@ -221,7 +231,7 @@ func Decide(in Input) Plan {
 		case api.WorkerCreating, api.WorkerStarting:
 			room = append(room, &bin{labels: w.Labels, free: Res{w.CPUs, w.Mem}})
 		case api.WorkerJoined:
-			if !w.Ending {
+			if !w.Ending && w.Offline == 0 {
 				room = append(room, &bin{labels: w.Labels, free: w.Free, classes: maps.Clone(w.Classes)})
 			}
 		}
@@ -255,10 +265,15 @@ func Decide(in Input) Plan {
 			}
 		case w.State == api.WorkerJoined && w.Ending:
 			plan.Drain = append(plan.Drain, Remove{w.Name, "the provider reclaims it"})
+		case w.State == api.WorkerJoined && w.Offline >= OfflineRetire:
+			plan.Drain = append(plan.Drain, Remove{w.Name, fmt.Sprintf("its agent has not called in for %s", w.Offline.Round(time.Second))})
 		case w.State == api.WorkerJoined && w.Jobs == 0 && !w.IdleSince.IsZero() &&
 			in.Now.Sub(w.IdleSince) >= idle && in.Now.Sub(w.Created) >= in.Policy.MinLifetime:
 			wanted := false
 			for _, n := range demand {
+				if w.Offline > 0 {
+					break
+				}
 				if hasAll(w.Labels, n.Requires) && (Res{w.CPUs, w.Mem}).fits(n) {
 					wanted = true
 				}
@@ -333,6 +348,11 @@ func Decide(in Input) Plan {
 			} else {
 				left = append(left, n)
 			}
+		}
+		if len(packed) == 0 { // nothing fits a new worker after all: never start one empty
+			notes = append(notes, fmt.Sprintf("%s: no new worker could take it", rest[0].ID))
+			rest = rest[1:]
+			continue
 		}
 		st := Start{Provider: best.Name, Size: smallest(bestSizes, packed)}
 		cpus[best.Name] += st.Size.CPUs

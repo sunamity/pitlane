@@ -40,6 +40,14 @@ type Fake struct {
 	BakeErr  error
 	BakeHang bool // Bake keeps a bake VM until ctx ends, then deletes it, like a slow real bake
 	Tidies   int  // calls of Tidy
+	destroyErr error // every Destroy fails with it while set (FailDestroy)
+}
+
+// FailDestroy makes every Destroy fail with err from now on; nil ends that.
+func (f *Fake) FailDestroy(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.destroyErr = err
 }
 
 var (
@@ -114,6 +122,9 @@ func (f *Fake) List(ctx context.Context) ([]cloud.Worker, error) {
 func (f *Fake) Destroy(ctx context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.destroyErr != nil {
+		return f.destroyErr
+	}
 	delete(f.workers, id)
 	return nil
 }

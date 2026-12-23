@@ -420,10 +420,14 @@ func (s *State) everFits(m *Machine, j Job) bool {
 	return m.State == Active && m.Online && s.may(m, j) && fitsIn(s.capacity(m), j.Need)
 }
 
-// may is j.May(m), and for a provisioned machine also that j is an overflow job.
+// may is j.May(m), and for a provisioned machine also that j is an overflow job: with overflow
+// off (OverflowAfter 0) a provisioned machine takes no new job, it only finishes its own.
 func (s *State) may(m *Machine, j Job) bool {
-	if !j.May(m) || !m.Provisioned || s.Policy.OverflowAfter <= 0 {
+	if !m.Provisioned {
 		return j.May(m)
+	}
+	if !j.May(m) || s.Policy.OverflowAfter <= 0 {
+		return false
 	}
 	_, ok := s.Overflow()[j.ID]
 	return ok

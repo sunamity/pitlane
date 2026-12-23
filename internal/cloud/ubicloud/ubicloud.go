@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -108,6 +109,9 @@ func New(cfg cloud.Config) (cloud.Provider, error) {
 		location: cmp.Or(u.Location, DefaultLocation), bootImage: cmp.Or(u.BootImage, DefaultBootImage),
 		image: cmp.Or(u.MachineImage, DefaultImage), bake: u.Bake == nil || *u.Bake, prefix: cfg.Prefix, http: cfg.HTTP,
 		Poll: 15 * time.Second}
+	if err := checkAPIURL(c.api); err != nil {
+		return nil, err
+	}
 	if !validName.MatchString(c.image) {
 		return nil, fmt.Errorf("ubicloud: machine_image %q: want lowercase letters, digits and -", c.image)
 	}
@@ -122,6 +126,22 @@ func New(cfg cloud.Config) (cloud.Provider, error) {
 	}
 	c.pubKey = sshEd25519(pub)
 	return c, nil
+}
+
+// checkAPIURL accepts https, and plain http only to this host (a test's fake): the token goes
+// in every request.
+func checkAPIURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("ubicloud: api_url %q is not a URL", raw)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return fmt.Errorf("ubicloud: api_url %q: want https (plain http only to localhost)", raw)
 }
 
 // sshEd25519 is pub in the authorized_keys format.

@@ -524,6 +524,7 @@ func TestHoldBaseOverProvisioned(t *testing.T) {
 	cloud.Warm = map[string]bool{"p": true}
 	p := plain
 	p.HoldMax = 15 * time.Second
+	p.OverflowAfter = 30 * time.Minute
 	s := state(p, []Machine{base, cloud}, qj("a", 0, 1, res(2, 2)))
 	if got := pickID(t, s, "cloud"); got != "" {
 		t.Fatalf("cloud worker takes a job a waiting base machine takes: %s", got)
@@ -593,9 +594,16 @@ func TestOverflow(t *testing.T) {
 	if got := pickID(t, state(p, []Machine{unknown, cloud}, old), "cloud"); got != "a" {
 		t.Fatalf("the cloud worker did not take a job that waited past the threshold: %s", got)
 	}
-	// Off (no cloud workers configured): nothing is overflow.
+	// Off (no cloud workers configured): nothing is overflow, and a cloud worker still there
+	// takes no new job, not even one only it could run.
 	if ov := state(plain, []Machine{late, cloud}, a).Overflow(); ov != nil {
 		t.Fatalf("overflow while off: %v", ov)
+	}
+	if got := pickID(t, state(plain, []Machine{late, cloud}, a), "cloud"); got != "" {
+		t.Fatalf("a cloud worker took a job while overflow is off: %s", got)
+	}
+	if got := pickID(t, state(plain, []Machine{mach("base", 4, 8), cloud}, c), "cloud"); got != "" {
+		t.Fatalf("a cloud worker took a job only it could run while overflow is off: %s", got)
 	}
 }
 

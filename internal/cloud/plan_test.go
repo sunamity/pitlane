@@ -163,6 +163,12 @@ func TestDecideClassLimit(t *testing.T) {
 	if p := Decide(in); len(p.Start) != 1 {
 		t.Fatalf("a worker at its class limit counted as room: %+v", p)
 	}
+	// A paused class (limit 0) runs nowhere: no worker starts for it, empty or not.
+	in.Workers, in.Queue = nil, q
+	in.Limits = map[string]int{"e2e": 0}
+	if p := Decide(in); len(p.Start) != 0 {
+		t.Fatalf("workers started for a paused class: %+v", p.Start)
+	}
 }
 
 // max_cpus: a worker that would pass it is not asked for; a smaller size that fits is.
@@ -243,5 +249,22 @@ func TestScripts(t *testing.T) {
 		if len(s) > 2000 {
 			t.Fatalf("script of %d bytes is past Ubicloud's 2000:\n%s", len(s), s)
 		}
+	}
+}
+
+// A worker whose agent stopped calling in is no room, and is retired after OfflineRetire.
+func TestDecideOffline(t *testing.T) {
+	in := input(job("a", 1, 1))
+	w := LiveWorker{Name: "w1", Provider: "ubi", State: api.WorkerJoined, CPUs: 8, Mem: 30 * gib, Labels: []string{"cloud", "ubi"},
+		Created: t0.Add(-time.Hour), Free: Res{8, 30 * gib}, IdleSince: t0.Add(-time.Hour), Offline: 3 * time.Minute}
+	in.Workers = []LiveWorker{w}
+	p := Decide(in)
+	if len(p.Start) != 1 {
+		t.Fatalf("an offline worker counted as room: %+v", p)
+	}
+	in.Workers[0].Offline = OfflineRetire
+	in.Queue = nil
+	if p := Decide(in); len(p.Drain) != 1 || !strings.Contains(p.Drain[0].Reason, "has not called in") {
+		t.Fatalf("an offline worker past OfflineRetire is not retired: %+v", p)
 	}
 }

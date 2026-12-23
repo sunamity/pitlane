@@ -66,6 +66,7 @@ type cloudState struct {
 	every     time.Duration
 	actions   []api.CloudAction
 	tidied    map[string]bool // providers whose own resources Tidy deleted while off
+	vms       map[string]int  // provider -> this server's VMs there at its last listing
 	quietTill time.Time       // off and nothing left: the next reconcile then
 	// life ends when the server stops (stop): background work such as a bake runs under it, so
 	// shutdown does not wait for it.
@@ -109,7 +110,7 @@ func newCloudState(dataDir string) (*cloudState, error) {
 	life, stop := context.WithCancel(context.Background())
 	return &cloudState{gcm: gcm, prefix: "pitlane-" + hex.EncodeToString(sum[:3]) + "-",
 		conns: map[string]cloudConn{}, backoff: map[string]backoff{}, bakes: map[string]*bake{}, images: map[string]readyImage{},
-		tidied: map[string]bool{}, every: cloudEvery, life: life, stop: stop}, nil
+		tidied: map[string]bool{}, vms: map[string]int{}, every: cloudEvery, life: life, stop: stop}, nil
 }
 
 // seal encrypts a credential for org's provider; open reverses it.
@@ -193,8 +194,10 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 		p.CredentialSet = false
 		if p.Credential == "" {
 			for _, o := range old.Providers {
-				if o.Name == p.Name && o.Kind == p.Kind {
-					p.Credential = o.Credential // write-only: an empty one keeps the stored one
+				// Write-only: an empty one keeps the stored one, but only for the same endpoint:
+				// a token is never sent anywhere but where it was put for.
+				if o.Name == p.Name && o.Kind == p.Kind && endpoint(o) == endpoint(*p) {
+					p.Credential = o.Credential
 				}
 			}
 		} else if p.Credential, err = s.cloud.seal(org, p.Name, strings.TrimSpace(p.Credential)); err != nil {
@@ -204,10 +207,55 @@ func (s *Server) cloudConfigPut(c *call) (any, error) {
 	if in.Providers == nil {
 		in.Providers = []api.CloudProvider{}
 	}
+	if err := s.keepsInUse(ctx, org, old, in); err != nil {
+		return nil, err
+	}
 	if err := s.store.PutCloudConfig(ctx, org, in, c.p.Name); err != nil {
 		return nil, err
 	}
 	return redact(in), nil
+}
+
+// endpoint is where a provider's credential is sent.
+func endpoint(p api.CloudProvider) string {
+	if p.Ubicloud != nil {
+		return cmp.Or(strings.TrimRight(p.Ubicloud.APIURL, "/"), ubicloud.DefaultAPIURL)
+	}
+	return ""
+}
+
+// keepsInUse refuses a config that removes a provider, or changes its kind or account settings,
+// while it still has workers, VMs or a bake there: the loop deletes those with the provider's
+// settings and credential, and without them they would run on, billed, unseen.
+func (s *Server) keepsInUse(ctx context.Context, org string, old, in api.CloudConfig) error {
+	ws, err := s.store.CloudWorkers(ctx, org)
+	if err != nil {
+		return err
+	}
+	for _, o := range old.Providers {
+		s.cloud.mu.Lock()
+		vms := s.cloud.vms[o.Name]
+		b := s.cloud.bakes[o.Name]
+		baking := b != nil && b.running
+		s.cloud.mu.Unlock()
+		workers := 0
+		for _, w := range ws {
+			if w.Provider == o.Name && w.State != api.WorkerGone {
+				workers++
+			}
+		}
+		if vms == 0 && workers == 0 && !baking {
+			continue
+		}
+		i := slices.IndexFunc(in.Providers, func(p api.CloudProvider) bool { return p.Name == o.Name })
+		if i >= 0 && in.Providers[i].Kind == o.Kind && reflect.DeepEqual(in.Providers[i].Ubicloud, o.Ubicloud) {
+			continue
+		}
+		return api.E(api.CodeConflict, "turn cloud overflow off, wait until cloud.status shows no worker or bake there, then change it",
+			"provider %s still has %d worker(s), %d VM(s)%s: removing it or changing its kind or account settings now would leave them running unmanaged",
+			o.Name, workers, vms, map[bool]string{true: " and a bake", false: ""}[baking])
+	}
+	return nil
 }
 
 func (s *Server) cloudStatus(c *call) (any, error) {
@@ -323,11 +371,9 @@ func (s *Server) cloudWorkerRemove(c *call) (any, error) {
 				if err != nil {
 					return nil, api.E(api.CodeBadRequest, "", "provider %s: %v", p.Name, err)
 				}
-				byWorker, err := s.machinesByWorker(ctx, org)
-				if err != nil {
-					return nil, err
-				}
-				if err := s.removeWorker(ctx, org, conn, byWorker, w, "removed by "+c.p.Name); err != nil {
+				// Without force a busy worker drains and goes once its jobs end; with it, its
+				// jobs are stopped and requeued.
+				if _, _, err := s.retire(ctx, org, conn, w, "removed by "+c.p.Name, in.Force); err != nil {
 					return nil, err
 				}
 				return s.cloudStatusOf(ctx, org)
@@ -466,6 +512,18 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	// Reconcile the records with the providers and the machines.
 	known := map[string]bool{}
 	var live []api.CloudWorker
+	// stuck is set when a worker or VM that should go could not be deleted: it still runs and
+	// costs, so nothing new starts this pass.
+	stuck := false
+	retireLive := func(lp *liveProvider, w api.CloudWorker, why string) {
+		w, gone, err := s.retire(ctx, org, lp.conn, w, why, false)
+		if err != nil {
+			notes, stuck = append(notes, err.Error()), true
+		}
+		if !gone {
+			live = append(live, w)
+		}
+	}
 	for _, w := range ws {
 		if w.State == api.WorkerGone {
 			continue
@@ -492,7 +550,7 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			s.goneWorker(ctx, org, w, "gone at the provider")
 			continue
 		case exists && vm.State == cloud.StateFailed:
-			s.removeWorker(ctx, org, lp.conn, byWorker, w, "failed at the provider")
+			retireLive(lp, w, "failed at the provider")
 			s.backoffProvider(w.Provider, now, "worker "+w.Name+" failed at the provider")
 			continue
 		}
@@ -509,11 +567,11 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			ev = &api.Event{Type: api.EvCloudWorkerJoined, Actor: cloudActor, Machine: m.Name,
 				Data: map[string]any{"provider": w.Provider, "size": w.Size, "boot_s": w.BootS, "image": w.Image}}
 		case w.State == api.WorkerStarting && now.Sub(w.CreatedAt) > lp.pol.BootTimeout:
-			s.removeWorker(ctx, org, lp.conn, byWorker, w, fmt.Sprintf("did not join within %s", lp.pol.BootTimeout))
+			retireLive(lp, w, fmt.Sprintf("did not join within %s", lp.pol.BootTimeout))
 			s.backoffProvider(w.Provider, now, "worker "+w.Name+" did not join")
 			continue
 		case (w.State == api.WorkerJoined || w.State == api.WorkerDraining) && !joined:
-			s.removeWorker(ctx, org, lp.conn, byWorker, w, "its machine was removed")
+			retireLive(lp, w, "its machine was removed")
 			continue
 		}
 		if joined {
@@ -546,18 +604,43 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 			if known[name] || baking && strings.HasPrefix(name, s.cloud.prefix+cloud.BakeTag) || vm.State == cloud.StateGone {
 				continue
 			}
-			if m, ok := byWorker[name]; ok && len(m.Jobs) > 0 {
-				notes = append(notes, fmt.Sprintf("VM %s has no worker record but runs jobs: left until they end", name))
-				continue
+			if m, ok := byWorker[name]; ok {
+				// Its machine joined: drained first, and left until what it runs has ended.
+				if busy, err := s.drainedBusy(ctx, org, m); err != nil || busy {
+					if err != nil {
+						notes = append(notes, err.Error())
+					} else {
+						notes = append(notes, fmt.Sprintf("VM %s has no worker record but runs jobs: left until they end", name))
+					}
+					stuck = true
+					continue
+				}
 			}
 			if err := lp.conn.Destroy(ctx, vm.ID); err != nil {
-				notes = append(notes, fmt.Sprintf("deleting orphan %s: %v", name, err))
+				notes, stuck = append(notes, fmt.Sprintf("deleting orphan %s: %v", name, err)), true
 				continue
 			}
+			s.dropMachine(ctx, org, name, byWorker)
 			delete(lp.vms, name)
 			s.act(fmt.Sprintf("deleted VM %s on %s: no worker record owns it", name, lp.cfg.Name))
 		}
 	}
+	// What each provider still has: live workers' VMs and orphans not deleted (keepsInUse).
+	liveNames := map[string]bool{}
+	for _, w := range live {
+		liveNames[w.Name] = true
+	}
+	s.cloud.mu.Lock()
+	for _, lp := range provs {
+		n := 0
+		for name, vm := range lp.vms {
+			if vm.State != cloud.StateGone && (liveNames[name] || !known[name]) {
+				n++
+			}
+		}
+		s.cloud.vms[lp.cfg.Name] = n
+	}
+	s.cloud.mu.Unlock()
 	if off {
 		return s.cloudOff(ctx, org, provs, live, byWorker, notes, now)
 	}
@@ -607,6 +690,9 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 		if m, ok := byWorker[w.Name]; ok {
 			lw.Jobs, lw.Free = len(m.Jobs), cloud.Res{CPUs: m.FreeCPUs, Mem: m.FreeMem}
 			lw.Labels = m.Labels
+			if silent := now.Sub(m.LastSeen); silent >= store.OnlineWindow {
+				lw.Offline, lw.Free = silent, cloud.Res{}
+			}
 			for _, id := range m.Jobs {
 				if c := classOf[id]; c != "" {
 					if lw.Classes == nil {
@@ -649,8 +735,20 @@ func (s *Server) cloudTick(ctx context.Context, org string) error {
 	for _, d := range plan.Delete {
 		w := byName[d.Name]
 		if lp := provs[w.Provider]; lp != nil {
-			s.removeWorker(ctx, org, lp.conn, byWorker, w, cmp.Or(w.Reason, d.Reason))
+			if _, gone, err := s.retire(ctx, org, lp.conn, w, cmp.Or(w.Reason, d.Reason), false); err != nil || !gone {
+				if err != nil {
+					notes = append(notes, err.Error())
+				}
+				stuck = true
+			}
 		}
+	}
+	if stuck && len(plan.Start) > 0 {
+		// A worker that should be gone still runs: starting another could pass max_workers or
+		// max_cpus. The next pass tries the delete again.
+		notes = append(notes, fmt.Sprintf("not starting %d worker(s) while a worker or VM that should go is still there", len(plan.Start)))
+		plan.Start = nil
+		plan.Why += " (held: a delete is pending)"
 	}
 	for _, st := range plan.Start {
 		if err := s.startWorker(ctx, org, provs[st.Provider], st, in.Queue, release); err != nil {
@@ -800,17 +898,73 @@ func (s *Server) startWorker(ctx context.Context, org string, lp *liveProvider, 
 		Data: map[string]any{"worker": w.Name, "provider": w.Provider, "size": w.Size, "image": img, "jobs": st.Jobs}})
 }
 
-// removeWorker deletes a worker's VM, then its machine (requeueing what still ran there), and
-// records it gone.
-func (s *Server) removeWorker(ctx context.Context, org string, conn cloud.Provider, byWorker map[string]api.Machine, w api.CloudWorker, why string) error {
+// retire removes a worker without cutting off a job. Its machine is drained first, so it takes
+// no new job, and then looked up afresh: while it still runs a job the worker stays, draining,
+// and the loop deletes it once the job ends. Otherwise its VM is deleted, then its machine, and
+// the worker is recorded gone. force (an operator's remove) deletes even with jobs running:
+// those are requeued. gone is false while the worker stays; a failed delete is an error and
+// leaves the worker counted against the caps, to be tried again.
+func (s *Server) retire(ctx context.Context, org string, conn cloud.Provider, w api.CloudWorker, why string, force bool) (api.CloudWorker, bool, error) {
+	if !force {
+		if w.State == api.WorkerCreating || w.State == api.WorkerStarting {
+			// Not waiting to join any more: from now its code gets no machine (Join).
+			w.State, w.Reason = api.WorkerDraining, why
+			if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
+				return w, false, err
+			}
+		}
+		byWorker, err := s.machinesByWorker(ctx, org)
+		if err != nil {
+			return w, false, err
+		}
+		if m, ok := byWorker[w.Name]; ok {
+			busy, err := s.drainedBusy(ctx, org, m)
+			if err != nil {
+				return w, false, err
+			}
+			if busy {
+				if w.State != api.WorkerDraining || w.Reason != why {
+					w.State, w.Reason = api.WorkerDraining, why
+					if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
+						return w, false, err
+					}
+				}
+				return w, false, nil
+			}
+		}
+	}
 	if w.ID != "" {
 		if err := conn.Destroy(ctx, w.ID); err != nil {
-			return fmt.Errorf("deleting %s: %w", w.Name, err)
+			return w, false, fmt.Errorf("deleting %s: %w", w.Name, err)
 		}
 		s.act(fmt.Sprintf("deleted worker %s on %s: %s", w.Name, w.Provider, why))
 	}
+	byWorker, err := s.machinesByWorker(ctx, org)
+	if err != nil {
+		return w, false, err
+	}
 	s.dropMachine(ctx, org, w.Name, byWorker)
-	return s.goneWorker(ctx, org, w, why)
+	return w, true, s.goneWorker(ctx, org, w, why)
+}
+
+// drainedBusy drains machine m (it takes no new job from then on) and reports whether it still
+// runs a job, read afresh after the drain.
+func (s *Server) drainedBusy(ctx context.Context, org string, m api.Machine) (bool, error) {
+	if m.State != sched.Draining {
+		if _, err := s.store.SetMachineState(ctx, org, m.Name, sched.Draining, cloudActor); err != nil {
+			return false, fmt.Errorf("draining %s: %w", m.Name, err)
+		}
+	}
+	ms, err := s.store.Machines(ctx, org)
+	if err != nil {
+		return false, err
+	}
+	for _, x := range ms {
+		if x.Name == m.Name {
+			return len(x.Jobs) > 0, nil
+		}
+	}
+	return false, nil
 }
 
 const offWhy = "off (cloud.config_put enabled: true turns it on)"
@@ -822,28 +976,16 @@ func (s *Server) cloudOff(ctx context.Context, org string, provs map[string]*liv
 	left := 0
 	for _, w := range live {
 		lp := provs[w.Provider]
-		m, joined := byWorker[w.Name]
-		switch {
-		case lp == nil:
+		if lp == nil {
 			left++
-		case joined && len(m.Jobs) > 0:
-			left++
-			if w.State == api.WorkerDraining {
-				continue
-			}
-			if _, err := s.store.SetMachineState(ctx, org, m.Name, sched.Draining, cloudActor); err != nil {
-				notes = append(notes, fmt.Sprintf("draining %s: %v", w.Name, err))
-				continue
-			}
-			w.State, w.Reason = api.WorkerDraining, "cloud overflow is off"
-			if err := s.store.PutCloudWorker(ctx, org, w, nil); err != nil {
-				return err
-			}
-		default:
-			if err := s.removeWorker(ctx, org, lp.conn, byWorker, w, "cloud overflow is off"); err != nil {
+			continue
+		}
+		// Drained, deleted once what it runs has ended.
+		if _, gone, err := s.retire(ctx, org, lp.conn, w, "cloud overflow is off", false); err != nil || !gone {
+			if err != nil {
 				notes = append(notes, err.Error())
-				left++
 			}
+			left++
 		}
 	}
 	if left > 0 {
