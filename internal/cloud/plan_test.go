@@ -363,7 +363,7 @@ func TestWarmScript(t *testing.T) {
 		"--name pitlane-3fa9c2-bake-abc123", "--label cloud --label ubicloud-de",
 		"\n/usr/local/bin/pitlane agent --once\n",
 		"rm -rf /var/log/journal/* /root/.config/pitlane ", "/root/.pitlane/agent/jobs",
-		"docker ps -aq | xargs -r docker rm -f", "docker volume ls -qf label=dev.pitlane.job | xargs -r docker volume rm",
+		"docker ps -aq | xargs -r docker rm -fv", "docker volume ls -qf label=dev.pitlane.job | xargs -r docker volume rm",
 		"journalctl --rotate --vacuum-time=1s", "/var/log/pitlane*", "/var/lib/cloud/instance*",
 		"cloud-init clean --logs --machine-id", ": >/etc/machine-id",
 		"docker volume ls -qf label=dev.pitlane.mirror | xargs -r docker volume rm",
@@ -388,7 +388,7 @@ func TestWarmScript(t *testing.T) {
 		t.Fatal("cleanup before the job")
 	}
 	// The scan, then the trim, are the last steps: after all cleanup, right before BakeDone.
-	if scan := warmScan("", warmDropped(false)); !strings.HasSuffix(s, scan+"sync\nfstrim -v /\n"+bakeEnd) {
+	if scan := warmScan("", warmDropped(false)); !strings.HasSuffix(s, scan+warmTrim+bakeEnd) {
 		t.Fatalf("the scan and the trim are not the last steps before BakeDone:\n%s", s)
 	}
 	// keep_mirror keeps the mirror: neither removed nor scanned for.

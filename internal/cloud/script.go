@@ -133,7 +133,7 @@ trap '{ tail -n 25 ` + bootLog + `; echo ` + BakeFailed + `; } | con' EXIT
 echo pitlane: joining
 ` + joinLine(j, " --no-service") + `set -x
 /usr/local/bin/pitlane agent --once
-docker ps -aq | xargs -r docker rm -f
+docker ps -aq | xargs -r docker rm -fv
 ` + vols + `docker network prune -f
 journalctl --rotate --vacuum-time=1s || true
 rm -rf /var/log/journal/*` + warmRemoved("") + `
@@ -142,9 +142,10 @@ cloud-init clean --logs --machine-id || { cloud-init clean --logs; : >/etc/machi
 }
 
 // warmTrim discards the filesystem's free blocks, once the journal holds the removals, so what
-// was deleted (the mirror's history, the token) is not in the captured disk's unused space. A
-// disk that cannot discard fails the build.
-const warmTrim = "sync\nfstrim -v /\n"
+// was deleted and closed (the mirror's history, the bundle, the token) is not in the captured
+// disk's unused space; it first closes the boot log, deleted but still open. A disk that cannot
+// discard fails the build.
+const warmTrim = "exec >/dev/null 2>&1\nsync\nfstrim / || { echo pitlane: fstrim failed | con; exit 1; }\n"
 
 // warmDropped lists the labels of the volumes a prepared disk must not keep.
 func warmDropped(keepMirror bool) []string {
