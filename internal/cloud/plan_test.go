@@ -1,6 +1,9 @@
 package cloud
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -351,7 +354,7 @@ func TestWarmScript(t *testing.T) {
 	code := "plj_" + strings.Repeat("A", 43)
 	j := Join{Server: "https://pitlane.ci.some-rather-long-domain.example.com:8443", Pin: "sha256//" + strings.Repeat("b", 43) + "=",
 		Code: code, Name: "pitlane-3fa9c2-bake-abc123", CPUs: 2, Mem: 4 * gib, Labels: []string{"cloud", "ubicloud-de", "x86"}}
-	s := WarmScript(j)
+	s := WarmScript(j, false)
 	if len(s) > 2000 {
 		t.Fatalf("script of %d bytes is past Ubicloud's 2000:\n%s", len(s), s)
 	}
@@ -359,10 +362,11 @@ func TestWarmScript(t *testing.T) {
 		"PITLANE_JOIN_CODE=" + api.ShellQuote(code) + " /usr/local/bin/pitlane machine join --no-service --server",
 		"--name pitlane-3fa9c2-bake-abc123", "--label cloud --label ubicloud-de",
 		"\n/usr/local/bin/pitlane agent --once\n",
-		"rm -rf /root/.config/pitlane ", "/root/.pitlane/agent/jobs",
+		"rm -rf /var/log/journal/* /root/.config/pitlane ", "/root/.pitlane/agent/jobs",
 		"docker ps -aq | xargs -r docker rm -f", "docker volume ls -qf label=dev.pitlane.job | xargs -r docker volume rm",
-		"journalctl --rotate --vacuum-time=1s", "/var/log/pitlane*", "/var/lib/cloud/instances",
+		"journalctl --rotate --vacuum-time=1s", "/var/log/pitlane*", "/var/lib/cloud/instance*",
 		"cloud-init clean --logs --machine-id", ": >/etc/machine-id",
+		"docker volume ls -qf label=dev.pitlane.mirror | xargs -r docker volume rm",
 		"echo " + BakeFailed, "printf '\\n%s\\n' " + BakeDone + " | con\npoweroff\n",
 	} {
 		if !strings.Contains(s, want) {
@@ -380,8 +384,97 @@ func TestWarmScript(t *testing.T) {
 	if strings.Count(s, code) != 1 || strings.Index(s, "set -x") < join || strings.Contains(s[:join], "set -x") || strings.Contains(s, "-eux") {
 		t.Fatalf("the join code may be traced:\n%s", s)
 	}
-	if strings.Index(s, "pitlane agent --once") > strings.Index(s, "rm -rf /root/.config/pitlane") {
+	if strings.Index(s, "pitlane agent --once") > strings.Index(s, "/root/.config/pitlane") {
 		t.Fatal("cleanup before the job")
+	}
+	// The scan is the last step: after all cleanup, right before BakeDone.
+	if scan := warmScan("", warmDropped(false)); !strings.HasSuffix(s, scan+bakeEnd) {
+		t.Fatalf("the scan is not the last step before BakeDone:\n%s", s)
+	}
+	// keep_mirror keeps the mirror: neither removed nor scanned for.
+	if k := WarmScript(j, true); strings.Contains(k, api.LabelMirror) || len(k) > 2000 {
+		t.Fatalf("warm script with keep_mirror (%d bytes):\n%s", len(k), k)
+	}
+}
+
+// warmScan fails the build, printing paths and names only, when anything that must not be
+// captured is left, and when Docker cannot be asked.
+func TestWarmScan(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	bin := t.TempDir()
+	// A docker that lists $CTRS for ps, $JOBVOLS and $MIRRORS by label, and fails with $FAIL.
+	stub := `#!/bin/sh
+[ -z "$FAIL" ] || exit 1
+case "$*" in
+"ps -aq") echo $CTRS ;;
+*label=dev.pitlane.job) echo $JOBVOLS ;;
+*label=dev.pitlane.mirror) echo $MIRRORS ;;
+*) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "plm_must-never-print"
+	// run plants files ("@" at the end: a dangling link) under a new root, runs the scan, and
+	// returns its output with the root cut out; "clean" says it passed.
+	run := func(t *testing.T, keepMirror bool, plant string, env ...string) string {
+		root := t.TempDir()
+		if plant != "" {
+			f := filepath.Join(root, strings.TrimSuffix(plant, "@"))
+			err := os.MkdirAll(filepath.Dir(f), 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(plant, "@") {
+				err = os.Symlink(filepath.Join(root, "nowhere"), f)
+			} else {
+				err = os.WriteFile(f, []byte("token: "+secret+"\n"), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("sh", "-c", "set -eu\ncon() { cat; }\n"+warmScan(root, warmDropped(keepMirror))+"echo clean\n")
+		cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin"}, env...)
+		out, _ := cmd.CombinedOutput()
+		if strings.Contains(string(out), secret) {
+			t.Fatalf("the scan printed what a file holds: %s", out)
+		}
+		return strings.ReplaceAll(string(out), root, "")
+	}
+	const left = "pitlane: left on disk: "
+	for _, c := range []struct {
+		keep       bool
+		plant, env string
+		want       string
+	}{
+		{want: "clean\n"},
+		{plant: "/root/.config/pitlane/agent.yaml", want: left + "/root/.config/pitlane\n"},
+		{plant: "/root/.pitlane/agent/jobs/j1/env", want: left + "/root/.pitlane/agent/jobs\n"},
+		{plant: "/root/.pitlane/agent/probe/x", want: left + "/root/.pitlane/agent/probe\n"},
+		{plant: "/root/.pitlane/agent/image-web.tar", want: left + "/root/.pitlane/agent/image-web.tar\n"},
+		{plant: "/var/log/pitlane-boot.log", want: left + "/var/log/pitlane-boot.log\n"},
+		{plant: "/var/lib/cloud/instance@", want: left + "/var/lib/cloud/instance\n"},
+		{plant: "/var/lib/cloud/instances/i-1/user-data.txt", want: left + "/var/lib/cloud/instances\n"},
+		{plant: "/var/log/cloud-init-output.log", want: left + "/var/log/cloud-init-output.log\n"},
+		{plant: "/var/lib/cloud/seed/nocloud/user-data", want: left + "/var/lib/cloud/seed/nocloud/user-data\n"},
+		{plant: "/root/.docker/config.json", want: left + "/root/.docker/config.json\n"},
+		{env: "CTRS=c0ffee", want: left + "c0ffee\n"},
+		{env: "JOBVOLS=pitlane-ws-j1", want: left + "pitlane-ws-j1\n"},
+		{env: "MIRRORS=pitlane-git-o-p", want: left + "pitlane-git-o-p\n"},
+		{keep: true, env: "MIRRORS=pitlane-git-o-p", want: "clean\n"},
+		{keep: true, env: "FAIL=1", want: left + "(docker failed)\n"},
+	} {
+		var env []string
+		if c.env != "" {
+			env = []string{c.env}
+		}
+		if out := run(t, c.keep, c.plant, env...); out != c.want {
+			t.Errorf("keep %v, %s%s: %q, want %q", c.keep, c.plant, c.env, out, c.want)
+		}
 	}
 }
 

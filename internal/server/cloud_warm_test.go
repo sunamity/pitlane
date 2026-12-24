@@ -129,7 +129,9 @@ func TestCloudWarmBuild(t *testing.T) {
 	}
 	<-reached
 	script, image := h.fake.Script(b.Name)
-	if image != "img@v1.2.3" || !strings.Contains(script, "pitlane agent --once") || !strings.Contains(script, "--name "+b.Name) {
+	// Without keep_mirror the git mirror is removed, and scanned for, before the capture.
+	if image != "img@v1.2.3" || !strings.Contains(script, "pitlane agent --once") || !strings.Contains(script, "--name "+b.Name) ||
+		!strings.Contains(script, "label="+api.LabelMirror) {
 		t.Fatalf("VM from %q with script:\n%s", image, script)
 	}
 	// It joins only as its record's machine; the code is not used up by a refused join.

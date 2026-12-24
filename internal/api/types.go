@@ -230,10 +230,13 @@ type ProjectSpec struct {
 
 // WarmSpec is a project's warm-up for cloud workers (ProjectSpec.Warm). Scope runs once, as the
 // only job of a machine of its own, at a commit that passed on the trusted ref; what it leaves on
-// that machine's disk (images, caches, the git mirror, the snapshot copy) is what a prepared disk
-// holds. Providers that cannot prepare disks ignore it.
+// that machine's disk (images, caches, the snapshot copy, and the git mirror with KeepMirror) is
+// what a prepared disk holds. Providers that cannot prepare disks ignore it.
 type WarmSpec struct {
 	Scope string `json:"scope" yaml:"scope"`
+	// KeepMirror keeps the git mirror on the disk, so a worker's first checkout fetches only what
+	// is new. Off by default: the mirror holds the history of every commit up to the build's.
+	KeepMirror bool `json:"keep_mirror,omitempty" yaml:"keep_mirror,omitempty"`
 }
 
 type Project struct {
@@ -588,6 +591,10 @@ type JobFilter struct {
 // LabelJob is the container label on what a machine's agent makes for one job (its containers
 // and per-job volumes), the job's id; what outlives a job (mirror, caches, snapshots) lacks it.
 const LabelJob = "dev.pitlane.job"
+
+// LabelMirror is the volume label ("1") on a machine's git mirrors of a project, which hold the
+// history of every commit it ran.
+const LabelMirror = "dev.pitlane.mirror"
 
 type CancelRequest struct {
 	Reason string     `json:"reason,omitempty"`

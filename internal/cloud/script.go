@@ -114,24 +114,74 @@ rm -f ` + bootLog + `
 // It joins as a machine of its own with j's one-time code (Docker, pitlane and the base image are
 // on disk) and runs the agent in the foreground until the server has the result of its one job,
 // the project's warm scope pinned to it (whether it passed is the server's to judge: the capture
-// checks its record). Then it keeps what a worker reuses (Docker images, the git mirror, cache
-// volumes, the snapshot copy) and removes the rest: the agent's config and machine token, the
-// job's workspace, volumes and containers, the logs, and cloud-init's state and the machine id,
-// so a worker booted from the disk runs its own boot script under an identity of its own. It ends
-// as BakeScript does: BakeDone and poweroff, or BakeFailed with its log's last lines when a step
-// failed. The code is never traced.
-func WarmScript(j Join) string {
+// checks its record). Then it keeps what a worker reuses (Docker images, cache volumes, the
+// snapshot copy, and the git mirror with keepMirror) and removes the rest: the agent's config and
+// machine token, the job's workspace, volumes and containers, the git mirror without keepMirror,
+// the logs, and cloud-init's state and the machine id, so a worker booted from the disk runs its
+// own boot script under an identity of its own. Last, warmScan checks that all of it is gone. It
+// ends as BakeScript does: BakeDone and poweroff, or BakeFailed when a step or the scan failed.
+// The code is never traced.
+func WarmScript(j Join, keepMirror bool) string {
+	labels := warmDropped(keepMirror)
+	var vols string
+	for _, l := range labels { // one call each: docker ANDs label filters
+		vols += "docker volume ls -qf label=" + l + " | xargs -r docker volume rm\n"
+	}
 	return scriptHead + `set -eu
 trap '{ tail -n 25 ` + bootLog + `; echo ` + BakeFailed + `; } | con' EXIT
 echo pitlane: joining
 ` + joinLine(j, " --no-service") + `set -x
 /usr/local/bin/pitlane agent --once
-rm -rf /root/.config/pitlane /root/.pitlane/agent/jobs /root/.pitlane/agent/probe /root/.pitlane/agent/image-*.tar
 docker ps -aq | xargs -r docker rm -f
-docker volume ls -qf label=` + api.LabelJob + ` | xargs -r docker volume rm
-docker network prune -f
+` + vols + `docker network prune -f
 journalctl --rotate --vacuum-time=1s || true
-rm -rf /var/log/journal/* /var/log/pitlane* /var/lib/cloud/instances
+rm -rf /var/log/journal/*` + warmRemoved("") + `
 cloud-init clean --logs --machine-id || { cloud-init clean --logs; : >/etc/machine-id; }
-` + bakeEnd
+` + warmScan("", labels) + bakeEnd
+}
+
+// warmDropped lists the labels of the volumes a prepared disk must not keep.
+func warmDropped(keepMirror bool) []string {
+	if keepMirror {
+		return []string{api.LabelJob}
+	}
+	return []string{api.LabelJob, api.LabelMirror}
+}
+
+// warmRemoved lists, under root, what WarmScript removes by path: the agent's config and token
+// and the job's files, its log (which held the join) and cloud-init's user-data. Each starts with
+// a space.
+func warmRemoved(root string) string {
+	return paths(root, "/root/.config/pitlane", "/root/.pitlane/agent/jobs", "/root/.pitlane/agent/probe",
+		"/root/.pitlane/agent/image-*.tar", "/var/log/pitlane*", "/var/lib/cloud/instance*")
+}
+
+// warmAbsent lists what the scan also requires gone, though WarmScript removes it only through
+// cloud-init clean or never has it: cloud-init's logs and seed, and a Docker login.
+func warmAbsent(root string) string {
+	return paths(root, "/var/log/cloud-init*", "/var/lib/cloud/seed/*/user-data", "/root/.docker/config.json")
+}
+
+func paths(root string, ps ...string) (s string) {
+	for _, p := range ps {
+		s += " " + root + p
+	}
+	return s
+}
+
+// warmScan is WarmScript's last check before the capture, of the disk under root ("" in a
+// script; a directory in tests): it fails the build if anything of warmRemoved or warmAbsent, a
+// container, or a volume labelled with one of labels is still there. It prints only paths and
+// volume or container names to the console, never what a file holds; a Docker call that fails
+// fails it too.
+func warmScan(root string, labels []string) string {
+	listed := "docker ps -aq"
+	for _, l := range labels {
+		listed += "&&docker volume ls -qf label=" + l
+	}
+	return `l=
+for p in` + warmRemoved(root) + warmAbsent(root) + `; do [ ! -e "$p" ] && [ ! -L "$p" ] || l="$l $p"; done
+v=$(` + listed + `) || v="(docker failed)"
+[ -z "$l$v" ] || { echo pitlane: left on disk:$l $v | con; exit 1; }
+`
 }
