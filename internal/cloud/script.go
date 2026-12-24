@@ -118,8 +118,9 @@ rm -f ` + bootLog + `
 // snapshot copy, and the git mirror with keepMirror) and removes the rest: the agent's config and
 // machine token, the job's workspace, volumes and containers, the git mirror without keepMirror,
 // the logs, and cloud-init's state and the machine id, so a worker booted from the disk runs its
-// own boot script under an identity of its own. Last, warmScan checks that all of it is gone. It
-// ends as BakeScript does: BakeDone and poweroff, or BakeFailed when a step or the scan failed.
+// own boot script under an identity of its own. Last, warmScan checks that all of it is gone, and
+// warmTrim discards the free blocks it left. It ends as BakeScript does: BakeDone and poweroff,
+// or BakeFailed when a step, the scan or the trim failed.
 // The code is never traced.
 func WarmScript(j Join, keepMirror bool) string {
 	labels := warmDropped(keepMirror)
@@ -137,8 +138,13 @@ docker ps -aq | xargs -r docker rm -f
 journalctl --rotate --vacuum-time=1s || true
 rm -rf /var/log/journal/*` + warmRemoved("") + `
 cloud-init clean --logs --machine-id || { cloud-init clean --logs; : >/etc/machine-id; }
-` + warmScan("", labels) + bakeEnd
+` + warmScan("", labels) + warmTrim + bakeEnd
 }
+
+// warmTrim discards the filesystem's free blocks, once the journal holds the removals, so what
+// was deleted (the mirror's history, the token) is not in the captured disk's unused space. A
+// disk that cannot discard fails the build.
+const warmTrim = "sync\nfstrim -v /\n"
 
 // warmDropped lists the labels of the volumes a prepared disk must not keep.
 func warmDropped(keepMirror bool) []string {

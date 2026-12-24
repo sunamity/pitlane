@@ -387,9 +387,9 @@ func TestWarmScript(t *testing.T) {
 	if strings.Index(s, "pitlane agent --once") > strings.Index(s, "/root/.config/pitlane") {
 		t.Fatal("cleanup before the job")
 	}
-	// The scan is the last step: after all cleanup, right before BakeDone.
-	if scan := warmScan("", warmDropped(false)); !strings.HasSuffix(s, scan+bakeEnd) {
-		t.Fatalf("the scan is not the last step before BakeDone:\n%s", s)
+	// The scan, then the trim, are the last steps: after all cleanup, right before BakeDone.
+	if scan := warmScan("", warmDropped(false)); !strings.HasSuffix(s, scan+"sync\nfstrim -v /\n"+bakeEnd) {
+		t.Fatalf("the scan and the trim are not the last steps before BakeDone:\n%s", s)
 	}
 	// keep_mirror keeps the mirror: neither removed nor scanned for.
 	if k := WarmScript(j, true); strings.Contains(k, api.LabelMirror) || len(k) > 2000 {
