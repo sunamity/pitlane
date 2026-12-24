@@ -34,7 +34,7 @@ const (
 	LabelInstall   = docker.LabelInstall
 	LabelJob       = api.LabelJob
 	LabelProject   = "dev.pitlane.project"
-	LabelMirror    = "dev.pitlane.mirror"
+	LabelMirror    = api.LabelMirror
 	LabelCache     = "dev.pitlane.cache"      // a shared cache volume (kept, pruned when unused)
 	LabelCacheName = "dev.pitlane.cache.name" // a cache volume's name in the project's spec
 )

@@ -36,7 +36,8 @@ jobs:
       - name: go test
         env:
           PITLANE_TEST_DOCKER_HOST: unix:///var/run/docker.sock # a throwaway runner
-        run: go test -race ./...
+        # internal/server takes 6-10 min under -race on a hosted runner: past go test's 10m default
+        run: go test -race -timeout 20m ./...
       - name: cross-build
         env:
           VERSION: ${{ github.sha }}

@@ -32,7 +32,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: go test -race -timeout 20m ./... # as in ci.yml: internal/server nears the 10m default
       - name: shellcheck the installer
         run: for s in sh bash dash; do shellcheck -s "$s" scripts/install.sh scripts/uninstall.sh; done
 

@@ -110,7 +110,7 @@ func (s *Server) startWarm(ctx context.Context, org string, cfg api.CloudConfig,
 	if from == "" {
 		return api.E(api.CodeBadRequest, "", "provider %s has no image of %s: build the release image first (pitlane cloud bake %s)", p.Name, release, p.Name)
 	}
-	scope := proj.Spec.Warm.Scope
+	scope, keepMirror := proj.Spec.Warm.Scope, proj.Spec.Warm.KeepMirror
 	commit, err := s.warmCommit(ctx, org, proj)
 	if err != nil {
 		return err
@@ -157,7 +157,7 @@ func (s *Server) startWarm(ctx context.Context, org string, cfg api.CloudConfig,
 		if err != nil {
 			return "", fmt.Errorf("its join code: %v: %w", err, cloud.ErrRefused) // no provider call yet
 		}
-		return wb.BakeWarm(ctx, cloud.WarmBake{Name: w.Name, From: from, Script: cloud.WarmScript(j), Key: key, Version: version, Started: started,
+		return wb.BakeWarm(ctx, cloud.WarmBake{Name: w.Name, From: from, Script: cloud.WarmScript(j, keepMirror), Key: key, Version: version, Started: started,
 			Capture: func(ctx context.Context) error { return s.warmPassed(ctx, org, b) }})
 	})
 	return nil
