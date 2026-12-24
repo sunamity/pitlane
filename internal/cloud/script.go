@@ -129,7 +129,7 @@ func WarmScript(j Join, keepMirror bool) string {
 		vols += "docker volume ls -qf label=" + l + " | xargs -r docker volume rm\n"
 	}
 	return scriptHead + `set -eu
-trap '{ tail -n 25 ` + bootLog + `; echo ` + BakeFailed + `; } | con' EXIT
+trap '{ tail -n 25 ` + bootLog + ` || :; echo ` + BakeFailed + `; } | con' EXIT
 echo pitlane: joining
 ` + joinLine(j, " --no-service") + `set -x
 /usr/local/bin/pitlane agent --once

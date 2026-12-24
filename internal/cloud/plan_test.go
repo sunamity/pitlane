@@ -367,6 +367,7 @@ func TestWarmScript(t *testing.T) {
 		"journalctl --rotate --vacuum-time=1s", "/var/log/pitlane*", "/var/lib/cloud/instance*",
 		"cloud-init clean --logs --machine-id", ": >/etc/machine-id",
 		"docker volume ls -qf label=dev.pitlane.mirror | xargs -r docker volume rm",
+		"exec >/dev/null 2>&1\nsync\nfstrim / || {",
 		"echo " + BakeFailed, "printf '\\n%s\\n' " + BakeDone + " | con\npoweroff\n",
 	} {
 		if !strings.Contains(s, want) {
@@ -390,6 +391,13 @@ func TestWarmScript(t *testing.T) {
 	// The scan, then the trim, are the last steps: after all cleanup, right before BakeDone.
 	if scan := warmScan("", warmDropped(false)); !strings.HasSuffix(s, scan+warmTrim+bakeEnd) {
 		t.Fatalf("the scan and the trim are not the last steps before BakeDone:\n%s", s)
+	}
+	// A failure after the cleanup removed the log still prints BakeFailed, so the build ends then.
+	trap := s[strings.Index(s, "trap '{"):]
+	trap = trap[:strings.Index(trap, "\n")]
+	out, _ := exec.Command("sh", "-c", "set -eu\ncon() { cat; }\n"+strings.ReplaceAll(trap, bootLog, filepath.Join(t.TempDir(), "gone"))+"\nexit 1\n").CombinedOutput()
+	if !strings.HasSuffix(string(out), BakeFailed+"\n") {
+		t.Fatalf("the trap without its log printed %q", out)
 	}
 	// keep_mirror keeps the mirror: neither removed nor scanned for.
 	if k := WarmScript(j, true); strings.Contains(k, api.LabelMirror) || len(k) > 2000 {
