@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,8 +179,8 @@ func TestHardMem(t *testing.T) {
 	}
 }
 
-// The job container's environment carries its limits: PITLANE_CPUS (the declared cpus, as a
-// decimal) and PITLANE_MEMORY (the hard memory limit, in bytes), next to the other PITLANE_*
+// The job container's environment carries its limits: PITLANE_CPUS (the declared cpus, or the
+// machine's when it has fewer, as a decimal) and PITLANE_MEMORY (the hard memory limit, in bytes), next to the other PITLANE_*
 // variables. The spec's env cannot override them.
 func TestJobEnvLimits(t *testing.T) {
 	const mib = 1 << 20
@@ -198,6 +199,10 @@ func TestJobEnvLimits(t *testing.T) {
 		if strings.HasPrefix(kv, "PITLANE_CPUS=") && kv != "PITLANE_CPUS=5" {
 			t.Errorf("whole cpus: %s", kv)
 		}
+	}
+	j.a.runtimeCPUs.Store(4)
+	if env := j.env(768 * mib); !slices.Contains(env, "PITLANE_CPUS=4") {
+		t.Errorf("on a machine with 4 cpus: %v", env)
 	}
 }
 

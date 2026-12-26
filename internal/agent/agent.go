@@ -131,7 +131,7 @@ type Agent struct {
 	vmBuildWarning   sync.Once         // the warning that builds in a VM are bounded by the VM only
 	arch             string            // the container runtime's architecture (Go name), set by Run
 	platform         string            // linux/<arch>: the platform of the images this machine runs
-	runtimeCPUs      int               // the container runtime's CPUs (0: unknown), set by Run
+	runtimeCPUs      atomic.Int64      // the container runtime's CPUs (0: unknown), set by Run, kept current by hostStats
 
 	mu        sync.Mutex
 	running   map[string]*runningJob
@@ -262,17 +262,18 @@ func (a *Agent) setRuntime(info docker.Info) {
 	a.mu.Unlock()
 	a.platform = "linux/" + a.arch
 	a.labels = machineLabels(a.cfg.Labels, a.arch)
-	a.runtimeCPUs = info.NCPU
+	a.runtimeCPUs.Store(int64(info.NCPU))
 }
 
-// cpuLimit is a container's CPU limit on this machine: its declared CPUs, but never more than
-// the runtime has. A job scheduled at its learned cost may land on a machine smaller than its
+// cpuLimit is a container's CPU limit on this machine, in billionths of a CPU: its declared
+// CPUs, but never more than the runtime has. A job scheduled at its learned cost may land on a machine smaller than its
 // declared cost, and the runtime refuses a larger limit.
 func (a *Agent) cpuLimit(declared int64) int64 {
-	if a.runtimeCPUs <= 0 {
+	cpus := a.runtimeCPUs.Load()
+	if cpus <= 0 {
 		return declared
 	}
-	return min(declared, int64(a.runtimeCPUs)*1e9)
+	return min(declared, cpus*1e9)
 }
 
 // StopJobs stops every running job now (without reporting them).
