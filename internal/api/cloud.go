@@ -45,6 +45,10 @@ type CloudProvider struct {
 	// Labels are machine labels of its workers, besides "cloud" and the provider's name: jobs
 	// whose requires are all among them can run there.
 	Labels []string `json:"labels,omitempty"`
+	// WarmBoot lets new workers boot from a ready prepared disk of their jobs' project (off by
+	// default, and when missing): off, every worker boots from the release image, while prepared
+	// disks are still built, listed and deleted. Changing it affects only workers started later.
+	WarmBoot bool `json:"warm_boot,omitempty"`
 	// Sizes limits the sizes used (default: all the kind offers) and may set a size's cost per
 	// hour (default: the kind's list price), which orders providers and sizes.
 	Sizes []CloudSize `json:"sizes,omitempty"`
@@ -201,7 +205,9 @@ type ProviderStatus struct {
 	Bake      string `json:"bake,omitempty"`
 	BakeError string `json:"bake_error,omitempty"`
 	// Warm are the prepared disks of the projects with a warm block, and of those built here.
-	Warm         []WarmDisk `json:"warm,omitempty"`
+	Warm []WarmDisk `json:"warm,omitempty"`
+	// WarmBoot is its warm_boot: whether new workers boot from a ready version of Warm.
+	WarmBoot     bool       `json:"warm_boot"`
 	BackoffUntil *time.Time `json:"backoff_until,omitempty"` // after failures to start a worker
 	LastError    string     `json:"last_error,omitempty"`
 }

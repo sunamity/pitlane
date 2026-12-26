@@ -487,6 +487,8 @@ export interface CloudProviderConfig {
   max_cpus?: number
   idle_timeout?: string
   boot_timeout?: string
+  /** New workers boot from a ready prepared disk of their jobs' project; off or absent: from the release image. */
+  warm_boot?: boolean
   labels?: string[]
   sizes?: { name: string; cpus?: number; memory?: string; cost_per_hour?: number }[]
   /** Write-only: empty keeps the stored one. */
@@ -555,6 +557,8 @@ export interface CloudProviderStatus {
   max_cpus?: number
   /** The prepared disks of the projects with a warm block. */
   warm?: WarmDisk[]
+  /** Its warm_boot: whether new workers boot from a ready version of warm. */
+  warm_boot?: boolean
 }
 
 /** A project's prepared disk at a provider: its versions as last listed, and its build. */

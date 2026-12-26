@@ -84,4 +84,15 @@ func TestCloudWarm(t *testing.T) {
 		!strings.Contains(e, "prepared disk of web: listing: list timed out") {
 		t.Fatalf("status errors: %s", e)
 	}
+	// warm_boot off (the default) says why a ready disk is not booted from; on, nothing.
+	if o := ta.out.String(); !strings.Contains(o, "warm_boot off: new workers boot from the release image, not a prepared disk") {
+		t.Fatalf("status with warm_boot off: %s", o)
+	}
+	st.Providers[0].WarmBoot = true
+	f.Canned["cloud.status"] = st
+	ta = newTestApp(t, f)
+	ta.run("cloud")
+	if o := ta.out.String(); strings.Contains(o, "warm_boot") {
+		t.Fatalf("status with warm_boot on: %s", o)
+	}
 }

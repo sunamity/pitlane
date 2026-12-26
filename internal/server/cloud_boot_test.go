@@ -21,12 +21,24 @@ const (
 )
 
 // newBootHarness is a release server whose provider fake1 has the release image baked, with cfg
-// (as newCloudHarness takes it).
+// (as newCloudHarness takes it) and warm_boot on for every provider.
 func newBootHarness(t *testing.T, cfg api.CloudConfig) *cloudHarness {
 	h := newCloudHarness(t, cfg)
+	h.setWarmBoot(true)
 	h.releaseServer()
 	h.bakeWhileOff()
 	return h
+}
+
+// setWarmBoot sets warm_boot of every provider, as cloud.config_put.
+func (h *cloudHarness) setWarmBoot(on bool) {
+	h.t.Helper()
+	var c api.CloudConfig
+	h.call("GET", "/v1/cloud/config", h.admin, nil, &c)
+	for i := range c.Providers {
+		c.Providers[i].WarmBoot = on
+	}
+	h.call("PUT", "/v1/cloud/config", h.admin, c, &api.CloudConfig{})
 }
 
 // warmVersion is a version label built with release at minute m of a day.

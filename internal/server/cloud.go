@@ -529,7 +529,7 @@ func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus
 				ps.BakeError = b.err
 			}
 		}
-		ps.Warm = cs.warmDisks(p.Name)
+		ps.Warm, ps.WarmBoot = cs.warmDisks(p.Name), p.WarmBoot
 		if bo, ok := cs.backoff[p.Name]; ok && s.now().Before(bo.until) {
 			ps.BackoffUntil, ps.LastError = new(bo.until.UTC()), bo.err
 		}

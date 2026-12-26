@@ -104,11 +104,11 @@ func (d warmDrop) id() warmDropID { return warmDropID{d.provider, d.ref} }
 
 // warmFor is the prepared disk a worker on lp started for jobs boots from: the project most of
 // them belong to (the first by name on a tie) and its newest ready version built with release,
-// when lp's connector keeps prepared disks and that project has a warm block. A zero image is
+// when lp has warm_boot on, its connector keeps prepared disks and that project has a warm block. A zero image is
 // the release image; note says why when the versions could not be listed.
 func (s *Server) warmFor(ctx context.Context, org string, lp *liveProvider, jobs []string, queue []cloud.Need, release string) (project string, img cloud.WarmImage, note string) {
 	wb, ok := lp.conn.(cloud.WarmBaker)
-	if !ok {
+	if !ok || !lp.cfg.WarmBoot {
 		return "", img, ""
 	}
 	project = mostProject(jobs, queue)
