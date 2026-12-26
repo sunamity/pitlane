@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -339,6 +340,11 @@ func TestCloudWarmRefusals(t *testing.T) {
 	h.srv.opts.Version = "v1.2.3"
 	h.srv.onBranch = func(context.Context, api.Project, string, string) (bool, error) { return false, nil }
 	refused("web", "no commit on main with a passed job of web")
+	// A failure to ask the forge (no access, no network) ends the search: it is not "not on main".
+	h.srv.onBranch = func(context.Context, api.Project, string, string) (bool, error) {
+		return false, errors.New("HTTP 403: refused")
+	}
+	refused("web", "HTTP 403: refused")
 	h.srv.onBranch = func(_ context.Context, _ api.Project, _ string, commit string) (bool, error) { return true, nil }
 
 	// The fit counts the scope's services too, as the scheduler does: 3GiB + 1.5GiB do not fit
