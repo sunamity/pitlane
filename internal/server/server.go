@@ -83,8 +83,10 @@ type Server struct {
 	snapshots *snapstore.Store
 	snaps     snapshotState
 	onBranch  func(ctx context.Context, p api.Project, branch, commit string) (bool, error)
-	log       *slog.Logger
-	vcs       *vcs.Syncer // the Work view's sync of pull requests and releases
+	// branchCommits lists the newest commits on a project's branch, newest first (one request).
+	branchCommits func(ctx context.Context, p api.Project, branch string) ([]string, error)
+	log           *slog.Logger
+	vcs           *vcs.Syncer // the Work view's sync of pull requests and releases
 
 	handlerMap map[string]handler
 
@@ -220,6 +222,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s.snapshots = snapstore.New(filepath.Join(opts.DataDir, "snapshots"), opts.Now)
 	s.vcs = vcs.New(st, vcs.Options{TokenFile: opts.GitHubTokenFile, APIURL: opts.GitHubAPIURL, Now: opts.Now, Logger: opts.Logger})
 	s.onBranch = s.vcs.OnBranch
+	s.branchCommits = s.vcs.BranchCommits
 	s.handlerMap = s.handlers()
 	s.sweepUploads(time.Time{}) // no upload runs before the server serves
 	return s, nil

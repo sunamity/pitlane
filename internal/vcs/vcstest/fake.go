@@ -231,6 +231,18 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) int {
 			break
 		}
 		return f.send(w, r, http.StatusOK, map[string]any{"status": c.Status, "total_commits": max(c.Total, len(c.Commits)), "commits": f.commits(c.Commits)})
+	case len(parts) == 2 && parts[0] == "commits": // one commit, by sha or a ref naming it
+		ref := parts[1]
+		if cs, ok := f.BranchCommits[ref]; ok && len(cs) > 0 {
+			return f.send(w, r, http.StatusOK, f.commits(cs[:1])[0])
+		}
+		for _, cs := range f.BranchCommits {
+			for _, c := range cs {
+				if c.SHA == ref {
+					return f.send(w, r, http.StatusOK, f.commits([]Commit{c})[0])
+				}
+			}
+		}
 	case path == "/commits":
 		cs, ok := f.BranchCommits[q.Get("sha")]
 		if !ok {

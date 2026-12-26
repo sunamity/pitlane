@@ -21,11 +21,18 @@ import (
 // machine of the org's own: at main (on the trusted ref) and at pr, newer but not on it. It
 // returns both commits and the own machine's token.
 func newWarmHarness(t *testing.T) (h *cloudHarness, main, pr, own string) {
+	h, _, main, pr, own = newWarmHarnessRepo(t)
+	return h, main, pr, own
+}
+
+// newWarmHarnessRepo is newWarmHarness, with the repository its commits come from. The trusted
+// ref's page of newest commits is empty there, so each commit is asked about by onBranch.
+func newWarmHarnessRepo(t *testing.T) (h *cloudHarness, src *gittest.Repo, main, pr, own string) {
 	h = newCloudHarness(t, api.CloudConfig{})
 	h.tick()
 	h.releaseServer()
 	h.fake.SetBaked("v1.2.3")
-	src := gittest.New(t)
+	src = gittest.New(t)
 	main, pr = src.Commit(), src.Commit()
 	cost := api.Cost{CPUs: 1, Memory: "1GiB"}
 	spec := api.ProjectSpec{Image: "registry.example.com/web:1", VCS: &api.VCSSpec{Provider: "github", Repo: "example/web"},
@@ -36,6 +43,7 @@ func newWarmHarness(t *testing.T) (h *cloudHarness, main, pr, own string) {
 	h.srv.onBranch = func(_ context.Context, _ api.Project, branch, commit string) (bool, error) {
 		return branch == "main" && commit == main, nil
 	}
+	h.srv.branchCommits = func(context.Context, api.Project, string) ([]string, error) { return nil, nil }
 	var inv api.InviteResult
 	h.call("POST", "/v1/machines/invites", h.admin, api.InviteRequest{}, &inv)
 	var res api.JoinResult
@@ -47,7 +55,7 @@ func newWarmHarness(t *testing.T) (h *cloudHarness, main, pr, own string) {
 		h.submitJob(h.admin, api.SubmitRequest{Project: "web", Scope: "unit", Commit: c, DedupeKey: &never})
 		h.pass(h.leaseAny(own), own)
 	}
-	return h, main, pr, own
+	return h, src, main, pr, own
 }
 
 // report reports the attempt of lease l as its machine (token tok).
