@@ -1,18 +1,15 @@
 package server
 
 import (
-	"context"
-	"encoding/json"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
 )
 
-// warm_boot is off by default and when the stored config has no such key (as every config
-// stored before it): a worker boots from the release image though a ready prepared disk is
+// warm_boot is off by default (a stored config without the key: TestCloudConfigStoredKeys in
+// the store): a worker boots from the release image though a ready prepared disk is
 // there, and pitlane cloud says why. On, new workers boot from that disk; the setting survives
 // a restart; off again, only workers started after the change boot from the release image, and
 // one already booted from the disk is left as it is.
@@ -22,15 +19,6 @@ func TestCloudWarmBootSwitch(t *testing.T) {
 	h.bakeWhileOff()
 	v := prepared("demo", warmVersion(warmRelease, 1), true)
 	h.seedWarm("demo", v)
-
-	// The stored config has no warm_boot key, as one saved before the setting.
-	body, err := h.srv.store.CloudConfig(context.Background(), api.DefaultOrg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if raw, _ := json.Marshal(body); strings.Contains(string(raw), "warm_boot") {
-		t.Fatalf("an off warm_boot is stored: %s", raw)
-	}
 
 	// started submits n jobs and returns the workers the next pass starts for them.
 	started := func(n int) []api.CloudWorker {

@@ -177,7 +177,7 @@ func TestCloudWarmFallbacks(t *testing.T) {
 			var h *cloudHarness
 			want := relImage
 			if tc.plain {
-				h = newCloudHarness(t, api.CloudConfig{Enabled: true, Providers: []api.CloudProvider{{Name: "fake1", Kind: cloudtest.KindPlain, Credential: "cred-" + t.Name()}}})
+				h = newCloudHarness(t, api.CloudConfig{Enabled: true, Providers: []api.CloudProvider{{Name: "fake1", Kind: cloudtest.KindPlain, Credential: "cred-" + t.Name(), WarmBoot: true}}})
 				h.tick()
 				want = ""
 			} else {

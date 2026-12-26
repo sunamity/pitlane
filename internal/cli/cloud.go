@@ -95,14 +95,14 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 				fmt.Fprintf(a.Stdout, "; %s", d.Build)
 			}
 		}
-		if len(p.Warm) > 0 && !p.WarmBoot {
-			fmt.Fprint(a.Stdout, "\n  warm_boot off: new workers boot from the release image, not a prepared disk")
-		}
 		if p.BackoffUntil != nil {
 			fmt.Fprintf(a.Stdout, ", backing off until %s", p.BackoffUntil.Local().Format(time.TimeOnly))
 		}
 		if p.LastError != "" {
 			fmt.Fprintf(a.Stdout, ", last error: %s", p.LastError)
+		}
+		if len(p.Warm) > 0 && !p.WarmBoot {
+			fmt.Fprint(a.Stdout, "\n  warm_boot off: new workers boot from the release image, not a prepared disk")
 		}
 		fmt.Fprintln(a.Stdout)
 	}
