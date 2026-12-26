@@ -86,3 +86,34 @@ func TestContainsRateLimited(t *testing.T) {
 		t.Fatalf("Contains under a rate limit: %v, want a RateLimitError", err)
 	}
 }
+
+// A ref with a slash (release/x) is one path segment in both of Contains's requests, and the
+// query of the branch's commits: it is never read as two.
+func TestRefWithSlash(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "4000")
+		paths = append(paths, r.URL.EscapedPath()+"?"+r.URL.RawQuery)
+		switch {
+		case strings.HasPrefix(r.URL.EscapedPath(), "/repos/"+repo+"/compare/release%2Fx..."):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+		case r.URL.EscapedPath() == "/repos/"+repo+"/commits/release%2Fx":
+			_, _ = w.Write([]byte(`{"sha":"` + sha(1) + `"}`))
+		case r.URL.Path == "/repos/"+repo+"/commits" && r.URL.Query().Get("sha") == "release/x":
+			_, _ = w.Write([]byte(`[{"sha":"` + sha(1) + `","commit":{"message":"m"}}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+		}
+	}))
+	defer srv.Close()
+	g := NewGitHub(srv.URL, repo, token, srv.Client(), &Limiter{}, time.Now)
+	if on, err := g.Contains(context.Background(), "release/x", sha(7)); err != nil || on {
+		t.Fatalf("Contains(release/x, unknown) = %v, %v; want false, no error (requests %q)", on, err, paths)
+	}
+	if cs, err := g.Commits(context.Background(), "release/x"); err != nil || len(cs) != 1 || cs[0].SHA != sha(1) {
+		t.Fatalf("Commits(release/x) = %v, %v (requests %q)", cs, err, paths)
+	}
+}

@@ -276,6 +276,28 @@ func (s *Syncer) OnBranch(ctx context.Context, p api.Project, branch, commit str
 	return s.providerFor(s.state(p), *p.Spec.VCS, token).Contains(ctx, branch, commit)
 }
 
+// BranchCommits lists the newest commits on branch (one page of 100 from the host), newest
+// first: one request answers "is it on the branch" for each of them. A commit older than the
+// page is not in it; ask OnBranch for that.
+func (s *Syncer) BranchCommits(ctx context.Context, p api.Project, branch string) ([]string, error) {
+	if p.Spec.VCS == nil {
+		return nil, fmt.Errorf("project %s has no vcs", p.Name)
+	}
+	token, err := s.token()
+	if err != nil {
+		return nil, err
+	}
+	cs, err := s.providerFor(s.state(p), *p.Spec.VCS, token).Commits(ctx, branch)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(cs))
+	for i, c := range cs { // Commits is oldest first
+		out[len(cs)-1-i] = c.SHA
+	}
+	return out, nil
+}
+
 // SyncNow syncs one project fully (open and closed pull requests and the release) now.
 func (s *Syncer) SyncNow(ctx context.Context, p api.Project) error {
 	if p.Spec.VCS == nil {

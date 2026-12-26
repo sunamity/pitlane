@@ -26,7 +26,8 @@ import (
 const (
 	// warmMargin is a build's time beyond its scope's timeout: boot, join, cleanup and capture.
 	warmMargin = 20 * time.Minute
-	// warmCommits is how many distinct passed commits are asked about the trusted ref, newest first.
+	// warmCommits is how many distinct passed commits not among the trusted ref's newest are
+	// asked about it one by one, newest first.
 	warmCommits = 20
 	warmScan    = 500 // passed jobs read to find them
 	// warmPoll is how often a build looks at its machine and job besides their own signals
@@ -169,6 +170,12 @@ func shortCommit(c string) string { return c[:min(12, len(c))] }
 // project here (run, not a cached result) that the project's vcs says is on the trusted ref, the
 // rule for snapshot writers (onTrustedRef). The server cannot read a branch head itself: commits
 // reach it only with jobs.
+//
+// Most passed jobs may be checks of other branches, so the ref's newest commits are read first,
+// in one request, and the newest passed job among them wins however many others are newer. Only
+// if none is there are the newest warmCommits distinct commits asked one by one, for one older
+// than that page. A commit the forge does not know is not on the ref (vcs.Contains); a failure
+// to ask the forge ends the search.
 func (s *Server) warmCommit(ctx context.Context, org string, p api.Project) (string, error) {
 	ref := store.TrustedRef(p.Spec)
 	if p.Spec.VCS == nil {
@@ -178,26 +185,50 @@ func (s *Server) warmCommit(ctx context.Context, org string, p api.Project) (str
 	if err != nil {
 		return "", err
 	}
+	var commits []string // distinct, newest first
 	seen := map[string]bool{}
-	for _, j := range jobs { // newest first
-		if j.CachedFrom != "" || seen[j.Commit] {
-			continue
-		}
-		if seen[j.Commit] = true; len(seen) > warmCommits {
-			break
-		}
-		if has, err := s.relay.Has(ctx, org, p.Name, j.Commit); err != nil || !has {
-			continue
-		}
-		on, err := s.onTrustedRef(ctx, p, ref, j.Commit)
-		if err != nil {
-			return "", api.E(api.CodeBadRequest, "", "checking commit %s against %s: %v", shortCommit(j.Commit), ref, err)
-		}
-		if on {
-			return j.Commit, nil
+	for _, j := range jobs {
+		if j.CachedFrom == "" && !seen[j.Commit] {
+			seen[j.Commit] = true
+			commits = append(commits, j.Commit)
 		}
 	}
-	return "", api.E(api.CodeBadRequest, "", "no commit on %s with a passed job of %s here (of the newest %d): run a job on a commit of %s first", ref, p.Name, warmCommits, ref)
+	mirrored := func(c string) bool {
+		has, err := s.relay.Has(ctx, org, p.Name, c)
+		return err == nil && has
+	}
+	if s.branchCommits != nil {
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		onRef, err := s.branchCommits(cctx, p, ref)
+		cancel()
+		if err != nil {
+			return "", api.E(api.CodeBadRequest, "", "reading the newest commits of %s: %v", ref, err)
+		}
+		on := make(map[string]bool, len(onRef))
+		for _, c := range onRef {
+			on[c] = true
+		}
+		for _, c := range commits {
+			if on[c] && mirrored(c) {
+				return c, nil
+			}
+		}
+		// Not in the page: only an older commit of the ref can still be one.
+		commits = slices.DeleteFunc(commits, func(c string) bool { return on[c] })
+	}
+	for _, c := range commits[:min(len(commits), warmCommits)] {
+		if !mirrored(c) {
+			continue
+		}
+		on, err := s.onTrustedRef(ctx, p, ref, c)
+		if err != nil {
+			return "", api.E(api.CodeBadRequest, "", "checking commit %s against %s: %v", shortCommit(c), ref, err)
+		}
+		if on {
+			return c, nil
+		}
+	}
+	return "", api.E(api.CodeBadRequest, "", "no commit on %s with a passed job of %s here (the newest commits of %s, and the newest %d others): run a job on a commit of %s first", ref, p.Name, ref, warmCommits, ref)
 }
 
 // watchWarm submits build b's job once its machine has joined (the warm scope at b's commit,
