@@ -562,12 +562,23 @@ func (g *GitHub) Compare(ctx context.Context, base, head string) (Comparison, er
 
 // Contains reports whether tag contains commit: tag...commit is behind or identical. The answer
 // is asked once per tag, so it is not kept in the ETag cache.
+//
+// A commit the host does not know (checked before it was pushed, or pushed elsewhere) is not
+// contained: the compare's 404 or 422 is false, not an error, once a read of tag itself shows
+// the 404 is not the repository's or tag's (gone, misnamed, or out of the token's reach).
+// Every other failure, and that read's, stays an error.
 func (g *GitHub) Contains(ctx context.Context, tag, commit string) (bool, error) {
 	var c struct {
 		Status string `json:"status"`
 	}
 	if _, err := g.do(ctx, "/compare/"+url.PathEscape(tag)+"..."+url.PathEscape(commit), url.Values{"per_page": {"1"}}, &c, false); err != nil {
-		return false, err
+		if !isStatus(err, http.StatusNotFound) && !isStatus(err, http.StatusUnprocessableEntity) {
+			return false, err
+		}
+		if rerr := g.get(ctx, "/commits/"+url.PathEscape(tag), nil, &struct{}{}); rerr != nil {
+			return false, rerr
+		}
+		return false, nil
 	}
 	return c.Status == "behind" || c.Status == "identical", nil
 }
