@@ -11,26 +11,27 @@ import (
 )
 
 // A commit the host does not know is not on the branch (false, no error), so a search over
-// commits can go on to the next; a failure to read the repository at all stays an error.
+// commits can go on to the next; a failure to read the repository or the ref stays an error.
 func TestContainsUnknownCommit(t *testing.T) {
 	cases := []struct {
-		name          string
-		compare, repo int // statuses of the compare and of the repository read
-		want          bool
-		wantErr       string
+		name         string
+		compare, ref int // statuses of the compare and of the read of the ref
+		want         bool
+		wantErr      string
 	}{
-		{name: "contained", compare: http.StatusOK, repo: http.StatusOK, want: true},
-		{name: "unknown commit, 404", compare: http.StatusNotFound, repo: http.StatusOK},
-		{name: "unknown commit, 422", compare: http.StatusUnprocessableEntity, repo: http.StatusOK},
-		{name: "repository gone or out of reach", compare: http.StatusNotFound, repo: http.StatusNotFound, wantErr: "HTTP 404"},
-		{name: "bad token", compare: http.StatusUnauthorized, repo: http.StatusOK, wantErr: "HTTP 401"},
-		{name: "no access", compare: http.StatusForbidden, repo: http.StatusOK, wantErr: "HTTP 403"},
-		{name: "host error", compare: http.StatusBadGateway, repo: http.StatusOK, wantErr: "HTTP 502"},
-		{name: "host error on the repository read", compare: http.StatusNotFound, repo: http.StatusServiceUnavailable, wantErr: "HTTP 503"},
+		{name: "contained", compare: http.StatusOK, ref: http.StatusOK, want: true},
+		{name: "unknown commit, 404", compare: http.StatusNotFound, ref: http.StatusOK},
+		{name: "unknown commit, 422", compare: http.StatusUnprocessableEntity, ref: http.StatusOK},
+		{name: "repository or ref gone, misnamed or out of reach", compare: http.StatusNotFound, ref: http.StatusNotFound, wantErr: "HTTP 404"},
+		{name: "ref gone, compare 422", compare: http.StatusUnprocessableEntity, ref: http.StatusNotFound, wantErr: "HTTP 404"},
+		{name: "bad token", compare: http.StatusUnauthorized, ref: http.StatusOK, wantErr: "HTTP 401"},
+		{name: "no access", compare: http.StatusForbidden, ref: http.StatusOK, wantErr: "HTTP 403"},
+		{name: "host error", compare: http.StatusBadGateway, ref: http.StatusOK, wantErr: "HTTP 502"},
+		{name: "host error on the read of the ref", compare: http.StatusNotFound, ref: http.StatusServiceUnavailable, wantErr: "HTTP 503"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var repoReads int
+			var refReads int
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-RateLimit-Remaining", "4000")
@@ -41,11 +42,11 @@ func TestContainsUnknownCommit(t *testing.T) {
 						_, _ = w.Write([]byte(`{"status":"behind"}`))
 						return
 					}
-				case r.URL.Path == "/repos/"+repo:
-					repoReads++
-					w.WriteHeader(c.repo)
-					if c.repo == http.StatusOK {
-						_, _ = w.Write([]byte(`{"full_name":"` + repo + `"}`))
+				case r.URL.Path == "/repos/"+repo+"/commits/main":
+					refReads++
+					w.WriteHeader(c.ref)
+					if c.ref == http.StatusOK {
+						_, _ = w.Write([]byte(`{"sha":"` + sha(1) + `"}`))
 						return
 					}
 				default:
@@ -66,9 +67,9 @@ func TestContainsUnknownCommit(t *testing.T) {
 			if on && err != nil {
 				t.Errorf("contained with an error")
 			}
-			// Only a compare's 404 or 422 reads the repository.
-			if wantRead := c.compare == http.StatusNotFound || c.compare == http.StatusUnprocessableEntity; (repoReads > 0) != wantRead {
-				t.Errorf("repository reads %d, want any: %v", repoReads, wantRead)
+			// Only a compare's 404 or 422 reads the ref.
+			if wantRead := c.compare == http.StatusNotFound || c.compare == http.StatusUnprocessableEntity; (refReads > 0) != wantRead {
+				t.Errorf("reads of the ref %d, want any: %v", refReads, wantRead)
 			}
 		})
 	}
