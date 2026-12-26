@@ -381,6 +381,7 @@ func (a *Agent) hostStats(ctx context.Context, hs *hostSampler, runtimeOK bool) 
 	if runtimeOK && time.Since(hs.infoAt) >= infoEvery {
 		if info, err := a.dk.Info(ctx); err == nil {
 			hs.info, hs.infoAt = info, time.Now()
+			a.runtimeCPUs.Store(int64(info.NCPU)) // a VM's runtime can be resized while the agent runs
 		}
 	}
 	force := a.remeasure.Swap(false)

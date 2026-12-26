@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,8 +179,8 @@ func TestHardMem(t *testing.T) {
 	}
 }
 
-// The job container's environment carries its limits: PITLANE_CPUS (the declared cpus, as a
-// decimal) and PITLANE_MEMORY (the hard memory limit, in bytes), next to the other PITLANE_*
+// The job container's environment carries its limits: PITLANE_CPUS (the declared cpus, or the
+// machine's when it has fewer, as a decimal) and PITLANE_MEMORY (the hard memory limit, in bytes), next to the other PITLANE_*
 // variables. The spec's env cannot override them.
 func TestJobEnvLimits(t *testing.T) {
 	const mib = 1 << 20
@@ -197,6 +198,25 @@ func TestJobEnvLimits(t *testing.T) {
 	for _, kv := range j.env(768 * mib) {
 		if strings.HasPrefix(kv, "PITLANE_CPUS=") && kv != "PITLANE_CPUS=5" {
 			t.Errorf("whole cpus: %s", kv)
+		}
+	}
+	j.a.runtimeCPUs.Store(4)
+	if env := j.env(768 * mib); !slices.Contains(env, "PITLANE_CPUS=4") {
+		t.Errorf("on a machine with 4 cpus: %v", env)
+	}
+}
+
+// A container never asks for more CPUs than the runtime has: a job scheduled at its learned
+// cost may run on a machine smaller than its declared one.
+func TestCPULimit(t *testing.T) {
+	a := &Agent{cfg: &Config{}}
+	if got := a.cpuLimit(6e9); got != 6e9 {
+		t.Errorf("runtime size unknown: %d", got)
+	}
+	a.setRuntime(docker.Info{Architecture: "x86_64", NCPU: 4})
+	for declared, want := range map[int64]int64{6e9: 4e9, 4e9: 4e9, 5e8: 5e8, 0: 0} {
+		if got := a.cpuLimit(declared); got != want {
+			t.Errorf("declared %d: got %d, want %d", declared, got, want)
 		}
 	}
 }

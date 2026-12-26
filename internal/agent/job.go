@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -668,7 +669,7 @@ func (j *job) env(memLimit int64) []string {
 		"PITLANE_OUT":     pathOut,
 		"PITLANE_SETUP":   strings.Join(spec.Setup, "\n"),
 		"PITLANE_COMMAND": spec.Command,
-		"PITLANE_CPUS":    strconv.FormatFloat(spec.Cost.CPUs, 'f', -1, 64),
+		"PITLANE_CPUS":    strconv.FormatFloat(float64(j.a.cpuLimit(int64(math.Round(spec.Cost.CPUs*1e9))))/1e9, 'f', -1, 64),
 		"PITLANE_MEMORY":  strconv.FormatInt(memLimit, 10),
 	} {
 		env[k] = v

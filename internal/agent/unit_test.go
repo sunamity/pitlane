@@ -667,12 +667,17 @@ func TestCreateContainerStampsHardening(t *testing.T) {
 	}
 	cfg := dockerConfigWithLabel(LabelAgent, "spoofed")
 	cfg.HostConfig.Memory = 96 << 20
+	cfg.HostConfig.NanoCPUs = 6e9
+	a.runtimeCPUs.Store(4)
 	if _, err := a.createContainer(context.Background(), "", cfg); err != nil {
 		t.Fatal(err)
 	}
 	hc := got["HostConfig"].(map[string]any)
 	if hc["MemorySwap"] != float64(96<<20) {
 		t.Fatalf("MemorySwap %v: a memory-limited container must not swap", hc["MemorySwap"])
+	}
+	if hc["NanoCpus"] != 4e9 {
+		t.Fatalf("NanoCpus %v: a container must not ask for more CPUs than the runtime has", hc["NanoCpus"])
 	}
 	labels := got["Labels"].(map[string]any)
 	if hc["PidsLimit"] != float64(DefaultPidsLimit) || fmt.Sprint(hc["CapDrop"]) != "[ALL]" ||
