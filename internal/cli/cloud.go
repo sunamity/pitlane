@@ -101,6 +101,9 @@ func (a *App) cloudStatus(ctx context.Context, args []string) int {
 		if p.LastError != "" {
 			fmt.Fprintf(a.Stdout, ", last error: %s", p.LastError)
 		}
+		if len(p.Warm) > 0 && !p.WarmBoot {
+			fmt.Fprint(a.Stdout, "\n  warm_boot off: new workers boot from the release image, not a prepared disk")
+		}
 		fmt.Fprintln(a.Stdout)
 	}
 	for _, n := range st.Notes {
