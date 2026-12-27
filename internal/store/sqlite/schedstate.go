@@ -464,12 +464,23 @@ func (s *Store) estimates(ctx context.Context, q querier, org string, set store.
 	return out, nil
 }
 
-// profileRuns is the predicate of the runs profiles learn from (it matches the partial index
-// jobs_profile_runs): measured runs that passed or failed. Failed ones count for memory only.
+// profileRuns is the predicate of the runs profiles learn from (it matches the partial indexes
+// jobs_profile_runs and jobs_profile_samples): measured runs that passed or failed. Failed ones
+// count for memory only.
 const profileRuns = `u_samples > 0 AND state IN ('passed', 'failed')`
 
 // samplesByKey returns the last window measured runs (passed or failed) of each key, in one
-// query.
+// query. It reads only the covering index jobs_profile_samples: the u_* columns sit after
+// outputs in the row, so reading them from the table would walk every run's outputs.
+// samplesQuery reads the newest window (its last argument) runs of each of keys profile keys.
+func samplesQuery(keys int) string {
+	return `SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, failed FROM (
+			SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, state = 'failed' AS failed,
+				ROW_NUMBER() OVER (PARTITION BY profile_key ORDER BY finished_at DESC) AS n
+			FROM jobs INDEXED BY jobs_profile_samples WHERE org = ? AND ` + profileRuns + ` AND profile_key IN (` + placeholders(keys) + `)
+		) WHERE n <= ?`
+}
+
 func samplesByKey(ctx context.Context, q querier, org string, keys []string, window int) (map[string][]sched.Sample, error) {
 	out := map[string][]sched.Sample{}
 	for start := 0; start < len(keys); start += 500 {
@@ -479,11 +490,7 @@ func samplesByKey(ctx context.Context, q querier, org string, keys []string, win
 			args = append(args, k)
 		}
 		args = append(args, window)
-		rows, err := q.QueryContext(ctx, `SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, failed FROM (
-			SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, state = 'failed' AS failed,
-				ROW_NUMBER() OVER (PARTITION BY profile_key ORDER BY finished_at DESC) AS n
-			FROM jobs WHERE org = ? AND `+profileRuns+` AND profile_key IN (`+placeholders(len(batch))+`)
-		) WHERE n <= ?`, args...)
+		rows, err := q.QueryContext(ctx, samplesQuery(len(batch)), args...)
 		if err != nil {
 			return nil, err
 		}

@@ -114,8 +114,17 @@ func (s *Store) Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Jo
 }
 
 // selectJobs returns matching jobs newest first; limit <= 0 means all.
+//
+// It reads in two steps, because most of jobCols sits after outputs in the row (added by
+// migrations): reading such a column walks the row's whole outputs, tens of MiB for a job with
+// large outputs. First the matching seqs, newest first, from indexes and the columns before
+// outputs (labels for a label filter), limited in SQL; then the full rows of only those.
 func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, limit int) ([]api.Job, error) {
-	query := `SELECT ` + jobCols + ` FROM jobs WHERE org = ?`
+	cols := `seq`
+	if len(f.Labels) > 0 {
+		cols += `, labels`
+	}
+	query := `SELECT ` + cols + ` FROM jobs WHERE org = ?`
 	args := []any{org}
 	if len(f.States) > 0 {
 		query += ` AND state IN (` + placeholders(len(f.States)) + `)`
@@ -128,26 +137,62 @@ func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, lim
 		args = append(args, f.Project)
 	}
 	if f.Pin != "" {
-		query += ` AND pin = ?`
+		query += ` AND pin = ? AND pin != ''` // the second term lets the jobs_pin index answer it
 		args = append(args, f.Pin)
 	}
 	query += ` ORDER BY seq DESC`
+	if limit > 0 && len(f.Labels) == 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	seqs, err := matchingSeqs(ctx, q, query, args, f.Labels, limit)
+	if err != nil || len(seqs) == 0 {
+		return []api.Job{}, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE seq IN (SELECT value FROM json_each(?)) ORDER BY seq DESC`,
+		toJSON(seqs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]api.Job, 0, len(seqs))
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// matchingSeqs runs selectJobs' first query: seqs newest first, and with want, only those whose
+// labels match, at most limit (<= 0: all).
+func matchingSeqs(ctx context.Context, q querier, query string, args []any, want map[string]string, limit int) ([]int64, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []api.Job{}
-	for rows.Next() && (limit <= 0 || len(out) < limit) {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, err
+	var seqs []int64
+	for rows.Next() && (limit <= 0 || len(seqs) < limit) {
+		var seq int64
+		if len(want) == 0 {
+			if err := rows.Scan(&seq); err != nil {
+				return nil, err
+			}
+		} else {
+			var labels string
+			if err := rows.Scan(&seq, &labels); err != nil {
+				return nil, err
+			}
+			if !labelsMatch(fromJSON[map[string]string](labels), want) {
+				continue
+			}
 		}
-		if labelsMatch(j.Labels, f.Labels) {
-			out = append(out, j)
-		}
+		seqs = append(seqs, seq)
 	}
-	return out, rows.Err()
+	return seqs, rows.Err()
 }
 
 func (s *Store) JobStats(ctx context.Context, org string, f api.JobFilter, since time.Time) (api.JobStats, error) {

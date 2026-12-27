@@ -364,6 +364,9 @@ CREATE INDEX IF NOT EXISTS jobs_group ON jobs (org, group_id) WHERE group_id != 
 CREATE INDEX IF NOT EXISTS jobs_commit ON jobs (org, commit_sha);
 CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE branch != '';
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
+CREATE INDEX IF NOT EXISTS jobs_profile_samples ON jobs (org, profile_key, finished_at, state, u_samples, u_peak, u_cpu, u_p95, u_ms)
+	WHERE u_samples > 0 AND state IN ('passed', 'failed');
+CREATE INDEX IF NOT EXISTS jobs_pin ON jobs (org, pin) WHERE pin != '';
 CREATE INDEX IF NOT EXISTS issues_list ON issues (org, status_rank, priority_rank, updated_at);
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs (org, fingerprint, finished_at) WHERE fingerprint != '' AND state = 'passed' AND cached_from = '';
 CREATE INDEX IF NOT EXISTS jobs_fingerprint_failed ON jobs (org, fingerprint) WHERE fingerprint != '' AND cached_from = '' AND state = 'failed';
