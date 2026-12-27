@@ -12,9 +12,9 @@ import (
 )
 
 // Reads on hot paths use an index, never every job: the learned-profile query reads only its
-// covering index, and the pin filter and a sharded submit's group lookup have indexes of their
-// own. Columns added later (u_*, pin, group_id) sit after outputs in the row, so a read from
-// the table walks each job's outputs.
+// covering index, and the pin filter and the lookups by group, dedupe, supersede key and
+// fingerprint use their own. Columns added later (u_*, pin, group_id, ...) sit after outputs in
+// the row, so a read from the table walks each job's outputs.
 func TestHotReadsUseIndexes(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "p.db"), LogDir: t.TempDir()})
@@ -32,10 +32,33 @@ func TestHotReadsUseIndexes(t *testing.T) {
 	if !strings.Contains(plan, "jobs_pin") {
 		t.Fatalf("pin plan:\n%s", plan)
 	}
-	// A sharded submit looks for a group still going: by index, never every job.
-	plan = queryPlan(t, s, activeGroupQuery, "default", "k")
-	if strings.Contains(plan, "SCAN j") || strings.Contains(plan, "AUTOMATIC") || !strings.Contains(plan, "SEARCH j ") {
-		t.Fatalf("active group plan:\n%s", plan)
+	// Lookups by a key on the submit, join and finish paths use that key's partial index.
+	for _, c := range []struct {
+		name, query string
+		args        []any
+		want        []string
+	}{
+		{"active group", activeGroupQuery, []any{"default", "k"}, []string{"job_groups_dedupe", "jobs_group"}},
+		{"group jobs", groupJobsQuery, []any{"default", "g"}, []string{"jobs_group"}},
+		{"share group", shareGroupQuery, []any{"default", "g"}, []string{"jobs_group"}},
+		{"group queued", groupQueuedQuery, []any{"default", "g", "j"}, []string{"jobs_group"}},
+		{"supersede", supersedeQuery, []any{"default", "k", "j", "g", "g"}, []string{"jobs_supersede"}},
+		{"active job", activeJobQuery, []any{"default", "k"}, []string{"jobs_dedupe"}},
+		{"cache source", cacheSourceQuery, []any{"default", "f", 0}, []string{"jobs_fingerprint"}},
+		{"flaky passed", flakyQuery[api.StatePassed], []any{"default", "f", "j"}, []string{"jobs_fingerprint"}},
+		{"flaky failed", flakyQuery[api.StateFailed], []any{"default", "f", "j"}, []string{"jobs_fingerprint_failed"}},
+		{"mark flaky passed", flakyMarkQuery[api.StatePassed], []any{"default", "f"}, []string{"jobs_fingerprint"}},
+		{"mark flaky failed", flakyMarkQuery[api.StateFailed], []any{"default", "f"}, []string{"jobs_fingerprint_failed"}},
+	} {
+		plan := queryPlan(t, s, c.query, c.args...)
+		for _, idx := range c.want {
+			if !strings.Contains(plan, "INDEX "+idx+" ") {
+				t.Errorf("%s: plan does not use %s:\n%s", c.name, idx, plan)
+			}
+		}
+		if strings.Contains(plan, "AUTOMATIC") || strings.Contains(plan, "SCAN") {
+			t.Errorf("%s: plan scans:\n%s", c.name, plan)
+		}
 	}
 }
 
