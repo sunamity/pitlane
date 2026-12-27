@@ -198,7 +198,11 @@ type Store interface {
 	SetMachineState(ctx context.Context, org, name, state, actor string) (api.Machine, error)
 	// SetMachineBudget updates a machine's CPU/memory pair and/or job limit, which wins over the
 	// one it reports until cleared with nil, and emits machine.budget.
+	// Nil also clears the machine's class limits.
 	SetMachineBudget(ctx context.Context, org, name string, b *api.BudgetUpdate, actor string) (api.Machine, error)
+	// SetMachineLimits sets a machine's own class limits (api.BudgetRequest.Limits: a negative
+	// count removes one), which stand in for the settings limits on it, and emits machine.budget.
+	SetMachineLimits(ctx context.Context, org, name string, limits map[string]int, actor string) (api.Machine, error)
 	// BudgetOverride is the budget set on the server for a machine, nil when none (machine.stats).
 	BudgetOverride(ctx context.Context, org, name string) (*api.Budget, error)
 	RemoveMachine(ctx context.Context, org, name, actor string) error

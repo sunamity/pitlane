@@ -497,6 +497,17 @@ func TestCommandsAgainstFake(t *testing.T) {
 	expect(ExitUsage, "machine", "budget", "m1", "--jobs", "1", "--cpus", "2")
 	expect(ExitUsage, "machine", "budget", "m1", "--cpus", "2")
 	expect(ExitUsage, "machine", "budget", "m1", "--reset", "--cpus", "2")
+	f.Canned["machines.set_budget"] = api.Machine{Name: "m1", Budget: api.Budget{CPUs: 8, Memory: "16GiB"},
+		ClassLimits: map[string]int{"full": 2, "e2e": 0}, LimitsOverride: map[string]int{"full": 2, "e2e": 0}}
+	if out := expect(0, "machine", "budget", "m1", "--limit", "full=2", "--limit", "e2e=0", "--limit", "unit="); !strings.Contains(out, "class limits on this machine: e2e=0 full=2") {
+		t.Fatalf("limits: %q", out)
+	}
+	if c := f.CallsOf("machines.set_budget")[5]; string(c.Body) != `{"limits":{"e2e":0,"full":2,"unit":-1}}` {
+		t.Fatalf("limits call: %s", c.Body)
+	}
+	expect(ExitUsage, "machine", "budget", "m1", "--limit", "full=-1")
+	expect(ExitUsage, "machine", "budget", "m1", "--limit", "full=x")
+	expect(ExitUsage, "machine", "budget", "m1", "--limit", "full=1", "--reset")
 
 	// errors: JSON shape and exit 2
 	out := expect(ExitUsage, "job", "nope", "--json")

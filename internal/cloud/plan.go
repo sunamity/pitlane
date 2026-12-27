@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/sched"
 )
 
 // Defaults of api.CloudConfig and api.CloudProvider.
@@ -105,7 +106,7 @@ type Need struct {
 	CPUs     float64
 	Mem      int64
 	Requires []string
-	Class    string // its cost class: at most Input.Limits[Class] of it run on one worker
+	Class    string // its cost class: at most its limit of it run on one worker (see bin.takes)
 	// Overflow: no machine of the org's own is predicted to start it before it has waited
 	// scale_up_when_wait_exceeds (api.Job.Overflow). OwnWait is how long it would wait for
 	// them in all, the time waited so far included; 0 when none of them can run it.
@@ -126,11 +127,14 @@ type LiveWorker struct {
 	Labels   []string
 	Created  time.Time
 	// Jobs and Free are its machine's running jobs and free budget once joined.
-	Jobs      int
-	Free      Res
-	Classes   map[string]int // its running jobs per class
-	IdleSince time.Time      // zero while it runs a job, or has not joined
-	Ending    bool           // its provider reclaims it soon
+	Jobs    int
+	Free    Res
+	Classes map[string]int // its running jobs per class
+	// Limits are its own class limits (its size's, with any set on its machine over them),
+	// under Input.Limits as sched.MergeLimits puts them.
+	Limits    map[string]int
+	IdleSince time.Time // zero while it runs a job, or has not joined
+	Ending    bool      // its provider reclaims it soon
 	// Bake is an image bake's VM: it holds its place in the caps, and nothing else (no room,
 	// never drained or deleted by the plan; the server removes it when its bake ends).
 	Bake bool
@@ -159,7 +163,7 @@ type Input struct {
 	Queue     []Need
 	Workers   []LiveWorker
 	LastScale time.Time      // the last scale-up
-	Limits    map[string]int // class -> the most of it running on one machine (settings limits)
+	Limits    map[string]int // class -> the most of it running on one machine (settings limits; a worker's own stand in)
 }
 
 // Start is a worker to start.
@@ -249,10 +253,10 @@ func Decide(in Input) Plan {
 		}
 		switch w.State {
 		case api.WorkerCreating, api.WorkerStarting:
-			room = append(room, &bin{name: w.Name, labels: w.Labels, free: Res{w.CPUs, w.Mem}})
+			room = append(room, &bin{name: w.Name, labels: w.Labels, free: Res{w.CPUs, w.Mem}, limits: w.Limits})
 		case api.WorkerJoined:
 			if !w.Ending && w.Offline == 0 {
-				room = append(room, &bin{name: w.Name, labels: w.Labels, free: w.Free, classes: maps.Clone(w.Classes)})
+				room = append(room, &bin{name: w.Name, labels: w.Labels, free: w.Free, classes: maps.Clone(w.Classes), limits: w.Limits})
 			}
 		}
 	}
@@ -295,7 +299,8 @@ func Decide(in Input) Plan {
 			wanted := false
 			for _, n := range demand {
 				// A paused one has no room; nor has one the job excludes.
-				if w.Offline == 0 && hasAll(w.Labels, n.Requires) && !slices.Contains(n.Exclude, w.Name) && w.Free.fits(n) {
+				free := bin{free: w.Free, classes: w.Classes, limits: w.Limits}
+				if w.Offline == 0 && hasAll(w.Labels, n.Requires) && !slices.Contains(n.Exclude, w.Name) && free.takes(n, in.Limits) {
 					wanted = true
 				}
 			}
@@ -343,7 +348,7 @@ func Decide(in Input) Plan {
 					continue
 				}
 			}
-			s := smallest(sizes, []Need{rest[0]})
+			s := smallest(sizes, []Need{rest[0]}, in.Limits)
 			if best == nil || p.Priority < best.Priority || p.Priority == best.Priority && cheaper(s, bestSize) {
 				best, bestSize, bestSizes = p, s, sizes
 			}
@@ -358,9 +363,21 @@ func Decide(in Input) Plan {
 			continue
 		}
 		// Pack onto the largest size, then shrink to the smallest that holds what was packed.
-		// A class limit holds on a worker as on any machine: no more of a class than it allows.
+		// A class limit holds on a worker as on any machine: no more of a class than it allows
+		// (its size's own limits stand in for the settings').
+		// The largest size that may take the first job: a larger one may forbid its class.
 		big := bestSizes[len(bestSizes)-1]
-		b := &bin{free: Res{big.CPUs, big.Mem}}
+		first := map[string]int{}
+		if rest[0].Class != "" {
+			first[rest[0].Class] = 1
+		}
+		for i := len(bestSizes) - 1; i >= 0; i-- {
+			if z := bestSizes[i]; (Res{z.CPUs, z.Mem}).fits(rest[0]) && allows(z, first, in.Limits) {
+				big = z
+				break
+			}
+		}
+		b := &bin{free: Res{big.CPUs, big.Mem}, limits: big.Limits}
 		var packed, left []Need
 		for _, n := range rest {
 			if canRun(*best, n) && b.takes(n, in.Limits) {
@@ -375,7 +392,7 @@ func Decide(in Input) Plan {
 			rest = rest[1:]
 			continue
 		}
-		st := Start{Provider: best.Name, Size: smallest(bestSizes, packed)}
+		st := Start{Provider: best.Name, Size: smallest(bestSizes, packed, in.Limits)}
 		cpus[best.Name] += st.Size.CPUs
 		for _, n := range packed {
 			st.Jobs = append(st.Jobs, n.ID)
@@ -402,20 +419,20 @@ func Decide(in Input) Plan {
 	return plan
 }
 
-// bin is a worker's room as demand is placed: what it has free, and its jobs per class.
+// bin is a worker's room as demand is placed: what it has free, its jobs per class and its own
+// class limits.
 type bin struct {
 	name    string // the worker's (its machine's) name; "" for a new one
 	labels  []string
 	free    Res
 	classes map[string]int
+	limits  map[string]int
 }
 
+// takes is whether n fits b now: its room, and its class below the limit in force on b, b's own
+// over the org's (limits).
 func (b *bin) takes(n Need, limits map[string]int) bool {
-	if !b.free.fits(n) {
-		return false
-	}
-	limit, ok := limits[n.Class]
-	return n.Class == "" || !ok || b.classes[n.Class] < limit
+	return b.free.fits(n) && sched.ClassOpen(n.Class, b.classes[n.Class], sched.MergeLimits(limits, b.limits))
 }
 
 func (b *bin) add(n Need) {
@@ -460,15 +477,19 @@ func Fits(size Size, labels []string, n Need) bool {
 
 // smallest is the cheapest size (else the smallest) whose room holds all of ns; the largest if
 // none does. sizes are smallest first.
-func smallest(sizes []Size, ns []Need) Size {
+func smallest(sizes []Size, ns []Need, limits map[string]int) Size {
 	var need Res
+	classes := map[string]int{}
 	for _, n := range ns {
 		need.CPUs += n.CPUs
 		need.Mem += n.Mem
+		if n.Class != "" {
+			classes[n.Class]++
+		}
 	}
 	var best *Size
 	for i, s := range sizes {
-		if need.CPUs <= s.CPUs+1e-9 && need.Mem <= s.Mem && (best == nil || cheaper(s, *best)) {
+		if need.CPUs <= s.CPUs+1e-9 && need.Mem <= s.Mem && allows(s, classes, limits) && (best == nil || cheaper(s, *best)) {
 			best = &sizes[i]
 		}
 	}
@@ -476,6 +497,18 @@ func smallest(sizes []Size, ns []Need) Size {
 		return sizes[len(sizes)-1]
 	}
 	return *best
+}
+
+// allows is whether a worker of size s may run classes (class -> jobs) at once by the limits in
+// force on it: its own over the org's (limits).
+func allows(s Size, classes, limits map[string]int) bool {
+	in := sched.MergeLimits(limits, s.Limits)
+	for class, n := range classes {
+		if !sched.ClassOpen(class, n-1, in) {
+			return false
+		}
+	}
+	return true
 }
 
 func cheaper(a, b Size) bool {

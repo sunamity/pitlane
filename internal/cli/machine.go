@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,8 +88,12 @@ func (a *App) cmdMachines(ctx context.Context, args []string) int {
 				state += " (quarantined for " + api.FormatWait(time.Until(q.Until)) + ")"
 			}
 		}
+		budget := budgetText(m.Budget)
+		if len(m.ClassLimits) > 0 {
+			budget += " (limits " + limitsText(m.ClassLimits) + ")"
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, state, online, hostSummary(m.Host, m.DiskState),
-			budgetText(m.Budget), free, dash(strings.Join(m.Labels, ",")),
+			budget, free, dash(strings.Join(m.Labels, ",")),
 			len(m.Jobs), dash(m.Platform), dash(m.Version+upgradeText(m.Upgrade)), ago(m.LastSeen))
 	}
 	tw.Flush()
@@ -148,7 +153,7 @@ func diskText(total int64, free *int64) string {
 	return fmt.Sprintf("%d/%dGiB free", *free>>30, total>>30)
 }
 
-const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | budget NAME [--cpus N --memory 8GiB] [--jobs N]|--reset | remove NAME"
+const machineUsage = "Usage: pitlane machine invite | join | requests | approve CODE | reject CODE|--source ADDR | leave | drain NAME | pause NAME | resume NAME | budget NAME [--cpus N --memory 8GiB] [--jobs N] [--limit class=N]...|--reset | remove NAME"
 
 func (a *App) cmdMachine(ctx context.Context, args []string) int {
 	if len(args) == 0 {
@@ -761,33 +766,46 @@ func (a *App) machineLeave(ctx context.Context, args []string) int {
 // machineBudget sets a machine's budget on the server (machines.set_budget), or resets it to the
 // machine's own.
 func (a *App) machineBudget(ctx context.Context, args []string) int {
-	cf := a.newFlags("machine budget", "NAME [--cpus N --memory 8GiB] [--jobs N] | NAME --reset\n\nA budget set on the server wins over the machine's own (its agent config) until --reset.")
+	cf := a.newFlags("machine budget", "NAME [--cpus N --memory 8GiB] [--jobs N] [--limit class=N]... | NAME --reset\n\nA budget set on the server wins over the machine's own (its agent config) until --reset.\nA class limit set here stands in for the settings limit on this machine alone (0: it never takes the class),\nbut a class the settings hold (0) stays held.")
 	cpus := cf.Float64("cpus", 0, "CPUs jobs may use")
 	memory := cf.String("memory", "", "memory jobs may use (e.g. 8GiB)")
 	jobs := cf.Int("jobs", 0, "maximum concurrent jobs on this machine (0: clear only the job limit override)")
-	reset := cf.Bool("reset", false, "clear all overrides and use the machine's own budget")
+	limits := kv{}
+	cf.Var(limits, "limit", "class limit on this machine alone, class=N: at most N running jobs of that class here, 0 never; class= removes it (repeatable)")
+	reset := cf.Bool("reset", false, "clear all overrides, class limits included, and use the machine's own budget")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
 	}
 	set := given(cf)
 	pair := set["cpus"] || set["memory"]
+	classes := map[string]int{}
+	for k, v := range limits {
+		n, err := strconv.Atoi(v)
+		switch {
+		case v == "":
+			n = -1 // remove it
+		case err != nil || n < 0:
+			return a.usageErr(cf, "--limit %s=%s: want a number >= 0", k, v)
+		}
+		classes[k] = n
+	}
 	switch {
-	case *reset && (pair || set["jobs"]):
-		return a.usageErr(cf, "--reset takes no --cpus, --memory or --jobs")
+	case *reset && (pair || set["jobs"] || len(classes) > 0):
+		return a.usageErr(cf, "--reset takes no --cpus, --memory, --jobs or --limit")
 	case set["jobs"] && *jobs < 0:
 		return a.usageErr(cf, "--jobs must be non-negative")
 	case pair && (*cpus <= 0 || *memory == ""):
 		return a.usageErr(cf, "give both --cpus and --memory")
-	case !*reset && !pair && !set["jobs"]:
-		return a.usageErr(cf, "give --jobs, both --cpus and --memory, or --reset")
+	case !*reset && !pair && !set["jobs"] && len(classes) == 0:
+		return a.usageErr(cf, "give --jobs, both --cpus and --memory, --limit, or --reset")
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
 	}
 	var res api.BudgetResult
-	req := api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: *cpus, Memory: *memory}, Reset: *reset}
+	req := api.BudgetRequest{BudgetUpdate: api.BudgetUpdate{CPUs: *cpus, Memory: *memory}, Limits: classes, Reset: *reset}
 	if set["jobs"] {
 		req.Jobs = jobs
 	}
@@ -812,11 +830,23 @@ func (a *App) machineBudget(ctx context.Context, args []string) int {
 	}
 	if m.BudgetOverride == nil {
 		fmt.Fprintf(a.Stdout, "%s: %s, the machine's own.\n", m.Name, budgetText(m.Budget))
-		return 0
+	} else {
+		fmt.Fprintf(a.Stdout, "%s: %s set on the server until `pitlane machine budget %s --reset` (the machine's own: %s); in force: %s.\n",
+			m.Name, budgetText(*m.BudgetOverride), m.Name, own, budgetText(m.Budget))
 	}
-	fmt.Fprintf(a.Stdout, "%s: %s set on the server until `pitlane machine budget %s --reset` (the machine's own: %s); in force: %s.\n",
-		m.Name, budgetText(*m.BudgetOverride), m.Name, own, budgetText(m.Budget))
+	if len(m.ClassLimits) > 0 {
+		fmt.Fprintf(a.Stdout, "%s: class limits on this machine: %s.\n", m.Name, limitsText(m.ClassLimits))
+	}
 	return 0
+}
+
+// limitsText is class limits as class=N, by class.
+func limitsText(limits map[string]int) string {
+	var out []string
+	for _, k := range slices.Sorted(maps.Keys(limits)) {
+		out = append(out, fmt.Sprintf("%s=%d", k, limits[k]))
+	}
+	return strings.Join(out, " ")
 }
 
 func (a *App) machineState(ctx context.Context, verb string, args []string) int {

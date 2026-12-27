@@ -396,18 +396,32 @@ func (s *Server) machinesSetBudget(c *call) (any, error) {
 		return nil, err
 	}
 	var b *api.BudgetUpdate
+	budget := req.BudgetUpdate != (api.BudgetUpdate{})
 	switch {
-	case req.Reset && req.BudgetUpdate != (api.BudgetUpdate{}):
-		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus, memory or jobs")
-	case !req.Reset && req.BudgetUpdate == (api.BudgetUpdate{}):
-		return nil, api.E(api.CodeBadRequest, "", "give jobs, both cpus and memory, or reset: true")
-	case !req.Reset:
+	case req.Reset && (budget || len(req.Limits) > 0):
+		return nil, api.E(api.CodeBadRequest, "", "reset takes no cpus, memory, jobs or limits")
+	case !req.Reset && !budget && len(req.Limits) == 0:
+		return nil, api.E(api.CodeBadRequest, "", "give jobs, both cpus and memory, limits, or reset: true")
+	case budget:
 		req.Memory = strings.TrimSpace(req.Memory)
 		b = &req.BudgetUpdate
 	}
-	m, err := s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name)
-	if err != nil {
-		return nil, err
+	for class := range req.Limits { // checked before anything is written
+		if !store.ValidName(class) {
+			return nil, api.E(api.CodeBadRequest, "", "limit %s: not a class name", class)
+		}
+	}
+	var m api.Machine
+	var err error
+	if budget || req.Reset {
+		if m, err = s.store.SetMachineBudget(c.r.Context(), c.org(), c.r.PathValue("name"), b, c.p.Name); err != nil {
+			return nil, err
+		}
+	}
+	if len(req.Limits) > 0 {
+		if m, err = s.store.SetMachineLimits(c.r.Context(), c.org(), c.r.PathValue("name"), req.Limits, c.p.Name); err != nil {
+			return nil, err
+		}
 	}
 	res := api.BudgetResult{Machine: m}
 	if b != nil {

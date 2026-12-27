@@ -939,9 +939,12 @@ func (s *Server) planInput(ctx context.Context, org string, pol cloud.Policy, po
 			Created: w.CreatedAt, Ending: w.EndsAt != nil, Bake: w.Bake}
 		if pp, ok := pols[w.Provider]; ok {
 			lw.Labels = pp.Labels
+			if i := slices.IndexFunc(pp.Sizes, func(z cloud.Size) bool { return z.Name == w.Size }); i >= 0 {
+				lw.Limits = pp.Sizes[i].Limits
+			}
 		}
 		if m, ok := byWorker[w.Name]; ok {
-			lw.Jobs, lw.Labels = len(m.Jobs), m.Labels
+			lw.Jobs, lw.Labels, lw.Limits = len(m.Jobs), m.Labels, m.ClassLimits
 			if m.State == sched.Active && w.State == api.WorkerJoined { // else it takes no job: no room
 				lw.Free = cloud.Res{CPUs: m.FreeCPUs, Mem: m.FreeMem}
 			}
@@ -1000,7 +1003,7 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 func apiSizes(ss []cloud.Size) []api.CloudSize {
 	var out []api.CloudSize
 	for _, s := range ss {
-		out = append(out, api.CloudSize{Name: s.Name, CPUs: s.CPUs, Memory: api.FormatMem(s.Mem), CostPerHour: s.CostPerHour})
+		out = append(out, api.CloudSize{Name: s.Name, CPUs: s.CPUs, Memory: api.FormatMem(s.Mem), CostPerHour: s.CostPerHour, Limits: s.Limits})
 	}
 	return out
 }

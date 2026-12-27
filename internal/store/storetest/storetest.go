@@ -62,6 +62,8 @@ func Run(t *testing.T, open Factory) {
 		{"Machines", testMachines},
 		{"MachineBudget", testMachineBudget},
 		{"MachineJobLimit", testMachineJobLimit},
+		{"MachineClassLimits", testMachineClassLimits},
+		{"MachineClassLimitZeroHealth", testMachineClassLimitZeroHealth},
 		{"EventsAndChanges", testEventsAndChanges},
 		{"Usage", testUsage},
 		{"Runs", testRuns},
