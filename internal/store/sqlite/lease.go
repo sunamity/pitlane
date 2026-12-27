@@ -232,6 +232,12 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			if l.job.CancelReq { // a cancel wins
 				return t.finish(ctx, l.job, api.StateCancelled, nil, l.job.Reason, store.MachineTokenPrefix+machine)
 			}
+			if r.Reason == api.YieldNoBuilder {
+				// Its machine may not build images and none that may built the job's: another
+				// machine runs it (a builder, or one that loads the image once built), up to
+				// infra_retries. No quarantine strike: nothing is wrong with the machine.
+				return t.infraError(ctx, l.job, machine, "the job's image is not built, and no machine that may build it did while "+machine+" waited (it may not build images)", false)
+			}
 			if r.Reason == api.YieldRelease {
 				// A hold that ran out (store.ReleaseHoldMax) and its machine still cannot build the
 				// image: an infrastructure error, which tries another machine or ends the job.

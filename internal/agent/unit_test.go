@@ -860,6 +860,10 @@ func TestFailMarksInfra(t *testing.T) {
 	if r := j.fail(ctx, fmt.Errorf("service db: %w", errRelease{"image x is not built"})); r.State != api.StateYielded || r.Reason != api.YieldRelease || r.Infra {
 		t.Errorf("release: %+v", r)
 	}
+	// It may not build and no builder did: handed back, for the server to run it elsewhere.
+	if r := j.fail(ctx, fmt.Errorf("service db: %w", errNoBuilder{"image x is not built"})); r.State != api.StateYielded || r.Reason != api.YieldNoBuilder || r.Infra {
+		t.Errorf("no builder: %+v", r)
+	}
 	cctx, cancel := context.WithCancelCause(ctx)
 	cancel(errCancelled)
 	if r := j.fail(cctx, errors.New("x")); r.Infra || r.State != api.StateCancelled {

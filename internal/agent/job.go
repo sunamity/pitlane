@@ -244,6 +244,11 @@ func (j *job) fail(ctx context.Context, err error) *api.Report {
 		j.logf("%v", err)
 		return &api.Report{State: api.StateYielded, Reason: api.YieldUpgrade}
 	}
+	var nb errNoBuilder
+	if errors.As(err, &nb) && j.phase.Load() != api.PhaseRunning {
+		j.logf("%v", err)
+		return &api.Report{State: api.StateYielded, Reason: api.YieldNoBuilder}
+	}
 	var rel errRelease
 	if errors.As(err, &rel) && j.phase.Load() != api.PhaseRunning {
 		j.logf("%v", err)

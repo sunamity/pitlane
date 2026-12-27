@@ -488,12 +488,17 @@ USER builder
 	}
 
 	// A Linux machine without cgroup_parent (or allow_unbounded_builds) builds nothing: it waits
-	// for another machine, and gives up when none builds.
+	// for another machine, and hands the job back when none builds. With no other machine (a and
+	// b are gone), the job then ends with an error.
 	stopB()
+	for _, n := range []string{"a", "b"} {
+		ps.call("DELETE", "/v1/machines/"+agents[n].Labels()[LabelAgent], nil, nil)
+	}
 	stopC := startAgent("c")
 	defer stopC()
 	job8, log8 := ps.wait(ps.submit("lonely", commit))
-	if job8.State != api.StateError || !strings.Contains(job8.Reason, "no machine that may build it did") || !strings.Contains(log8, "builds no images without cgroup_parent") {
+	if job8.State != api.StateError || !strings.Contains(job8.Reason, "no machine that may build it did") || !strings.Contains(job8.Reason, "no other machine can run it") ||
+		!strings.Contains(log8, "builds no images without cgroup_parent") || !strings.Contains(log8, "handing the job back") {
 		t.Fatalf("job on a machine that may not build: %s %q\n%s", job8.State, job8.Reason, log8)
 	}
 }

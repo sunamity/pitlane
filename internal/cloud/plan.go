@@ -111,6 +111,9 @@ type Need struct {
 	// them in all, the time waited so far included; 0 when none of them can run it.
 	Overflow bool
 	OwnWait  time.Duration
+	// Exclude is the machines it no longer goes to (they failed it with an infrastructure error,
+	// or handed it back for want of a builder): a worker among them has no room for it.
+	Exclude []string
 }
 
 // LiveWorker is a worker of the org that is not gone, as the planner sees it.
@@ -246,10 +249,10 @@ func Decide(in Input) Plan {
 		}
 		switch w.State {
 		case api.WorkerCreating, api.WorkerStarting:
-			room = append(room, &bin{labels: w.Labels, free: Res{w.CPUs, w.Mem}})
+			room = append(room, &bin{name: w.Name, labels: w.Labels, free: Res{w.CPUs, w.Mem}})
 		case api.WorkerJoined:
 			if !w.Ending && w.Offline == 0 {
-				room = append(room, &bin{labels: w.Labels, free: w.Free, classes: maps.Clone(w.Classes)})
+				room = append(room, &bin{name: w.Name, labels: w.Labels, free: w.Free, classes: maps.Clone(w.Classes)})
 			}
 		}
 	}
@@ -257,7 +260,7 @@ func Decide(in Input) Plan {
 	for _, n := range demand {
 		placed := false
 		for _, b := range room {
-			if hasAll(b.labels, n.Requires) && b.takes(n, in.Limits) {
+			if hasAll(b.labels, n.Requires) && !slices.Contains(n.Exclude, b.name) && b.takes(n, in.Limits) {
 				b.add(n)
 				placed = true
 				break
@@ -291,7 +294,8 @@ func Decide(in Input) Plan {
 			in.Now.Sub(w.IdleSince) >= idle && in.Now.Sub(w.Created) >= in.Policy.MinLifetime:
 			wanted := false
 			for _, n := range demand {
-				if w.Offline == 0 && hasAll(w.Labels, n.Requires) && w.Free.fits(n) { // a paused one has no room
+				// A paused one has no room; nor has one the job excludes.
+				if w.Offline == 0 && hasAll(w.Labels, n.Requires) && !slices.Contains(n.Exclude, w.Name) && w.Free.fits(n) {
 					wanted = true
 				}
 			}
@@ -400,6 +404,7 @@ func Decide(in Input) Plan {
 
 // bin is a worker's room as demand is placed: what it has free, and its jobs per class.
 type bin struct {
+	name    string // the worker's (its machine's) name; "" for a new one
 	labels  []string
 	free    Res
 	classes map[string]int

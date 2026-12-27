@@ -985,7 +985,7 @@ func (s *Server) cloudQueue(ctx context.Context, org string) ([]cloud.Need, erro
 		if j.CancelReq {
 			continue
 		}
-		n := cloud.Need{ID: j.ID, Project: j.Project, Requires: j.Spec.Requires, Class: j.Spec.Cost.Class, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second))}
+		n := cloud.Need{ID: j.ID, Project: j.Project, Requires: j.Spec.Requires, Class: j.Spec.Cost.Class, Overflow: j.Overflow, OwnWait: time.Duration(j.OwnWaitS * float64(time.Second)), Exclude: j.InfraExcluded}
 		if j.SchedCost != nil {
 			n.CPUs, n.Mem = j.SchedCost.CPUs, j.SchedCost.Memory
 		} else {

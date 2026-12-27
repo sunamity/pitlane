@@ -99,6 +99,7 @@ func Run(t *testing.T, open Factory) {
 		{"HostDisk", testHostDisk},
 		{"Health", testHealth},
 		{"InfraRetry", testInfraRetry},
+		{"NoBuilderHandBack", testNoBuilderHandBack},
 		{"InfraRetryShard", testInfraRetryShard},
 		{"Quarantine", testQuarantine},
 		{"Approvals", testApprovals},
