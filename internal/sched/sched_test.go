@@ -685,9 +685,10 @@ func TestCloudWorkerTakesAnyJob(t *testing.T) {
 	cloud.Waiting, cloud.Provisioned = true, true
 	p := plain
 	p.OverflowAfter = 15 * time.Minute
-	base := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), time.Hour)
+	// The base machine frees up in 10m: neither job is predicted to wait past the threshold.
+	base := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), 20*time.Minute)
 	low := qj("low", 0, 1, res(2, 2))
-	low.Queued = t0.Add(-5 * time.Minute)
+	low.Queued = t0.Add(-3 * time.Minute)
 	high := qj("high", 5, 2, res(2, 2))
 	high.Queued = t0.Add(-time.Minute) // waited 1m: far from the threshold
 	s := state(p, []Machine{base, cloud}, low, high)

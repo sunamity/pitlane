@@ -640,8 +640,13 @@ func testPreemptAfterOffline(t *testing.T, e *env) {
 // The overflow threshold counts all the time a job waited: a job that waited, started and lost
 // its lease (or was preempted) does not start its wait from zero when it is queued again.
 func testOverflowCountsEarlierWaits(t *testing.T, e *env) {
-	e.project()
-	_, err := e.s.PutCloudConfig(e.ctx, org, api.CloudConfig{Enabled: true, ScaleUpWhenWaitExceeds: "15m"}, "admin", nil)
+	spec := demoSpec()
+	unit := spec.Scopes["unit"]
+	unit.Timeout = "7m" // without an estimate, a running job is predicted to end by its timeout
+	spec.Scopes["unit"] = unit
+	_, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	e.must(err)
+	_, err = e.s.PutCloudConfig(e.ctx, org, api.CloudConfig{Enabled: true, ScaleUpWhenWaitExceeds: "15m"}, "admin", nil)
 	e.must(err)
 	m := e.join("m1", 2, "4GiB")
 	b := e.submit("unit")
@@ -665,26 +670,14 @@ func testOverflowCountsEarlierWaits(t *testing.T, e *env) {
 	if l := e.claim(m); l == nil || l.JobID != c.ID {
 		t.Fatalf("c: %+v", l)
 	}
-	overflow := func() api.Job {
-		t.Helper()
-		e.claim(m) // the machine is busy, but online: it keeps asking
-		js, err := e.s.Jobs(e.ctx, org, api.JobFilter{States: []string{api.StateQueued}})
-		e.must(err)
-		for _, q := range js {
-			if q.ID == j.ID {
-				return q
-			}
-		}
-		t.Fatalf("j not queued: %+v", js)
-		return api.Job{}
+	// j is predicted to start when c's 7m are up: 7m after it was queued again, under the 15m
+	// threshold, but 17m with the 10m it waited before its lost attempt. Overflow.
+	q := e.shown(j.ID)
+	if !q.Overflow || q.OwnWaitS < 17*60-1 || q.OwnWaitS > 17*60+1 {
+		t.Fatalf("j waits 17m in all: overflow: overflow=%v own_wait_s=%v", q.Overflow, q.OwnWaitS)
 	}
-	// c has no estimate, so j has no predicted start: it becomes overflow once it waited 15m.
-	e.clock.Advance(4 * time.Minute) // queued 10m, then (after its lost attempt) 4m
-	if q := overflow(); q.Overflow {
-		t.Fatalf("j waited 14m in all: not overflow yet: %+v", q)
-	}
-	e.clock.Advance(2 * time.Minute) // 10m + 6m; only 6m since it was queued again
-	if q := overflow(); !q.Overflow || q.OwnWaitS != 16*60 {
-		t.Fatalf("j waited 16m in all: overflow: overflow=%v own_wait_s=%v", q.Overflow, q.OwnWaitS)
+	// A job queued now behind the same prediction waits 7m: not overflow.
+	if k := e.shown(e.submit("unit").ID); k.Overflow {
+		t.Fatalf("a new job behind c is overflow: own_wait_s=%v", k.OwnWaitS)
 	}
 }
