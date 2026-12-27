@@ -11,9 +11,11 @@ import (
 	"github.com/sunamity/pitlane/internal/api"
 )
 
-// The learned-profile query reads only its covering index: the u_* columns sit after outputs in
-// the row, so a read from the table walks each run's outputs.
-func TestProfileSamplesPlanIsCovering(t *testing.T) {
+// Reads on hot paths use an index, never every job: the learned-profile query reads only its
+// covering index, and the pin filter and a sharded submit's group lookup have indexes of their
+// own. Columns added later (u_*, pin, group_id) sit after outputs in the row, so a read from
+// the table walks each job's outputs.
+func TestHotReadsUseIndexes(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "p.db"), LogDir: t.TempDir()})
 	if err != nil {
@@ -29,6 +31,11 @@ func TestProfileSamplesPlanIsCovering(t *testing.T) {
 	plan = queryPlan(t, s, `SELECT seq FROM jobs WHERE `+where+` ORDER BY seq DESC`, args...)
 	if !strings.Contains(plan, "jobs_pin") {
 		t.Fatalf("pin plan:\n%s", plan)
+	}
+	// A sharded submit looks for a group still going: by index, never every job.
+	plan = queryPlan(t, s, activeGroupQuery, "default", "k")
+	if strings.Contains(plan, "SCAN j") || strings.Contains(plan, "AUTOMATIC") || !strings.Contains(plan, "SEARCH j ") {
+		t.Fatalf("active group plan:\n%s", plan)
 	}
 }
 

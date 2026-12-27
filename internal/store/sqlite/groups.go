@@ -143,15 +143,20 @@ func (s *Store) Groups(ctx context.Context, org string, f api.JobFilter) ([]api.
 	return out, nil
 }
 
+// activeGroupQuery finds the groups with a dedupe key that have a shard queued or running. The
+// shard lookup carries the org, so it uses an index of jobs: without it SQLite reads every job
+// (group_id sits after the large outputs column) once for each group with that key.
+const activeGroupQuery = `SELECT id FROM job_groups g WHERE org = ? AND dedupe_key = ?
+	AND EXISTS (SELECT 1 FROM jobs j WHERE j.org = g.org AND j.group_id = g.id AND j.state IN ('queued', 'running'))
+	ORDER BY seq`
+
 // findActiveGroup returns the group with the dedupe key that is still going: a shard is queued
 // or running, none is being cancelled and none of the latest has failed.
 func (t *txn) findActiveGroup(ctx context.Context, org, key string) (api.Group, bool, error) {
 	if key == "" {
 		return api.Group{}, false, nil
 	}
-	rows, err := t.QueryContext(ctx, `SELECT id FROM job_groups g WHERE org = ? AND dedupe_key = ?
-		AND EXISTS (SELECT 1 FROM jobs j WHERE j.group_id = g.id AND j.state IN ('queued', 'running'))
-		ORDER BY seq`, org, key)
+	rows, err := t.QueryContext(ctx, activeGroupQuery, org, key)
 	if err != nil {
 		return api.Group{}, false, err
 	}
