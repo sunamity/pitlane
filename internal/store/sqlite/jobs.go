@@ -118,39 +118,26 @@ func (s *Store) Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Jo
 // It reads in two steps, because most of jobCols sits after outputs in the row (added by
 // migrations): reading such a column walks the row's whole outputs, tens of MiB for a job with
 // large outputs. First the matching seqs, newest first, from indexes and the columns before
-// outputs (labels for a label filter), limited in SQL; then the full rows of only those.
+// outputs (labels for a label filter), limited in SQL; then the full rows of only those. The
+// second step applies the filter again: outside a transaction a job may change in between.
 func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, limit int) ([]api.Job, error) {
+	where, args := jobFilterWhere(org, f)
 	cols := `seq`
 	if len(f.Labels) > 0 {
 		cols += `, labels`
 	}
-	query := `SELECT ` + cols + ` FROM jobs WHERE org = ?`
-	args := []any{org}
-	if len(f.States) > 0 {
-		query += ` AND state IN (` + placeholders(len(f.States)) + `)`
-		for _, st := range f.States {
-			args = append(args, st)
-		}
-	}
-	if f.Project != "" {
-		query += ` AND project = ?`
-		args = append(args, f.Project)
-	}
-	if f.Pin != "" {
-		query += ` AND pin = ? AND pin != ''` // the second term lets the jobs_pin index answer it
-		args = append(args, f.Pin)
-	}
-	query += ` ORDER BY seq DESC`
+	query := `SELECT ` + cols + ` FROM jobs WHERE ` + where + ` ORDER BY seq DESC`
+	first := args
 	if limit > 0 && len(f.Labels) == 0 {
 		query += ` LIMIT ?`
-		args = append(args, limit)
+		first = append(slices.Clip(args), limit)
 	}
-	seqs, err := matchingSeqs(ctx, q, query, args, f.Labels, limit)
+	seqs, err := matchingSeqs(ctx, q, query, first, f.Labels, limit)
 	if err != nil || len(seqs) == 0 {
 		return []api.Job{}, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE seq IN (SELECT value FROM json_each(?)) ORDER BY seq DESC`,
-		toJSON(seqs))
+	rows, err := q.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE seq IN (SELECT value FROM json_each(?)) AND `+where+`
+		ORDER BY seq DESC`, append([]any{toJSON(seqs)}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -161,9 +148,33 @@ func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, lim
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, j)
+		if labelsMatch(j.Labels, f.Labels) {
+			out = append(out, j)
+		}
 	}
 	return out, rows.Err()
+}
+
+// jobFilterWhere is the SQL condition of f's org, states, project and pin (not its labels),
+// with its arguments.
+func jobFilterWhere(org string, f api.JobFilter) (string, []any) {
+	where := `org = ?`
+	args := []any{org}
+	if len(f.States) > 0 {
+		where += ` AND state IN (` + placeholders(len(f.States)) + `)`
+		for _, st := range f.States {
+			args = append(args, st)
+		}
+	}
+	if f.Project != "" {
+		where += ` AND project = ?`
+		args = append(args, f.Project)
+	}
+	if f.Pin != "" {
+		where += ` AND pin = ? AND pin != ''` // the second term lets the jobs_pin index answer it
+		args = append(args, f.Pin)
+	}
+	return where, args
 }
 
 // matchingSeqs runs selectJobs' first query: seqs newest first, and with want, only those whose

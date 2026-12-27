@@ -25,7 +25,8 @@ func TestProfileSamplesPlanIsCovering(t *testing.T) {
 		t.Fatalf("plan:\n%s", plan)
 	}
 	// The pin filter of job lists has an index of its own (pin sits after outputs too).
-	plan = queryPlan(t, s, `SELECT seq FROM jobs WHERE org = ? AND pin = ? AND pin != '' ORDER BY seq DESC`, "default", "w")
+	where, args := jobFilterWhere("default", api.JobFilter{Pin: "w"})
+	plan = queryPlan(t, s, `SELECT seq FROM jobs WHERE `+where+` ORDER BY seq DESC`, args...)
 	if !strings.Contains(plan, "jobs_pin") {
 		t.Fatalf("pin plan:\n%s", plan)
 	}
