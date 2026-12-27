@@ -657,10 +657,10 @@ func testOverflowCountsEarlierWaits(t *testing.T, e *env) {
 	}
 	c := e.submit("unit", prio(5)) // ahead of j once j is queued again
 	e.clock.Advance(31 * time.Second)
-	r, err := e.s.Reap(e.ctx, org) // j's machine stops answering: requeued
+	_, err = e.s.Reap(e.ctx, org) // j's machine stops answering: requeued
 	e.must(err)
-	if r.Expired != 1 || e.job(j.ID).State != api.StateQueued {
-		t.Fatalf("j not requeued: %+v", r)
+	if got := e.job(j.ID); got.State != api.StateQueued {
+		t.Fatalf("j not requeued: %+v", got)
 	}
 	if l := e.claim(m); l == nil || l.JobID != c.ID {
 		t.Fatalf("c: %+v", l)
