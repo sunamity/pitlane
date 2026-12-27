@@ -480,8 +480,8 @@ func testReapUndeliveredPreempt(t *testing.T, e *env) {
 		t.Fatal("preemption requested")
 	}
 	e.clock.Advance(time.Minute) // no heartbeat: the request is never delivered
-	if n, err := e.s.Reap(e.ctx, org); err != nil || n != 1 {
-		t.Fatalf("reap: %d %v", n, err)
+	if r, err := e.s.Reap(e.ctx, org); err != nil || r.Expired != 1 {
+		t.Fatalf("reap: %d %v", r.Expired, err)
 	}
 	j := e.job(v.ID)
 	if j.State != api.StateQueued || j.Preemptions != 0 || j.Attempt != 1 || j.PreemptReq {

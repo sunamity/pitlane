@@ -50,6 +50,8 @@ type Store struct {
 	host  map[string]map[string]api.HostStats // org -> machine -> latest host sample (host.go)
 	low   map[string]map[string]bool          // org -> machine -> its disk_low column, once read (host.go)
 	sick  map[string]map[string]bool          // org -> machine -> its unhealthy column, once read (health.go)
+
+	stall stallWatch // how long the server itself could not take requests (stall.go)
 }
 
 var _ store.Store = (*Store)(nil)
@@ -486,10 +488,12 @@ type txn struct {
 
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
 	s.writes.Add(1)
+	asked := s.stall.now()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	s.stall.waited(s.stall.now().Sub(asked))
 	t := &txn{Tx: tx, s: s, now: s.now()}
 	if err := fn(t); err != nil {
 		tx.Rollback()
