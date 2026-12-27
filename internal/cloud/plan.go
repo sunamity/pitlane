@@ -365,7 +365,18 @@ func Decide(in Input) Plan {
 		// Pack onto the largest size, then shrink to the smallest that holds what was packed.
 		// A class limit holds on a worker as on any machine: no more of a class than it allows
 		// (its size's own limits stand in for the settings').
+		// The largest size that may take the first job: a larger one may forbid its class.
 		big := bestSizes[len(bestSizes)-1]
+		first := map[string]int{}
+		if rest[0].Class != "" {
+			first[rest[0].Class] = 1
+		}
+		for i := len(bestSizes) - 1; i >= 0; i-- {
+			if z := bestSizes[i]; (Res{z.CPUs, z.Mem}).fits(rest[0]) && allows(z, first, in.Limits) {
+				big = z
+				break
+			}
+		}
 		b := &bin{free: Res{big.CPUs, big.Mem}, limits: big.Limits}
 		var packed, left []Need
 		for _, n := range rest {

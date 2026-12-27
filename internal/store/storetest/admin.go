@@ -428,6 +428,21 @@ func testMachineClassLimits(t *testing.T, e *env) {
 	}
 }
 
+// testMachineClassLimitZeroHealth: a job that failed with an infrastructure error is not kept
+// for a machine whose own limit is 0 for its class: with no other machine, it ends at once.
+func testMachineClassLimitZeroHealth(t *testing.T, e *env) {
+	e.project()
+	x := e.join("x", 16, "64GiB")
+	y := e.join("y", 16, "64GiB")
+	_, err := e.s.SetMachineLimits(e.ctx, org, y, map[string]int{"full": 0}, "admin")
+	e.must(err)
+	j := e.submit("full")
+	e.infraFail(x, "dial unix docker.sock: no such file")
+	if got := e.job(j.ID); got.State != api.StateError || got.Reason != "dial unix docker.sock: no such file (no other machine can run it)" {
+		t.Fatalf("limit 0 on the only other machine: %s %q", got.State, got.Reason)
+	}
+}
+
 func testEventsAndChanges(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m1", 1, "1GiB")

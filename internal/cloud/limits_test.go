@@ -82,3 +82,16 @@ func TestSelectSizesLimits(t *testing.T) {
 		t.Fatal("a negative limit was taken")
 	}
 }
+
+// The largest size forbids the class: a worker of a smaller size that allows it still starts.
+func TestDecideLargestSizeForbids(t *testing.T) {
+	sizes := testSizes()
+	sizes[2].Limits = map[string]int{"e2e": 0} // s8
+	pol, _ := ParsePolicy(api.CloudConfig{MaxWorkers: 3})
+	pp, _ := ParseProvider(api.CloudProvider{Name: "ubi"}, sizes, pol.MaxWorkers)
+	in := Input{Now: t0, Policy: pol, Providers: []ProviderPolicy{pp}, Queue: classJobs("e2e", "a")}
+	p := Decide(in)
+	if got := strings.Join(sizesOf(p), ","); got != "s2" {
+		t.Fatalf("a smaller size that allows the class: %q (%s)", got, p.Why)
+	}
+}

@@ -406,6 +406,11 @@ func (s *Server) machinesSetBudget(c *call) (any, error) {
 		req.Memory = strings.TrimSpace(req.Memory)
 		b = &req.BudgetUpdate
 	}
+	for class := range req.Limits { // checked before anything is written
+		if !store.ValidName(class) {
+			return nil, api.E(api.CodeBadRequest, "", "limit %s: not a class name", class)
+		}
+	}
 	var m api.Machine
 	var err error
 	if budget || req.Reset {
