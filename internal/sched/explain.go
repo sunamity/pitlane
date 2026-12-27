@@ -132,6 +132,12 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		if len(held) > 0 {
 			return "waiting for " + strings.Join(held, ", ") + " to upgrade: its release may not build the job's image"
 		}
+		if slices.ContainsFunc(online, func(m *Machine) bool {
+			limit, ok := m.Limits[j.Class]
+			return ok && limit <= 0 && hasLabels(m.Labels, j.Requires) && !slices.Contains(j.Exclude, m.Name)
+		}) {
+			return j.Class + " class limit is 0 on every machine that could take it"
+		}
 		if slices.ContainsFunc(online, func(m *Machine) bool { return hasLabels(m.Labels, j.Requires) }) {
 			return "failed on " + strings.Join(j.Exclude, ", ") + " with an infrastructure error; waiting for another machine"
 		}
@@ -159,10 +165,10 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		return fmt.Sprintf("no machine has %s memory", api.FormatMem(j.Need.Mem))
 	}
 	if !s.classOpen(j.Class) {
-		if s.Policy.Limits[j.Class] > 0 {
-			return j.Class + " class at limit on every machine"
+		if limit, ok := s.Policy.Limits[j.Class]; ok && limit <= 0 {
+			return j.Class + " class at limit"
 		}
-		return j.Class + " class at limit"
+		return j.Class + " class at limit on every machine"
 	}
 	blocker, holder := "", ""
 	var ahead *Job

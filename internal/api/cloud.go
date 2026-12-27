@@ -68,6 +68,10 @@ type CloudSize struct {
 	CPUs        float64 `json:"cpus,omitempty"`
 	Memory      string  `json:"memory,omitempty"` // e.g. 32GiB
 	CostPerHour float64 `json:"cost_per_hour,omitempty"`
+	// Limits are class limits for workers of this size, class -> the most jobs of it running on
+	// one at once (0: never). They stand in for the settings limits on such a worker, but a
+	// class the settings hold (limit 0) stays held. A change applies to running workers too.
+	Limits map[string]int `json:"limits,omitempty"`
 }
 
 // UbicloudConfig is a Ubicloud provider's own settings. The credential is a personal access token.

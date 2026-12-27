@@ -697,6 +697,13 @@ type Machine struct {
 	// Absent from servers older than this field; BudgetOverride is absent when none is set.
 	MachineBudget  *Budget `json:"machine_budget,omitempty"`
 	BudgetOverride *Budget `json:"budget_override,omitempty"`
+	// ClassLimits are the class limits of this machine alone, class -> the most jobs of it
+	// running here at once (0: it never takes the class): for a cloud worker its size's (cloud
+	// config), with LimitsOverride over them. They stand in for the settings limits here, but a
+	// class the settings hold (limit 0) stays held. LimitsOverride are the ones set on the server
+	// (machines.set_budget limits). Absent when none.
+	ClassLimits    map[string]int `json:"class_limits,omitempty"`
+	LimitsOverride map[string]int `json:"limits_override,omitempty"`
 	// ServerBudget is set when the machine's agent applies a budget set on the server: its last
 	// lease poll said so (LeaseRequest.ServerBudget). False for older agents, and for one that has
 	// not polled since its upgrade.

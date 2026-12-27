@@ -82,7 +82,7 @@ Nothing assigns jobs to machines; **machines pull**. An agent asks for work (a l
 2. its scheduling memory fits what the machine's **host** has left, all of its other work counted (`respect_host_memory`, below);
 3. the machine has its `requires` labels;
 4. the machine has a free **job slot** when `budget.jobs` is set. Each running job, including each shard, occupies one slot until it ends. Backfill, preemption and start predictions count slots alongside CPU and memory. Without a limit the job count does not constrain placement.
-5. its **class limit** is open (e.g. `full: 1`: at most one running full suite on each machine; `0` holds the class entirely).
+5. its **class limit** is open (e.g. `full: 1`: at most one running full suite on each machine; `0` holds the class entirely). A machine may have its own limits (set on the server, or a cloud worker's size's) that stand in for these on it; `0` there keeps the class off that machine only, which then counts as unable to run it. A class the settings hold stays held.
 
 A job's declared cost is its scope's `cost` **plus the cost of each of its services** (default 0.5 cpus / 512 MiB per service), frozen at submit.
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -39,12 +40,14 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 	rows, err := q.QueryContext(ctx, `SELECT m.name, cpus, memory, job_limit, `+overrideCols+`, server_budget, labels, platform, version,
 		state, last_seen, infra_streak, quarantine_since, quarantine_until, quarantine_wait, quarantine_reason, state_by, state_at, cloud_worker,
 		coalesce(json_extract(w.body, '$.bake'), 0),
-		CASE WHEN coalesce(json_extract(w.body, '$.bake'), 0) THEN '' ELSE coalesce(json_extract(w.body, '$.warm'), '') END
+		CASE WHEN coalesce(json_extract(w.body, '$.bake'), 0) THEN '' ELSE coalesce(json_extract(w.body, '$.warm'), '') END,
+		m.class_limits, coalesce(json_extract(w.body, '$.provider'), ''), coalesce(json_extract(w.body, '$.size'), '')
 		FROM machines m LEFT JOIN cloud_workers w ON w.org = m.org AND w.name = m.cloud_worker WHERE m.org = ?`, org)
 	if err != nil {
 		return nil, err
 	}
 	views := map[string]*machineView{}
+	sizeOf := map[string][2]string{} // a cloud worker's machine -> its provider and size
 	for rows.Next() {
 		m := api.Machine{Org: org, Jobs: []string{}}
 		var own api.Budget
@@ -53,11 +56,17 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		var seen, qSince, qUntil, qWait, stateAt int64
 		var q quarantine
 		var pinned bool // the VM of an image build: it runs its one pinned job (api.Job.Pin)
-		var disk string
+		var disk, limits, provider, size string
 		if err := rows.Scan(&m.Name, &own.CPUs, &own.Memory, &own.Jobs, &set.CPUs, &set.Memory, &set.Jobs, &m.ServerBudget, &labels, &m.Platform, &m.Version,
-			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker, &pinned, &disk); err != nil {
+			&m.State, &seen, &m.InfraErrors, &qSince, &qUntil, &qWait, &q.reason, &m.StateBy, &stateAt, &m.CloudWorker, &pinned, &disk,
+			&limits, &provider, &size); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		m.LimitsOverride = fromJSON[map[string]int](limits)
+		m.ClassLimits = m.LimitsOverride
+		if m.CloudWorker != "" && size != "" {
+			sizeOf[m.Name] = [2]string{provider, size}
 		}
 		m.Budget, m.MachineBudget = own, &own
 		if set != (api.Budget{}) {
@@ -74,11 +83,16 @@ func machineViews(ctx context.Context, q querier, org string) (map[string]*machi
 		mem, _ := api.ParseSize(m.Budget.Memory)
 		views[m.Name] = &machineView{api: m, quar: q, sched: sched.Machine{Name: m.Name, State: m.State,
 			Budget: sched.Resources{CPUs: m.Budget.CPUs, Mem: mem}, JobLimit: m.Budget.Jobs, Labels: m.Labels,
-			Provisioned: m.CloudWorker != "" && !pinned, Pinned: pinned}, disk: disk}
+			Provisioned: m.CloudWorker != "" && !pinned, Pinned: pinned, Limits: m.ClassLimits}, disk: disk}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(sizeOf) > 0 {
+		if err := sizeLimits(ctx, q, org, views, sizeOf); err != nil {
+			return nil, err
+		}
 	}
 
 	rows, err = q.QueryContext(ctx, `SELECT id, machine, project, priority, cpus, mem, sched_cpus, sched_mem, class, started_at,
@@ -151,6 +165,34 @@ func (s *Store) Machines(ctx context.Context, org string) ([]api.Machine, error)
 	}
 	slices.SortFunc(out, func(a, b api.Machine) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// sizeLimits puts the class limits of each cloud worker's size (the cloud config's, as it is now)
+// under the limits set on the server for its machine: sizeOf maps the machine to its provider and
+// size.
+func sizeLimits(ctx context.Context, q querier, org string, views map[string]*machineView, sizeOf map[string][2]string) error {
+	c, err := cloudConfig(ctx, q, org)
+	if err != nil {
+		return err
+	}
+	bySize := map[[2]string]map[string]int{}
+	for _, p := range c.Providers {
+		for _, sz := range p.Sizes {
+			if len(sz.Limits) > 0 {
+				bySize[[2]string{p.Name, sz.Name}] = sz.Limits
+			}
+		}
+	}
+	for name, ps := range sizeOf {
+		v, ok := views[name]
+		if !ok || bySize[ps] == nil {
+			continue
+		}
+		in := maps.Clone(bySize[ps])
+		maps.Copy(in, v.api.LimitsOverride)
+		v.api.ClassLimits, v.sched.Limits = in, in
+	}
+	return nil
 }
 
 func (s *Store) export(org string, v *machineView, now time.Time, floor int64) api.Machine {
@@ -433,7 +475,7 @@ func (t *txn) setMachineState(ctx context.Context, org, name, state, actor strin
 }
 
 func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.BudgetUpdate, actor string) (api.Machine, error) {
-	query := `UPDATE machines SET cpus_override = NULL, memory_override = NULL, job_limit_override = NULL WHERE org = ? AND name = ?`
+	query := `UPDATE machines SET cpus_override = NULL, memory_override = NULL, job_limit_override = NULL, class_limits = '' WHERE org = ? AND name = ?`
 	args := []any{org, name}
 	if b != nil {
 		if b.CPUs != 0 || b.Memory != "" {
@@ -460,13 +502,67 @@ func (s *Store) SetMachineBudget(ctx context.Context, org, name string, b *api.B
 		if out, err = t.s.machine(ctx, t, org, name); err != nil {
 			return err
 		}
-		data := map[string]any{"machine_budget": out.MachineBudget}
-		if out.BudgetOverride == nil {
-			data["reset"] = true
-		} else {
-			data["budget"] = *out.BudgetOverride
+		return t.emitBudget(ctx, org, name, out, actor)
+	})
+	return out, err
+}
+
+// emitBudget records machine.budget with what out has set on the server now.
+func (t *txn) emitBudget(ctx context.Context, org, name string, out api.Machine, actor string) error {
+	data := map[string]any{"machine_budget": out.MachineBudget}
+	if out.BudgetOverride == nil && len(out.LimitsOverride) == 0 {
+		data["reset"] = true
+	}
+	if out.BudgetOverride != nil {
+		data["budget"] = *out.BudgetOverride
+	}
+	if len(out.LimitsOverride) > 0 {
+		data["limits"] = out.LimitsOverride
+	}
+	return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineBudget, Actor: actor, Machine: name, Data: data})
+}
+
+// SetMachineLimits changes the class limits set on the server for a machine: each class of limits
+// gets its count (0: the machine never takes it), and a negative count removes the machine's own
+// limit for that class. It emits machine.budget.
+func (s *Store) SetMachineLimits(ctx context.Context, org, name string, limits map[string]int, actor string) (api.Machine, error) {
+	for class := range limits {
+		if !store.ValidName(class) {
+			return api.Machine{}, api.E(api.CodeBadRequest, "", "limit %s: not a class name", class)
 		}
-		return t.emit(ctx, api.Event{Org: org, Type: api.EvMachineBudget, Actor: actor, Machine: name, Data: data})
+	}
+	var out api.Machine
+	err := s.tx(ctx, func(t *txn) error {
+		var raw string
+		err := t.QueryRowContext(ctx, `SELECT class_limits FROM machines WHERE org = ? AND name = ?`, org, name).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return notFound("machine", name, "machines.list")
+		}
+		if err != nil {
+			return err
+		}
+		own := fromJSON[map[string]int](raw)
+		if own == nil {
+			own = map[string]int{}
+		}
+		for class, n := range limits {
+			if n < 0 {
+				delete(own, class)
+			} else {
+				own[class] = n
+			}
+		}
+		raw = ""
+		if len(own) > 0 {
+			raw = toJSON(own)
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE machines SET class_limits = ? WHERE org = ? AND name = ?`, raw, org, name); err != nil {
+			return err
+		}
+		if out, err = t.s.machine(ctx, t, org, name); err != nil {
+			return err
+		}
+		return t.emitBudget(ctx, org, name, out, actor)
 	})
 	return out, err
 }

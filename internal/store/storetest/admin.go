@@ -362,6 +362,72 @@ func testMachineJobLimit(t *testing.T, e *env) {
 	}
 }
 
+// testMachineClassLimits: class limits set on one machine stand in for the settings' there: one
+// raises it, 0 keeps the class off, a negative count removes one, and reset clears them all.
+func testMachineClassLimits(t *testing.T, e *env) {
+	e.project()
+	e.settings(func(s *api.Settings) { s.Limits = map[string]int{"full": 1} })
+	m1 := e.join("m1", 16, "64GiB")
+	got, err := e.s.SetMachineLimits(e.ctx, org, m1, map[string]int{"full": 2}, "admin")
+	e.must(err)
+	if got.ClassLimits["full"] != 2 || got.LimitsOverride["full"] != 2 || got.BudgetOverride != nil {
+		t.Fatalf("set: %+v", got)
+	}
+	a, b, c := e.submit("full"), e.submit("full"), e.submit("full")
+	if l := e.claim(m1); l == nil || l.JobID != a.ID {
+		t.Fatalf("first: %+v", l)
+	}
+	if l := e.claim(m1); l == nil || l.JobID != b.ID {
+		t.Fatalf("its own limit 2 lets it take a second: %+v", l)
+	}
+	if l := e.claim(m1); l != nil {
+		t.Fatalf("a third is past its own limit: %+v", l)
+	}
+	// Limit 0: the machine never takes the class, other work still runs there.
+	m2 := e.join("m2", 16, "64GiB")
+	_, err = e.s.SetMachineLimits(e.ctx, org, m2, map[string]int{"full": 0}, "admin")
+	e.must(err)
+	if l := e.claim(m2); l != nil {
+		t.Fatalf("m2 took a full job: %+v", l)
+	}
+	u := e.submit("unit")
+	if l := e.claim(m2); l == nil || l.JobID != u.ID {
+		t.Fatalf("m2 takes the unit job: %+v", l)
+	}
+	if e.job(c.ID).State != api.StateQueued {
+		t.Fatalf("the full job waits: %+v", e.job(c.ID))
+	}
+	// Lowering a limit leaves the running jobs alone.
+	got, err = e.s.SetMachineLimits(e.ctx, org, m1, map[string]int{"full": 1}, "admin")
+	e.must(err)
+	if len(got.Jobs) != 2 || got.ClassLimits["full"] != 1 {
+		t.Fatalf("lowered: %+v", got)
+	}
+	// A negative count removes one; the settings limit applies again.
+	got, err = e.s.SetMachineLimits(e.ctx, org, m1, map[string]int{"full": -1}, "admin")
+	e.must(err)
+	if got.ClassLimits != nil || got.LimitsOverride != nil {
+		t.Fatalf("removed: %+v", got)
+	}
+	// Reset clears them, with the budget.
+	got, err = e.s.SetMachineBudget(e.ctx, org, m2, nil, "admin")
+	e.must(err)
+	if got.ClassLimits != nil {
+		t.Fatalf("reset: %+v", got)
+	}
+	if l := e.claim(m2); l == nil || l.JobID != c.ID {
+		t.Fatalf("after reset m2 takes the full job: %+v", l)
+	}
+	_, err = e.s.SetMachineLimits(e.ctx, org, m1, map[string]int{"not a class": 1}, "admin")
+	e.wantCode(err, api.CodeBadRequest)
+	_, err = e.s.SetMachineLimits(e.ctx, org, "ghost", map[string]int{"full": 1}, "admin")
+	e.wantCode(err, api.CodeNotFound)
+	evs := e.events(api.EvMachineBudget)
+	if len(evs) != 5 || evs[0].Data["limits"] == nil || evs[3].Data["reset"] != true || evs[4].Data["reset"] != true {
+		t.Fatalf("events: %+v", evs)
+	}
+}
+
 func testEventsAndChanges(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m1", 1, "1GiB")

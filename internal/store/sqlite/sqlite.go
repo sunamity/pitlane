@@ -273,6 +273,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"machines", "memory_override", "TEXT", ""},
 	{"machines", "job_limit", "INTEGER NOT NULL DEFAULT 0", ""},
 	{"machines", "job_limit_override", "INTEGER", ""},
+	// Class limits set on the server for one machine (machines.set_budget limits), JSON class ->
+	// count; '' for none. They stand in for the settings limits on that machine.
+	{"machines", "class_limits", "TEXT NOT NULL DEFAULT ''", ""},
 	{"join_requests", "job_limit", "INTEGER NOT NULL DEFAULT 0", ""},
 	// 1: the machine's last lease poll said its agent applies a budget set on the server.
 	{"machines", "server_budget", "INTEGER NOT NULL DEFAULT 0", ""},

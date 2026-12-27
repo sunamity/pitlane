@@ -221,11 +221,14 @@ func (u BudgetUpdate) Apply(b Budget) Budget {
 	return b
 }
 
-// BudgetRequest updates the CPU/memory pair, the concurrent job limit, or both.
-// Jobs set to zero clears just that override. Reset alone clears all overrides.
+// BudgetRequest updates the CPU/memory pair, the concurrent job limit, the machine's class
+// limits, or any of them. Jobs set to zero clears just that override. Limits sets each class
+// named to its count on this machine (0: it never takes the class); a negative count removes
+// that class's limit set here. Reset alone clears all overrides, class limits included.
 type BudgetRequest struct {
 	BudgetUpdate
-	Reset bool `json:"reset,omitempty"`
+	Limits map[string]int `json:"limits,omitempty"`
+	Reset  bool           `json:"reset,omitempty"`
 }
 
 // BudgetResult is machines.set_budget's answer: the machine, and warnings when the budget set is

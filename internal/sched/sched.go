@@ -30,6 +30,7 @@ package sched
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"time"
 )
@@ -127,6 +128,10 @@ type Machine struct {
 	// container runtime does not work, or it is quarantined. A job that only it could run says
 	// so.
 	Held string
+	// Limits are its own class limits: class -> the most of it running here. They stand in for
+	// Policy.Limits on this machine, but a class Policy.Limits holds (0) stays held. A limit of 0
+	// here means it never takes the class.
+	Limits map[string]int
 }
 
 // DiskShort is a machine's free disk for jobs and the floor it is below, bytes.
@@ -488,15 +493,18 @@ func (s *State) Overflow() map[string]time.Duration {
 	return s.overflow
 }
 
-// classOpen reports whether j's class may start on some machine that could take it: no limit,
-// or a limit above 0 with a machine below it. A limit of 0 holds the class entirely.
+// classOpen reports whether j's class may start on some machine that could take it: no limit
+// anywhere, or a machine below its limit. A limit of 0 in Policy.Limits holds the class entirely.
 func (s *State) classOpen(class string) bool {
-	limit, ok := s.Policy.Limits[class]
-	if class == "" || !ok {
+	if class == "" {
 		return true
 	}
-	if limit <= 0 {
+	limit, ok := s.Policy.Limits[class]
+	if ok && limit <= 0 {
 		return false
+	}
+	if !ok && !slices.ContainsFunc(s.Machines, func(m Machine) bool { _, own := m.Limits[class]; return own }) {
+		return true
 	}
 	for i := range s.Machines {
 		if m := &s.Machines[i]; m.State == Active && m.Online && s.classOpenOn(m, class) {
@@ -514,7 +522,29 @@ func (s *State) classOpenOn(m *Machine, class string) bool {
 			running++
 		}
 	}
-	return ClassOpen(class, running, s.Policy.Limits)
+	return ClassOpen(class, running, s.limitsOn(m))
+}
+
+// limitsOn are the class limits in force on m: Policy.Limits with m's own over them, but a class
+// Policy.Limits holds stays held.
+func (s *State) limitsOn(m *Machine) map[string]int {
+	return MergeLimits(s.Policy.Limits, m.Limits)
+}
+
+// MergeLimits are the class limits of a machine with own limits under the org's: own replace
+// org's class by class, but a class the org holds (0) stays held. Either may be nil.
+func MergeLimits(org, own map[string]int) map[string]int {
+	if len(own) == 0 {
+		return org
+	}
+	out := make(map[string]int, len(org)+len(own))
+	maps.Copy(out, org)
+	for class, n := range own {
+		if l, ok := org[class]; !ok || l > 0 {
+			out[class] = n
+		}
+	}
+	return out
 }
 
 // Eligible reports whether the named machine could take j right now (fit and class limit),
@@ -751,11 +781,15 @@ func HeartbeatInterval(ttl time.Duration) time.Duration {
 }
 
 // May reports whether j may run on m at all: m has its labels, did not fail it with an
-// infrastructure error and does not have to upgrade for it first. A pinned job and its machine
+// infrastructure error, does not have to upgrade for it first, and has no class limit of 0 for
+// its class (Machine.Limits). A pinned job and its machine
 // go only together (Machine.Pinned).
 func (j Job) May(m *Machine) bool {
 	if (j.Pin != "" || m.Pinned) && (j.Pin != m.Name || !m.Pinned) {
 		return false
+	}
+	if limit, ok := m.Limits[j.Class]; j.Class != "" && ok && limit <= 0 {
+		return false // the machine never takes its class
 	}
 	return hasLabels(m.Labels, j.Requires) && !slices.Contains(j.Exclude, m.Name) && !slices.Contains(j.Held, m.Name)
 }

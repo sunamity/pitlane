@@ -120,7 +120,10 @@ pitlane project apply examples/projects/node.yaml
 pitlane project history web-app
 pitlane project rollback web-app --version 1                  # re-applies v1 as a new version
 pitlane settings set --limit full=1                           # at most one `class: full` job on each machine
+pitlane machine budget big-box --limit full=2                 # this machine alone: two (0: never; full= removes it)
 ```
+
+A class limit set on one machine (`pitlane machine budget NAME --limit class=N`, `limits` in `machines.set_budget`) stands in for the settings limit on that machine: higher or lower, and `0` keeps the class off it. A class the settings hold (`0`) stays held everywhere. `--reset` clears these limits with the budget. Lowering one leaves running jobs alone. A job that no machine of yours may take because of such a limit counts as an overflow job at once, so a cloud worker can run it. `pitlane machines` shows a machine's own limits in BUDGET.
 
 Queued jobs keep the spec they were submitted with; a new version affects only new jobs. A repository can carry `.pitlane.yml` with `project: <name>` so that `pitlane run` there needs no `--project`.
 
@@ -461,7 +464,7 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 | provider `max_cpus` | none | the vCPUs of its workers together, e.g. the account's quota (Ubicloud: VmVCpu, 32 for a new project); a smaller size that fits is used, else none |
 | provider `idle_timeout`, `boot_timeout` | `1m`, `10m` | |
 | provider `warm_boot` | `false` | new workers boot from a ready prepared disk of their jobs' project (Booting from a prepared disk); off, from the release image |
-| provider `sizes` | the provider's list | names to allow, with optional `cost_per_hour` |
+| provider `sizes` | the provider's list | names to allow, with optional `cost_per_hour` and `limits` (class limits of a worker of that size, e.g. `{"full": 2}`, standing in for the settings limits on it; a change applies to running workers too) |
 | `ubicloud.location` | `eu-central-h1` | |
 | `ubicloud.machine_image` | `pitlane-worker` | the name of the image baked per release; workers boot from `<name>@<release>` |
 | `ubicloud.boot_image` | `ubuntu-noble` | the stock image baking and the fallback start from |

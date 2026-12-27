@@ -33,6 +33,9 @@ type Size struct {
 	CPUs        float64
 	Mem         int64   // bytes jobs may use
 	CostPerHour float64 // 0: unknown
+	// Limits are the class limits of a worker of this size (api.CloudSize.Limits): they stand
+	// in for the settings limits on it, but a class the settings hold stays held.
+	Limits map[string]int
 }
 
 // WorkerSpec is a worker to start.
@@ -288,6 +291,12 @@ func SelectSizes(offered []Size, want []api.CloudSize) ([]Size, error) {
 		if w.CostPerHour > 0 {
 			s.CostPerHour = w.CostPerHour
 		}
+		for class, n := range w.Limits {
+			if class == "" || n < 0 {
+				return nil, fmt.Errorf("size %q: limit %s=%d: give a class and a limit >= 0", w.Name, class, n)
+			}
+		}
+		s.Limits = w.Limits
 		out = append(out, s)
 	}
 	sort.SliceStable(out, func(a, b int) bool {
