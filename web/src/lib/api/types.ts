@@ -322,7 +322,7 @@ export interface Job {
   /** When and where a queued job is predicted to start. */
   estimated_start?: string | null
   estimated_machine?: string
-  /** Set while cloud overflow is on and the org's own machines would leave it waiting past the threshold; own_wait_s is that wait (0: none of them could run it). */
+  /** Set while cloud overflow is on and the org's own machines would leave it waiting past the threshold, the time it waited so far counted; own_wait_s is that wait in all (0: none of them could run it). */
   overflow?: boolean
   own_wait_s?: number
   /** What the scheduler counts it as taking: min(declared, estimate), floored; frozen at lease. */

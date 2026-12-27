@@ -15,7 +15,8 @@ type CloudConfig struct {
 	// MaxWorkers caps the org's cloud workers at once, over all providers (default 2).
 	MaxWorkers int `json:"max_workers,omitempty"`
 	// ScaleUpWhenWaitExceeds makes a queued job an overflow job when no machine of the org's own
-	// is predicted to start it within this long, or none could run it (default 1h). Only
+	// is predicted to start it before it has waited this long (the time it waited so far
+	// counted), or none could run it (default 1h). Only
 	// overflow jobs start workers, and cloud workers take only overflow jobs.
 	ScaleUpWhenWaitExceeds string `json:"scale_up_when_wait_exceeds,omitempty"`
 	// Cooldown is the least time between two scale-ups (default 3m): a queue that bounces must
@@ -151,7 +152,7 @@ type CloudStatus struct {
 	Workers     []CloudWorker    `json:"workers"`
 	Providers   []ProviderStatus `json:"providers"`
 	// Decision is the loop's last answer in words, e.g. "3 jobs need 6 cpus / 12GiB: starting
-	// standard-8 on ubicloud" or "1 job waits; the org's machines start it within scale_up_when_wait_exceeds (1h0m0s)".
+	// standard-8 on ubicloud" or "1 job waits; the org's machines start it before it has waited scale_up_when_wait_exceeds (1h0m0s)".
 	Decision  string     `json:"decision,omitempty"`
 	DecidedAt *time.Time `json:"decided_at,omitempty"`
 	BootS     float64    `json:"boot_median_s,omitempty"` // the median creation-to-join time of the latest workers

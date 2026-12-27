@@ -476,9 +476,9 @@ func TestCloudBasePreferred(t *testing.T) {
 	}
 }
 
-// Only a job the org's own machines are not predicted to start within scale_up_when_wait_exceeds
-// starts a worker: one predicted in 30m starts none, however long it waits; one predicted in 2h
-// does.
+// Only a job the org's own machines are not predicted to start before it has waited
+// scale_up_when_wait_exceeds starts a worker: one just queued and predicted in 30m starts none;
+// one predicted in 2h does.
 func TestCloudWaitThreshold(t *testing.T) {
 	for _, tc := range []struct {
 		timeout string
@@ -502,7 +502,7 @@ func TestCloudWaitThreshold(t *testing.T) {
 			if len(live(st)) != tc.workers {
 				t.Fatalf("workers: %d, want %d (%s)", len(live(st)), tc.workers, st.Decision)
 			}
-			if tc.workers == 0 && !strings.Contains(st.Decision, "within scale_up_when_wait_exceeds (1h0m0s)") {
+			if tc.workers == 0 && !strings.Contains(st.Decision, "before they have waited scale_up_when_wait_exceeds (1h0m0s)") {
 				t.Fatalf("decision: %s", st.Decision)
 			}
 		})

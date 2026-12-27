@@ -63,9 +63,9 @@ func TestDecidePacksAndRightSizes(t *testing.T) {
 	}
 }
 
-// Only overflow jobs count: one the org's own machines are predicted to start within
-// scale_up_when_wait_exceeds starts no worker, however long it waited or how many wait. No
-// scale-up within cooldown either.
+// Only overflow jobs count: one the org's own machines are predicted to start before it has
+// waited scale_up_when_wait_exceeds starts no worker, however many wait. No scale-up within
+// cooldown either.
 func TestDecideOverflowAndCooldown(t *testing.T) {
 	var soon []Need
 	for i := range 10 {
@@ -73,7 +73,7 @@ func TestDecideOverflowAndCooldown(t *testing.T) {
 		n.Overflow = false
 		soon = append(soon, n)
 	}
-	if p := Decide(input(soon...)); len(p.Start) != 0 || !strings.Contains(p.Why, "within scale_up_when_wait_exceeds (1h0m0s)") {
+	if p := Decide(input(soon...)); len(p.Start) != 0 || !strings.Contains(p.Why, "before they have waited scale_up_when_wait_exceeds (1h0m0s)") {
 		t.Fatalf("jobs the org's machines start within the hour started a worker: %+v", p)
 	}
 	if p := Decide(input(append(soon, job("z", 1, 1))...)); len(p.Start) != 1 || len(p.Start[0].Jobs) != 1 {
