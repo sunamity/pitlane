@@ -43,9 +43,15 @@ func getGroup(ctx context.Context, q querier, org, id string) (api.Group, error)
 	return g, nil
 }
 
+// groupJobsQuery reads a group's jobs. Keys such as group_id, dedupe_key, supersede_key and
+// fingerprint have partial indexes that leave out the empty key, and SQLite uses one only when
+// the query itself rules the empty key out: a parameter does not. Without them it reads every
+// job of the org from the table, and these columns sit after the large outputs column.
+const groupJobsQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND group_id = ? AND group_id != '' ORDER BY seq`
+
 // groupJobs reads every job of a group, retried shards' earlier jobs included.
 func groupJobs(ctx context.Context, q querier, org, id string) ([]api.Job, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND group_id = ? ORDER BY seq`, org, id)
+	rows, err := q.QueryContext(ctx, groupJobsQuery, org, id)
 	if err != nil {
 		return nil, err
 	}
@@ -143,15 +149,27 @@ func (s *Store) Groups(ctx context.Context, org string, f api.JobFilter) ([]api.
 	return out, nil
 }
 
+// activeGroupQuery finds the groups with a dedupe key that have a shard queued or running, by
+// index on both tables (see groupJobsQuery).
+const activeGroupQuery = `SELECT id FROM job_groups g WHERE org = ? AND dedupe_key = ? AND dedupe_key != ''
+	AND EXISTS (SELECT 1 FROM jobs j WHERE j.org = g.org AND j.group_id = g.id AND j.group_id != ''
+		AND j.state IN ('queued', 'running'))
+	ORDER BY seq`
+
+// shareGroupQuery marks a group's jobs as shared by another submitter.
+const shareGroupQuery = `UPDATE jobs SET shared = 1 WHERE org = ? AND group_id = ? AND group_id != ''`
+
+// groupQueuedQuery reads a group's queued shards but one.
+const groupQueuedQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND group_id = ? AND group_id != ''
+	AND state = 'queued' AND id != ?`
+
 // findActiveGroup returns the group with the dedupe key that is still going: a shard is queued
 // or running, none is being cancelled and none of the latest has failed.
 func (t *txn) findActiveGroup(ctx context.Context, org, key string) (api.Group, bool, error) {
 	if key == "" {
 		return api.Group{}, false, nil
 	}
-	rows, err := t.QueryContext(ctx, `SELECT id FROM job_groups g WHERE org = ? AND dedupe_key = ?
-		AND EXISTS (SELECT 1 FROM jobs j WHERE j.group_id = g.id AND j.state IN ('queued', 'running'))
-		ORDER BY seq`, org, key)
+	rows, err := t.QueryContext(ctx, activeGroupQuery, org, key)
 	if err != nil {
 		return api.Group{}, false, err
 	}
@@ -196,7 +214,7 @@ func (t *txn) submitGroup(ctx context.Context, org string, sub store.Submission,
 	if g, found, err := t.findActiveGroup(ctx, org, gkey); err != nil || found {
 		res := api.SubmitResult{Group: &g, Joined: true}
 		if err == nil && otherSubmitter(g.SubmittedBy, g.Labels, sub) {
-			_, err = t.ExecContext(ctx, `UPDATE jobs SET shared = 1 WHERE org = ? AND group_id = ?`, org, g.ID)
+			_, err = t.ExecContext(ctx, shareGroupQuery, org, g.ID)
 		}
 		if err == nil {
 			res.Superseded, err = t.supersede(ctx, org, sub.Actor, supersede, "", g.ID)
@@ -280,8 +298,7 @@ func shardNote(j api.Job) string {
 // failGroup cancels the queued shards of a group a shard of which just failed: the run has failed
 // already. Running shards finish, so the group reports every failure it can.
 func (t *txn) failGroup(ctx context.Context, failed api.Job, actor string) error {
-	rows, err := t.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND group_id = ? AND state = 'queued' AND id != ?`,
-		failed.Org, failed.Group, failed.ID)
+	rows, err := t.QueryContext(ctx, groupQueuedQuery, failed.Org, failed.Group, failed.ID)
 	if err != nil {
 		return err
 	}
