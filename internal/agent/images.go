@@ -139,7 +139,7 @@ func (j *job) ensureBuilt(ctx context.Context, b *api.ImageBuild, wsVol string) 
 				j.logf("%s; waiting for another machine to build %s", refusal, tag)
 			}
 			if time.Since(refusedSince) > a.noBuilderWait() {
-				return nil, jobFault{fmt.Errorf("image %s is not built, and no machine that may build it did within %s (%s)", tag, a.noBuilderWait(), refusal)}
+				return nil, errNoBuilder{fmt.Sprintf("image %s is not built, and no machine that may build it did within %s (%s)", tag, a.noBuilderWait(), refusal)}
 			}
 			select {
 			case <-ctx.Done():

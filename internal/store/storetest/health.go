@@ -248,6 +248,67 @@ func testInfraRetry(t *testing.T, e *env) {
 	}
 }
 
+// A machine that may not build images and waited in vain for a builder hands the job back
+// (api.YieldNoBuilder): another machine runs it, up to infra_retries, without a quarantine strike
+// on the machine and without counting the attempt; past that the job ends with an error.
+func testNoBuilderHandBack(t *testing.T, e *env) {
+	e.project()
+	a, b, c := e.join("a", 8, "32GiB"), e.join("b", 8, "32GiB"), e.join("c", 8, "32GiB")
+	e.settings(func(s *api.Settings) { s.MaxAttempts = 1 })
+	handBack := func(m string) {
+		t.Helper()
+		l := e.claim(m)
+		if l == nil {
+			t.Fatalf("no lease on %s", m)
+		}
+		e.must(e.s.Report(e.ctx, org, m, l.JobID, l.LeaseID, api.Report{State: api.StateYielded, Reason: api.YieldNoBuilder}))
+	}
+	j := e.submit("unit")
+	handBack(a)
+	got := e.job(j.ID)
+	if got.State != api.StateQueued || got.InfraRetries != 1 || !slices.Equal(got.InfraExcluded, []string{a}) {
+		t.Fatalf("after a hand-back: %s %d %v", got.State, got.InfraRetries, got.InfraExcluded)
+	}
+	if m := e.machineNamed(a); m.InfraErrors != 0 || m.Quarantine != nil {
+		t.Fatalf("a hand-back counted against the machine: %d %+v", m.InfraErrors, m.Quarantine)
+	}
+	if l := e.claim(a); l != nil {
+		t.Fatalf("the machine that handed it back took it again: %s", l.JobID)
+	}
+	if lg := e.log(j.ID); !strings.Contains(lg, "infrastructure error on "+a+": the job's image is not built, and no machine that may build it did") {
+		t.Fatalf("log:\n%s", lg)
+	}
+	// b hands it back too; c runs it: max_attempts 1 is not spent.
+	handBack(b)
+	l := e.claim(c)
+	if l == nil || l.JobID != j.ID {
+		t.Fatalf("claim on c: %+v", l)
+	}
+	e.finishLease(c, l, api.StatePassed, 0, "", nil)
+	if got := e.job(j.ID); got.State != api.StatePassed {
+		t.Fatalf("passed on c: %s", got.State)
+	}
+
+	// No builder ever comes: the retries are spent and the job ends with the reason.
+	j = e.submit("unit")
+	handBack(a)
+	handBack(b)
+	handBack(c)
+	if got := e.job(j.ID); got.State != api.StateError || !strings.Contains(got.Reason, "no machine that may build it did while "+c+" waited") {
+		t.Fatalf("retries spent: %s %q", got.State, got.Reason)
+	}
+
+	// A cancel wins over the hand-back.
+	j = e.submit("unit")
+	l = e.claim(a)
+	_, err := e.s.Cancel(e.ctx, org, j.ID, "stop", "alice", false)
+	e.must(err)
+	e.must(e.s.Report(e.ctx, org, a, l.JobID, l.LeaseID, api.Report{State: api.StateYielded, Reason: api.YieldNoBuilder}))
+	if got := e.job(j.ID); got.State != api.StateCancelled {
+		t.Fatalf("cancelled: %s", got.State)
+	}
+}
+
 // A shard that hits an infrastructure error runs again elsewhere: its group neither fails nor
 // cancels its other shards, and passes when every shard passes.
 func testInfraRetryShard(t *testing.T, e *env) {

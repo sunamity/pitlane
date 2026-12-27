@@ -72,6 +72,14 @@ func (e errUpgrading) Error() string {
 // build the job's image (base_mismatch): the job reports yielded (api.YieldRelease). The server
 // requeues it and offers it to this machine again only once it runs another release, when an
 // upgrade of this machine is coming; otherwise it ends the attempt as an infrastructure error.
+// errNoBuilder: this machine may not build images, and none that may built the job's image while
+// it waited. It hands the job back (api.YieldNoBuilder) rather than failing it.
+type errNoBuilder struct{ why string }
+
+func (e errNoBuilder) Error() string {
+	return e.why + "; handing the job back: another machine runs it"
+}
+
 type errRelease struct{ why string }
 
 func (e errRelease) Error() string {

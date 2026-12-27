@@ -8,9 +8,9 @@ const StatePreempted = "preempted"
 
 // StateYielded is a report state, never a job state: a machine reports it after stopping a job
 // because its owner paused it or its schedule window ended (availability.yaml), or before the
-// command ran because it upgrades (YieldUpgrade) or its release cannot build the job's image
-// (YieldRelease). The server puts
-// the job back in the queue at once, and the attempt does not count against max_attempts.
+// command ran because it upgrades (YieldUpgrade), its release cannot build the job's image
+// (YieldRelease) or it may not build and no builder did (YieldNoBuilder). The server puts the job
+// back in the queue at once, and the attempt does not count against max_attempts.
 const StateYielded = "yielded"
 
 // YieldUpgrade is the reason of a yielded report from a machine that upgrades and cannot run the
@@ -25,6 +25,14 @@ const YieldUpgrade = "upgrade"
 // (another machine runs it, no quarantine strike). The server treats an error report after
 // base_mismatch (agents from before YieldRelease, flagged infrastructure or not) the same way.
 const YieldRelease = "release"
+
+// YieldNoBuilder is the reason of a yielded report from a machine that may not build images
+// (no cgroup_parent, no allow_unbounded_builds) and waited in vain for another machine to build
+// the job's image, before the command ran. The server ends the attempt as an infrastructure error
+// without a quarantine strike: another machine runs the job, up to infra_retries, and the job ends
+// with an error when none other can. A Pitlane release changes every image key, so right after
+// an upgrade such machines wait while the machines that build upgrade first.
+const YieldNoBuilder = "nobuilder"
 
 // EvJobPreempted is emitted when a preempted job is put back in the queue.
 const EvJobPreempted = "job.preempted"
