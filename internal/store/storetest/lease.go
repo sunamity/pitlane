@@ -155,10 +155,10 @@ func testLogAndFencing(t *testing.T, e *env) {
 
 	// The lease expires; m2 takes the job. m1's lease is now stale everywhere.
 	e.clock.Advance(31 * time.Second)
-	r, err := e.s.Reap(e.ctx, org)
+	reaped, err := e.s.Reap(e.ctx, org)
 	e.must(err)
-	if r.Expired != 1 {
-		t.Fatalf("reaped %d", r.Expired)
+	if reaped.Expired != 1 {
+		t.Fatalf("reaped %d", reaped.Expired)
 	}
 	l2 := e.claim(m2)
 	if l2 == nil || l2.Attempt != 2 || l2.LeaseID == l.LeaseID {
