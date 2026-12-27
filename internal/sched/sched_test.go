@@ -545,15 +545,15 @@ func TestHoldBaseOverProvisioned(t *testing.T) {
 }
 
 // A cloud worker takes only overflow jobs: those no machine of the org's own is predicted to
-// start within OverflowAfter, or could ever run. Everything the org's machines get to within it
-// stays with them, however long a cloud worker waits.
+// start before they have waited OverflowAfter, or could ever run. Everything the org's machines
+// get to within it stays with them, however long a cloud worker waits.
 func TestOverflow(t *testing.T) {
 	cloud := mach("cloud", 8, 32, "cloud")
 	cloud.Waiting, cloud.Provisioned = true, true
 	p := plain
 	p.OverflowAfter = time.Hour
 	a := qj("a", 0, 1, res(2, 2))
-	// The base machine frees up in 50m: within the hour, so a stays with it.
+	// The base machine frees up in 50m and a was just queued: within the hour, so a stays with it.
 	soon := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), time.Hour)
 	s := state(p, []Machine{soon, cloud}, a)
 	if _, ok := s.Overflow()["a"]; ok {

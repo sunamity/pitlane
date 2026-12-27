@@ -476,9 +476,9 @@ func TestCloudBasePreferred(t *testing.T) {
 	}
 }
 
-// Only a job the org's own machines are not predicted to start before it has waited scale_up_when_wait_exceeds
-// starts a worker: one predicted in 30m starts none, however long it waits; one predicted in 2h
-// does.
+// Only a job the org's own machines are not predicted to start before it has waited
+// scale_up_when_wait_exceeds starts a worker: one just queued and predicted in 30m starts none;
+// one predicted in 2h does.
 func TestCloudWaitThreshold(t *testing.T) {
 	for _, tc := range []struct {
 		timeout string

@@ -63,9 +63,9 @@ func TestDecidePacksAndRightSizes(t *testing.T) {
 	}
 }
 
-// Only overflow jobs count: one the org's own machines are predicted to start within
-// scale_up_when_wait_exceeds starts no worker, however long it waited or how many wait. No
-// scale-up within cooldown either.
+// Only overflow jobs count: one the org's own machines are predicted to start before it has
+// waited scale_up_when_wait_exceeds starts no worker, however many wait. No scale-up within
+// cooldown either.
 func TestDecideOverflowAndCooldown(t *testing.T) {
 	var soon []Need
 	for i := range 10 {

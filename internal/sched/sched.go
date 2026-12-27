@@ -479,10 +479,10 @@ func (s *State) Overflow() map[string]time.Duration {
 			s.overflow[j.ID] = NoOwnMachine
 		case !w.Start.IsZero() && w.Start.After(s.Now) && w.Start.Sub(queued) > s.Policy.OverflowAfter:
 			s.overflow[j.ID] = w.Start.Sub(queued)
-		case w.Start.IsZero() && s.Now.Sub(j.Queued) > s.Policy.OverflowAfter:
+		case w.Start.IsZero() && s.Now.Sub(queued) > s.Policy.OverflowAfter:
 			// No prediction (no durations, or its class at its limit): it has waited longer than
 			// the threshold already, which is the most a prediction could have said.
-			s.overflow[j.ID] = s.Now.Sub(j.Queued)
+			s.overflow[j.ID] = s.Now.Sub(queued)
 		}
 	}
 	return s.overflow
