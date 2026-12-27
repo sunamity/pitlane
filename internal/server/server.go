@@ -279,10 +279,16 @@ func (s *Server) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if n, err := s.store.Reap(ctx, api.DefaultOrg); err != nil && ctx.Err() == nil {
+			if r, err := s.store.Reap(ctx, api.DefaultOrg); err != nil && ctx.Err() == nil {
 				s.log.Error("reaper", "err", err)
-			} else if n > 0 {
-				s.log.Info("reaper: expired leases handled", "jobs", n)
+			} else {
+				if r.Stalled > 0 {
+					s.log.Warn("reaper: the server stalled and could not take heartbeats; running leases get a fresh TTL",
+						"stalled", r.Stalled.Round(time.Millisecond), "leases", r.Extended)
+				}
+				if r.Expired > 0 {
+					s.log.Info("reaper: expired leases handled", "jobs", r.Expired)
+				}
 			}
 			if n, err := s.store.Preempt(ctx, api.DefaultOrg); err != nil && ctx.Err() == nil {
 				s.log.Error("preemption", "err", err)

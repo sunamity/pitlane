@@ -17,7 +17,8 @@ type CloudConfig struct {
 	// ScaleUpWhenWaitExceeds makes a queued job an overflow job when no machine of the org's own
 	// is predicted to start it before it has waited this long (the time it waited so far
 	// counted), or none could run it (default 1h). Only
-	// overflow jobs start workers, and cloud workers take only overflow jobs.
+	// overflow jobs start workers; a worker that is up takes any queued job it can run, by
+	// priority, however long that job waited.
 	ScaleUpWhenWaitExceeds string `json:"scale_up_when_wait_exceeds,omitempty"`
 	// Cooldown is the least time between two scale-ups (default 3m): a queue that bounces must
 	// not create and delete workers over and over. MinLifetime is the least time a worker lives

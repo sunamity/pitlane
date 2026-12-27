@@ -109,8 +109,9 @@ type Machine struct {
 	Waiting bool
 	Warm    map[string]bool // projects it ran recently (cache warmth)
 	// Provisioned is set for a worker the server started at a cloud provider for overflow. It
-	// takes only overflow jobs (Policy.OverflowAfter), and a machine of the org's own stands
-	// above it for every job (machine choice).
+	// takes any job it may run while overflow is on (Policy.OverflowAfter > 0; overflow jobs
+	// decide only when workers start), none while it is off, and a machine of the org's own
+	// stands above it for every job (machine choice).
 	Provisioned bool
 	// Pinned is set for a machine the server started for one job pinned to it (Job.Pin): it
 	// takes that job only.
@@ -163,8 +164,11 @@ type Job struct {
 	// (api.YieldRelease), so it goes to them again only once they run another release.
 	Held []string
 	// Pin is the machine it is pinned to: it runs there only, if that machine is Pinned.
-	Pin     string
-	Queued  time.Time // when it (last) entered the queue
+	Pin    string
+	Queued time.Time // when it (last) entered the queue
+	// Waited is how long it waited in the queue before it last entered it: the waits before
+	// earlier attempts (a lost lease, a preemption or an infrastructure error requeued it).
+	Waited  time.Duration
 	Project string
 	Fair    string        // fairness key: the requester label, else the submitting token
 	Est     time.Duration // predicted duration (p75); 0 = unknown
@@ -194,7 +198,8 @@ type Policy struct {
 	// OverflowAfter makes a job an overflow job when no machine of the org's own (not
 	// Provisioned) is predicted to start it before it has waited this long, or none could ever
 	// run it.
-	// Provisioned machines take only overflow jobs. 0: no overflow (cloud workers are off).
+	// Only overflow jobs start cloud workers; a worker that is up takes any job it may run.
+	// 0: no overflow (cloud workers are off, and take no new job).
 	OverflowAfter time.Duration
 }
 
@@ -431,17 +436,16 @@ func (s *State) everFits(m *Machine, j Job) bool {
 	return m.State == Active && m.Online && s.may(m, j) && fitsIn(s.capacity(m), j.Need)
 }
 
-// may is j.May(m), and for a provisioned machine also that j is an overflow job: with overflow
-// off (OverflowAfter 0) a provisioned machine takes no new job, it only finishes its own.
+// may is j.May(m), and for a provisioned machine also that overflow is on: with overflow off
+// (OverflowAfter 0) a provisioned machine takes no new job, it only finishes its own. A worker
+// that is up takes any job it may run, however long the job waited: OverflowAfter decides only
+// when a new worker starts (cloud.Decide), and a worker that is paid for does not sit idle while
+// jobs it could run wait.
 func (s *State) may(m *Machine, j Job) bool {
-	if !m.Provisioned {
-		return j.May(m)
-	}
-	if !j.May(m) || s.Policy.OverflowAfter <= 0 {
+	if !j.May(m) {
 		return false
 	}
-	_, ok := s.Overflow()[j.ID]
-	return ok
+	return !m.Provisioned || s.Policy.OverflowAfter > 0
 }
 
 // NoOwnMachine is an overflow job's wait when no machine of the org's own could ever run it.
@@ -479,6 +483,9 @@ func (s *State) Overflow() map[string]time.Duration {
 		if queued.IsZero() || queued.After(s.Now) {
 			queued = s.Now
 		}
+		// A job requeued after an attempt (a lost lease, a preemption) has waited before: that
+		// counts too, as if it had waited all along up to its last entry.
+		queued = queued.Add(-j.Waited)
 		switch {
 		case !own.anyOnline(func(m *Machine) bool { return own.everFits(m, j) }):
 			s.overflow[j.ID] = NoOwnMachine

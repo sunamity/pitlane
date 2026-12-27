@@ -53,7 +53,7 @@ func Run(t *testing.T, open Factory) {
 		{"ClaimRules", testClaimRules},
 		{"ClaimAfterRejoin", testClaimAfterRejoin},
 		{"LogAndFencing", testLogAndFencing},
-		{"HeartbeatExtends", testHeartbeatExtends},
+		{"HeartbeatExtends", testHeartbeatExtends}, {"StallKeepsLeases", testStallKeepsLeases}, {"LateMachineNeverOverwrites", testLateMachineNeverOverwrites},
 		{"ReaperRequeueThenLost", testReaperRequeueThenLost},
 		{"Cancel", testCancel},
 		{"Withdraw", testWithdraw},
@@ -136,7 +136,7 @@ func Run(t *testing.T, open Factory) {
 		{"Supersede", testSupersede},
 		{"SupersedeShards", testSupersedeShards},
 		{"SupersedeShared", testSupersedeShared},
-		{"Flaky", testFlaky},
+		{"Flaky", testFlaky}, {"OverflowCountsEarlierWaits", testOverflowCountsEarlierWaits},
 		{"FairShareSessions", testFairShareSessions},
 	}
 	for _, tc := range tests {

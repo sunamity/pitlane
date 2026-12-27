@@ -78,8 +78,8 @@ func (s *Store) Claim(ctx context.Context, org, machine, token string) (store.Cl
 		leaseID := newID("l")
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'running', attempt = attempt + 1, machine = ?, lease_id = ?,
 			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0, phase = '',
-			sched_cpus = ?, sched_mem = ? WHERE id = ? AND state = 'queued'`,
-			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
+			sched_cpus = ?, sched_mem = ?, waited_ms = waited_ms + MAX(0, ? - queued_at) WHERE id = ? AND state = 'queued'`,
+			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, ms(t.now), pick.ID); err != nil {
 			return err
 		}
 		if err := t.markCloudWorker(ctx, org, machine, "first_lease_at"); err != nil {
@@ -327,12 +327,23 @@ func joinNames(names []string) string {
 	return s
 }
 
-func (s *Store) Reap(ctx context.Context, org string) (int, error) {
-	var n int
+func (s *Store) Reap(ctx context.Context, org string) (store.Reaped, error) {
+	var out store.Reaped
+	asked := s.stall.now()
 	err := s.tx(ctx, func(t *txn) error {
 		st, err := settings(ctx, t, org)
 		if err != nil {
 			return err
+		}
+		ttl := store.LeaseTTL(st)
+		if stalled := s.stall.pass(asked, reapTick); stalled >= stallAfter(ttl) {
+			// The server could not take heartbeats for a while: the leases that ran out did so
+			// on its account. Each gets a fresh TTL; a machine that is really gone misses that.
+			// One that already got maxExtensions without a heartbeat since expires below.
+			out.Stalled = stalled
+			if out.Extended, err = t.extendLeases(ctx, org, ttl, stalled); err != nil {
+				return err
+			}
 		}
 		rows, err := t.QueryContext(ctx, `SELECT id, stop_sent FROM jobs WHERE org = ? AND state = 'running' AND lease_expires < ?
 			ORDER BY seq`, org, ms(t.now))
@@ -361,7 +372,7 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 			if err != nil {
 				return err
 			}
-			n++
+			out.Expired++
 			switch {
 			case j.CancelReq:
 				err = t.finish(ctx, j, api.StateCancelled, nil, j.Reason+" ("+j.Machine+" stopped responding)", "")
@@ -380,7 +391,44 @@ func (s *Store) Reap(ctx context.Context, org string) (int, error) {
 		}
 		return nil
 	})
-	return n, err
+	return out, err
+}
+
+// extendLeases gives the running leases of org a fresh ttl from now, after the server itself
+// stalled for stalled, and notes it in each such job's log. A lease that got maxExtensions in a
+// row with no heartbeat in between gets no more: under stalls that never end, a machine that is
+// gone is still noticed. Returns how many it extended.
+func (t *txn) extendLeases(ctx context.Context, org string, ttl, stalled time.Duration) (int, error) {
+	until := ms(t.now.Add(ttl))
+	rows, err := t.QueryContext(ctx, `SELECT id, lease_expires FROM jobs WHERE org = ? AND state = 'running' AND lease_expires < ?`, org, until)
+	if err != nil {
+		return 0, err
+	}
+	leases := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var expires int64
+		if err := rows.Scan(&id, &expires); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		leases[id] = expires
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range t.s.stall.extend(leases, until) {
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET lease_expires = ? WHERE id = ?`, until, id); err != nil {
+			return 0, err
+		}
+		if err := t.marker(ctx, org, id, "the server stalled for %s and could not take heartbeats; the lease runs on", stalled.Round(time.Second)); err != nil {
+			return 0, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 // requeue puts a running job back in the queue; a job being cancelled is cancelled instead.

@@ -306,7 +306,7 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 	keyOf := map[string]string{}
 	atDeclared := map[string]bool{} // killed for memory below the declared limit: declared memory from now on
 	rows, err := t.QueryContext(ctx, `SELECT id, priority, seq, cpus, mem, class, requires, queued_at, project, profile_key,
-		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0), oom_retries > 0, infra_excluded, release_holds, pin FROM jobs WHERE org = ? AND state = 'queued'
+		fair_key, COALESCE(json_extract(spec, '$.timeout_s'), 0), oom_retries > 0, infra_excluded, release_holds, pin, waited_ms FROM jobs WHERE org = ? AND state = 'queued'
 		ORDER BY priority DESC, seq`, org)
 	if err != nil {
 		return nil, err
@@ -314,14 +314,15 @@ func (t *txn) loadBase(ctx context.Context, org string) (*base, error) {
 	for rows.Next() {
 		var j sched.Job
 		var requires, key, excluded, holds string
-		var queued, timeout int64
+		var queued, timeout, waited int64
 		var oom bool
 		if err := rows.Scan(&j.ID, &j.Priority, &j.Seq, &j.Need.CPUs, &j.Need.Mem, &j.Class, &requires, &queued, &j.Project,
-			&key, &j.Fair, &timeout, &oom, &excluded, &holds, &j.Pin); err != nil {
+			&key, &j.Fair, &timeout, &oom, &excluded, &holds, &j.Pin, &waited); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		j.Queued, j.Requires, j.Timeout = fromMs(queued), fromJSON[[]string](requires), time.Duration(timeout)*time.Second
+		j.Waited = time.Duration(waited) * time.Millisecond
 		j.Exclude = fromJSON[[]string](excluded)
 		if h := fromJSON[map[string]store.ReleaseHold](holds); len(h) > 0 {
 			if b.holds == nil {

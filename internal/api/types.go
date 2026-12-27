@@ -544,8 +544,8 @@ type Job struct {
 	// EstimatedMachine is where it is predicted to start (with EstimatedStart).
 	EstimatedMachine string `json:"estimated_machine,omitempty"`
 	// Overflow is set while cloud workers are on and no machine of the org's own is predicted
-	// to start it before it has waited scale_up_when_wait_exceeds (or none could run it): a
-	// cloud worker may take it.
+	// to start it before it has waited scale_up_when_wait_exceeds (or none could run it): it
+	// may start a cloud worker. (A worker that is up takes any job it can run.)
 	Overflow bool `json:"overflow,omitempty"`
 	// OwnWaitS is, for an overflow job, how many seconds it would wait for the org's own
 	// machines in all, the time it waited so far included; 0 when none of them could run it.
