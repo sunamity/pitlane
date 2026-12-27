@@ -78,8 +78,8 @@ func (s *Store) Claim(ctx context.Context, org, machine, token string) (store.Cl
 		leaseID := newID("l")
 		if _, err := t.ExecContext(ctx, `UPDATE jobs SET state = 'running', attempt = attempt + 1, machine = ?, lease_id = ?,
 			lease_expires = ?, started_at = ?, attempt_bytes = 0, stop = '', stop_for = '', stop_sent = 0, mem_now = 0, phase = '',
-			sched_cpus = ?, sched_mem = ? WHERE id = ? AND state = 'queued'`,
-			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, pick.ID); err != nil {
+			sched_cpus = ?, sched_mem = ?, waited_ms = waited_ms + MAX(0, ? - queued_at) WHERE id = ? AND state = 'queued'`,
+			machine, leaseID, ms(t.now.Add(ttl)), ms(t.now), pick.Need.CPUs, pick.Need.Mem, ms(t.now), pick.ID); err != nil {
 			return err
 		}
 		if err := t.markCloudWorker(ctx, org, machine, "first_lease_at"); err != nil {

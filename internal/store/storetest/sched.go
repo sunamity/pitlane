@@ -636,3 +636,55 @@ func testPreemptAfterOffline(t *testing.T, e *env) {
 		t.Fatalf("the idle machine went offline: preempt, got %d %v", n, err)
 	}
 }
+
+// The overflow threshold counts all the time a job waited: a job that waited, started and lost
+// its lease (or was preempted) does not start its wait from zero when it is queued again.
+func testOverflowCountsEarlierWaits(t *testing.T, e *env) {
+	e.project()
+	_, err := e.s.PutCloudConfig(e.ctx, org, api.CloudConfig{Enabled: true, ScaleUpWhenWaitExceeds: "15m"}, "admin", nil)
+	e.must(err)
+	m := e.join("m1", 2, "4GiB")
+	b := e.submit("unit")
+	lb := e.claim(m)
+	if lb == nil || lb.JobID != b.ID {
+		t.Fatalf("b: %+v", lb)
+	}
+	j := e.submit("unit")
+	e.clock.Advance(10 * time.Minute) // j waits 10m behind b
+	e.finishLease(m, lb, api.StatePassed, 0, "", nil)
+	if l := e.claim(m); l == nil || l.JobID != j.ID {
+		t.Fatalf("j: %+v", l)
+	}
+	c := e.submit("unit", prio(5)) // ahead of j once j is queued again
+	e.clock.Advance(31 * time.Second)
+	r, err := e.s.Reap(e.ctx, org) // j's machine stops answering: requeued
+	e.must(err)
+	if r.Expired != 1 || e.job(j.ID).State != api.StateQueued {
+		t.Fatalf("j not requeued: %+v", r)
+	}
+	if l := e.claim(m); l == nil || l.JobID != c.ID {
+		t.Fatalf("c: %+v", l)
+	}
+	overflow := func() api.Job {
+		t.Helper()
+		e.claim(m) // the machine is busy, but online: it keeps asking
+		js, err := e.s.Jobs(e.ctx, org, api.JobFilter{States: []string{api.StateQueued}})
+		e.must(err)
+		for _, q := range js {
+			if q.ID == j.ID {
+				return q
+			}
+		}
+		t.Fatalf("j not queued: %+v", js)
+		return api.Job{}
+	}
+	// c has no estimate, so j has no predicted start: it becomes overflow once it waited 15m.
+	e.clock.Advance(4 * time.Minute) // queued 10m, then (after its lost attempt) 4m
+	if q := overflow(); q.Overflow {
+		t.Fatalf("j waited 14m in all: not overflow yet: %+v", q)
+	}
+	e.clock.Advance(2 * time.Minute) // 10m + 6m; only 6m since it was queued again
+	if q := overflow(); !q.Overflow || q.OwnWaitS != 16*60 {
+		t.Fatalf("j waited 16m in all: overflow: overflow=%v own_wait_s=%v", q.Overflow, q.OwnWaitS)
+	}
+}

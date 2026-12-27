@@ -544,9 +544,9 @@ func TestHoldBaseOverProvisioned(t *testing.T) {
 	}
 }
 
-// A cloud worker takes only overflow jobs: those no machine of the org's own is predicted to
-// start before they have waited OverflowAfter, or could ever run. Everything the org's machines
-// get to within it stays with them, however long a cloud worker waits.
+// Overflow jobs are those no machine of the org's own is predicted to start before they have
+// waited OverflowAfter, or could ever run: they decide when a new cloud worker starts. A worker
+// that is up takes any job it may run, overflow or not.
 func TestOverflow(t *testing.T) {
 	cloud := mach("cloud", 8, 32, "cloud")
 	cloud.Waiting, cloud.Provisioned = true, true
@@ -559,8 +559,8 @@ func TestOverflow(t *testing.T) {
 	if _, ok := s.Overflow()["a"]; ok {
 		t.Fatalf("a job starting in 50m on a base machine is overflow: %v", s.Overflow())
 	}
-	if got := pickID(t, s, "cloud"); got != "" {
-		t.Fatalf("the cloud worker took a job a base machine starts within the hour: %s", got)
+	if got := pickID(t, s, "cloud"); got != "a" {
+		t.Fatalf("the idle cloud worker left a job waiting for a base machine: %q", got)
 	}
 	// It frees up in 2h: a is overflow, and the cloud worker takes it.
 	late := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), 2*time.Hour+10*time.Minute)
@@ -583,8 +583,8 @@ func TestOverflow(t *testing.T) {
 	// No prediction for a base machine that could run it (no durations): not overflow until it
 	// has waited longer than the threshold.
 	unknown := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), 0)
-	if got := pickID(t, state(p, []Machine{unknown, cloud}, a), "cloud"); got != "" {
-		t.Fatalf("the cloud worker took a job without a prediction: %s", got)
+	if ov := state(p, []Machine{unknown, cloud}, a).Overflow(); len(ov) != 0 {
+		t.Fatalf("a job without a prediction that just came is overflow: %v", ov)
 	}
 	old := a
 	old.Queued = t0.Add(-90 * time.Minute)
@@ -649,6 +649,77 @@ func TestOverflowCountsTimeWaited(t *testing.T) {
 	free.Running, free.Used = base.Running[1:], res(3, 17)
 	if ov := state(p, []Machine{free, cloud}, a).Overflow(); len(ov) != 0 {
 		t.Fatalf("a job starting now on a base machine is overflow: %v", ov)
+	}
+}
+
+// A job that waited, ran and lost its lease (or was preempted) entered the queue again: its wait
+// before that attempt counts toward the overflow threshold too, so the requeue does not start
+// its clock again.
+func TestOverflowCountsEarlierWaits(t *testing.T) {
+	cloud := mach("cloud", 8, 32, "cloud")
+	cloud.Waiting, cloud.Provisioned = true, true
+	p := plain
+	p.OverflowAfter = 15 * time.Minute
+	base := mach("base", 8, 38)
+	base.JobLimit = 1
+	// One job runs there, predicted to end in 10m.
+	base.Running = []Running{{ID: "r", Project: "p", Need: res(4, 13), Mem: int64(13 * gib), Started: t0.Add(-10 * time.Minute),
+		Est: 20 * time.Minute, EstP90: 26 * time.Minute}}
+	base.Used = res(4, 13)
+	c := qj("c", 0, 1, res(4, 13))
+	c.Queued = t0.Add(-time.Minute) // requeued a minute ago: 11m from there
+	if ov := state(p, []Machine{base, cloud}, c).Overflow(); len(ov) != 0 {
+		t.Fatalf("11m from its last entry is within the threshold: %v", ov)
+	}
+	c.Waited = 8 * time.Minute // but it had waited 8m before the attempt that was lost
+	if ov := state(p, []Machine{base, cloud}, c).Overflow(); ov["c"] != 19*time.Minute {
+		t.Fatalf("c waited 8m before and 1m now, and starts in 10m: %v", ov)
+	}
+}
+
+// A cloud worker that is up takes the next job it may run at once, by priority, however short
+// the job's wait: the threshold decides only when a worker starts. Class limits and labels
+// still hold, and with overflow off it takes nothing new.
+func TestCloudWorkerTakesAnyJob(t *testing.T) {
+	cloud := mach("cloud", 8, 32, "cloud")
+	cloud.Waiting, cloud.Provisioned = true, true
+	p := plain
+	p.OverflowAfter = 15 * time.Minute
+	base := busy(mach("base", 4, 8), "r", res(4, 4), t0.Add(-10*time.Minute), time.Hour)
+	low := qj("low", 0, 1, res(2, 2))
+	low.Queued = t0.Add(-5 * time.Minute)
+	high := qj("high", 5, 2, res(2, 2))
+	high.Queued = t0.Add(-time.Minute) // waited 1m: far from the threshold
+	s := state(p, []Machine{base, cloud}, low, high)
+	if ov := s.Overflow(); len(ov) != 0 {
+		t.Fatalf("no job waited long enough to be overflow: %v", ov)
+	}
+	if got := pickID(t, s, "cloud"); got != "high" {
+		t.Fatalf("the idle cloud worker must take the waiting job with the highest priority: %q", got)
+	}
+	// A class at its limit on the worker stays closed there.
+	pl := p
+	pl.Limits = map[string]int{"full": 1}
+	full := qj("full", 0, 1, res(2, 2))
+	full.Class, full.Queued = "full", t0.Add(-time.Minute)
+	worker := cloud
+	worker.Running = []Running{{ID: "f0", Project: "p", Class: "full", Need: res(2, 2), Mem: int64(2 * gib), Started: t0.Add(-time.Minute)}}
+	worker.Used = res(2, 2)
+	if got := pickID(t, state(pl, []Machine{base, worker}, full), "cloud"); got != "" {
+		t.Fatalf("the cloud worker took a full job past the class limit: %q", got)
+	}
+	if got := pickID(t, state(pl, []Machine{base, cloud}, full), "cloud"); got != "full" {
+		t.Fatalf("an idle cloud worker below the class limit: %q", got)
+	}
+	// A job whose labels the worker lacks stays queued.
+	gpu := qj("gpu", 0, 1, res(2, 2))
+	gpu.Requires = []string{"gpu"}
+	if got := pickID(t, state(p, []Machine{base, cloud}, gpu), "cloud"); got != "" {
+		t.Fatalf("the cloud worker took a job it lacks the labels for: %q", got)
+	}
+	// Overflow off: a worker still there takes nothing new.
+	if got := pickID(t, state(plain, []Machine{base, cloud}, high), "cloud"); got != "" {
+		t.Fatalf("a cloud worker took a job while overflow is off: %q", got)
 	}
 }
 
