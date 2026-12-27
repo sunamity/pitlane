@@ -362,6 +362,41 @@ func TestUploaderUnauthorizedIsRevoked(t *testing.T) {
 	}
 }
 
+// Past a full TTL without a successful heartbeat the job runs on; when the machine gets through
+// and the server answers that the lease is gone (it gave the job to another machine), the job
+// stops at once and never reports, so its result cannot overwrite the other run's.
+func TestUploaderStaleAfterTTLStopsWithoutReport(t *testing.T) {
+	clk := &manualClock{t: time.Unix(1000, 0)}
+	stale := make(chan struct{})
+	var once sync.Once
+	down := &failingLog{err: errors.New("context deadline exceeded")}
+	u := &uploader{c: down, jobID: "j", buf: &logBuffer{}, interval: time.Millisecond, ttl: 30 * time.Second,
+		now: clk.now, onStale: func() { once.Do(func() { close(stale) }) }}
+	done := make(chan struct{})
+	go func() { defer close(done); u.loop(context.Background(), t.Logf) }()
+	waitCalls(t, down.n, 1)
+	clk.advance(45 * time.Second) // past one TTL: still running
+	waitCalls(t, down.n, down.n()+2)
+	select {
+	case <-stale:
+		t.Fatal("stopped at one TTL")
+	default:
+	}
+	gone := &failingLog{err: &api.Error{Code: api.CodeStaleLease, Status: api.StatusOf(api.CodeStaleLease)}}
+	u.mu.Lock()
+	u.c = gone
+	u.mu.Unlock()
+	select {
+	case <-stale:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stale lease did not stop the job")
+	}
+	<-done
+	if err := u.flush(context.Background()); !errors.Is(err, errStaleLease) {
+		t.Errorf("flush = %v, want stale (no report)", err)
+	}
+}
+
 func TestBackoff(t *testing.T) {
 	b := newBackoff(time.Second, 30*time.Second)
 	b.rnd = func() float64 { return 0.999999 }

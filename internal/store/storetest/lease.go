@@ -283,6 +283,53 @@ func testStallKeepsLeases(t *testing.T, e *env) {
 	}
 }
 
+// A machine cut off from the server keeps running the job for up to four TTLs, while the server
+// (not stalled) requeued it and another machine runs it. When the first machine gets through
+// again, its log and its result are refused (stale lease, 409), before and after the second run
+// reports, and never change the second run's attempt, log or result.
+func testLateMachineNeverOverwrites(t *testing.T, e *env) {
+	e.project()
+	m1 := e.join("m1", 8, "16GiB")
+	j := e.submit("unit")
+	l1 := e.claim(m1)
+	m2 := e.join("m2", 8, "16GiB")
+	e.clock.Advance(31 * time.Second) // no heartbeat from m1: a normal expiry
+	r, err := e.s.Reap(e.ctx, org)
+	e.must(err)
+	if r.Expired != 1 || r.Extended != 0 {
+		t.Fatalf("reap: %+v", r)
+	}
+	l2 := e.claim(m2)
+	if l2 == nil || l2.Attempt != 2 {
+		t.Fatalf("m2's lease: %+v", l2)
+	}
+	_, err = e.s.AppendLog(e.ctx, org, m2, j.ID, l2.LeaseID, 0, []byte("second run\n"), 0, "")
+	e.must(err)
+
+	// m1 is still within its four TTLs and gets through: refused, the job stays m2's.
+	e.clock.Advance(30 * time.Second)
+	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l1.LeaseID, 0, []byte("first run, late\n"), 0, "")
+	e.wantCode(err, api.CodeStaleLease)
+	e.wantCode(e.s.Report(e.ctx, org, m1, j.ID, l1.LeaseID, api.Report{State: api.StatePassed}), api.CodeStaleLease)
+	if got := e.job(j.ID); got.State != api.StateRunning || got.Machine != m2 || got.Attempt != 2 {
+		t.Fatalf("after m1's late calls: %+v", got)
+	}
+
+	exit := 1
+	e.must(e.s.Report(e.ctx, org, m2, j.ID, l2.LeaseID, api.Report{State: api.StateFailed, ExitCode: &exit}))
+	// m1 finishes later still and reports success: refused, the second run's result stands.
+	e.wantCode(e.s.Report(e.ctx, org, m1, j.ID, l1.LeaseID, api.Report{State: api.StatePassed}), api.CodeStaleLease)
+	_, err = e.s.AppendLog(e.ctx, org, m1, j.ID, l1.LeaseID, 0, []byte("first run, late\n"), 0, "")
+	e.wantCode(err, api.CodeStaleLease)
+	got := e.job(j.ID)
+	if got.State != api.StateFailed || got.Machine != m2 || got.Attempt != 2 || got.ExitCode == nil || *got.ExitCode != 1 {
+		t.Fatalf("final: %+v", got)
+	}
+	if log := e.log(j.ID); strings.Contains(log, "first run, late") || !strings.Contains(log, "second run") {
+		t.Fatalf("log: %q", log)
+	}
+}
+
 func testReaperRequeueThenLost(t *testing.T, e *env) {
 	e.project()
 	m := e.join("m1", 8, "16GiB")
