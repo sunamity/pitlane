@@ -155,10 +155,10 @@ func testLogAndFencing(t *testing.T, e *env) {
 
 	// The lease expires; m2 takes the job. m1's lease is now stale everywhere.
 	e.clock.Advance(31 * time.Second)
-	n, err := e.s.Reap(e.ctx, org)
+	r, err := e.s.Reap(e.ctx, org)
 	e.must(err)
-	if n != 1 {
-		t.Fatalf("reaped %d", n)
+	if r.Expired != 1 {
+		t.Fatalf("reaped %d", r.Expired)
 	}
 	l2 := e.claim(m2)
 	if l2 == nil || l2.Attempt != 2 || l2.LeaseID == l.LeaseID {
@@ -204,12 +204,82 @@ func testHeartbeatExtends(t *testing.T, e *env) {
 	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, nil, 0, "")
 	e.must(err)
 	e.clock.Advance(20 * time.Second)
-	if n, _ := e.s.Reap(e.ctx, org); n != 0 {
+	if r, _ := e.s.Reap(e.ctx, org); r.Expired != 0 {
 		t.Fatal("heartbeat should have extended the lease")
 	}
 	e.clock.Advance(11 * time.Second)
-	if n, _ := e.s.Reap(e.ctx, org); n != 1 {
+	if r, _ := e.s.Reap(e.ctx, org); r.Expired != 1 {
 		t.Fatal("lease should expire 30s after the last heartbeat")
+	}
+}
+
+// wallClocked is a store whose stall measurement runs on a clock the test sets (the reaper
+// measures the server's own stalls by the wall clock, apart from the store's clock).
+type wallClocked interface{ SetWallClock(func() time.Time) }
+
+// The server itself stalls (no reaper pass for 40 s, 39 s past its tick): the leases that ran out meanwhile do so on
+// its account. The reaper gives each a fresh TTL instead of requeueing the jobs, and a late
+// heartbeat with the old lease goes on. A machine that is really gone is still noticed: one TTL
+// after the stall with no heartbeat, or after maxExtensions stalls in a row without one.
+func testStallKeepsLeases(t *testing.T, e *env) {
+	w, ok := e.s.(wallClocked)
+	if !ok {
+		t.Skip("the store cannot take a wall clock")
+	}
+	wall := NewClock()
+	w.SetWallClock(wall.Now)
+	tick := func(d time.Duration) store.Reaped { // d passes on both clocks, then a reaper pass
+		t.Helper()
+		e.clock.Advance(d)
+		wall.Advance(d)
+		r, err := e.s.Reap(e.ctx, org)
+		e.must(err)
+		return r
+	}
+	e.project()
+	m := e.join("m1", 8, "16GiB")
+	j := e.submit("unit")
+	l := e.claim(m)
+	if r := tick(time.Second); r.Expired != 0 || r.Stalled != 0 {
+		t.Fatalf("a normal pass: %+v", r)
+	}
+	// 40 s with no pass: the lease ran out during the stall.
+	r := tick(40 * time.Second)
+	if r.Expired != 0 || r.Extended != 1 || r.Stalled < 39*time.Second {
+		t.Fatalf("after a stall: %+v", r)
+	}
+	if got := e.job(j.ID); got.State != api.StateRunning || got.Attempt != 1 || got.Machine != m {
+		t.Fatalf("the job must run on: %+v", got)
+	}
+	if !strings.Contains(e.log(j.ID), "the server stalled for 39s and could not take heartbeats; the lease runs on") {
+		t.Fatalf("no note in the log:\n%s", e.log(j.ID))
+	}
+	// The machine's heartbeat, sent during the stall, arrives now: same lease, the attempt goes on.
+	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, 0, []byte("still here\n"), 0, "")
+	e.must(err)
+	// Then the machine goes for good: normal passes notice it one TTL after its last heartbeat.
+	for range 29 {
+		if r := tick(time.Second); r.Expired != 0 {
+			t.Fatalf("expired before the TTL: %+v", r)
+		}
+	}
+	if r := tick(2 * time.Second); r.Expired != 1 {
+		t.Fatalf("a gone machine must still lose the lease: %+v", r)
+	}
+	if got := e.job(j.ID); got.State != api.StateQueued || got.Attempt != 1 {
+		t.Fatalf("requeued: %+v", got)
+	}
+
+	// Stalls that never end: a machine with no heartbeat gets 3 fresh TTLs, then loses the lease.
+	e.claim(m)
+	tick(time.Second)
+	for i := 1; i <= 3; i++ {
+		if r := tick(40 * time.Second); r.Expired != 0 || r.Extended != 1 {
+			t.Fatalf("stall %d: %+v", i, r)
+		}
+	}
+	if r := tick(40 * time.Second); r.Expired != 1 || r.Extended != 0 {
+		t.Fatalf("stall 4 with no heartbeat since 3: %+v", r)
 	}
 }
 
@@ -340,7 +410,7 @@ func testLogCap(t *testing.T, e *env) {
 	_, err := e.s.AppendLog(e.ctx, org, m, j.ID, l.LeaseID, sent, nil, 0, "") // heartbeat
 	e.must(err)
 	e.clock.Advance(20 * time.Second)
-	if n, _ := e.s.Reap(e.ctx, org); n != 0 {
+	if r, _ := e.s.Reap(e.ctx, org); r.Expired != 0 {
 		t.Fatal("heartbeats past the cap must still extend the lease")
 	}
 	e.must(e.s.Report(e.ctx, org, m, j.ID, l.LeaseID, api.Report{State: api.StatePassed, ExitCode: new(int)}))

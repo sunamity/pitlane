@@ -26,6 +26,9 @@ func TestConformance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The stall measurement runs on a wall clock that stands still: a slow test machine is no
+		// server stall. StallKeepsLeases moves its own.
+		s.SetWallClock(func() time.Time { return time.Time{} })
 		t.Cleanup(func() { s.Close() })
 		return s
 	})

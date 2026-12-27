@@ -134,8 +134,11 @@ type Store interface {
 	Report(ctx context.Context, org, machine, id, lease string, r api.Report) error
 	// LeasedJob returns the job if lease is its current lease on machine (stale_lease otherwise).
 	LeasedJob(ctx context.Context, org, machine, id, lease string) (api.Job, error)
-	// Reap requeues, loses or cancels running jobs whose lease expired. Returns how many changed.
-	Reap(ctx context.Context, org string) (int, error)
+	// Reap requeues, loses or cancels running jobs whose lease expired. When the server itself
+	// stalled (it could not take heartbeats: a long wait for the database, or a late pass), it
+	// expires none and gives every running lease a fresh TTL instead: a machine is not blamed for
+	// heartbeats the server could not take.
+	Reap(ctx context.Context, org string) (Reaped, error)
 	// Preempt asks machines to stop the preemptible jobs the scheduler picks as victims for
 	// higher-priority jobs that have waited preempt_after. Returns how many it asked to stop. It
 	// runs every second and returns at once when nothing it decides on changed.
@@ -530,4 +533,11 @@ type WorkerStep struct {
 	Force  bool
 	Note   func(*api.CloudWorker)
 	Event  *api.Event // emitted in the step's transaction (Org filled in)
+}
+
+// Reaped is what a reaper pass did (Store.Reap).
+type Reaped struct {
+	Expired  int           // running jobs whose lease expired: requeued, lost or cancelled
+	Extended int           // leases given a fresh TTL because the server itself stalled
+	Stalled  time.Duration // how long the server stalled, when it did (0: it did not)
 }

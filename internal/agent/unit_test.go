@@ -222,10 +222,11 @@ func (f *failingLog) n() int {
 	return f.calls
 }
 
-// A machine cut off from the server keeps retrying heartbeats until a full lease TTL has passed
-// since the last successful one; then it stops the job (no report) because the server has
-// requeued it. Measured on the injected clock, so the test does not wait 30 s.
-func TestUploaderStopsAfterLeaseTTLWithoutHeartbeat(t *testing.T) {
+// A machine cut off from the server keeps the job and retries heartbeats past a full lease TTL
+// (the server may have stalled and kept the lease), until four TTLs have passed since the last
+// successful one; then it stops the job (no report): the server has surely requeued it.
+// Measured on the injected clock, so the test does not wait minutes.
+func TestUploaderStopsAfterGiveUpWithoutHeartbeat(t *testing.T) {
 	clk := &manualClock{t: time.Unix(1000, 0)}
 	f := &fakeLog{}
 	stale := make(chan struct{})
@@ -243,30 +244,69 @@ func TestUploaderStopsAfterLeaseTTLWithoutHeartbeat(t *testing.T) {
 		clk.advance(20 * time.Second)
 		waitCalls(t, healthy, healthy()+2)
 	}
-	// The network goes: every post fails. 29 s later the job still runs.
-	down := &failingLog{err: errors.New("dial tcp: connection refused")}
+	// The server stops answering: every post fails. A full TTL later, and 119 s later, the job
+	// still runs and posts.
+	down := &failingLog{err: errors.New("context deadline exceeded")}
 	u.mu.Lock()
 	u.c = down
 	u.mu.Unlock()
 	waitCalls(t, down.n, 1)
-	clk.advance(29 * time.Second)
-	waitCalls(t, down.n, down.n()+2)
-	select {
-	case <-stale:
-		t.Fatal("stopped before a full lease TTL without heartbeat")
-	default:
+	for _, d := range []time.Duration{31 * time.Second, 88 * time.Second} {
+		clk.advance(d)
+		waitCalls(t, down.n, down.n()+2)
+		select {
+		case <-stale:
+			t.Fatal("stopped before four lease TTLs without heartbeat")
+		default:
+		}
 	}
 	clk.advance(2 * time.Second)
 	select {
 	case <-stale:
 	case <-time.After(5 * time.Second):
-		t.Fatal("still running a full lease TTL after the last successful heartbeat")
+		t.Fatal("still running four lease TTLs after the last successful heartbeat")
 	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("loop did not return after stopping the job")
 	}
+}
+
+// The server comes back after a stall longer than the TTL and kept the lease: the next post
+// succeeds and the job goes on.
+func TestUploaderOutlivesServerStall(t *testing.T) {
+	clk := &manualClock{t: time.Unix(1000, 0)}
+	f := &fakeLog{}
+	stale := make(chan struct{})
+	u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: time.Millisecond, ttl: 30 * time.Second,
+		now: clk.now, onStale: func() { close(stale) }}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); u.loop(ctx, t.Logf) }()
+	healthy := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.calls) }
+	waitCalls(t, healthy, 2)
+	down := &failingLog{err: errors.New("context deadline exceeded")}
+	u.mu.Lock()
+	u.c = down
+	u.mu.Unlock()
+	waitCalls(t, down.n, 1)
+	clk.advance(50 * time.Second) // a stall longer than the TTL
+	waitCalls(t, down.n, down.n()+2)
+	u.mu.Lock()
+	u.c = f
+	u.mu.Unlock()
+	n := healthy()
+	waitCalls(t, healthy, n+2)
+	clk.advance(100 * time.Second) // well past four TTLs from the stall's start: posts succeed
+	waitCalls(t, healthy, healthy()+2)
+	select {
+	case <-stale:
+		t.Fatal("the job was stopped though the server took its heartbeats again")
+	default:
+	}
+	cancel()
+	<-done
 }
 
 func waitCalls(t *testing.T, n func() int, want int) {
@@ -279,8 +319,8 @@ func waitCalls(t *testing.T, n func() int, want int) {
 	}
 }
 
-// A post that hangs (a partition with no reset) must not hold the job past the lease TTL.
-func TestUploaderHangingHeartbeatHonoursTTL(t *testing.T) {
+// A post that hangs (a partition with no reset) must not hold the job past four lease TTLs.
+func TestUploaderHangingHeartbeatHonoursGiveUp(t *testing.T) {
 	f := &failingLog{hang: true}
 	stale := make(chan struct{})
 	u := &uploader{c: f, jobID: "j", buf: &logBuffer{}, interval: 10 * time.Millisecond, ttl: 300 * time.Millisecond,
@@ -289,11 +329,11 @@ func TestUploaderHangingHeartbeatHonoursTTL(t *testing.T) {
 	go u.loop(context.Background(), nil)
 	select {
 	case <-stale:
-		if d := time.Since(start); d < 300*time.Millisecond {
-			t.Fatalf("stopped after %s, before the TTL", d)
+		if d := time.Since(start); d < 1200*time.Millisecond {
+			t.Fatalf("stopped after %s, before four TTLs", d)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("a hanging heartbeat kept the job past the lease TTL")
+		t.Fatal("a hanging heartbeat kept the job past four lease TTLs")
 	}
 }
 

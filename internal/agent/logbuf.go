@@ -146,11 +146,12 @@ type logClient interface {
 
 // uploader posts the log to machine.log; every post (empty or not) is also the lease heartbeat.
 //
-// The server requeues a job whose lease has not been extended for the lease TTL. So once the
-// uploader has had no successful post for a full TTL, another machine may already run the job:
-// the uploader then calls onStale (kill, no report) instead of retrying forever. It measures
-// from the moment the last successful post was sent, never later than the server extended the
-// lease, on the monotonic clock.
+// The server requeues a job whose lease has not been extended for the lease TTL, unless it
+// stalled itself and could not take the heartbeats: then it gives the lease a fresh TTL. So the
+// uploader keeps the job through a full TTL without a successful post, and calls onStale (kill,
+// no report) when the server answers that the lease is gone, or after giveUp without a successful
+// post instead of retrying forever. It measures from the moment the last successful post was
+// sent, never later than the server extended the lease, on the monotonic clock.
 type uploader struct {
 	c         logClient
 	jobID     string
@@ -211,14 +212,19 @@ func (u *uploader) ok(sent time.Time) {
 	}
 }
 
-// remaining is how long the lease surely lasts on the server without another successful post.
+// giveUp is how long the job runs on without a successful post: four lease TTLs. A server that
+// stalled keeps the lease (it gives it a fresh TTL once it takes requests again); one that is
+// reachable and requeued the job says so at the next post.
+func (u *uploader) giveUp() time.Duration { return 4 * u.leaseTTL() }
+
+// remaining is how long the job runs on without another successful post (giveUp).
 func (u *uploader) remaining() time.Duration {
 	u.okMu.Lock()
 	defer u.okMu.Unlock()
 	if u.lastOK.IsZero() {
-		return u.leaseTTL()
+		return u.giveUp()
 	}
-	return u.leaseTTL() - u.clock().Sub(u.lastOK)
+	return u.giveUp() - u.clock().Sub(u.lastOK)
 }
 
 // revoked reports errors after which the machine may no longer run the job: the lease moved on,
@@ -287,17 +293,20 @@ func (u *uploader) sync(ctx context.Context) error {
 	}
 }
 
-// loop syncs every interval until ctx ends. A failed post is retried on the next tick, but no
-// post may outlast the lease: once a full TTL has passed without a successful post, the server
-// has requeued the job, so loop calls onStale and returns.
+// loop syncs every interval until ctx ends. A failed post is retried on the next tick, each one
+// for at most a lease TTL. A full TTL without a successful post does not stop the job: the server
+// may itself have stalled and not taken the heartbeats, and then it keeps the lease. The job runs
+// on until the server answers that the lease is gone (onStale), or until giveUp (four TTLs) passed
+// without a successful post: then loop calls onStale and returns.
 func (u *uploader) loop(ctx context.Context, logf func(string, ...any)) {
 	u.start()
 	t := time.NewTicker(u.interval)
 	defer t.Stop()
+	warned := false
 	for {
 		left := u.remaining()
 		if left > 0 {
-			callCtx, cancel := context.WithTimeout(ctx, left)
+			callCtx, cancel := context.WithTimeout(ctx, min(left, u.leaseTTL()))
 			err := u.sync(callCtx)
 			cancel()
 			if errors.Is(err, errStaleLease) {
@@ -311,10 +320,19 @@ func (u *uploader) loop(ctx context.Context, logf func(string, ...any)) {
 			}
 			left = u.remaining()
 		}
+		if late := u.giveUp() - left; late >= u.leaseTTL() && left > 0 && !warned && ctx.Err() == nil {
+			warned = true
+			if logf != nil {
+				logf("job %s: no successful heartbeat for %s (the lease TTL); the job runs on until the server answers, at most %s more",
+					u.jobID, u.leaseTTL(), left.Round(time.Second))
+			}
+		} else if late < u.leaseTTL() {
+			warned = false
+		}
 		if left <= 0 && ctx.Err() == nil {
 			if logf != nil {
-				logf("job %s: no successful heartbeat for %s (the lease TTL); the server has requeued the job, stopping it without a report",
-					u.jobID, u.leaseTTL())
+				logf("job %s: no successful heartbeat for %s; the server has surely requeued the job, stopping it without a report",
+					u.jobID, u.giveUp())
 			}
 			if u.onStale != nil {
 				u.onStale()

@@ -53,7 +53,7 @@ func Run(t *testing.T, open Factory) {
 		{"ClaimRules", testClaimRules},
 		{"ClaimAfterRejoin", testClaimAfterRejoin},
 		{"LogAndFencing", testLogAndFencing},
-		{"HeartbeatExtends", testHeartbeatExtends},
+		{"HeartbeatExtends", testHeartbeatExtends}, {"StallKeepsLeases", testStallKeepsLeases},
 		{"ReaperRequeueThenLost", testReaperRequeueThenLost},
 		{"Cancel", testCancel},
 		{"Withdraw", testWithdraw},
