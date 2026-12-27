@@ -438,6 +438,10 @@ func otherSubmitter(submittedBy string, labels map[string]string, sub store.Subm
 	return !api.SameSubmitter(submittedBy, sub.Actor) || labels[api.LabelSession] != sub.Request.Labels[api.LabelSession]
 }
 
+// supersedeQuery reads the queued jobs with a supersede key, by its index (see groupJobsQuery).
+const supersedeQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND supersede_key = ? AND supersede_key != ''
+	AND state = 'queued' AND stop != 'cancel' AND shared = 0 AND id != ? AND (? = '' OR group_id != ?) ORDER BY seq`
+
 // supersede cancels the queued jobs with the supersede key (store.SupersedeKey), except keepJob
 // and the shards of keepGroup: the submission that replaces them. Running jobs finish, and so do
 // jobs another submission joined (shared): someone else waits for those. It returns the ids it
@@ -446,8 +450,7 @@ func (t *txn) supersede(ctx context.Context, org, actor, key, keepJob, keepGroup
 	if key == "" {
 		return nil, nil
 	}
-	rows, err := t.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND supersede_key = ? AND state = 'queued'
-		AND stop != 'cancel' AND shared = 0 AND id != ? AND (? = '' OR group_id != ?) ORDER BY seq`, org, key, keepJob, keepGroup, keepGroup)
+	rows, err := t.QueryContext(ctx, supersedeQuery, org, key, keepJob, keepGroup, keepGroup)
 	if err != nil {
 		return nil, err
 	}
@@ -478,14 +481,18 @@ func (t *txn) supersede(ctx context.Context, org, actor, key, keepJob, keepGroup
 	return ids, nil
 }
 
+// activeJobQuery reads the queued or running job with a dedupe key, by its index (see
+// groupJobsQuery).
+const activeJobQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND dedupe_key = ? AND dedupe_key != ''
+	AND state IN ('queued', 'running') AND stop != 'cancel' ORDER BY seq LIMIT 1`
+
 // findActive returns the queued or running job with the dedupe key, if any. A job that is being
 // cancelled is not joined.
 func (t *txn) findActive(ctx context.Context, org, key string) (api.SubmitResult, bool, error) {
 	if key == "" {
 		return api.SubmitResult{}, false, nil
 	}
-	j, err := scanJob(t.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND dedupe_key = ?
-		AND state IN ('queued', 'running') AND stop != 'cancel' ORDER BY seq LIMIT 1`, org, key))
+	j, err := scanJob(t.QueryRowContext(ctx, activeJobQuery, org, key))
 	if errors.Is(err, sql.ErrNoRows) {
 		return api.SubmitResult{}, false, nil
 	}
@@ -664,6 +671,23 @@ func (t *txn) finish(ctx context.Context, j api.Job, state string, exit *int, re
 	return nil
 }
 
+// flakyQuery finds the latest original run with a fingerprint that ended in a state, and
+// flakyMarkQuery marks every such run with it flaky, one state at a time: the fingerprint's
+// partial indexes each name one state, and a state given as a parameter matches neither (see
+// groupJobsQuery). The passed one names its index: without statistics SQLite may take jobs_state.
+var flakyQuery = map[string]string{
+	api.StatePassed: `SELECT id FROM jobs INDEXED BY jobs_fingerprint WHERE org = ? AND fingerprint = ? AND fingerprint != ''
+		AND cached_from = '' AND state = 'passed' AND id != ? ORDER BY seq DESC LIMIT 1`,
+	api.StateFailed: `SELECT id FROM jobs WHERE org = ? AND fingerprint = ? AND fingerprint != '' AND cached_from = ''
+		AND state = 'failed' AND id != ? ORDER BY seq DESC LIMIT 1`,
+}
+var flakyMarkQuery = map[string]string{
+	api.StatePassed: `UPDATE jobs SET flaky = 1 WHERE org = ? AND fingerprint = ? AND fingerprint != '' AND cached_from = ''
+		AND state = 'passed'`,
+	api.StateFailed: `UPDATE jobs SET flaky = 1 WHERE org = ? AND fingerprint = ? AND fingerprint != '' AND cached_from = ''
+		AND state = 'failed'`,
+}
+
 // markFlaky marks j and every run with its fingerprint flaky when one of them ended with the
 // opposite result: the same inputs both passed and failed. Cache hits of a flaky pass say so too.
 func (t *txn) markFlaky(ctx context.Context, j api.Job, state string) error {
@@ -672,17 +696,17 @@ func (t *txn) markFlaky(ctx context.Context, j api.Job, state string) error {
 		other = api.StatePassed
 	}
 	var id string
-	err := t.QueryRowContext(ctx, `SELECT id FROM jobs WHERE org = ? AND fingerprint = ? AND cached_from = '' AND state = ?
-		AND id != ? ORDER BY seq DESC LIMIT 1`, j.Org, j.Fingerprint, other, j.ID).Scan(&id)
+	err := t.QueryRowContext(ctx, flakyQuery[other], j.Org, j.Fingerprint, j.ID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET flaky = 1 WHERE org = ? AND fingerprint = ? AND cached_from = ''
-		AND state IN ('passed', 'failed')`, j.Org, j.Fingerprint); err != nil {
-		return err
+	for _, st := range []string{api.StatePassed, api.StateFailed} {
+		if _, err := t.ExecContext(ctx, flakyMarkQuery[st], j.Org, j.Fingerprint); err != nil {
+			return err
+		}
 	}
 	return t.marker(ctx, j.Org, j.ID, "flaky: job %s %s with the same inputs", id, other)
 }
