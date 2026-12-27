@@ -607,6 +607,51 @@ func TestOverflow(t *testing.T) {
 	}
 }
 
+// A running job far past its usual duration is always "about to end": the prediction for the
+// jobs behind it slips by a few minutes on every pass. The time a job has waited counts toward
+// the threshold, so such a job still becomes overflow.
+func TestOverflowCountsTimeWaited(t *testing.T) {
+	cloud := mach("cloud", 8, 32, "cloud")
+	cloud.Waiting, cloud.Provisioned = true, true
+	p := plain
+	p.OverflowAfter = 15 * time.Minute
+	base := mach("base", 8, 38)
+	base.JobLimit = 2
+	// A long job past its p90 (ends "in 3m30s", a quarter of its p75, on every pass) and a short
+	// one ending in 5m30s.
+	base.Running = []Running{
+		{ID: "long", Project: "p", Need: res(4, 13), Mem: int64(13 * gib), Started: t0.Add(-26 * time.Minute),
+			Est: 14 * time.Minute, EstP90: 20 * time.Minute},
+		{ID: "short", Project: "p", Need: res(3, 17), Mem: int64(17 * gib), Started: t0.Add(-5 * time.Minute),
+			Est: 10*time.Minute + 30*time.Second, EstP90: 13 * time.Minute},
+	}
+	base.Used = res(7, 30)
+	a := qj("a", 0, 1, res(3, 17))
+	a.Queued = t0.Add(-21 * time.Minute)
+	b := qj("b", 0, 2, res(3, 17))
+	b.Queued = t0.Add(-time.Minute)
+	if w := state(p, []Machine{base}, a, b).Explain()["a"]; w.Start != t0.Add(3*time.Minute+30*time.Second) {
+		t.Fatalf("a's predicted start on the base machine: %v (%s)", w.Start.Sub(t0), w.Reason)
+	}
+	s := state(p, []Machine{base, cloud}, a, b)
+	ov := s.Overflow()
+	if ov["a"] != 24*time.Minute+30*time.Second {
+		t.Fatalf("a waited 21m and is predicted to start in 3m30s, past the 15m threshold: %v", ov)
+	}
+	if _, ok := ov["b"]; ok {
+		t.Fatalf("b waited 1m and is predicted to start within the threshold: %v", ov)
+	}
+	if got := pickID(t, s, "cloud"); got != "a" {
+		t.Fatalf("the cloud worker did not take the job that waited past the threshold: %q", got)
+	}
+	// A job one of the org's machines starts now stays with it, however long it waited.
+	free := base
+	free.Running, free.Used = base.Running[1:], res(3, 17)
+	if ov := state(p, []Machine{free, cloud}, a).Overflow(); len(ov) != 0 {
+		t.Fatalf("a job starting now on a base machine is overflow: %v", ov)
+	}
+}
+
 func TestPreempt(t *testing.T) {
 	m := mach("m", 8, 32)
 	m.Running = []Running{

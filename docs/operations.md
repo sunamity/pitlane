@@ -412,7 +412,7 @@ Limits: requests expire after 24 hours and are then deleted; at most 20 wait at 
 
 ### Cloud overflow workers
 
-When the queue backs up for long, the server can start extra machines at a cloud provider, run jobs on them, and delete them once idle. Your own machines stay the base: a cloud worker takes only **overflow jobs**, the ones that none of your machines is predicted to start within `scale_up_when_wait_exceeds` (default `1h`; the same prediction the queue shows, e.g. "starts ~3m on build-1"), or that none of them could run at all. Everything your machines get to within that time stays with them. `jobs.list` marks overflow jobs with `overflow: true`. Ubicloud is the provider implemented so far; the config is per org.
+When the queue backs up for long, the server can start extra machines at a cloud provider, run jobs on them, and delete them once idle. Your own machines stay the base: a cloud worker takes only **overflow jobs**, the ones that none of your machines is predicted to start before they have waited `scale_up_when_wait_exceeds` (default `1h`; the time a job has waited so far plus the prediction the queue shows, e.g. "starts ~3m on build-1"), or that none of them could run at all. Counting the time waited matters when a running job takes far longer than usual: the prediction then says "a few minutes" on every pass, and the jobs behind it would otherwise never count. Everything your machines get to within that time stays with them. `jobs.list` marks overflow jobs with `overflow: true`. Ubicloud is the provider implemented so far; the config is per org.
 
 A worker joins like any machine: it gets a one-time join code in its boot script and connects out to the public TLS listener (§4). So the server needs `tls` and an `https` `public_url`; without them nothing starts, and `pitlane cloud` says why. A worker accepts no inbound connections: on Ubicloud it runs in a private subnet whose firewall has no rules, and its SSH key is thrown away at creation.
 
@@ -453,7 +453,7 @@ The credential (a Ubicloud personal access token) is sealed with `cloud.key` in 
 | --- | --- | --- |
 | `enabled` | `false` | |
 | `max_workers` | 2 | all providers together |
-| `scale_up_when_wait_exceeds` | `1h` | a job counts, and a cloud worker may take it, only when your machines are predicted to start it later than this (or, with no prediction, such as a job held by its class limit, once it has waited this long) |
+| `scale_up_when_wait_exceeds` | `1h` | a job counts, and a cloud worker may take it, only when your machines are predicted to start it after it has waited longer than this, the time it waited so far included (or, with no prediction, such as a job held by its class limit, once it has waited this long) |
 | `cooldown` | `3m` | |
 | `min_lifetime` | `0` | |
 | provider `priority` | 0 | lower first |

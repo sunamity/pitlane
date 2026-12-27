@@ -73,7 +73,7 @@ func TestDecideOverflowAndCooldown(t *testing.T) {
 		n.Overflow = false
 		soon = append(soon, n)
 	}
-	if p := Decide(input(soon...)); len(p.Start) != 0 || !strings.Contains(p.Why, "within scale_up_when_wait_exceeds (1h0m0s)") {
+	if p := Decide(input(soon...)); len(p.Start) != 0 || !strings.Contains(p.Why, "before they have waited scale_up_when_wait_exceeds (1h0m0s)") {
 		t.Fatalf("jobs the org's machines start within the hour started a worker: %+v", p)
 	}
 	if p := Decide(input(append(soon, job("z", 1, 1))...)); len(p.Start) != 1 || len(p.Start[0].Jobs) != 1 {
