@@ -132,21 +132,8 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 	if idx != 0 {
 		t.Fatal("the old profile indexes are dropped")
 	}
-	// The profile query uses the partial index of the runs it learns from.
-	rows, err := s.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT profile_key FROM jobs WHERE org = ? AND `+profileRuns+`
-		AND profile_key IN (?)`, "default", "p/s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan []string
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		rows.Scan(&id, &parent, &unused, &detail)
-		plan = append(plan, detail)
-	}
-	rows.Close()
-	if !strings.Contains(strings.Join(plan, "\n"), "jobs_profile_runs") {
+	// The profile query reads only the covering index of the runs it learns from.
+	if plan := queryPlan(t, s, samplesQuery(1), "default", "p/s", 20); !strings.Contains(plan, "USING COVERING INDEX jobs_profile_samples") {
 		t.Fatalf("profile query plan: %v", plan)
 	}
 	if _, err := s.SetMachineBudget(ctx, "default", "m1", &api.BudgetUpdate{Jobs: new(1)}, "admin"); err != nil {
@@ -389,6 +376,7 @@ func TestMigrateFillsP95(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	exec(`DROP INDEX jobs_profile_samples`) // a column an index holds cannot be dropped
 	exec(`ALTER TABLE jobs DROP COLUMN u_p95`)
 	for i, usage := range []string{`{"peak_memory":1073741824,"avg_cpus":2,"p95_cpus":5,"duration_ms":60000,"samples":10}`,
 		`{"peak_memory":1073741824,"avg_cpus":3,"duration_ms":60000,"samples":10}`, ``} {
