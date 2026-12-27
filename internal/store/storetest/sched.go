@@ -636,3 +636,48 @@ func testPreemptAfterOffline(t *testing.T, e *env) {
 		t.Fatalf("the idle machine went offline: preempt, got %d %v", n, err)
 	}
 }
+
+// The overflow threshold counts all the time a job waited: a job that waited, started and lost
+// its lease (or was preempted) does not start its wait from zero when it is queued again.
+func testOverflowCountsEarlierWaits(t *testing.T, e *env) {
+	spec := demoSpec()
+	unit := spec.Scopes["unit"]
+	unit.Timeout = "7m" // without an estimate, a running job is predicted to end by its timeout
+	spec.Scopes["unit"] = unit
+	_, err := e.s.ApplyProject(e.ctx, org, spec, false, "admin")
+	e.must(err)
+	_, err = e.s.PutCloudConfig(e.ctx, org, api.CloudConfig{Enabled: true, ScaleUpWhenWaitExceeds: "15m"}, "admin", nil)
+	e.must(err)
+	m := e.join("m1", 2, "4GiB")
+	b := e.submit("unit")
+	lb := e.claim(m)
+	if lb == nil || lb.JobID != b.ID {
+		t.Fatalf("b: %+v", lb)
+	}
+	j := e.submit("unit")
+	e.clock.Advance(10 * time.Minute) // j waits 10m behind b
+	e.finishLease(m, lb, api.StatePassed, 0, "", nil)
+	if l := e.claim(m); l == nil || l.JobID != j.ID {
+		t.Fatalf("j: %+v", l)
+	}
+	c := e.submit("unit", prio(5)) // ahead of j once j is queued again
+	e.clock.Advance(31 * time.Second)
+	_, err = e.s.Reap(e.ctx, org) // j's machine stops answering: requeued
+	e.must(err)
+	if got := e.job(j.ID); got.State != api.StateQueued {
+		t.Fatalf("j not requeued: %+v", got)
+	}
+	if l := e.claim(m); l == nil || l.JobID != c.ID {
+		t.Fatalf("c: %+v", l)
+	}
+	// j is predicted to start when c's 7m are up: 7m after it was queued again, under the 15m
+	// threshold, but 17m with the 10m it waited before its lost attempt. Overflow.
+	q := e.shown(j.ID)
+	if !q.Overflow || q.OwnWaitS < 17*60-1 || q.OwnWaitS > 17*60+1 {
+		t.Fatalf("j waits 17m in all: overflow: overflow=%v own_wait_s=%v", q.Overflow, q.OwnWaitS)
+	}
+	// A job queued now behind the same prediction waits 7m: not overflow.
+	if k := e.shown(e.submit("unit").ID); k.Overflow {
+		t.Fatalf("a new job behind c is overflow: own_wait_s=%v", k.OwnWaitS)
+	}
+}

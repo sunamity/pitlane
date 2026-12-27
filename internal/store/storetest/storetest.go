@@ -134,7 +134,7 @@ func Run(t *testing.T, open Factory) {
 		{"Supersede", testSupersede},
 		{"SupersedeShards", testSupersedeShards},
 		{"SupersedeShared", testSupersedeShared},
-		{"Flaky", testFlaky},
+		{"Flaky", testFlaky}, {"OverflowCountsEarlierWaits", testOverflowCountsEarlierWaits},
 		{"FairShareSessions", testFairShareSessions},
 	}
 	for _, tc := range tests {

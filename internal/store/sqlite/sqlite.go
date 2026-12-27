@@ -346,6 +346,9 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	{"jobs", "shared", "INTEGER NOT NULL DEFAULT 0", ""},
 	// The machine the server pinned the job to (api.Job.Pin), '' for none.
 	{"jobs", "pin", "TEXT NOT NULL DEFAULT ''", ""},
+	// How long it waited in the queue before it last entered it (ms): earlier attempts' waits,
+	// added at each lease. With queued_at, the time it has waited in all (sched.Job.Waited).
+	{"jobs", "waited_ms", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
