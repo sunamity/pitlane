@@ -187,7 +187,8 @@ type Policy struct {
 	Backfill      bool           // duration-aware (EASY) backfill
 	HostMemory    bool           // a job's memory must also fit what the host has left (HostMem)
 	// OverflowAfter makes a job an overflow job when no machine of the org's own (not
-	// Provisioned) is predicted to start it within this long, or none could ever run it.
+	// Provisioned) is predicted to start it before it has waited this long, or none could ever
+	// run it.
 	// Provisioned machines take only overflow jobs. 0: no overflow (cloud workers are off).
 	OverflowAfter time.Duration
 }
@@ -442,11 +443,13 @@ func (s *State) may(m *Machine, j Job) bool {
 const NoOwnMachine time.Duration = -1
 
 // Overflow returns the overflow jobs among the queued ones (Policy.OverflowAfter), each with how
-// long it would wait for the org's own machines: those that none of them is predicted to start
-// within OverflowAfter, by the same prediction Explain gives with the provisioned machines left
-// out, or that none of them could ever run (NoOwnMachine). A job without a prediction (no
-// durations yet, or its class at its limit) becomes one once it has waited OverflowAfter. Nil
-// when OverflowAfter is 0.
+// long it would wait for the org's own machines in all, the time it has waited counted: those
+// that none of them is predicted to start before they have waited OverflowAfter, by the same
+// prediction Explain gives with the provisioned machines left out, or that none of them could
+// ever run (NoOwnMachine). Counting the time waited keeps a prediction that slips (a running job
+// far past its usual duration is always "about to end") from holding a job back for good. A job
+// one of them starts now is none. A job without a prediction (no durations yet, or its class at
+// its limit) becomes one once it has waited OverflowAfter. Nil when OverflowAfter is 0.
 func (s *State) Overflow() map[string]time.Duration {
 	if s.Policy.OverflowAfter <= 0 || s.overflow != nil {
 		return s.overflow
@@ -467,15 +470,19 @@ func (s *State) Overflow() map[string]time.Duration {
 			continue // only its own machine runs it: no cloud worker could
 		}
 		w := waits[j.ID]
+		queued := j.Queued
+		if queued.IsZero() || queued.After(s.Now) {
+			queued = s.Now
+		}
 		switch {
 		case !own.anyOnline(func(m *Machine) bool { return own.everFits(m, j) }):
 			s.overflow[j.ID] = NoOwnMachine
-		case !w.Start.IsZero() && w.Start.Sub(s.Now) > s.Policy.OverflowAfter:
-			s.overflow[j.ID] = w.Start.Sub(s.Now)
-		case w.Start.IsZero() && s.Now.Sub(j.Queued) > s.Policy.OverflowAfter:
+		case !w.Start.IsZero() && w.Start.After(s.Now) && w.Start.Sub(queued) > s.Policy.OverflowAfter:
+			s.overflow[j.ID] = w.Start.Sub(queued)
+		case w.Start.IsZero() && s.Now.Sub(queued) > s.Policy.OverflowAfter:
 			// No prediction (no durations, or its class at its limit): it has waited longer than
 			// the threshold already, which is the most a prediction could have said.
-			s.overflow[j.ID] = s.Now.Sub(j.Queued)
+			s.overflow[j.ID] = s.Now.Sub(queued)
 		}
 	}
 	return s.overflow

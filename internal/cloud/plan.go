@@ -106,9 +106,9 @@ type Need struct {
 	Mem      int64
 	Requires []string
 	Class    string // its cost class: at most Input.Limits[Class] of it run on one worker
-	// Overflow: no machine of the org's own is predicted to start it within
+	// Overflow: no machine of the org's own is predicted to start it before it has waited
 	// scale_up_when_wait_exceeds (api.Job.Overflow). OwnWait is how long it would wait for
-	// them; 0 when none of them can run it.
+	// them in all, the time waited so far included; 0 when none of them can run it.
 	Overflow bool
 	OwnWait  time.Duration
 }
@@ -215,7 +215,7 @@ func overflowing(ns []Need) []Need {
 // Decide plans from in. It reads no clock and keeps no state.
 //
 // Scale up: a queued job counts as demand when it is an overflow job (no machine of the org's own
-// is predicted to start it within scale_up_when_wait_exceeds) and some provider could run it
+// is predicted to start it before it has waited scale_up_when_wait_exceeds) and some provider could run it
 // (its requires among the provider's labels, its cost within a size). Demand first fills the
 // room of workers that are starting or have room; the rest is packed onto new workers, each the
 // smallest size that holds its jobs. No scale-up within cooldown of the last, nor past any cap.
@@ -431,7 +431,7 @@ func whyNoDemand(queued, cands, demand int, in Input) string {
 	case cands == 0:
 		return fmt.Sprintf("%s wait, none a cloud worker could run (labels or size)", jobs(queued))
 	case demand == 0:
-		return fmt.Sprintf("%s wait; the org's machines start them within scale_up_when_wait_exceeds (%s)", jobs(cands), in.Policy.WaitExceeds)
+		return fmt.Sprintf("%s wait; the org's machines start them before they have waited scale_up_when_wait_exceeds (%s)", jobs(cands), in.Policy.WaitExceeds)
 	}
 	return fmt.Sprintf("%s wait; the workers there are have room", jobs(demand))
 }
