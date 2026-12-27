@@ -220,6 +220,14 @@ func TestDecideScaleDown(t *testing.T) {
 		t.Fatalf("a paused idle worker kept for demand: %+v", p)
 	}
 	in.Workers[0].Free = w.Free
+	// Demand that excludes it (it handed the job back, or failed it) neither keeps it nor fits
+	// in its room: it is drained, and a new worker starts for the job.
+	ex := job("a", 1, 1)
+	ex.Exclude = []string{"w1"}
+	in.Queue = []Need{ex}
+	if p := Decide(in); len(p.Drain) != 1 || len(p.Start) != 1 {
+		t.Fatalf("a worker the job excludes was kept for it: %+v", p)
+	}
 	in.Queue = nil
 	in.Workers[0].State = api.WorkerDraining
 	if p := Decide(in); len(p.Delete) != 1 {
