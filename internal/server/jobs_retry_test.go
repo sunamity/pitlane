@@ -67,4 +67,6 @@ func TestJobsRetryShard(t *testing.T) {
 	if got.Jobs[shardOf(a)-1].ID != j.ID || got.Jobs[shardOf(b)-1].ID != b.JobID {
 		t.Fatalf("group after the shard retry: %+v", got.Jobs)
 	}
+	// The older attempt is not retried again; the latest one is the one to retry.
+	h.fail("POST", "/v1/jobs/"+a.JobID+"/retry", h.admin, nil, api.CodeConflict)
 }
