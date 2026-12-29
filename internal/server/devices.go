@@ -90,33 +90,51 @@ func (s *Server) devicePrincipal(ctx context.Context, p store.Principal) (store.
 	if err != nil {
 		return p, err
 	}
-	var person []string
-	if strings.Contains(d.Person, "@") { // an email: a person the proxy signed in
-		if login := s.opts.Login; login != nil {
-			if sc := login.Scope(proxyauth.Identity{Email: d.Person}); sc != "" {
-				person = []string{sc}
-			}
-		}
-	} else {
-		toks, err := s.store.ListTokens(ctx, p.Org)
-		if err != nil {
-			return p, err
-		}
-		for _, t := range toks {
-			if t.Name == d.Person {
-				person = t.Scopes
-			}
-		}
+	person, err := s.personScopes(ctx, p.Org, d.Person)
+	if err != nil {
+		return p, err
 	}
 	allowed := deviceScopes(store.Principal{Scopes: person})
 	if allowed == nil {
 		return p, gone
 	}
-	if mine := deviceScopes(p); mine != nil && api.ScopeRank(mine[0]) < api.ScopeRank(allowed[0]) {
-		allowed = mine
-	}
-	p.Scopes = allowed
+	p.Scopes = lowerScopes(deviceScopes(p), allowed)
 	return p, nil
+}
+
+// personScopes is what a person holds now: their token's scopes, or for an email (a person the
+// proxy signs in) what serve.yaml auth gives the email itself (a group mapping needs the
+// proxy's assertion, which a device's call does not carry); nil for none.
+func (s *Server) personScopes(ctx context.Context, org, person string) ([]string, error) {
+	if strings.Contains(person, "@") {
+		if login := s.opts.Login; login != nil {
+			if sc := login.Scope(proxyauth.Identity{Email: person}); sc != "" {
+				return []string{sc}, nil
+			}
+		}
+		return nil, nil
+	}
+	toks, err := s.store.ListTokens(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range toks {
+		if t.Name == person {
+			return t.Scopes, nil
+		}
+	}
+	return nil, nil
+}
+
+// lowerScopes is the lower of two one-scope lists (nil when either is).
+func lowerScopes(a, b []string) []string {
+	if a == nil || b == nil {
+		return nil
+	}
+	if api.ScopeRank(a[0]) < api.ScopeRank(b[0]) {
+		return a
+	}
+	return b
 }
 
 // deviceServer is the address a paired phone talks to: the public TLS address invites carry
@@ -138,9 +156,16 @@ func (s *Server) devicesPairStart(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	scopes := deviceScopes(c.p)
+	// What the device will be held to on every call (devicePrincipal): for a person the proxy
+	// signs in, the scope serve.yaml gives the email itself, not one a group gives.
+	held, err := s.personScopes(c.r.Context(), c.org(), c.p.Name)
+	if err != nil {
+		return nil, err
+	}
+	scopes := lowerScopes(deviceScopes(c.p), deviceScopes(store.Principal{Scopes: held}))
 	if scopes == nil {
-		return nil, api.E(api.CodeForbidden, "", "%s holds no scope a device could have", c.p.Name)
+		return nil, api.E(api.CodeForbidden, "ask an admin to map your email itself (not only a group) in serve.yaml auth",
+			"%s holds no scope a device could keep: a paired device holds what the email itself is given", c.p.Name)
 	}
 	code, now := newPairCode(), s.now()
 	p := store.DevicePairing{CodeHash: pairCodeHash(normPairCode(code)), Person: c.p.Name, Scopes: scopes,

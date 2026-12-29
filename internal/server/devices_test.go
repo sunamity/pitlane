@@ -3,12 +3,15 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/proxyauth"
+	"github.com/sunamity/pitlane/internal/proxyauth/accesstest"
 )
 
 func (b *browser) pairStart() api.DevicePairing {
@@ -197,4 +200,53 @@ func TestDevicePairPublic(t *testing.T) {
 	if !busy {
 		t.Fatal("200 wrong codes from one address were all answered")
 	}
+}
+
+// Through Cloudflare Access: a person pairs on the UI listener, the device holds what the email
+// itself is given; a person whose only access is a group cannot pair (the phone's calls carry no
+// groups); and without a public TLS listener pairing through the tunnel is refused.
+func TestDevicePairingThroughAccess(t *testing.T) {
+	iss := accesstest.New(t, accessTeam)
+	cfg := proxyauth.CloudflareAccessConfig{TeamDomain: accessTeam, Audience: accessAud, CertsURL: iss.CertsURL(),
+		ScopeMap: proxyauth.ScopeMap{Scopes: map[string]proxyauth.Members{
+			"admin": {Emails: []string{"owner@example.com"}}, "operate": {Groups: []string{"ops"}}}}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	person := func(h *harness, base, email string, groups ...string) *browser {
+		b := accessBrowser(h, base, iss.Sign(accesstest.Claims{Email: email, Groups: groups, Aud: accessAud, IssuedAt: time.Now()}))
+		resp, data := b.do("GET", "/v1/session", nil, nil)
+		wantStatus(t, resp, data, 200)
+		var info api.SessionInfo
+		json.Unmarshal(data, &info)
+		b.csrf = info.CSRF
+		return b
+	}
+
+	h := newHarnessWith(t, Options{Login: cfg.Login(nil), PublicURL: "https://pitlane.example.com", PublicTLS: true})
+	ui := httptest.NewServer(h.srv.UIHandler())
+	t.Cleanup(ui.Close)
+	owner := person(h, ui.URL, "owner@example.com")
+	p := owner.pairStart()
+	if p.Server != "https://pitlane.example.com" || len(p.Scopes) != 1 || p.Scopes[0] != api.ScopeOperate {
+		t.Fatalf("owner's pairing: %+v", p)
+	}
+	var dev api.DevicePaired
+	h.call("POST", "/v1/devices/pair", "", api.DevicePairRequest{Code: p.Code, Name: "phone", Platform: "ios"}, &dev)
+	if dev.Device.Person != "owner@example.com" {
+		t.Fatalf("person %q", dev.Device.Person)
+	}
+	var mine []api.Device // its person's access holds on the phone's own calls
+	h.call("GET", "/v1/devices", dev.Token, nil, &mine)
+	if len(mine) != 1 || mine[0].Scopes[0] != api.ScopeOperate {
+		t.Fatalf("device's view of itself: %+v", mine)
+	}
+	resp, data := person(h, ui.URL, "grouped@example.com", "ops").write("POST", "/v1/devices/pair/start", nil)
+	wantStatus(t, resp, data, 403, "email itself")
+
+	plain := newHarnessWith(t, Options{Login: cfg.Login(nil)})
+	ui2 := httptest.NewServer(plain.srv.UIHandler())
+	t.Cleanup(ui2.Close)
+	resp, data = person(plain, ui2.URL, "owner@example.com").write("POST", "/v1/devices/pair/start", nil)
+	wantStatus(t, resp, data, 409, "public TLS")
 }
