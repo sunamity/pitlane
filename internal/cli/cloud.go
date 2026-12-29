@@ -20,7 +20,9 @@ const cloudUsage = `Usage: pitlane cloud                          overflow worke
        pitlane cloud warm build PROVIDER P    build project P's prepared disk from that image (its warm scope; one version kept)
        pitlane cloud warm delete PROVIDER P   delete every version of P's prepared disk there
        pitlane cloud starts [--limit N]       per worker, creation to its first job's command: boot, lease, setup, services
-       pitlane cloud remove [--force] NAME    delete a cloud worker: an idle one now, a busy one once its jobs end (--force requeues them)`
+       pitlane cloud remove [--force] NAME    delete a cloud worker: an idle one now, a busy one once its jobs end (--force requeues them)
+       pitlane cloud pause                    turn overflow off, the config kept (operate): workers end once their jobs do
+       pitlane cloud resume                   turn overflow on again with the stored config (operate)`
 
 func (a *App) cmdCloud(ctx context.Context, args []string) int {
 	if len(args) > 0 {
@@ -40,6 +42,8 @@ func (a *App) cmdCloud(ctx context.Context, args []string) int {
 			return a.cloudRemove(ctx, args[1:])
 		case "starts":
 			return a.cloudStarts(ctx, args[1:])
+		case "pause", "resume":
+			return a.cloudSwitch(ctx, args[0], args[1:])
 		case "-h", "--help", "help":
 			fmt.Fprintln(a.Stdout, cloudUsage)
 			return 0
@@ -299,6 +303,32 @@ func (a *App) cloudWarm(ctx context.Context, args []string) int {
 		return 0
 	}
 	fmt.Fprintf(a.Stdout, o.done, pos[1], pos[0])
+	return 0
+}
+
+// cloudSwitch is cloud pause and cloud resume.
+func (a *App) cloudSwitch(ctx context.Context, verb string, args []string) int {
+	cf := a.newFlags("cloud "+verb, "")
+	if _, code, ok := a.parseExact(cf, args, 0); !ok {
+		return code
+	}
+	c, err := a.client(cf.c)
+	if err != nil {
+		return a.fail(cf.c, err)
+	}
+	var st api.CloudStatus
+	if err := c.Do(ctx, "cloud."+verb, nil, nil, nil, &st); err != nil {
+		return a.fail(cf.c, err)
+	}
+	if cf.c.json {
+		a.printJSON(st)
+		return 0
+	}
+	if st.Enabled {
+		fmt.Fprintln(a.Stdout, "cloud overflow is on")
+	} else {
+		fmt.Fprintln(a.Stdout, "cloud overflow is off: no worker starts, and the workers are deleted once their jobs end")
+	}
 	return 0
 }
 

@@ -101,6 +101,8 @@ func (s *Server) handlers() map[string]handler {
 		"cloud.warm_build":        s.cloudWarmBuild,
 		"cloud.warm_delete":       s.cloudWarmDelete,
 		"cloud.worker_remove":     s.cloudWorkerRemove,
+		"cloud.pause":             s.cloudPause,
+		"cloud.resume":            s.cloudResume,
 		"profiles.list":           s.profilesList,
 		"work.list":               s.workList,
 		"releases.next":           s.releasesNext,
