@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"net/url"
@@ -8,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sunamity/pitlane/internal/api"
+	"github.com/sunamity/pitlane/internal/proxyauth"
 	"github.com/sunamity/pitlane/internal/store"
 )
 
@@ -74,17 +76,68 @@ func deviceScopes(p store.Principal) []string {
 	return []string{api.PersonScopes[best]}
 }
 
+// devicePrincipal is a device token's caller with the scope it may use now: its own, at most
+// what its person holds today (their token's scopes; for a person the proxy signs in, what
+// serve.yaml auth gives their email). A device whose person has no access any more is refused,
+// so revoking a person, lowering their scope or taking them out of serve.yaml reaches their
+// phones too.
+func (s *Server) devicePrincipal(ctx context.Context, p store.Principal) (store.Principal, error) {
+	gone := api.E(api.CodeUnauthorized, "pair the device again", "device token %s: its person has no access any more", p.Name)
+	d, err := s.store.DeviceByToken(ctx, p.Org, p.Name)
+	if api.IsCode(err, api.CodeNotFound) {
+		return p, gone
+	}
+	if err != nil {
+		return p, err
+	}
+	var person []string
+	if strings.Contains(d.Person, "@") { // an email: a person the proxy signed in
+		if login := s.opts.Login; login != nil {
+			if sc := login.Scope(proxyauth.Identity{Email: d.Person}); sc != "" {
+				person = []string{sc}
+			}
+		}
+	} else {
+		toks, err := s.store.ListTokens(ctx, p.Org)
+		if err != nil {
+			return p, err
+		}
+		for _, t := range toks {
+			if t.Name == d.Person {
+				person = t.Scopes
+			}
+		}
+	}
+	allowed := deviceScopes(store.Principal{Scopes: person})
+	if allowed == nil {
+		return p, gone
+	}
+	if mine := deviceScopes(p); mine != nil && api.ScopeRank(mine[0]) < api.ScopeRank(allowed[0]) {
+		allowed = mine
+	}
+	p.Scopes = allowed
+	return p, nil
+}
+
 // deviceServer is the address a paired phone talks to: the public TLS address invites carry
 // when there is one (the web UI may sit behind a proxy login a phone app cannot pass), else
 // the one this request came in on.
-func (s *Server) deviceServer(c *call) string {
+func (s *Server) deviceServer(c *call) (string, error) {
 	if u := s.opts.PublicURL; s.direct(u) {
-		return strings.TrimSuffix(u, "/")
+		return strings.TrimSuffix(u, "/"), nil
 	}
-	return strings.TrimSuffix(s.publicURL(c.r), "/")
+	if onUI(c.r) { // the tunnel serves no devices.pair, and its proxy login is no place for an app
+		return "", api.E(api.CodeConflict, "set up the public TLS listener (serve.yaml tls and public_url)",
+			"phones pair over the public TLS listener, which this server does not have")
+	}
+	return strings.TrimSuffix(s.publicURL(c.r), "/"), nil
 }
 
 func (s *Server) devicesPairStart(c *call) (any, error) {
+	server, err := s.deviceServer(c)
+	if err != nil {
+		return nil, err
+	}
 	scopes := deviceScopes(c.p)
 	if scopes == nil {
 		return nil, api.E(api.CodeForbidden, "", "%s holds no scope a device could have", c.p.Name)
@@ -95,7 +148,6 @@ func (s *Server) devicesPairStart(c *call) (any, error) {
 	if err := s.store.StartDevicePairing(c.r.Context(), c.org(), p); err != nil {
 		return nil, err
 	}
-	server := s.deviceServer(c)
 	q := url.Values{"server": {server}, "code": {code}}
 	pin := s.pinFor(server)
 	if pin != "" {
@@ -159,7 +211,13 @@ func (s *Server) mayManageDevice(c *call, d api.Device) bool {
 	if api.IsDeviceToken(c.p.Name) {
 		return c.p.Name == d.TokenName
 	}
-	return strings.EqualFold(c.p.Name, d.Person) || api.ScopeAllows(c.p.Scopes, api.ScopeAdmin)
+	return strings.EqualFold(c.p.Name, d.Person) || s.adminHere(c)
+}
+
+// adminHere: an admin caller where admin operations are served to them (not on the public
+// listener from outside tls.admin_from).
+func (s *Server) adminHere(c *call) bool {
+	return api.ScopeAllows(c.p.Scopes, api.ScopeAdmin) && (!onPublic(c.r) || s.publicAdmin(c.r, api.Op{Scope: api.ScopeAdmin}) == nil)
 }
 
 func (s *Server) devicesUpdate(c *call) (any, error) {

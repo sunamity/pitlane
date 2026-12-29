@@ -118,10 +118,11 @@ func (s *Store) UpdateDevice(ctx context.Context, org, id string, ch store.Devic
 				at, env = ms(ch.Seen), ch.PushEnv
 			}
 			// A push token names one app on one phone: a re-paired phone takes it from its
-			// earlier device, which would otherwise be notified twice.
+			// earlier device of the same person, which would otherwise be notified twice.
 			if tok != "" {
 				if _, err := t.ExecContext(ctx, `UPDATE devices SET push_token = '', push_env = '', push_at = NULL
-					WHERE org = ? AND push_token = ? AND id != ?`, org, tok, id); err != nil {
+					WHERE org = ? AND push_token = ? AND id != ? AND person = (SELECT person FROM devices WHERE org = ? AND id = ?)`,
+					org, tok, id, org, id); err != nil {
 					return err
 				}
 			}
@@ -159,6 +160,43 @@ func (s *Store) RevokeDevice(ctx context.Context, org, id, actor string) error {
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvTokenRevoked, Actor: actor, Data: map[string]any{"name": tokenName}})
 	})
+}
+
+// deletePersonDevices deletes the devices a person paired, with their tokens, and the person's
+// waiting pairing codes: a token made later under the same name must not take them over.
+func (t *txn) deletePersonDevices(ctx context.Context, org, person, actor string) error {
+	if _, err := t.ExecContext(ctx, `DELETE FROM device_pairings WHERE org = ? AND person = ? COLLATE NOCASE`, org, person); err != nil {
+		return err
+	}
+	rows, err := t.QueryContext(ctx, `SELECT token_name FROM devices WHERE org = ? AND person = ? COLLATE NOCASE`, org, person)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return err
+		}
+		names = append(names, n)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, n := range names {
+		if err := t.deleteDevice(ctx, org, n, actor); err != nil {
+			return err
+		}
+		if err := t.deleteTokenRows(ctx, org, n); err != nil && !api.IsCode(err, api.CodeNotFound) {
+			return err
+		}
+		if err := t.emit(ctx, api.Event{Org: org, Type: api.EvTokenRevoked, Actor: actor, Data: map[string]any{"name": n}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteDevice deletes the device of a token, if it has one, and records that.

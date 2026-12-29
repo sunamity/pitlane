@@ -139,6 +139,34 @@ func TestDevicePairingLimits(t *testing.T) {
 	h.fail("GET", "/v1/devices", two.Token, nil, api.CodeUnauthorized)
 }
 
+// A device token is no person: it opens no web session, so it cannot pair more devices or
+// decide approvals. Revoking its person's token ends it, also when a token of that name is
+// made again.
+func TestDeviceIsNoPerson(t *testing.T) {
+	h := newHarness(t)
+	alice := h.token("alice", api.ScopeOperate)
+	b := h.login(alice)
+	var dev api.DevicePaired
+	h.call("POST", "/v1/devices/pair", "", api.DevicePairRequest{Code: b.pairStart().Code, Name: "phone", Platform: "ios"}, &dev)
+	pending := b.pairStart()
+
+	resp, data := (&browser{h: h}).do("POST", "/v1/session", api.LoginRequest{Token: dev.Token}, nil)
+	wantStatus(t, resp, data, 403)
+	h.fail("POST", "/v1/devices/pair/start", dev.Token, nil, api.CodePersonRequired)
+
+	h.call("GET", "/v1/jobs", dev.Token, nil, &[]api.Job{})
+	h.call("DELETE", "/v1/tokens/alice", h.admin, nil, nil)
+	h.fail("GET", "/v1/jobs", dev.Token, nil, api.CodeUnauthorized)
+	h.token("alice", api.ScopeOperate)
+	h.fail("GET", "/v1/jobs", dev.Token, nil, api.CodeUnauthorized)
+	h.fail("POST", "/v1/devices/pair", "", api.DevicePairRequest{Code: pending.Code, Name: "late", Platform: "ios"}, api.CodeNotFound)
+	var list []api.Device
+	h.call("GET", "/v1/devices", h.admin, nil, &list)
+	if len(list) != 0 {
+		t.Fatalf("alice's devices outlived her token: %+v", list)
+	}
+}
+
 // On the public address a phone pairs with its code, and wrong codes run out of tries like any
 // call without a token.
 func TestDevicePairPublic(t *testing.T) {

@@ -83,6 +83,9 @@ func (s *Store) RevokeToken(ctx context.Context, org, name, actor string) error 
 		if err := t.deleteDevice(ctx, org, name, actor); err != nil { // a device's token: the device goes too
 			return err
 		}
+		if err := t.deletePersonDevices(ctx, org, name, actor); err != nil { // a person's: their devices go too
+			return err
+		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvTokenRevoked, Actor: actor, Data: map[string]any{"name": name}})
 	})
 }

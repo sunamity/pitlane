@@ -78,7 +78,8 @@ type Store interface {
 	// id). StartDevicePairing stores a one-time code (its hash), dropping expired ones; at most
 	// MaxDevicePairings wait per person. PairDevice uses the code (not_found when unknown, used
 	// or expired) and makes the device and its token in one transaction. RevokeDevice deletes the
-	// device, its token and the token's sessions (tokens.revoke of the token does too).
+	// device, its token and the token's sessions (tokens.revoke of the token does too; of a
+	// person's token, their devices and waiting codes go with it).
 	StartDevicePairing(ctx context.Context, org string, p DevicePairing) error
 	PairDevice(ctx context.Context, org, codeHash string, d api.Device, tokenHash string) (api.Device, error)
 	Devices(ctx context.Context, org string) ([]api.Device, error)
