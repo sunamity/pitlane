@@ -384,7 +384,7 @@ func (s *Store) RetryGroup(ctx context.Context, org, id string, shard int, actor
 
 // RetryJob queues a copy of a finished job that is in no group (a shard is retried through
 // RetryGroup), linked to it by retry_of. A job the server pinned to a machine is not retried: it
-// is the server's own, and its machine may be gone. The copy only reads the snapshot cache.
+// is the server's own, and its machine may be gone.
 func (s *Store) RetryJob(ctx context.Context, org, id, actor string) (api.Job, error) {
 	var out api.Job
 	err := s.tx(ctx, func(t *txn) error {
@@ -404,16 +404,6 @@ func (s *Store) RetryJob(ctx context.Context, org, id, actor string) (api.Job, e
 		if err != nil {
 			return err
 		}
-		// The snapshot write grant was decided for the first submission, under the project's
-		// config then: a retry only reads the cache.
-		if sn := old.Spec.Snapshots; sn != nil && sn.Write {
-			spec, copied := old.Spec, *sn
-			copied.Write, copied.Why = false, "read only: a retry"
-			spec.Snapshots = &copied
-			if _, err := t.ExecContext(ctx, `UPDATE jobs SET spec = ? WHERE id = ?`, toJSON(spec), nid); err != nil {
-				return err
-			}
-		}
 		out, err = getJob(ctx, t, org, nid)
 		return err
 	})
@@ -422,7 +412,7 @@ func (s *Store) RetryJob(ctx context.Context, org, id, actor string) (api.Job, e
 
 // requeueCopy queues a new job with what old was submitted with (its group and shard too),
 // owned by actor and linked to old by retry_of, and returns its id. No dedupe key: a retry is
-// asked for on purpose.
+// asked for on purpose. It only reads the snapshot cache.
 func (t *txn) requeueCopy(ctx context.Context, org string, old api.Job, actor string) (string, error) {
 	nid := newID("j")
 	if _, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
@@ -432,6 +422,16 @@ func (t *txn) requeueCopy(ctx context.Context, org string, old api.Job, actor st
 		requires, ?, profile_key, fair_key, preemptible, title, description, branch, repo, group_id, shard, shards, fingerprint, id
 		FROM jobs WHERE org = ? AND id = ?`, nid, actor, ms(t.now), ms(t.now), org, old.ID); err != nil {
 		return "", err
+	}
+	// The snapshot write grant was decided for the first submission, under the project's config
+	// then: a retry only reads the cache.
+	if sn := old.Spec.Snapshots; sn != nil && sn.Write {
+		spec, copied := old.Spec, *sn
+		copied.Write, copied.Why = false, "read only: a retry"
+		spec.Snapshots = &copied
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET spec = ? WHERE id = ?`, toJSON(spec), nid); err != nil {
+			return "", err
+		}
 	}
 	if err := t.wantImages(ctx, org, old.Spec); err != nil {
 		return "", err
