@@ -74,6 +74,19 @@ type Store interface {
 	RevokeToken(ctx context.Context, org, name, actor string) error
 	HasScope(ctx context.Context, org, scope string) (bool, error)
 
+	// Devices (api.Device): paired phones, each with a token of its own (api.DeviceTokenPrefix +
+	// id). StartDevicePairing stores a one-time code (its hash), dropping expired ones; at most
+	// MaxDevicePairings wait per person. PairDevice uses the code (not_found when unknown, used
+	// or expired) and makes the device and its token in one transaction. RevokeDevice deletes the
+	// device, its token and the token's sessions (tokens.revoke of the token does too; of a
+	// person's token, their devices and waiting codes go with it).
+	StartDevicePairing(ctx context.Context, org string, p DevicePairing) error
+	PairDevice(ctx context.Context, org, codeHash string, d api.Device, tokenHash string) (api.Device, error)
+	Devices(ctx context.Context, org string) ([]api.Device, error)
+	DeviceByToken(ctx context.Context, org, tokenName string) (api.Device, error)
+	UpdateDevice(ctx context.Context, org, id string, ch DeviceChange) (api.Device, error)
+	RevokeDevice(ctx context.Context, org, id, actor string) error
+
 	// Projects and settings.
 	ApplyProject(ctx context.Context, org string, spec api.ProjectSpec, dryRun bool, actor string) (api.ApplyResult, error)
 	RollbackProject(ctx context.Context, org, name string, version int, actor string) (api.ApplyResult, error)
@@ -471,6 +484,27 @@ type EventQuery struct {
 	Types []string
 	Job   string
 	Limit int
+}
+
+// DevicePairing is a pairing code waiting to be used (store.StartDevicePairing).
+type DevicePairing struct {
+	CodeHash  string
+	Person    string
+	Scopes    []string // the device token's
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
+// MaxDevicePairings is how many unused, unexpired pairing codes a person may hold at once.
+const MaxDevicePairings = 5
+
+// DeviceChange is what UpdateDevice sets: Seen always; the push registration when PushToken is
+// set (an empty one removes it); Notify when set.
+type DeviceChange struct {
+	Seen      time.Time
+	PushToken *string
+	PushEnv   string
+	Notify    *api.DeviceNotify
 }
 
 // Session is a web UI login.

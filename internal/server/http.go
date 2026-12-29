@@ -183,6 +183,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, op api.Op)
 		if err != nil {
 			return who{}, err
 		}
+		if api.IsDeviceToken(p.Name) {
+			if p, err = s.devicePrincipal(r.Context(), p); err != nil {
+				return who{}, err
+			}
+		}
 		return who{p: p, auth: "bearer", hash: hash}, authorize(p, op)
 	}
 	wh, err := s.browserCaller(w, r)
@@ -212,6 +217,10 @@ type who struct {
 // assertion, or a session opened from one), never a session opened with a token; without one,
 // any web session. Its error's next says where to go instead, which session.get passes on.
 func (s *Server) personCaller(r *http.Request, c who) error {
+	if api.IsDeviceToken(c.p.Name) { // a phone's token stands for its person, but is not one
+		return api.E(api.CodePersonRequired, "do this in the web UI: "+strings.TrimSuffix(s.publicURL(r), "/"),
+			"a paired device may not do this, only a person in the web UI")
+	}
 	fromAccess := c.sess != nil && c.sess.Origin == store.SessionFromAccess
 	switch {
 	case c.auth == "proxy", c.auth == "session" && (s.opts.Login == nil || fromAccess):

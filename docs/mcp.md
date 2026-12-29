@@ -66,6 +66,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `snapshots_list`, `snapshots_delete` | Snapshot caches per project and platform: entries (key, size, sha256, producer), bytes, candidates waiting for their gate; delete one key, a platform's or a project's entries (operate). |
 | `images_list`, `images_delete` | Project images the machines built, per key and platform (built, building, missing); delete one (admin). |
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
+| `devices_list`, `devices_revoke` | Paired phones: your own (admin: all), and unpairing one. Pairing itself is a person's, in the web UI. |
 | `events_list`, `usage_report`, `doctor`, `schema` | Audit trail (`job` selects one job's events), usage, health checks, the full contract. |
 | `savings_report`, `savings_config_get`, `savings_config_put` | Hosted-runner equivalent cost of the runs, less what the machines cost; the prices, machine costs and currency rates behind it (admin). |
 | `cloud_status`, `cloud_config_get`, `cloud_config_put`, `cloud_bake`, `cloud_warm_build`, `cloud_warm_delete`, `cloud_worker_remove`, `cloud_pause`, `cloud_resume` | Cloud overflow workers: their state, boot times and the last decision; the per-org provider config (credentials write-only), baking a provider's image, building or deleting a project's prepared disk, deleting a worker, turning overflow off and on with the stored config (admin; status read, remove, pause and resume operate). |
