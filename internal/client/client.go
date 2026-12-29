@@ -276,6 +276,12 @@ func (c *Client) RetryGroup(ctx context.Context, id string, shard int) (api.Grou
 	return out, c.Do(ctx, "groups.retry", idPath(id), nil, api.RetryRequest{Shard: shard}, &out)
 }
 
+// RetryJob queues a finished job that is in no group again and returns the new job.
+func (c *Client) RetryJob(ctx context.Context, id string) (api.Job, error) {
+	var out api.Job
+	return out, c.Do(ctx, "jobs.retry", idPath(id), nil, nil, &out)
+}
+
 func (c *Client) ListJobs(ctx context.Context, f api.JobFilter) ([]api.Job, error) {
 	q := url.Values{}
 	if len(f.States) > 0 {

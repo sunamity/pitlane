@@ -352,6 +352,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// How long it waited in the queue before it last entered it (ms): earlier attempts' waits,
 	// added at each lease. With queued_at, the time it has waited in all (sched.Job.Waited).
 	{"jobs", "waited_ms", "INTEGER NOT NULL DEFAULT 0", ""},
+	// The job this one retries (jobs.retry, groups.retry), '' for none (api.Job.RetryOf).
+	{"jobs", "retry_of", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once

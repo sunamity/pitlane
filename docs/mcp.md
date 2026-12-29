@@ -51,7 +51,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `jobs_result` | Waits up to `wait_seconds` for a job, or a sharded run (`g…`), and returns its short result, as `jobs_run` does. Follow a job `jobs_run` returned before it finished with this. |
 | `logs_tail`, `logs_get` | The last N lines of a log, or raw bytes from an offset. |
 | `outputs_get` | Files the job wrote to `$PITLANE_OUT`. |
-| `jobs_cancel`, `jobs_withdraw` | Stop your own job, or take back a queued hand-off job. |
+| `jobs_cancel`, `jobs_withdraw`, `jobs_retry` | Stop your own job, take back a queued hand-off job, or run a finished one again. |
 | `jobs_cancel_matching`, `jobs_prioritize` | Cancel by filter, or move to the front (operate). |
 | `machines_list` | Capacity, labels, state, running jobs and the host's latest CPU, memory and disk use per machine. |
 | `machines_drain`, `machines_pause`, `machines_resume` | Machine operations (operate). |

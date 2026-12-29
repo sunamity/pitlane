@@ -107,6 +107,9 @@ type Store interface {
 	// RetryGroup queues a new job for shard (0: every finished shard that did not pass),
 	// keeping the other shards' results.
 	RetryGroup(ctx context.Context, org, id string, shard int, actor string) (api.Group, error)
+	// RetryJob queues a copy of a finished job in no group, linked to it (api.Job.RetryOf);
+	// conflict for a shard, an unfinished job or one the server pinned.
+	RetryJob(ctx context.Context, org, id, actor string) (api.Job, error)
 	// Cancel ends a queued job or asks a running one to stop. ownerOnly restricts it to the
 	// actor's own jobs (submit scope).
 	Cancel(ctx context.Context, org, id, reason, actor string, ownerOnly bool) (api.CancelResult, error)

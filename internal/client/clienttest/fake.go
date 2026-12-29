@@ -453,6 +453,12 @@ func (f *Fake) serve(op api.Op, w http.ResponseWriter, r *http.Request) {
 			j.Priority = 1 << 20
 			writeJSON(w, 200, j)
 		}
+	case "jobs.retry":
+		if j := job(); j != nil {
+			n := *j
+			n.ID, n.State, n.RetryOf, n.ExitCode = j.ID+"r", api.StateQueued, j.ID, nil
+			writeJSON(w, 200, n)
+		}
 	case "logs.get":
 		j := job()
 		if j == nil {
