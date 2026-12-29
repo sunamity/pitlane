@@ -446,6 +446,7 @@ type ApprovalFilter struct {
 	States      []string
 	StaleOnly   bool // pending alone: select stale requests instead of current ones
 	Subject     string
+	Before      string // an approval's id: only the ones listed after it
 	Limit       int
 	Participant string
 	Visible     []string
@@ -464,10 +465,11 @@ type Touch struct {
 // EventQuery selects events: after Since, of the given types (all when empty), about one job
 // (all when empty), at most Limit (default and maximum 1000).
 type EventQuery struct {
-	Since int64
-	Types []string
-	Job   string
-	Limit int
+	Since  int64
+	Before int64 // events with a lower seq than this; 0 for all
+	Types  []string
+	Job    string
+	Limit  int
 }
 
 // Session is a web UI login.

@@ -374,6 +374,8 @@ export interface JobFilter {
   project?: string
   labels?: Record<string, string>
   limit?: number
+  /** Only jobs with a lower seq: the next page starts before the last one listed. */
+  before?: number
 }
 
 /** One run of a sharded scope: the parent of its shard jobs. */
@@ -581,6 +583,9 @@ export interface CloudSize {
 export interface CloudStatus {
   enabled: boolean
   workers: CloudWorker[] | null
+  /** How many workers went in the last 7 days and what they cost, also those not in workers. */
+  removed?: number
+  removed_cost?: number
   providers: CloudProviderStatus[] | null
   decision?: string
   decided_at?: string
@@ -954,7 +959,8 @@ export interface VCSStatus {
 export interface Work {
   project: string
   status: VCSStatus
-  stages: { stage: Stage; items: WorkItem[] | null }[] | null
+  /** total counts all of a stage's items, also those the limit left out. */
+  stages: { stage: Stage; items: WorkItem[] | null; total: number }[] | null
 }
 
 export interface ReleasePR {

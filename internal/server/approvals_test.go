@@ -757,4 +757,24 @@ func TestPendingApprovalFilter(t *testing.T) {
 			t.Errorf("%s: got %v, want %v", tc.query, got, tc.want)
 		}
 	}
+
+	// A page at a time, after the last one listed: each once, in the order of the whole list.
+	var all, paged []string
+	var list []api.Approval
+	h.call("GET", "/v1/approvals?state=all", h.admin, nil, &list)
+	for _, a := range list {
+		all = append(all, a.ID)
+	}
+	for before := ""; len(paged) <= len(all); before = paged[len(paged)-1] {
+		var page []api.Approval
+		h.call("GET", "/v1/approvals?state=all&limit=1&before="+before, h.admin, nil, &page)
+		if len(page) == 0 {
+			break
+		}
+		paged = append(paged, page[0].ID)
+	}
+	if len(all) != 2 || !slices.Equal(all, paged) {
+		t.Errorf("paged %v, want %v", paged, all)
+	}
+	h.fail("GET", "/v1/approvals?state=all&before=nope", h.admin, nil, api.CodeNotFound)
 }

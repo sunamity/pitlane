@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { CloudIcon, MoreHorizontalIcon, PauseIcon, PlayIcon, SlidersHorizontalIcon } from "lucide-react"
 import { toast } from "sonner"
 import { CloudSettingsDialog, useCloudEnable } from "@/components/cloud-settings-dialog"
+import { LoadMore } from "@/components/load-more"
 import { DataTable } from "@/components/simple-table"
 import { StatusIcon } from "@/components/status-icon"
 import { Button } from "@/components/ui/button"
@@ -399,13 +400,20 @@ function bootImage(w: CloudWorker) {
 }
 
 /** Workers and image builds removed in the last 7 days: how long each ran, what it cost and why it went. */
-export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) {
+export function RemovedWorkers({ ws, total, cost, now, loadMore, loadingMore }: {
+  /** The newest of them; total and cost cover all. */
+  ws: CloudWorker[]
+  total: number
+  cost: number
+  now: number
+  loadMore: () => void
+  loadingMore: boolean
+}) {
   if (ws.length === 0) return null
-  const total = ws.reduce((a, w) => a + costOf(w, now), 0)
   return (
     <section id="cloud-history" aria-label="Removed cloud workers" className="mt-4 grid gap-2">
       <h2 className="text-xs font-medium text-muted-foreground">
-        Removed · last 7 days · <span className="tabular">{money(total)}</span>
+        Removed · last 7 days · <span className="tabular">{total}</span> · <span className="tabular">{money(cost)}</span>
       </h2>
       <DataTable label="Removed cloud workers" head={["Worker", "Size", "Image", "Boot", "Up", "Cost", "Why removed"]}>
         {ws.map((w) => (
@@ -430,6 +438,7 @@ export function RemovedWorkers({ ws, now }: { ws: CloudWorker[]; now: number }) 
           </tr>
         ))}
       </DataTable>
+      {ws.length < total && <LoadMore list={{ loadMore, loadingMore }} shown={ws.length} className="border-b-0 px-0 py-0 md:px-0" />}
       <p className="text-xs text-muted-foreground">Costs are estimates from the list price; the provider's invoice is what counts.</p>
     </section>
   )

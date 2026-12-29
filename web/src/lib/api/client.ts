@@ -54,8 +54,9 @@ export const sessionDelete = () => json<void>("DELETE", "/v1/session")
 export const me = () => json<Me>("GET", "/v1/me")
 
 // ---- jobs ----
+/** jobs.list, brief: without what no list shows (jobs.get has the whole job). */
 export const jobsList = (f: JobFilter = {}) =>
-  json<Job[] | null>("GET", "/v1/jobs", { query: { state: f.states, project: f.project, label: labelQuery(f.labels), limit: f.limit } }).then((j) => j ?? [])
+  json<Job[] | null>("GET", "/v1/jobs", { query: { state: f.states, project: f.project, label: labelQuery(f.labels), limit: f.limit, before: f.before, brief: true } }).then((j) => j ?? [])
 export const jobsStats = (f: { project?: string; labels?: Record<string, string>; hours?: number } = {}) =>
   json<JobStats>("GET", "/v1/jobs/stats", { query: { project: f.project, label: labelQuery(f.labels), hours: f.hours } })
 export const agentsList = (hours?: number) => json<AgentSession[] | null>("GET", "/v1/agents", { query: { hours } }).then((a) => a ?? [])
@@ -82,12 +83,14 @@ export async function logsGet(id: string, offset: number, o: { waitMs?: number; 
 }
 
 // ---- work ----
-export const workList = (project?: string) => json<Work>("GET", "/v1/work", { query: { project } })
+/** work.list; with limit, at most that many items of each stage. */
+export const workList = (project?: string, limit?: number) => json<Work>("GET", "/v1/work", { query: { project, limit } })
 export const releasesNext = (project: string) => json<NextRelease>("GET", `/v1/projects/${enc(project)}/release`)
 
 // ---- approvals ----
 const approvalPath = (project: string, subject: string) => `/v1/projects/${enc(project)}/approvals/${enc(subject)}`
-export const approvalsList = (state: "pending" | "decided" | "all") => json<Approval[]>("GET", "/v1/approvals", { query: { state } })
+export const approvalsList = (state: "pending" | "decided" | "all", o: { project?: string; limit?: number; before?: string } = {}) =>
+  json<Approval[]>("GET", "/v1/approvals", { query: { state, project: o.project, limit: o.limit, before: o.before } })
 export const approvalsGet = (project: string, subject: string) => json<Approval>("GET", approvalPath(project, subject))
 export const approvalsWithdraw = (project: string, subject: string, request: number, reason: string) =>
   json<Approval>("POST", `${approvalPath(project, subject)}/withdraw`, { body: { request, reason } })
@@ -128,7 +131,8 @@ export const issuesBlock = (key: string, blocker: string) => json<Issue>("POST",
 export const issuesUnblock = (key: string, blocker: string) => json<Issue>("DELETE", `${issuePath(key)}/blocked_by`, { query: { issue: blocker } })
 
 // ---- cloud overflow ----
-export const cloudStatus = () => json<CloudStatus>("GET", "/v1/cloud")
+/** cloud.status, with at most `removed` of the workers gone lately. */
+export const cloudStatus = (removed?: number) => json<CloudStatus>("GET", "/v1/cloud", { query: { removed } })
 export const cloudConfigGet = () => json<CloudConfig>("GET", "/v1/cloud/config")
 export const cloudConfigPut = (c: CloudConfig) => json<CloudConfig>("PUT", "/v1/cloud/config", { body: c })
 export const cloudBake = (provider: string) => json<CloudStatus>("POST", "/v1/cloud/bake", { body: { provider } })
@@ -167,8 +171,8 @@ export const settingsPut = (s: Settings) => json<Settings>("PUT", "/v1/settings"
 export const tokensList = () => json<Token[] | null>("GET", "/v1/tokens").then((t) => t ?? [])
 export const tokensCreate = (name: string, scopes: string[]) => json<Token>("POST", "/v1/tokens", { body: { name, scopes } })
 export const tokensRevoke = (name: string) => json<void>("DELETE", `/v1/tokens/${enc(name)}`)
-export const eventsList = (o: { since?: number; types?: string[]; job?: string; limit?: number; newest?: boolean } = {}) =>
-  json<PitlaneEvent[] | null>("GET", "/v1/events/list", { query: { since: o.since, types: o.types, job: o.job, limit: o.limit, newest: o.newest } }).then((e) => e ?? [])
+export const eventsList = (o: { since?: number; before?: number; types?: string[]; job?: string; limit?: number; newest?: boolean } = {}) =>
+  json<PitlaneEvent[] | null>("GET", "/v1/events/list", { query: { since: o.since, before: o.before, types: o.types, job: o.job, limit: o.limit, newest: o.newest } }).then((e) => e ?? [])
 export const imagesList = (project?: string) => json<ProjectImage[] | null>("GET", "/v1/images", { query: { project } }).then((i) => i ?? [])
 export const imagesDelete = (key: string, platform?: string) =>
   json<ProjectImage[] | null>("DELETE", `/v1/images/${enc(key)}`, { query: { platform: platform?.replace("/", "-") } }).then((i) => i ?? [])

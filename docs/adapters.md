@@ -25,7 +25,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | Operation | HTTP | Scope |
 | --- | --- | --- |
 | `jobs.submit` | `POST /v1/jobs` | submit |
-| `jobs.list` | `GET /v1/jobs?state=&project=&label=k=v&limit=` | read |
+| `jobs.list` | `GET /v1/jobs?state=&project=&label=k=v&limit=&before=&brief=` | read |
 | `jobs.stats` | `GET /v1/jobs/stats?project=&label=k=v&hours=24` | read |
 | `jobs.get` / `jobs.wait` | `GET /v1/jobs/{id}` / `GET /v1/jobs/{id}/wait?wait_ms=` | read |
 | `jobs.cancel` | `POST /v1/jobs/{id}/cancel` | submit (own jobs), operate (any) |
@@ -37,7 +37,7 @@ All four come from one operation table (`internal/api/ops.go`): the HTTP route, 
 | `git.negotiate` / `git.upload` | `POST /v1/projects/{project}/git/negotiate` / `…/git/upload` | submit |
 | `events.watch` / `events.list` | `GET /v1/events` (SSE) / `GET /v1/events/list` | read |
 | `agents.list` | `GET /v1/agents?hours=24` | read |
-| `work.list` | `GET /v1/work?project=` | the project's `vcs.expose` (default operate) |
+| `work.list` | `GET /v1/work?project=&limit=` | the project's `vcs.expose` (default operate) |
 | `releases.next` | `GET /v1/projects/{project}/release` | the project's `vcs.expose` (default operate) |
 | `machines.list`, `machines.invite`, `machines.requests` / `machines.approve` (by verification code only) / `machines.reject` / `machines.reject_source` (join with approval), `projects.*`, `settings.*`, `tokens.*`, `usage.report`, `savings.*`, `cloud.*`, `profiles.list`, `images.*`, `doctor` | see `pitlane schema` | varies |
 
@@ -72,7 +72,7 @@ data: {"seq":1042,"org":"default","type":"job.finished","at":"2026-12-04T10:00:0
 - `id` is the event's `seq`, strictly increasing. On reconnect, send `Last-Event-ID: <last seq>` (or `?since=`). The server replays everything after it, so you miss nothing across restarts. Persist the last seq if you must survive your own restarts.
 - Lines starting with `:` are keep-alives (every 15 s). Ignore them.
 - There is no server-side label filter. Every job event carries the job's `labels`; filter on them client-side.
-- `GET /v1/events/list?since=&types=&limit=` returns the same events as a JSON page (`newest=true`: the latest `limit` events, newest first). It is also the audit log: events with an `actor` (token name) were caused by that token.
+- `GET /v1/events/list?since=&types=&limit=` returns the same events as a JSON page (`newest=true`: the latest `limit` events, newest first; `before=<seq>` for the page before). It is also the audit log: events with an `actor` (token name) were caused by that token.
 
 | Type | Emitted when | `data` (v0.1) |
 | --- | --- | --- |

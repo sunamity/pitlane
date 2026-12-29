@@ -586,6 +586,22 @@ type JobFilter struct {
 	Labels  map[string]string `json:"labels,omitempty"`
 	Pin     string            `json:"pin,omitempty"`   // only the jobs pinned to this machine (Job.Pin)
 	Limit   int               `json:"limit,omitempty"` // default 100
+	Before  int64             `json:"-"`               // jobs.list only: jobs with a lower seq than this
+}
+
+// ListedJob is the job as jobs.list?brief=true gives it: what a list shows of it. It has no
+// description, dedupe key, fingerprint, usage or image, and its spec keeps only the command,
+// the timeout and the costs (its services' included).
+func ListedJob(j Job) Job {
+	spec := JobSpec{Command: j.Spec.Command, Cost: j.Spec.Cost, TimeoutSec: j.Spec.TimeoutSec}
+	if len(j.Spec.Services) > 0 {
+		spec.Services = make(map[string]Service, len(j.Spec.Services))
+		for name, svc := range j.Spec.Services {
+			spec.Services[name] = Service{Cost: svc.Cost}
+		}
+	}
+	j.Spec, j.Description, j.DedupeKey, j.Fingerprint, j.Usage, j.Image = spec, "", "", "", nil, nil
+	return j
 }
 
 // LabelJob is the container label on what a machine's agent makes for one job (its containers

@@ -206,8 +206,8 @@ func TestAgentsQueryPlan(t *testing.T) {
 	}
 	defer s.Close()
 	checkPlan(t, s, agentsQuery, "default", 0, agentsMaxJobs)
-	checkPlan(t, s, workJobsQuery, "default", 0, "demo", workMaxJobs)
-	checkPlanUses(t, s, "jobs_commit", workHeadJobsQuery, "default", "demo", 0, `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
+	checkPlanUses(t, s, "COVERING jobs_work", workJobsQuery, "default", 0, "demo", workMaxJobs)
+	checkPlanUses(t, s, "COVERING jobs_work", workHeadJobsQuery, "default", "demo", 0, `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
 }
 
 func checkPlan(t *testing.T, s *Store, query string, args ...any) {

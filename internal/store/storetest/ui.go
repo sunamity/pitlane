@@ -94,6 +94,11 @@ func testJobStats(t *testing.T, e *env) {
 	if len(evs) != 2 || evs[0].Seq <= evs[1].Seq || evs[0].Type != api.EvJobQueued {
 		t.Fatalf("latest events %+v", evs)
 	}
+	older, err := e.s.LatestEvents(e.ctx, org, store.EventQuery{Before: evs[1].Seq, Limit: 1})
+	e.must(err)
+	if len(older) != 1 || older[0].Seq >= evs[1].Seq {
+		t.Fatalf("events before %d: %+v", evs[1].Seq, older)
+	}
 	after, err := e.s.LatestEvents(e.ctx, org, store.EventQuery{Since: evs[1].Seq, Limit: 100})
 	e.must(err)
 	if len(after) == 0 || after[len(after)-1].Seq <= evs[1].Seq {

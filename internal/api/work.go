@@ -255,6 +255,7 @@ type WorkItem struct {
 type WorkStage struct {
 	Stage string     `json:"stage"`
 	Items []WorkItem `json:"items"`
+	Total int        `json:"total"` // how many items the stage has, also those limit left out
 }
 
 // VCSStatus is the state of a project's VCS sync.

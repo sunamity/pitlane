@@ -1,12 +1,13 @@
 import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
-import { useQuery } from "@tanstack/react-query"
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { CircleDashedIcon, FolderGit2Icon, GroupIcon, HistoryIcon, HourglassIcon, SearchIcon, ServerIcon, TagIcon, XIcon } from "lucide-react"
 import { useAppActions } from "@/components/app-actions"
 import { AGENT_DETAIL_LABELS, Avatar, Labels, LiveDot } from "@/components/bits"
 import { JobName, ScopeName } from "@/components/job-name"
 import { JobRowMenu } from "@/components/job-row-menu"
 import { LoadError } from "@/components/load-error"
+import { LoadMore } from "@/components/load-more"
 import { Page } from "@/components/shell"
 import { FinishedSparkline } from "@/components/sparkline"
 import { stateLabel, StatusIcon } from "@/components/status-icon"
@@ -28,7 +29,9 @@ import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
 import { FINAL_STATES, isActive, JOB_STATES, type Job, type JobState } from "@/lib/api/types"
 import { formatAge, formatDateTime, formatDuration, formatUntil, matchesWords } from "@/lib/format"
+import { countText } from "@/lib/issues"
 import { useHotkeys } from "@/lib/hotkeys"
+import { usePages } from "@/lib/pages"
 import { byPredictedStart, waitText } from "@/lib/queue"
 import { useSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
@@ -63,10 +66,10 @@ function textMatch(j: Job, s: string) {
 
 // ---- filter bar ----
 
-export function FilterChip({ icon: Icon, label, value, children, onClear }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void }) {
+export function FilterChip({ icon: Icon, label, value, children, onClear, onOpen }: { icon: typeof TagIcon; label: string; value?: string; children: React.ReactNode; onClear: () => void; onOpen?: () => void }) {
   return (
     <div className={cn("flex h-7 items-center rounded-md border text-xs transition-colors", value ? "border-border bg-subtle" : "border-dashed border-border")}>
-      <DropdownMenu>
+      <DropdownMenu onOpenChange={(o) => o && onOpen?.()}>
         <DropdownMenuTrigger asChild>
           <button type="button" className={cn("flex h-full items-center gap-1.5 rounded-md px-2 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring", value && "rounded-r-none pr-1.5")}>
             <Icon className="size-3.5 text-muted-foreground" />
@@ -185,7 +188,7 @@ function FilterBar({ jobs, projects, search, counts }: { jobs: Job[]; projects: 
 
 // ---- table ----
 
-type Section = { key: string; title: string; icon: React.ReactNode; jobs: Job[]; note?: string; mono?: boolean }
+type Section = { key: string; title: string; icon: React.ReactNode; jobs: Job[]; note?: string; mono?: boolean; /** More of them are not loaded. */ more?: boolean }
 
 const COLS = "grid-cols-[28px_minmax(0,1fr)_auto] md:grid-cols-[28px_72px_minmax(0,1fr)_minmax(0,212px)_172px_64px_56px_44px]"
 
@@ -351,7 +354,7 @@ function SectionHeader({ s }: { s: Section }) {
     <div role="row" className="sticky top-0 z-10 flex h-8 items-center gap-2 border-b border-border/60 bg-subtle/95 pr-4 pl-4 backdrop-blur-sm md:pl-5">
       {s.icon}
       <span className={cn("min-w-0 truncate text-xs font-medium text-foreground", s.mono && "font-mono")}>{s.title}</span>
-      <span className="text-xs text-muted-foreground tabular">{s.jobs.length}</span>
+      <span className="text-xs text-muted-foreground tabular">{countText(s.jobs.length, !!s.more)}</span>
       {s.note && <span className="ml-auto hidden truncate text-2xs text-faint sm:block">{s.note}</span>}
     </div>
   )
@@ -399,18 +402,27 @@ export function QueuePage() {
   const filter = { project: search.project, labels }
   // The server filters by project and label; the text search is local.
   const one = search.state ? (search.state === "active" ? ["queued", "running"] : [search.state]) : undefined
-  const runningQ = useQuery({ ...q.jobs({ ...filter, states: ["running"], limit: 200 }), enabled: !one })
-  const queuedQ = useQuery({ ...q.jobs({ ...filter, states: ["queued"], limit: 200 }), enabled: !one })
-  const recentQ = useQuery({ ...q.jobs({ ...filter, states: [...FINAL_STATES], limit: 50 }), enabled: !one })
-  const oneQ = useQuery({ ...q.jobs({ ...filter, states: one, limit: 200 }), enabled: !!one })
+  // Active jobs are read whole: the queue's order and positions need all of them. Finished ones
+  // only grow, so they come a page at a time.
+  const activeStates = (one ?? ["queued", "running"]).filter(isActive)
+  const finalStates = (one ?? [...FINAL_STATES]).filter((s) => !isActive(s))
+  const activeQ = useQuery({ ...q.jobs({ ...filter, states: activeStates, limit: 1000 }), enabled: activeStates.length > 0 })
+  const finished = usePages(useInfiniteQuery({ ...q.jobPages({ ...filter, states: finalStates }), enabled: finalStates.length > 0 }), (j) => j.id)
+  const more = finalStates.length > 0 && finished.more
   const stats = useQuery(q.stats(filter))
   const projects = useQuery(q.projects())
-  const pending = one ? oneQ.isPending : runningQ.isPending || queuedQ.isPending || recentQ.isPending
-  const error = one ? oneQ.error : runningQ.error ?? queuedQ.error ?? recentQ.error
+  const pending = (activeStates.length > 0 && activeQ.isPending) || (finalStates.length > 0 && finished.isPending)
+  const error = activeQ.error ?? (finished.items.length ? null : finished.error)
 
   const loaded = React.useMemo(
-    () => (one ? (oneQ.data ?? []) : [...(runningQ.data ?? []), ...(queuedQ.data ?? []), ...(recentQ.data ?? [])]),
-    [one, oneQ.data, runningQ.data, queuedQ.data, recentQ.data],
+    () => {
+      // A job that just ended can be in both until both are read again.
+      const active = activeStates.length > 0 ? (activeQ.data ?? []) : []
+      const done = finalStates.length > 0 ? finished.items : []
+      const ended = new Set(done.map((j) => j.id))
+      return [...active.filter((j) => !ended.has(j.id)), ...done]
+    },
+    [activeStates.length, finalStates.length, activeQ.data, finished.items],
   )
   const jobs = React.useMemo(() => (search.q ? loaded.filter((j) => textMatch(j, search.q!)) : loaded), [loaded, search.q])
 
@@ -422,9 +434,9 @@ export function QueuePage() {
       : [
           { key: "running", title: "Running", icon: <StatusIcon state="running" />, jobs: jobs.filter((j) => j.state === "running").sort((a, b) => Date.parse(a.started_at!) - Date.parse(b.started_at!)) },
           { key: "queued", title: "Queued", icon: <StatusIcon state="queued" />, jobs: byPredictedStart(jobs.filter((j) => j.state === "queued")), note: "By predicted start · the scheduler's estimate" },
-          { key: "recent", title: "Recent", icon: <HistoryIcon className="size-3.5 text-muted-foreground" />, jobs: jobs.filter((j) => !isActive(j.state)).sort(newestFirst) },
+          { key: "recent", title: "Recent", icon: <HistoryIcon className="size-3.5 text-muted-foreground" />, jobs: jobs.filter((j) => !isActive(j.state)).sort(newestFirst), more },
         ]
-  ).filter((s) => s.jobs.length > 0), [jobs, search.group])
+  ).filter((s) => s.jobs.length > 0), [jobs, search.group, more])
 
   const flat = sections.flatMap((s) => s.jobs)
   const [selected, setSelected] = React.useState<string | null>(null)
@@ -532,6 +544,13 @@ export function QueuePage() {
                 ))}
               </div>
             ))
+          )}
+          {!error && !pending && more && (
+            <LoadMore
+              list={finished}
+              shown={finished.items.length}
+              note={search.q ? "the text filter searches only these" : search.group ? "groups hold only these" : undefined}
+            />
           )}
           {!pending && sections.length > 0 && (
             <div className="hidden items-center gap-4 px-5 py-3 text-2xs text-faint md:flex">

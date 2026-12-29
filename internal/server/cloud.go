@@ -469,7 +469,29 @@ func (s *Server) providerInUse(old, in api.CloudConfig, live []api.CloudWorker) 
 }
 
 func (s *Server) cloudStatus(c *call) (any, error) {
-	return s.cloudStatusOf(c.r.Context(), c.org())
+	keep, err := queryInt(c, "removed", -1)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.cloudStatusOf(c.r.Context(), c.org())
+	if err != nil {
+		return nil, err
+	}
+	workers := make([]api.CloudWorker, 0, len(st.Workers))
+	for _, w := range st.Workers { // newest first
+		if w.State == api.WorkerGone {
+			st.Removed++
+			if w.GoneAt != nil {
+				st.RemovedCost += w.GoneAt.Sub(w.CreatedAt).Hours() * w.CostPerHour
+			}
+			if keep >= 0 && int64(st.Removed) > keep {
+				continue
+			}
+		}
+		workers = append(workers, w)
+	}
+	st.Workers = workers
+	return st, nil
 }
 
 func (s *Server) cloudStatusOf(ctx context.Context, org string) (api.CloudStatus, error) {

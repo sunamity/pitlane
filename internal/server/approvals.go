@@ -133,7 +133,7 @@ func (s *Server) approvalsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := store.ApprovalFilter{Project: q.Get("project"), States: states, StaleOnly: q.Get("state") == "stale", Subject: q.Get("subject"), Limit: int(limit)}
+	f := store.ApprovalFilter{Project: q.Get("project"), States: states, StaleOnly: q.Get("state") == "stale", Subject: q.Get("subject"), Before: q.Get("before"), Limit: int(limit)}
 	projects := map[string]api.Project{}
 	if f.Project != "" {
 		p, err := s.store.Project(ctx, org, f.Project)

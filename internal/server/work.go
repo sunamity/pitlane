@@ -55,9 +55,19 @@ func (s *Server) workList(c *call) (any, error) {
 	if err := workHidden(c, p); err != nil {
 		return nil, err
 	}
+	limit, err := queryInt(c, "limit", 0)
+	if err != nil {
+		return nil, err
+	}
 	stages, err := s.store.Work(c.r.Context(), c.org(), p)
 	if err != nil {
 		return nil, err
+	}
+	for i := range stages {
+		st := &stages[i]
+		if st.Total = len(st.Items); limit > 0 && int64(st.Total) > limit {
+			st.Items = st.Items[:limit]
+		}
 	}
 	if v := p.Spec.VCS; v != nil {
 		s.vcs.Kick(p.Name)

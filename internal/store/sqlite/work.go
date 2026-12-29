@@ -142,20 +142,24 @@ func (s *Store) ReleaseState(ctx context.Context, org, project, repo string) (ap
 	return fromJSON[api.ReleaseState](body), err
 }
 
+// workCols are the columns of a job the Work view uses. The jobs_work index holds every one of
+// them: most sit after outputs in the row, where reading one walks the whole outputs, for
+// thousands of jobs gigabytes, on the server's only database connection.
+const workCols = `seq, id, project, scope, commit_sha, state, machine, submitted_by, labels, title, branch, repo, group_id, shard, shards,
+	created_at, started_at, finished_at`
+
 // workJobsQuery reads a project's jobs for the Work view: created or finished since the cutoff,
-// or active, newest first. Each OR term carries org and project, like agentsQuery, so SQLite
-// answers it from the jobs_created, jobs_finished and jobs_state indexes.
-const workJobsQuery = `SELECT ` + jobCols + ` FROM jobs
-	WHERE (org = ?1 AND created_at >= ?2 AND project = ?3) OR (org = ?1 AND finished_at >= ?2 AND project = ?3)
-	OR (org = ?1 AND state IN ('queued', 'running') AND project = ?3)
+// or active, newest first, from the jobs_work index alone. seq > 0 (always true) admits the partial
+// index: no other query states it, so SQLite never takes this wide index for one of those.
+const workJobsQuery = `SELECT ` + workCols + ` FROM jobs INDEXED BY jobs_work
+	WHERE seq > 0 AND org = ?1 AND project = ?3 AND (created_at >= ?2 OR finished_at >= ?2 OR state IN ('queued', 'running'))
 	ORDER BY seq DESC LIMIT ?4`
 
-// workHeadJobsQuery reads the jobs on given commits (the open pull requests' heads) that
-// workJobsQuery does not: ended before its cutoff ?3. A pull request untouched for weeks still
-// shows its passing jobs. ?4 is a JSON array of commits; the jobs_commit index answers it (named,
-// since the planner would otherwise take the created_at range, most of the history).
-const workHeadJobsQuery = `SELECT ` + jobCols + ` FROM jobs INDEXED BY jobs_commit
-	WHERE org = ?1 AND commit_sha IN (SELECT value FROM json_each(?4)) AND project = ?2
+// workHeadJobsQuery reads the jobs on given commits (the open pull requests' heads, a JSON
+// array ?4) that workJobsQuery does not: ended before its cutoff ?3. A pull request untouched
+// for weeks still shows its passing jobs.
+const workHeadJobsQuery = `SELECT ` + workCols + ` FROM jobs INDEXED BY jobs_work
+	WHERE seq > 0 AND org = ?1 AND project = ?2 AND commit_sha IN (SELECT value FROM json_each(?4))
 	AND created_at < ?3 AND finished_at < ?3
 	ORDER BY seq DESC LIMIT ?5`
 
@@ -190,20 +194,50 @@ func (s *Store) Work(ctx context.Context, org string, p api.Project) ([]api.Work
 		// Disjoint from jobs, and all older: newest first still.
 		jobs = append(jobs, old...)
 	}
-	var active []api.Job
-	var at []int
-	for i, j := range jobs {
-		if !api.Final(j.State) {
-			active, at = append(active, j), append(at, i)
-		}
-	}
-	if err := s.Annotate(ctx, org, active); err != nil {
+	if err := s.annotateActive(ctx, org, jobs); err != nil {
 		return nil, err
 	}
-	for k, i := range at {
-		jobs[i] = active[k]
-	}
 	return store.BuildWork(p.Spec.VCS, prs, jobs, now), nil
+}
+
+// annotateActive replaces the active ones of jobs (workCols) by their whole records with the
+// scheduler's view of them, which needs their spec. There are few, and they have no outputs yet.
+func (s *Store) annotateActive(ctx context.Context, org string, jobs []api.Job) error {
+	at := map[int64]int{}
+	seqs := []int64{}
+	for i, j := range jobs {
+		if !api.Final(j.State) {
+			at[j.Seq] = i
+			seqs = append(seqs, j.Seq)
+		}
+	}
+	if len(seqs) == 0 {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE org = ? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq DESC`, org, toJSON(seqs))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var active []api.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return err
+		}
+		active = append(active, j)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close() // Annotate needs the connection.
+	if err := s.Annotate(ctx, org, active); err != nil {
+		return err
+	}
+	for _, j := range active {
+		jobs[at[j.Seq]] = j
+	}
+	return nil
 }
 
 // workJobs runs one of the Work view's job queries.
@@ -215,10 +249,16 @@ func (s *Store) workJobs(ctx context.Context, query string, args ...any) ([]api.
 	defer rows.Close()
 	var jobs []api.Job
 	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
+		var j api.Job
+		var labels string
+		var created int64
+		var started, finished sql.NullInt64
+		if err := rows.Scan(&j.Seq, &j.ID, &j.Project, &j.Scope, &j.Commit, &j.State, &j.Machine, &j.SubmittedBy, &labels, &j.Title,
+			&j.Branch, &j.Repo, &j.Group, &j.Shard, &j.Shards, &created, &started, &finished); err != nil {
 			return nil, err
 		}
+		j.Org, j.Labels = args[0].(string), fromJSON[map[string]string](labels)
+		j.CreatedAt, j.StartedAt, j.FinishedAt = fromMs(created), fromNullMs(started), fromNullMs(finished)
 		jobs = append(jobs, j)
 	}
 	return jobs, rows.Err()

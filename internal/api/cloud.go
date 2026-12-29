@@ -152,9 +152,13 @@ type CloudWorker struct {
 type CloudStatus struct {
 	Enabled bool `json:"enabled"`
 	// WaitExceeds and MaxWorkers are the config's, defaults applied.
-	WaitExceeds string           `json:"wait_exceeds"`
-	MaxWorkers  int              `json:"max_workers"`
-	Workers     []CloudWorker    `json:"workers"`
+	WaitExceeds string        `json:"wait_exceeds"`
+	MaxWorkers  int           `json:"max_workers"`
+	Workers     []CloudWorker `json:"workers"`
+	// Removed counts the workers gone in the last 7 days and RemovedCost adds up what they cost
+	// (list price), also those that removed= left out of Workers.
+	Removed     int              `json:"removed,omitempty"`
+	RemovedCost float64          `json:"removed_cost,omitempty"`
 	Providers   []ProviderStatus `json:"providers"`
 	// Decision is the loop's last answer in words, e.g. "3 jobs need 6 cpus / 12GiB: starting
 	// standard-8 on ubicloud" or "1 job waits; the org's machines start it before it has waited scale_up_when_wait_exceeds (1h0m0s)".

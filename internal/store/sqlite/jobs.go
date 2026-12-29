@@ -170,6 +170,10 @@ func jobFilterWhere(org string, f api.JobFilter) (string, []any) {
 		where += ` AND project = ?`
 		args = append(args, f.Project)
 	}
+	if f.Before > 0 {
+		where += ` AND seq < ?`
+		args = append(args, f.Before)
+	}
 	if f.Pin != "" {
 		where += ` AND pin = ? AND pin != ''` // the second term lets the jobs_pin index answer it
 		args = append(args, f.Pin)

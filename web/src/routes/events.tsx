@@ -1,9 +1,10 @@
 import type * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
-import { useQuery } from "@tanstack/react-query"
+import { useInfiniteQuery } from "@tanstack/react-query"
 import { ServerIcon } from "lucide-react"
 import { Avatar } from "@/components/bits"
 import { LoadError } from "@/components/load-error"
+import { LoadMore } from "@/components/load-more"
 import { Page } from "@/components/shell"
 import { PageTitle } from "@/components/simple-table"
 import { StatusIcon } from "@/components/status-icon"
@@ -12,6 +13,7 @@ import { useNow } from "@/hooks/use-now"
 import { q } from "@/lib/api/queries"
 import type { BudgetOverride, PitlaneEvent } from "@/lib/api/types"
 import { budgetText, formatAgo, formatDateTime, formatDiskGiB } from "@/lib/format"
+import { usePages } from "@/lib/pages"
 import { cn } from "@/lib/utils"
 
 // Groups of event types for the filter; each is a `types` query.
@@ -110,8 +112,8 @@ export function EventsPage() {
   const { type } = useSearch({ from: "/app/events" })
   const navigate = useNavigate()
   const group = GROUPS.find((g) => g.key === type)
-  const events = useQuery(q.events({ types: group?.types, limit: 300 }))
-  const list = events.data ?? []
+  const events = usePages(useInfiniteQuery(q.eventPages(group?.types)), (e) => e.seq)
+  const list = events.items
   return (
     <Page crumbs={[{ label: "Events" }]}>
       <div className="mx-auto max-w-[920px] px-4 py-5 md:px-6">
@@ -133,7 +135,7 @@ export function EventsPage() {
             </button>
           ))}
         </div>
-        {events.isError ? (
+        {events.error && list.length === 0 ? (
           <LoadError error={events.error} what="events" />
         ) : events.isPending ? (
           <Skeleton className="h-64 rounded-lg" />
@@ -175,6 +177,11 @@ export function EventsPage() {
                 </li>
               )
             })}
+            {events.more && (
+              <li>
+                <LoadMore list={events} shown={list.length} className="border-b-0 md:px-4" />
+              </li>
+            )}
           </ol>
         )}
       </div>
