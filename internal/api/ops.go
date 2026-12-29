@@ -201,6 +201,13 @@ var Ops = []Op{
 	{Name: "tokens.list", Method: "GET", Path: "/v1/tokens", Scope: ScopeAdmin, Summary: "Tokens (names and scopes, never secrets).", Out: []Token{}, MCP: true},
 	{Name: "tokens.revoke", Method: "DELETE", Path: "/v1/tokens/{name}", Scope: ScopeAdmin, Summary: "Revoke a token.", Query: []Param{{"name", "string", "token name"}}, MCP: true},
 
+	// devices: phones paired with the server, each with its own token owned by the person who paired it
+	{Name: "devices.pair_start", Method: "POST", Path: "/v1/devices/pair/start", Scope: ScopeAny, People: true, Summary: "Start pairing a phone: a one-time code (valid 10 minutes) and a pitlane://pair link carrying it and the server address, for a QR code. The device's token gets the caller's scope, at most operate. Only a person in the web UI.", Out: DevicePairing{}},
+	{Name: "devices.pair", Method: "POST", Path: "/v1/devices/pair", Scope: ScopeNone, Summary: "Exchange a pairing code from devices.pair_start for the device's own token (shown once). The code works once.", In: DevicePairRequest{}, Out: DevicePaired{}},
+	{Name: "devices.list", Method: "GET", Path: "/v1/devices", Scope: ScopeRead, Summary: "Paired devices: the caller's own (a device: itself; admin: all), with their scopes, push registration and what they are notified about.", Out: []Device{}, MCP: true},
+	{Name: "devices.update", Method: "PUT", Path: "/v1/devices/self", Scope: ScopeAny, Summary: "A device registers for push (its APNs token and environment) and sets what it is notified about; with its own token only. Returns the device.", In: DeviceUpdate{}, Out: Device{}},
+	{Name: "devices.revoke", Method: "DELETE", Path: "/v1/devices/{id}", Scope: ScopeAny, Summary: "Unpair a device: its token and push registration end at once. Its person, the device itself, or an admin.", Query: []Param{{"id", "string", "device id"}}, MCP: true},
+
 	// events, audit, usage
 	{Name: "events.watch", Method: "GET", Path: "/v1/events", Scope: ScopeRead, Summary: "Server-sent events from `since` (Last-Event-ID also works).", Query: []Param{qSince, qTypes, qJob}, Body: "sse"},
 	{Name: "events.list", Method: "GET", Path: "/v1/events/list", Scope: ScopeRead, Summary: "Events after `since` as a JSON page, oldest first or with newest=true newest first (also the audit log: events with an actor).", Query: []Param{qSince, qTypes, qJob, qLimit, qNewest}, Out: []Event{}, MCP: true},

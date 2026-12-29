@@ -77,18 +77,29 @@ func (s *Store) ListTokens(ctx context.Context, org string) ([]api.Token, error)
 
 func (s *Store) RevokeToken(ctx context.Context, org, name, actor string) error {
 	return s.tx(ctx, func(t *txn) error {
-		if _, err := t.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash IN (SELECT hash FROM tokens WHERE org = ? AND name = ?)`, org, name); err != nil {
+		if err := t.deleteTokenRows(ctx, org, name); err != nil {
 			return err
 		}
-		res, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, name)
-		if err != nil {
+		if err := t.deleteDevice(ctx, org, name, actor); err != nil { // a device's token: the device goes too
 			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return notFound("token", name, "tokens.list")
 		}
 		return t.emit(ctx, api.Event{Org: org, Type: api.EvTokenRevoked, Actor: actor, Data: map[string]any{"name": name}})
 	})
+}
+
+// deleteTokenRows deletes a token and its web sessions (not_found without the token).
+func (t *txn) deleteTokenRows(ctx context.Context, org, name string) error {
+	if _, err := t.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash IN (SELECT hash FROM tokens WHERE org = ? AND name = ?)`, org, name); err != nil {
+		return err
+	}
+	res, err := t.ExecContext(ctx, `DELETE FROM tokens WHERE org = ? AND name = ?`, org, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return notFound("token", name, "tokens.list")
+	}
+	return nil
 }
 
 func (s *Store) HasScope(ctx context.Context, org, scope string) (bool, error) {

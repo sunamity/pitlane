@@ -115,6 +115,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
+CREATE TABLE IF NOT EXISTS devices (
+	org TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, platform TEXT NOT NULL, person TEXT NOT NULL,
+	token_name TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER,
+	push_token TEXT NOT NULL DEFAULT '', push_env TEXT NOT NULL DEFAULT '', push_at INTEGER, notify TEXT NOT NULL,
+	PRIMARY KEY (org, id));
+CREATE UNIQUE INDEX IF NOT EXISTS devices_token ON devices (org, token_name);
+CREATE TABLE IF NOT EXISTS device_pairings (
+	code_hash TEXT PRIMARY KEY, org TEXT NOT NULL, person TEXT NOT NULL, scopes TEXT NOT NULL,
+	created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS images (
 	org TEXT NOT NULL, key TEXT NOT NULL, platform TEXT NOT NULL, project TEXT NOT NULL, tag TEXT NOT NULL,
 	size INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', built_by TEXT NOT NULL DEFAULT '',

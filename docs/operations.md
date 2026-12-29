@@ -588,6 +588,15 @@ What Pitlane checks: the `Cf-Access-Jwt-Assertion` header (or the `CF_Authorizat
 - **Only the UI.** `ui_listen` serves the UI and the `/v1` operations people use. Every `/v1` call there needs a login; the installer, downloads, `/healthz`, `/v1/schema`, joining and machine operations are not served on it, so machines cannot use the tunnel.
 - `ui_listen` without `auth` serves the same, with token login only.
 
+### Pair a phone
+
+A phone pairs once and then has a token of its own. In the web UI, signed in as yourself, `devices.pair_start` gives a one-time code (10 minutes) and a `pitlane://pair?server=…&code=…` link to show as a QR code. The server in it is the public TLS address (`public_url`) when the server has one, since a proxy login in front of the web UI is no place for an app; the pin rides along for a self-signed certificate. The phone sends the code to `devices.pair` (no token; on the public listener it counts against the limit for calls without one) and gets its token, shown once. Typed codes may be in lower case, without the dash, and with O for 0.
+
+- The device's token is named `device:<id>`: what the phone does is done, and recorded, as that. Its scope is yours at most operate, so a phone never holds admin; a read-only person's phone is read-only.
+- Only a person's web session starts a pairing (where a proxy logs people in, only a person it signed in), never a bearer token: an agent may hold any token. At most 5 unused codes wait per person.
+- `devices.list` shows your devices (a device sees itself, an admin all). `devices.revoke`, by you, the device itself or an admin, ends its token and push registration at once; so does `tokens.revoke` of its token.
+- The phone registers for push with its own token (`devices.update`: its APNs token, `sandbox` for an Xcode build or `production`, and what it is told about). The push token is never shown again.
+
 ### The owner decides when: pause and schedule
 
 Whoever sits at a machine can keep it from taking jobs, without any server token. On the machine:
