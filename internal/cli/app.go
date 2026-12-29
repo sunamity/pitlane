@@ -133,7 +133,7 @@ func commands() []command {
 		{"logs", "Print a job's log (-f to follow)", (*App).cmdLogs},
 		{"jobs", "List jobs", (*App).cmdJobs},
 		{"groups", "List sharded runs, each with its shards", (*App).cmdGroups},
-		{"retry", "Run the shards of a sharded run that did not pass again (--shard N: one)", (*App).cmdRetry},
+		{"retry", "Run a finished job again, or the shards of a sharded run that did not pass (--shard N: one)", (*App).cmdRetry},
 		{"job", "Show one job", (*App).cmdJob},
 		{"cancel", "Cancel a job, or every job matching labels", (*App).cmdCancel},
 		{"withdraw", "Take back a queued hand-off job", (*App).cmdWithdraw},

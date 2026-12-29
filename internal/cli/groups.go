@@ -303,18 +303,30 @@ func shardCounts(g api.Group) string {
 }
 
 func (a *App) cmdRetry(ctx context.Context, args []string) int {
-	cf := a.newFlags("retry", "GROUP [--shard N]")
+	cf := a.newFlags("retry", "GROUP [--shard N] | JOB")
 	shard := cf.Int("shard", 0, "run only this shard again (default: every shard that did not pass)")
 	pos, code, ok := a.parseExact(cf, args, 1)
 	if !ok {
 		return code
 	}
-	if !api.IsGroupID(pos[0]) {
-		return a.usageErr(cf, "retry takes a group id (g...); a plain job is submitted again with `pitlane run`")
-	}
 	c, err := a.client(cf.c)
 	if err != nil {
 		return a.fail(cf.c, err)
+	}
+	if !api.IsGroupID(pos[0]) {
+		if *shard != 0 {
+			return a.usageErr(cf, "--shard is for a group id (g...)")
+		}
+		j, err := c.RetryJob(ctx, pos[0])
+		if err != nil {
+			return a.fail(cf.c, err)
+		}
+		if cf.c.json {
+			a.printJSON(j)
+			return 0
+		}
+		fmt.Fprintf(a.Stdout, "job %s %s (retry of %s)\n", j.ID, j.State, j.RetryOf)
+		return 0
 	}
 	g, err := c.RetryGroup(ctx, pos[0], *shard)
 	if err != nil {

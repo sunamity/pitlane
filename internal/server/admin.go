@@ -40,6 +40,7 @@ func (s *Server) handlers() map[string]handler {
 		"groups.wait":             s.groupsWait,
 		"groups.cancel":           s.groupsCancel,
 		"groups.retry":            s.groupsRetry,
+		"jobs.retry":              s.jobsRetry,
 		"logs.get":                s.logsGet,
 		"outputs.get":             s.outputsGet,
 		"git.negotiate":           s.gitNegotiate,

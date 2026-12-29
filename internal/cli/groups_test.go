@@ -212,8 +212,11 @@ func TestGroupCommands(t *testing.T) {
 	if rr.Shard != 2 {
 		t.Fatalf("retry body %+v", rr)
 	}
-	if code := ta.run("retry", ids[0]); code != ExitUsage {
-		t.Fatalf("retry of a job id: %d", code)
+	if code := ta.run("retry", ids[0]); code != 0 || len(f.CallsOf("jobs.retry")) != 1 {
+		t.Fatalf("retry of a job id: %d %s", code, ta.errb.String())
+	}
+	if code := ta.run("retry", ids[0], "--shard", "1"); code != ExitUsage {
+		t.Fatalf("retry of a job id with --shard: %d", code)
 	}
 	if code := ta.run("cancel", g); code != 0 || len(f.CallsOf("groups.cancel")) != 1 || len(f.CallsOf("jobs.cancel")) != 0 {
 		t.Fatalf("cancel %d", code)
