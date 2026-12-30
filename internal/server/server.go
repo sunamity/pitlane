@@ -365,6 +365,7 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 	s.enforceCacheQuota(org, st, nil)
 	s.retainAllSnapshots(ctx, org)
 	s.retainApprovals(ctx, org, st, now)
+	s.retainOutputs(ctx, org, st, now)
 	keepFor := store.Retention(st)
 	if keepFor == 0 {
 		return
@@ -394,6 +395,21 @@ func (s *Server) retain(ctx context.Context, now time.Time) {
 	}
 	if jobs > 0 || pruned > 0 {
 		s.log.Info("retention: removed old data", "jobs", jobs, "mirror_commits", pruned, "older_than", cutoff.UTC().Format(time.RFC3339))
+	}
+}
+
+// retainOutputs applies outputs_retention.
+func (s *Server) retainOutputs(ctx context.Context, org string, st api.Settings, now time.Time) {
+	keep, cached := store.OutputsRetention(st)
+	if keep == 0 {
+		return
+	}
+	n, err := s.store.PurgeOutputs(ctx, org, now.Add(-keep), now.Add(-cached))
+	if err != nil {
+		s.log.Error("retention: job outputs", "err", err)
+	}
+	if n > 0 {
+		s.log.Info("retention: removed old job outputs", "jobs", n, "older_than", now.Add(-keep).UTC().Format(time.RFC3339))
 	}
 }
 

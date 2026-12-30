@@ -287,6 +287,10 @@ type Settings struct {
 	// Retention is how long finished jobs (row, log, outputs) and unreferenced mirror commits are
 	// kept, e.g. "30d" or "720h"; "0" keeps them forever. Default "30d".
 	Retention string `json:"retention"`
+	// OutputsRetention deletes finished jobs' outputs sooner than the jobs themselves, e.g. "7d".
+	// Those of a passed job stay at least CacheTTL, while it may answer later jobs. Default "0":
+	// outputs are kept as long as the job.
+	OutputsRetention string `json:"outputs_retention"`
 	// ReserveAfter is how long the first queued job may wait before one machine stops taking jobs
 	// queued behind it, so it is not starved by smaller jobs (architecture §3), when the jobs it
 	// waits on have neither an estimate nor a timeout; "0" disables. Default "10m".

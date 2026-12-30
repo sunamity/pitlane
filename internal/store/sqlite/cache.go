@@ -55,9 +55,10 @@ func (t *txn) cacheTTL(ctx context.Context, org string, bypass bool) (time.Durat
 }
 
 // cacheSourceQuery reads the latest passed original run with a fingerprint, by its index (see
-// groupJobsQuery).
+// groupJobsQuery), unless its outputs were purged: a hit shows its source's.
 const cacheSourceQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND fingerprint = ? AND fingerprint != ''
-	AND state = 'passed' AND cached_from = '' AND exit_code = 0 AND finished_at >= ? ORDER BY finished_at DESC, seq DESC LIMIT 1`
+	AND state = 'passed' AND cached_from = '' AND exit_code = 0 AND finished_at >= ?
+	AND NOT EXISTS (SELECT 1 FROM job_outputs o WHERE o.job = jobs.id AND octet_length(o.files) = 0) ORDER BY finished_at DESC, seq DESC LIMIT 1`
 
 func (t *txn) cacheSource(ctx context.Context, org, fingerprint string, ttl time.Duration) (api.Job, error) {
 	if fingerprint == "" || ttl <= 0 {

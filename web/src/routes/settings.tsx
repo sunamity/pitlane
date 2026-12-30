@@ -26,6 +26,7 @@ const GROUPS: { title: string; fields: Field[] }[] = [
       { key: "max_attempts", help: "Lease expiries after which a job ends as lost.", placeholder: "2", number: true },
       { key: "log_max", help: "Largest stored log per job, all attempts.", placeholder: "32MiB" },
       { key: "retention", help: "Finished jobs, logs and outputs are deleted after this.", placeholder: "30d", off: "0 keeps them" },
+      { key: "outputs_retention", help: "Finished jobs' outputs are deleted after this, before the jobs themselves. Those of a passed job stay at least cache_ttl.", placeholder: "0", off: "0: as long as the job" },
       { key: "join_requests", help: "Machines without a join code may ask to join; an admin approves them on the Machines page.", placeholder: "on", off: "off: invites only" },
       { key: "agent_upgrades", help: "Machines upgrade to the server's release (pitlane upgrade) one by one: each downloads the new binary while it still takes jobs, then finishes its running ones and restarts on it.", placeholder: "on", off: "off: cancels upgrades not yet installing; starts none" },
       { key: "upgrade_parallel", help: "Machines that may upgrade at the same time.", placeholder: "1", number: true },

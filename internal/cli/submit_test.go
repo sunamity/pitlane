@@ -302,7 +302,7 @@ func TestSubmitOnStartOnce(t *testing.T) {
 	go func() {
 		waitFor(t, "submit", hasJob(s.f, "j1"))
 		s.f.Start("j1", "m1")
-		time.Sleep(50 * time.Millisecond)
+		waitFor(t, "on-start", func() bool { b, _ := os.ReadFile(marker); return len(b) > 0 })
 		s.f.Requeue("j1")
 		time.Sleep(50 * time.Millisecond)
 		s.f.Start("j1", "m2")

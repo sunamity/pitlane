@@ -665,6 +665,7 @@ func settingDurations(s *api.Settings) []struct {
 	}{
 		{"lease_ttl", "30s", &s.LeaseTTL, time.Second, false, "a duration of at least 1s"},
 		{"retention", "30d", &s.Retention, time.Hour, true, "0 (keep forever) or a duration of at least 1h, like 30d"},
+		{"outputs_retention", "0", &s.OutputsRetention, time.Hour, true, "0 (keep outputs as long as the job) or a duration of at least 1h, like 7d"},
 		{"reserve_after", "10m", &s.ReserveAfter, 0, true, "0 (off) or a duration like 10m"},
 		{"starve_after", "10m", &s.StarveAfter, 0, true, "0 (off) or a duration like 10m"},
 		{"hold_max", "15s", &s.HoldMax, 0, true, "0 (off) or a duration like 15s"},
@@ -891,6 +892,15 @@ func LogMax(s api.Settings) int64 {
 
 // Retention returns how long finished jobs are kept; 0 means forever.
 func Retention(s api.Settings) time.Duration { return duration(valid(s).Retention) }
+
+// OutputsRetention returns how long finished jobs' outputs are kept, and those of jobs that may
+// still answer later ones from the result cache; 0 means as long as the job.
+func OutputsRetention(s api.Settings) (keep, cached time.Duration) {
+	if keep = duration(valid(s).OutputsRetention); keep == 0 {
+		return 0, 0
+	}
+	return keep, max(keep, CacheTTL(s))
+}
 
 // DefaultProfileWindow is how many recent measured runs a usage profile keeps by default.
 const DefaultProfileWindow = 20

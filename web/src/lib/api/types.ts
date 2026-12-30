@@ -154,6 +154,7 @@ export interface Settings {
   max_attempts: number
   log_max: string
   retention: string
+  outputs_retention: string
   reserve_after: string
   // Smart scheduling (architecture §3).
   starve_after: string
