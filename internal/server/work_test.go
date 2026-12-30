@@ -16,11 +16,14 @@ import (
 
 const workToken = "test-token-not-real"
 
-// newWorkHarness is a server whose GitHub is a fake, with project demo connected to it.
-func newWorkHarness(t *testing.T) (*harness, *vcstest.Fake) {
+// newWorkHarness is a server whose GitHub is a fake holding what fill sets, with project demo
+// connected to it. The fake is filled before the project exists: the server syncs in the
+// background from then on, and what its first full sync misses waits minutes for the next one.
+func newWorkHarness(t *testing.T, fill func(*vcstest.Fake)) *harness {
 	t.Helper()
 	gh := vcstest.New("example-org/app", workToken)
 	t.Cleanup(gh.Close)
+	gh.Do(fill)
 	file := filepath.Join(t.TempDir(), "github.token")
 	if err := os.WriteFile(file, []byte(workToken), 0o600); err != nil {
 		t.Fatal(err)
@@ -30,7 +33,7 @@ func newWorkHarness(t *testing.T) (*harness, *vcstest.Fake) {
 		"unit": {Command: "make unit", Cost: api.Cost{CPUs: 1, Memory: "1GiB"}}},
 		VCS: &api.VCSSpec{Provider: api.VCSGitHub, Repo: "example-org/app", Release: &api.ReleaseSpec{Convention: api.ReleaseConventional}}}
 	h.call("POST", "/v1/projects/demo/apply", h.admin, api.ApplyRequest{Spec: spec}, &api.ApplyResult{})
-	return h, gh
+	return h
 }
 
 func workItem(w api.Work, key string) (api.WorkItem, bool) {
@@ -45,25 +48,11 @@ func workItem(w api.Work, key string) (api.WorkItem, bool) {
 }
 
 func TestWorkList(t *testing.T) {
-	h, gh := newWorkHarness(t)
-	reader := h.token("viewer", "read")
-	dev := h.token("dev", "submit")
-	ops := h.token("ops", "operate")
-	_, mtok := h.joinMachine("worker")
-	h.fail("GET", "/v1/work", mtok, nil, api.CodeForbidden)
-	h.fail("GET", "/v1/work?project=nope", reader, nil, api.CodeUnknownProject)
-	h.fail("GET", "/v1/projects/nope/release", reader, nil, api.CodeUnknownProject)
-
 	src := gittest.New(t)
 	c1 := src.Commit()
-	h.call("POST", "/v1/projects/demo/git/upload", dev, src.Bundle("HEAD"), &api.UploadResult{})
-	var sub api.SubmitResult
-	h.call("POST", "/v1/jobs", dev, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1, Branch: "feature/login", Repo: "github.com/example-org/app",
-		Labels: map[string]string{"agent": "coder", "session": "s1", "session_title": "Login form"}}, &sub)
-
 	now := time.Now().UTC()
 	merged := now.Add(-time.Hour)
-	gh.Do(func(f *vcstest.Fake) {
+	h := newWorkHarness(t, func(f *vcstest.Fake) {
 		f.PRs = []vcstest.PR{
 			{Number: 7, Title: "feat: login form", Author: "dev-a", HeadRef: "feature/login", HeadSHA: c1, BaseRef: "main", State: "open", Updated: now},
 			{Number: 6, Title: "fix: empty list", Author: "dev-b", HeadRef: "fix/empty", HeadSHA: strings.Repeat("e", 40), BaseRef: "main", State: "closed", Updated: merged, Closed: &merged, Merged: &merged, MergeSHA: strings.Repeat("f", 40)},
@@ -73,8 +62,20 @@ func TestWorkList(t *testing.T) {
 		f.Compares["v0.3.0...main"] = vcstest.Compare{Status: "ahead", Commits: []vcstest.Commit{{SHA: strings.Repeat("f", 40), Message: "fix: empty list (#6)"}}}
 		f.Compares["v0.3.0..."+strings.Repeat("f", 40)] = vcstest.Compare{Status: "ahead"}
 	})
+	reader := h.token("viewer", "read")
+	dev := h.token("dev", "submit")
+	ops := h.token("ops", "operate")
+	_, mtok := h.joinMachine("worker")
+	h.fail("GET", "/v1/work", mtok, nil, api.CodeForbidden)
+	h.fail("GET", "/v1/work?project=nope", reader, nil, api.CodeUnknownProject)
+	h.fail("GET", "/v1/projects/nope/release", reader, nil, api.CodeUnknownProject)
 
-	// Reading the Work view kicks a sync; the pull request then shows its queued job.
+	h.call("POST", "/v1/projects/demo/git/upload", dev, src.Bundle("HEAD"), &api.UploadResult{})
+	var sub api.SubmitResult
+	h.call("POST", "/v1/jobs", dev, api.SubmitRequest{Project: "demo", Scope: "unit", Commit: c1, Branch: "feature/login", Repo: "github.com/example-org/app",
+		Labels: map[string]string{"agent": "coder", "session": "s1", "session_title": "Login form"}}, &sub)
+
+	// Once the background sync has run, the pull request shows its queued job.
 	var w api.Work
 	waitUntil(t, func() bool {
 		h.call("GET", "/v1/work", ops, nil, &w)

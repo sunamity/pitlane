@@ -536,7 +536,12 @@ func TestRunAndKick(t *testing.T) {
 		e.s.Run(ctx)
 	}()
 	defer func() { cancel(); <-done }()
-	waitFor(t, func() bool { return len(e.prs()) == 4 })
+	// The status, not the stored rows, says that the sync is over and the next one is scheduled:
+	// a kick before that would be lost.
+	waitFor(t, func() bool { return e.s.Status(e.p).SyncedAt != nil })
+	if n := len(e.prs()); n != 4 {
+		t.Fatalf("%d pull requests after the first sync, want 4", n)
+	}
 
 	e.gh.Do(func(f *vcstest.Fake) {
 		f.PRs[0].Title = "feat: login form, renamed"
