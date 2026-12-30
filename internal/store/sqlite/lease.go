@@ -293,7 +293,7 @@ func (s *Store) Report(ctx context.Context, org, machine, id, lease string, r ap
 			}
 			reason += "outputs over the limit were dropped: " + joinNames(dropped)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE jobs SET outputs = ? WHERE id = ?`, toJSON(outputs), id); err != nil {
+		if err := t.putOutputs(ctx, id, outputs); err != nil {
 			return err
 		}
 		return t.finish(ctx, l.job, r.State, r.ExitCode, reason, store.MachineTokenPrefix+machine)

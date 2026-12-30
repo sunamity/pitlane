@@ -29,7 +29,10 @@ func TestConformance(t *testing.T) {
 		// The stall measurement runs on a wall clock that stands still: a slow test machine is no
 		// server stall. StallKeepsLeases moves its own.
 		s.SetWallClock(func() time.Time { return time.Time{} })
-		t.Cleanup(func() { s.Close() })
+		t.Cleanup(func() {
+			slimRows(t, s) // whatever the scenario did
+			s.Close()
+		})
 		return s
 	})
 }

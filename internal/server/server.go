@@ -274,6 +274,11 @@ func (s *Server) Run(ctx context.Context) {
 		defer pass.Done()
 		s.runCloud(ctx)
 	}()
+	pass.Add(1)
+	go func() {
+		defer pass.Done()
+		s.moveOutputs(ctx)
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -305,6 +310,40 @@ func (s *Server) Run(ctx context.Context) {
 				s.retain(ctx, time.Now())
 				retain.Reset(retentionEvery)
 			}()
+		}
+	}
+}
+
+// moveOutputs moves the outputs of jobs from before job_outputs out of their rows, once per
+// start (Store.MoveOutputs). It rests after each job as long as that one took, so requests get
+// the database in between.
+func (s *Server) moveOutputs(ctx context.Context) {
+	start, moved, next := time.Now(), 0, int64(0)
+	for {
+		at := time.Now()
+		n, one, err := s.store.MoveOutputs(ctx, next)
+		rest := max(time.Since(at), 5*time.Millisecond)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			s.log.Error("moving job outputs out of the job rows: trying again in a minute", "err", err)
+			rest = time.Minute
+		case n == 0:
+			if moved > 0 {
+				s.log.Info("moved job outputs out of the job rows", "jobs", moved, "took", time.Since(start).Round(time.Second))
+			}
+			return
+		case one:
+			if moved++; moved == 1 {
+				s.log.Info("moving job outputs out of the job rows, in the background")
+			}
+		}
+		next = n
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(rest):
 		}
 	}
 }

@@ -471,8 +471,7 @@ func (s *Store) estimates(ctx context.Context, q querier, org string, set store.
 const profileRuns = `u_samples > 0 AND state IN ('passed', 'failed')`
 
 // samplesByKey returns the last window measured runs (passed or failed) of each key, in one
-// query. It reads only the covering index jobs_profile_samples: the u_* columns sit after
-// outputs in the row, so reading them from the table would walk every run's outputs.
+// query. It reads only the covering index jobs_profile_samples, not every run's row.
 // samplesQuery reads the newest window (its last argument) runs of each of keys profile keys.
 func samplesQuery(keys int) string {
 	return `SELECT profile_key, u_peak, u_cpu, u_p95, u_ms, failed FROM (

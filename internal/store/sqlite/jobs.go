@@ -92,19 +92,6 @@ func (s *Store) ReadLog(ctx context.Context, org, id string, offset, max int64) 
 	return b, j, size, err
 }
 
-func (s *Store) Outputs(ctx context.Context, org, id string) (map[string][]byte, error) {
-	var out string
-	err := s.db.QueryRowContext(ctx, `SELECT outputs FROM jobs WHERE org = ? AND id = ?`, org, id).Scan(&out)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, notFound("job", id, "jobs.list")
-	}
-	m := fromJSON[map[string][]byte](out)
-	if m == nil {
-		m = map[string][]byte{}
-	}
-	return m, err
-}
-
 func (s *Store) Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Job, error) {
 	limit := f.Limit
 	if limit <= 0 {
@@ -115,11 +102,10 @@ func (s *Store) Jobs(ctx context.Context, org string, f api.JobFilter) ([]api.Jo
 
 // selectJobs returns matching jobs newest first; limit <= 0 means all.
 //
-// It reads in two steps, because most of jobCols sits after outputs in the row (added by
-// migrations): reading such a column walks the row's whole outputs, tens of MiB for a job with
-// large outputs. First the matching seqs, newest first, from indexes and the columns before
-// outputs (labels for a label filter), limited in SQL; then the full rows of only those. The
-// second step applies the filter again: outside a transaction a job may change in between.
+// It reads in two steps: first the matching seqs, newest first, from indexes (and labels, for a
+// label filter), limited in SQL; then the full rows of only those, so no list sorts or reads every
+// matching row in full. The second step applies the filter again: outside a transaction a job may
+// change in between.
 func selectJobs(ctx context.Context, q querier, org string, f api.JobFilter, limit int) ([]api.Job, error) {
 	where, args := jobFilterWhere(org, f)
 	cols := `seq`
