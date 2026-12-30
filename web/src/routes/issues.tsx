@@ -8,6 +8,7 @@ import { BlockedMark } from "@/components/issue-deps"
 import { AssigneeAvatar, IssueLabel, IssueStatusIcon, PriorityIcon } from "@/components/issue-icons"
 import { LinkStatesProvider, LinkSummary } from "@/components/issue-links"
 import { StatusMenu } from "@/components/issue-pickers"
+import { LoadMore } from "@/components/load-more"
 import { EmptyState, LoadError } from "@/components/load-error"
 import { Page } from "@/components/shell"
 import { Button } from "@/components/ui/button"
@@ -593,18 +594,6 @@ function Board({ issues, more, closed, canEdit, phone, search }: { issues: Issue
 
 // ---- page ----
 
-/** At the end of a list the server has more of: read the next page. */
-function LoadMore({ list }: { list: ReturnType<typeof useIssueList> }) {
-  return (
-    <div className="flex items-center gap-3 border-b border-border/60 px-4 py-2 md:px-5">
-      <Button variant="outline" size="sm" className="h-7 shadow-none" onClick={list.loadMore} disabled={list.loadingMore} data-load-more>
-        {list.loadingMore ? "Loading…" : "Load more"}
-      </Button>
-      <span className="text-xs text-muted-foreground tabular">{list.issues.length} shown</span>
-    </div>
-  )
-}
-
 export function IssuesPage() {
   const search = useSearch({ from: "/app/issues" })
   const navigate = useNavigate({ from: "/issues" })
@@ -796,7 +785,7 @@ export function IssuesPage() {
           {phone && !board && !open.isPending && <PhoneTabs search={search} counts={counts} />}
           <div role={board ? undefined : "table"} aria-label={board ? undefined : "Issues"} className="flex-1" style={{ "--key-w": `${keyWidth}ch` } as React.CSSProperties}>
             {body}
-            {!list.error && (board ? open : list).more && <LoadMore list={board ? open : list} />}
+            {!list.error && (board ? open : list).more && <LoadMore list={board ? open : list} shown={(board ? open : list).issues.length} />}
           </div>
         </div>
       </LinkStatesProvider>

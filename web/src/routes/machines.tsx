@@ -27,7 +27,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useNow } from "@/hooks/use-now"
 import * as api from "@/lib/api/client"
-import { q } from "@/lib/api/queries"
+import { q, REMOVED_PAGE } from "@/lib/api/queries"
 import { jobTotal, parseSize, type HostStats, type Job, type Machine, type MachineUpgrade } from "@/lib/api/types"
 import { budgetText, plural, formatAgo, formatBytes, formatCpus, formatDateTime, formatDiskGiB, formatDuration, formatGiB } from "@/lib/format"
 import { heldMachines } from "@/lib/queue"
@@ -487,7 +487,8 @@ export function MachinesPage() {
   // Host stats arrive with no event: re-read them about as often as agents send them.
   const machines = useQuery({ ...q.machines(), refetchInterval: 15_000 })
   const jobs = useQuery(q.jobs({ states: ["running", "queued"], limit: 400 }))
-  const cloud = useQuery({ ...q.cloud(), refetchInterval: 15_000 })
+  const [removedShown, setRemovedShown] = React.useState(REMOVED_PAGE)
+  const cloud = useQuery({ ...q.cloud(removedShown), refetchInterval: 15_000 })
   const { can } = useSession()
   const [adding, setAdding] = React.useState(!!search.add)
   React.useEffect(() => {
@@ -611,7 +612,16 @@ export function MachinesPage() {
             </div>
           </section>
         )}
-        {showCloud && <RemovedWorkers ws={goneWorkers} now={now} />}
+        {showCloud && (
+          <RemovedWorkers
+            ws={goneWorkers}
+            total={cst.removed ?? 0}
+            cost={cst.removed_cost ?? 0}
+            now={now}
+            loadMore={() => setRemovedShown((n) => n + REMOVED_PAGE)}
+            loadingMore={cloud.isPlaceholderData}
+          />
+        )}
         <p className="mt-4 text-xs text-muted-foreground">
           Host is the whole machine, Pitlane's jobs and everything else on it. Machines pull work that fits their free Pitlane budget and, on Linux, the memory their host has free, choosing by priority, fair share and fit; jobs are counted at their learned cost once their scope has 3 runs. A draining machine finishes its jobs and takes no new ones.
         </p>

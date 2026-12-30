@@ -33,24 +33,26 @@ type Param struct {
 }
 
 var (
-	pathID    = Param{"id", "string", "job id"}
-	pathGroup = Param{"id", "string", "group id (g...)"}
-	qWait     = Param{"wait_ms", "integer", "long-poll up to this many ms (max 60000)"}
-	qOffset   = Param{"offset", "integer", "byte offset into the job log"}
-	qLease    = Param{"lease", "string", "lease id from the lease"}
-	qMem      = Param{"mem", "integer", "bytes the job's containers (job and services) use now, from container stats; optional"}
-	qState    = Param{"state", "string", "comma-separated states"}
-	qProject  = Param{"project", "string", "project name"}
-	qLabel    = Param{"label", "string", "label filter k=v; repeat or comma-separate for several"}
-	qLimit    = Param{"limit", "integer", "max items"}
-	qSince    = Param{"since", "integer", "event sequence to start after"}
-	qTypes    = Param{"types", "string", "comma-separated event types"}
-	qHave     = Param{"have", "string", "comma-separated commits the machine already has"}
-	qHours    = Param{"hours", "integer", "window in hours (default 24, max 168)"}
-	qNewest   = Param{"newest", "boolean", "newest first: the latest `limit` events after `since`"}
-	qJob      = Param{"job", "string", "only events about this job id"}
-	qRequest  = Param{"ref", "string", "join request id or its verification code (e.g. KITE-4821)"}
-	qVerify   = Param{"code", "string", "the verification code (e.g. KITE-4821) exactly as a person read it off the joining machine's screen; never a request id"}
+	pathID     = Param{"id", "string", "job id"}
+	pathGroup  = Param{"id", "string", "group id (g...)"}
+	qWait      = Param{"wait_ms", "integer", "long-poll up to this many ms (max 60000)"}
+	qOffset    = Param{"offset", "integer", "byte offset into the job log"}
+	qLease     = Param{"lease", "string", "lease id from the lease"}
+	qMem       = Param{"mem", "integer", "bytes the job's containers (job and services) use now, from container stats; optional"}
+	qState     = Param{"state", "string", "comma-separated states"}
+	qProject   = Param{"project", "string", "project name"}
+	qLabel     = Param{"label", "string", "label filter k=v; repeat or comma-separate for several"}
+	qLimit     = Param{"limit", "integer", "max items"}
+	qSince     = Param{"since", "integer", "event sequence to start after"}
+	qTypes     = Param{"types", "string", "comma-separated event types"}
+	qHave      = Param{"have", "string", "comma-separated commits the machine already has"}
+	qHours     = Param{"hours", "integer", "window in hours (default 24, max 168)"}
+	qSeqBefore = Param{"before", "integer", "only those with a lower seq than this: the next page starts before the seq of the last one listed"}
+	qBrief     = Param{"brief", "boolean", "only what a list shows of a job: no description, dedupe_key, fingerprint, usage or image, and of its spec the command, timeout_s and costs"}
+	qNewest    = Param{"newest", "boolean", "newest first: the latest `limit` events after `since`"}
+	qJob       = Param{"job", "string", "only events about this job id"}
+	qRequest   = Param{"ref", "string", "join request id or its verification code (e.g. KITE-4821)"}
+	qVerify    = Param{"code", "string", "the verification code (e.g. KITE-4821) exactly as a person read it off the joining machine's screen; never a request id"}
 
 	pathKey      = Param{"key", "string", "image key (32 hex digits)"}
 	pathPlatform = Param{"platform", "string", "platform slug: linux-amd64 or linux-arm64"}
@@ -94,7 +96,7 @@ var Ops = []Op{
 
 	// jobs
 	{Name: "jobs.submit", Method: "POST", Path: "/v1/jobs", Scope: ScopeSubmit, Summary: "Queue a job for a commit already uploaded (git.negotiate/git.upload). Returns the job, or the identical active job it joined.", In: SubmitRequest{}, Out: SubmitResult{}, MCP: true},
-	{Name: "jobs.list", Method: "GET", Path: "/v1/jobs", Scope: ScopeRead, Summary: "List jobs, newest first, filtered by state, project and labels.", Query: []Param{qState, qProject, qLabel, qLimit}, Out: []Job{}, MCP: true},
+	{Name: "jobs.list", Method: "GET", Path: "/v1/jobs", Scope: ScopeRead, Summary: "List jobs, newest first, filtered by state, project and labels.", Query: []Param{qState, qProject, qLabel, qLimit, qSeqBefore, qBrief}, Out: []Job{}, MCP: true},
 	{Name: "jobs.stats", Method: "GET", Path: "/v1/jobs/stats", Scope: ScopeRead, Summary: "Job counts per state, plus the jobs that finished in the last `hours` per state and per hour.", Query: []Param{qProject, qLabel, qHours}, Out: JobStats{}, MCP: true},
 	{Name: "agents.list", Method: "GET", Path: "/v1/agents", Scope: ScopeRead, Summary: "Agent sessions active in the last `hours`: jobs grouped by the submitting token and the session label, else the agent label, else the token, each with its agent, title, model, link, branch, current job, counts and newest jobs.", Query: []Param{qHours}, Out: []AgentSession{}, MCP: true},
 	{Name: "jobs.get", Method: "GET", Path: "/v1/jobs/{id}", Scope: ScopeRead, Summary: "One job.", Query: []Param{pathID}, Out: Job{}, MCP: true},
@@ -113,11 +115,11 @@ var Ops = []Op{
 	{Name: "outputs.get", Method: "GET", Path: "/v1/jobs/{id}/outputs", Scope: ScopeRead, Summary: "Files the job wrote to $PITLANE_OUT (name -> base64 bytes).", Query: []Param{pathID}, Out: map[string][]byte{}, MCP: true},
 
 	// work: pull requests and branches by stage, and the next release (synced from the project's VCS)
-	{Name: "work.list", Method: "GET", Path: "/v1/work", Scope: ScopeRead, Summary: "Pull requests and branches of a project by stage (building, testing, failed, ready, merged, released), each with its checks, review, the latest Pitlane job of each scope on its head commit, and its agent session. Default project: the first with vcs the caller may see. A project's pull requests need its vcs.expose scope (default operate).", Query: []Param{qProject}, Out: Work{}, MCP: true},
+	{Name: "work.list", Method: "GET", Path: "/v1/work", Scope: ScopeRead, Summary: "Pull requests and branches of a project by stage (building, testing, failed, ready, merged, released), each with its checks, review, the latest Pitlane job of each scope on its head commit, and its agent session. Default project: the first with vcs the caller may see. A project's pull requests need its vcs.expose scope (default operate).", Query: []Param{qProject, {"limit", "integer", "at most this many items per stage, the most recently updated (default all); the stage's total counts them all"}}, Out: Work{}, MCP: true},
 	{Name: "releases.next", Method: "GET", Path: "/v1/projects/{project}/release", Scope: ScopeRead, Summary: "The next release of a project: current and next version, release-please's release PR, the merged pull requests and commits waiting by conventional type, and recent releases. Needs the project's vcs.expose scope (default operate).", Query: []Param{{"project", "string", "project name"}}, Out: NextRelease{}, MCP: true},
 
 	// approvals: evidence (screenshots, videos, preview links) and a person's decision on a work item
-	{Name: "approvals.list", Method: "GET", Path: "/v1/approvals", Scope: ScopeRead, Summary: "Approvals by state (default pending excludes stale requests; stale, decided, draft or all), newest first, each with its current round's request, decision and attachments. Only projects whose vcs.expose scope the caller has, and subjects the caller requested or attached to. " + approvalTextNote, Query: []Param{qProject, {"state", "string", "pending (default, current head), stale (pending at an older commit), decided, draft or all"}, {"subject", "string", "only this subject: pr:<number> or branch:<name>"}, qLimit}, Out: []Approval{}, MCP: true},
+	{Name: "approvals.list", Method: "GET", Path: "/v1/approvals", Scope: ScopeRead, Summary: "Approvals by state (default pending excludes stale requests; stale, decided, draft or all), newest first, each with its current round's request, decision and attachments. Only projects whose vcs.expose scope the caller has, and subjects the caller requested or attached to. " + approvalTextNote, Query: []Param{qProject, {"state", "string", "pending (default, current head), stale (pending at an older commit), decided, draft or all"}, {"subject", "string", "only this subject: pr:<number> or branch:<name>"}, qLimit, {"before", "string", "only those listed after the approval with this id: the next page starts after the last one listed"}}, Out: []Approval{}, MCP: true},
 	{Name: "approvals.get", Method: "GET", Path: "/v1/projects/{project}/approvals/{subject}", Scope: ScopeRead, Summary: "One approval with its history and earlier rounds' attachments. With wait_ms it waits until the approval is decided or moves on (with round: until that round is decided, withdrawn or the next one opens): an agent waits for the decision this way (the decided entry of its round in history; approved and not stale: go on; changes_requested: read the comment). " + approvalTextNote, Query: []Param{pathProject, pathSubject, qWait, {"round", "integer", "with wait_ms: wait on this round only"}}, Out: Approval{}, MCP: true},
 	{Name: "approvals.request", Method: "POST", Path: "/v1/projects/{project}/approvals/{subject}/request", Scope: ScopeSubmit, Summary: "Ask a person to approve a work item (a pull request, or a branch without one) from the attachments of its current round; replaces a pending request. Attach screenshots first (approvals.attach, or the approvals_attach tool), then request, with head_sha the commit they show; a person decides in the web UI. Below the project's vcs.expose: branch subjects only, head_sha required, and never another token's approval.", Query: []Param{pathProject, pathSubject}, In: ApprovalRequest{}, Out: Approval{}, MCP: true},
 	{Name: "approvals.withdraw", Method: "POST", Path: "/v1/projects/{project}/approvals/{subject}/withdraw", Scope: ScopeSubmit, Summary: "Take back the current pending request as its requester or an admin. Keeps the round and attachments in draft, with no decision or PR comment. Optional reason (up to 8 KiB) and request sequence to guard against replacement. " + approvalTextNote, Query: []Param{pathProject, pathSubject}, In: WithdrawRequest{}, Out: Approval{}, MCP: true},
@@ -211,13 +213,13 @@ var Ops = []Op{
 
 	// events, audit, usage
 	{Name: "events.watch", Method: "GET", Path: "/v1/events", Scope: ScopeRead, Summary: "Server-sent events from `since` (Last-Event-ID also works).", Query: []Param{qSince, qTypes, qJob}, Body: "sse"},
-	{Name: "events.list", Method: "GET", Path: "/v1/events/list", Scope: ScopeRead, Summary: "Events after `since` as a JSON page, oldest first or with newest=true newest first (also the audit log: events with an actor).", Query: []Param{qSince, qTypes, qJob, qLimit, qNewest}, Out: []Event{}, MCP: true},
+	{Name: "events.list", Method: "GET", Path: "/v1/events/list", Scope: ScopeRead, Summary: "Events after `since` as a JSON page, oldest first or with newest=true newest first (also the audit log: events with an actor).", Query: []Param{qSince, qTypes, qJob, qLimit, qNewest, qSeqBefore}, Out: []Event{}, MCP: true},
 	{Name: "usage.report", Method: "GET", Path: "/v1/usage", Scope: ScopeAdmin, Summary: "Resource usage since a time (RFC 3339, default 30 days ago).", Query: []Param{{"from", "string", "RFC 3339 start"}}, Out: Usage{}, MCP: true},
 	{Name: "savings.report", Method: "GET", Path: "/v1/savings", Scope: ScopeAdmin, Summary: "Hosted-runner equivalent cost of the runs that ended since a time (RFC 3339; default the whole history, kept past job retention as daily totals): per provider in savings.config_get, each run priced at the smallest runner with its declared cpus and memory, minutes rounded up; less what the machines cost (saved), per day, runner size and machine.", Query: []Param{{"from", "string", "RFC 3339 start; empty for the whole history"}}, Out: Savings{}, MCP: true},
 	{Name: "savings.config_get", Method: "GET", Path: "/v1/savings/config", Scope: ScopeAdmin, Summary: "Prices and machine costs savings.report uses: providers with runner sizes and per-minute prices (built-in list when none were put), monthly cost per machine, currency rates.", Out: SavingsConfig{}, MCP: true},
 	{Name: "cloud.config_get", Method: "GET", Path: "/v1/cloud/config", Scope: ScopeAdmin, Summary: "Cloud overflow config: whether the server starts workers at cloud providers when jobs wait, the rules (max_workers, scale_up_when_wait_exceeds, cooldown, min_lifetime) and the providers (kind, priority, max_workers, idle_timeout, boot_timeout, labels, sizes, the kind's own block). Credentials are never returned, only credential_set.", Out: CloudConfig{}, MCP: true},
 	{Name: "cloud.config_put", Method: "PUT", Path: "/v1/cloud/config", Scope: ScopeAdmin, Summary: "Replace the cloud overflow config. A provider's credential is write-only and stored sealed: an empty credential keeps the one stored for that provider name and kind. Prefer `pitlane cloud credential NAME` (reads stdin) over putting a token in an agent's context.", In: CloudConfig{}, Out: CloudConfig{}, MCP: true},
-	{Name: "cloud.status", Method: "GET", Path: "/v1/cloud", Scope: ScopeRead, Summary: "Cloud overflow now: the workers the server started (live ones, then those gone in the last 7 days, with boot_s from creation to join and first_lease_s to the first job), each provider's baked image and bake state, the control loop's last decision in words, and the median boot time of the latest workers.", Out: CloudStatus{}, MCP: true},
+	{Name: "cloud.status", Method: "GET", Path: "/v1/cloud", Scope: ScopeRead, Summary: "Cloud overflow now: the workers the server started (live ones, then those gone in the last 7 days, with boot_s from creation to join and first_lease_s to the first job), each provider's baked image and bake state, the control loop's last decision in words, and the median boot time of the latest workers.", Query: []Param{{"removed", "integer", "at most this many of the workers gone in the last 7 days, the newest (default all); removed and removed_cost count them all"}}, Out: CloudStatus{}, MCP: true},
 	{Name: "cloud.bake", Method: "POST", Path: "/v1/cloud/bake", Scope: ScopeAdmin, Summary: "Bake the provider's worker image for this server's release now (it also happens by itself when none is ready): a VM installs Docker, pitlane and the base image from the server's downloads, and its disk becomes the image workers boot from, so they only join at boot. Takes minutes; cloud.status shows progress.", In: CloudBakeRequest{}, Out: CloudStatus{}, MCP: true},
 	{Name: "cloud.warm_build", Method: "POST", Path: "/v1/cloud/warm/build", Scope: ScopeAdmin, Summary: "Build the project's prepared disk at the provider: a VM from the release image joins as a machine of its own, runs the project's warm scope pinned to it at the newest commit with a passed job on the trusted ref, and its disk is kept only if the server's record shows that job passed there; then the older versions are deleted. Takes minutes; cloud.status shows progress (providers[].warm).", In: CloudWarmRequest{}, Out: CloudStatus{}, MCP: true},
 	{Name: "cloud.warm_delete", Method: "POST", Path: "/v1/cloud/warm/delete", Scope: ScopeAdmin, Summary: "Delete every version of the project's prepared disk at the provider (refused while one is being built).", In: CloudWarmRequest{}, Out: CloudStatus{}, MCP: true},

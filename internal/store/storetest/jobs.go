@@ -93,6 +93,11 @@ func testSubmitAndDedupe(t *testing.T, e *env) {
 	if len(jobs) != 2 || jobs[0].Seq < jobs[1].Seq {
 		t.Fatalf("state filter, newest first, limit: %+v", jobs)
 	}
+	next, err := e.s.Jobs(e.ctx, org, api.JobFilter{States: []string{api.StateQueued}, Limit: 2, Before: jobs[1].Seq})
+	e.must(err)
+	if len(next) == 0 || next[0].Seq >= jobs[1].Seq {
+		t.Fatalf("the page before %d: %+v", jobs[1].Seq, next)
+	}
 	_, err = e.s.Job(e.ctx, org, "nope")
 	e.wantCode(err, api.CodeNotFound)
 }

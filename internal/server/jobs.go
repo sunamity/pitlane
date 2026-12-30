@@ -83,8 +83,13 @@ func (s *Server) jobsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	before, err := queryInt(c, "before", 0)
+	if err != nil {
+		return nil, err
+	}
+	brief, _ := strconv.ParseBool(c.r.URL.Query().Get("brief"))
 	jobs, err := s.store.Jobs(c.r.Context(), c.org(), api.JobFilter{States: list(c, "state"), Project: c.r.URL.Query().Get("project"),
-		Labels: labels, Limit: int(min(limit, 1000))})
+		Labels: labels, Limit: int(min(limit, 1000)), Before: before})
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +99,11 @@ func (s *Server) jobsList(c *call) (any, error) {
 	if !api.SeesSecrets(c.p.Scopes) {
 		for i := range jobs {
 			jobs[i] = api.RedactJob(jobs[i])
+		}
+	}
+	if brief {
+		for i := range jobs {
+			jobs[i] = api.ListedJob(jobs[i])
 		}
 	}
 	return jobs, nil

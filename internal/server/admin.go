@@ -318,8 +318,12 @@ func (s *Server) eventsList(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	before, err := queryInt(c, "before", 0)
+	if err != nil {
+		return nil, err
+	}
 	limit = min(max(limit, 1), 1000)
-	q := store.EventQuery{Since: since, Types: list(c, "types"), Job: c.r.URL.Query().Get("job"), Limit: int(limit)}
+	q := store.EventQuery{Since: since, Before: before, Types: list(c, "types"), Job: c.r.URL.Query().Get("job"), Limit: int(limit)}
 	var evs []api.Event
 	if newest, _ := strconv.ParseBool(c.r.URL.Query().Get("newest")); newest {
 		evs, err = s.store.LatestEvents(c.r.Context(), c.org(), q)

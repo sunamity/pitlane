@@ -66,6 +66,10 @@ func (s *Store) events(ctx context.Context, org string, eq store.EventQuery, ord
 	}
 	q := `SELECT seq, org, type, at, actor, job_id, machine, project, labels, data FROM events WHERE org = ? AND seq > ?`
 	args := []any{org, eq.Since}
+	if eq.Before > 0 {
+		q += ` AND seq < ?`
+		args = append(args, eq.Before)
+	}
 	if len(eq.Types) > 0 {
 		q += ` AND type IN (` + placeholders(len(eq.Types)) + `)`
 		for _, t := range eq.Types {

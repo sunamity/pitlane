@@ -400,6 +400,13 @@ func TestCloudOffReconciles(t *testing.T) {
 	if len(live(st)) != 0 || len(h.fake.Live()) != 0 {
 		t.Fatalf("idle worker while off: %+v %v", st.Workers, h.fake.Live())
 	}
+	// removed= leaves the history out, but its count and cost still cover it.
+	var whole, brief api.CloudStatus
+	h.call("GET", "/v1/cloud", h.admin, nil, &whole)
+	h.call("GET", "/v1/cloud?removed=0", h.admin, nil, &brief)
+	if len(whole.Workers) != 2 || len(brief.Workers) != 0 || brief.Removed != 2 || brief.Removed != whole.Removed || brief.RemovedCost != whole.RemovedCost {
+		t.Fatalf("removed workers: %+v, without them %+v", whole, brief)
+	}
 	h.tick()
 	h.tick()
 	if h.fake.Tidies != 1 {

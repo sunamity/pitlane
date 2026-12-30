@@ -561,6 +561,18 @@ func (s *Store) Approvals(ctx context.Context, org string, f store.ApprovalFilte
 			args = append(args, st)
 		}
 	}
+	if f.Before != "" {
+		var at int64
+		err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM approvals WHERE org = ? AND id = ?`, org, f.Before).Scan(&at)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, notFound("approval", f.Before, "approvals.list")
+		}
+		if err != nil {
+			return nil, err
+		}
+		q += ` AND (updated_at < ? OR updated_at = ? AND id > ?)`
+		args = append(args, at, at, f.Before)
+	}
 	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 500

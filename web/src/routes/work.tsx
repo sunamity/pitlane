@@ -375,7 +375,7 @@ function readFolds(): Record<string, boolean> {
 
 /** A stage's items: folded by default for released work (the viewer's choice is remembered),
  * opened while a filter or search picks the items, and shown STAGE_PAGE at a time. */
-function StageGroup({ stage, items, filtered, now, phone }: { stage: Stage; items: WorkItem[]; filtered: boolean; now: number; phone: boolean }) {
+function StageGroup({ stage, items, total, onMore, filtered, now, phone }: { stage: Stage; items: WorkItem[]; total: number; onMore: (n: number) => void; filtered: boolean; now: number; phone: boolean }) {
   const [folded, setFolded] = React.useState(() => readFolds()[stage] ?? FOLDED_BY_DEFAULT.has(stage))
   const [limit, setLimit] = React.useState(STAGE_PAGE)
   const open = filtered || !folded
@@ -388,16 +388,19 @@ function StageGroup({ stage, items, filtered, now, phone }: { stage: Stage; item
       /* remembered for this page only */
     }
   }
-  const left = items.length - limit
+  const left = total - Math.min(limit, items.length)
   return (
     <div role="rowgroup" data-stage-group={stage} data-open={open || undefined}>
-      <StageHeader stage={stage} count={items.length} open={open} onToggle={filtered ? undefined : toggle} />
+      <StageHeader stage={stage} count={total} open={open} onToggle={filtered ? undefined : toggle} />
       {open && items.slice(0, limit).map((it) => <Row key={it.key} item={it} now={now} phone={phone} />)}
       {open && left > 0 && (
         <div role="row" className="border-b border-border/60">
           <button
             type="button"
-            onClick={() => setLimit((n) => n + STAGE_PAGE)}
+            onClick={() => {
+              setLimit(limit + STAGE_PAGE)
+              onMore(limit + STAGE_PAGE)
+            }}
             className="flex h-9 w-full items-center gap-2 pr-4 pl-4 text-left text-xs text-muted-foreground outline-none hover:bg-hover hover:text-foreground focus-visible:bg-hover md:pl-5"
             data-show-more={stage}
           >
@@ -637,7 +640,16 @@ export function WorkPage() {
   const { session } = useSession()
   const projects = useQuery(q.projects())
   const visibleProjects = (projects.data ?? []).filter((p) => canSeeWork(p, session.scopes))
-  const work = useQuery(q.work(search.project))
+  // The newest items of each stage; all of them once something is searched for or picked by
+  // author, which happens here in the page.
+  const [limit, setLimit] = React.useState(STAGE_PAGE)
+  const [allAuthors, setAllAuthors] = React.useState(false)
+  const picked = !!(search.who || search.q)
+  const work = useQuery({
+    ...q.work(search.project, picked || allAuthors ? undefined : limit),
+    // More of the same project: what is shown stays until the rest is there.
+    placeholderData: (old, query) => (query?.queryKey[1] === (search.project ?? "") ? old : undefined),
+  })
   const project = work.data?.project ?? search.project
   const status = work.data?.status
   const release = useQuery({ ...q.release(project ?? ""), enabled: !!project && !!status?.configured })
@@ -653,14 +665,17 @@ export function WorkPage() {
     const stages = work.data?.stages ?? []
     const all = stages.flatMap((s) => s.items ?? [])
     const shown = (it: WorkItem) => (!search.who || who(it) === search.who) && (!search.q || textMatch(it, search.q))
-    const matching = stages.map((s) => ({ stage: s.stage, items: (s.items ?? []).filter(shown) }))
+    const matching = stages.map((s) => {
+      const items = (s.items ?? []).filter(shown)
+      return { stage: s.stage, items, total: search.who || search.q ? items.length : s.total }
+    })
     return {
       stages: stages.map((s) => s.stage),
       people: [...new Set(all.map(who).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
       agents: new Set(all.map((it) => it.agent?.agent || it.agent?.session).filter(Boolean)),
-      counts: Object.fromEntries(matching.map((s) => [s.stage, s.items.length])),
+      counts: Object.fromEntries(matching.map((s) => [s.stage, s.total])),
       visible: matching.filter((s) => (!search.stage || s.stage === search.stage) && s.items.length > 0),
-      total: matching.reduce((n, s) => n + s.items.length, 0),
+      total: matching.reduce((n, s) => n + s.total, 0),
     }
   }, [work.data, search.who, search.q, search.stage])
   const filtered = !!(search.who || search.q || search.stage)
@@ -682,7 +697,7 @@ export function WorkPage() {
                 </DropdownMenuRadioGroup>
               </FilterChip>
             )}
-            <FilterChip icon={UserIcon} label="Author" value={search.who} onClear={() => set({ who: undefined })}>
+            <FilterChip icon={UserIcon} label="Author" value={search.who} onOpen={() => setAllAuthors(true)} onClear={() => set({ who: undefined })}>
               <DropdownMenuRadioGroup value={search.who ?? ""} onValueChange={(v) => set({ who: v || undefined })}>
                 <DropdownMenuRadioItem value="">Everyone</DropdownMenuRadioItem>
                 <DropdownMenuSeparator />
@@ -787,7 +802,7 @@ export function WorkPage() {
               </EmptyState>
             </div>
           ) : (
-            visible.map((s) => <StageGroup key={s.stage} stage={s.stage} items={s.items} filtered={filtered} now={now} phone={phone} />)
+            visible.map((s) => <StageGroup key={s.stage} stage={s.stage} items={s.items} total={s.total} onMore={(n) => setLimit((l) => Math.max(l, n))} filtered={filtered} now={now} phone={phone} />)
           )}
         </div>
       </div>

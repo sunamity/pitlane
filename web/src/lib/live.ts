@@ -52,11 +52,24 @@ export function useLiveEvents(): LiveState {
     let closed = false
     const pending = new Map<string, readonly unknown[]>()
     const issues = new Set<string>()
+    // Keys being read again: an event for one waits until that read is done. On a busy server
+    // events come faster than a list loads, and each would cancel the read before it.
+    const reading = new Set<string>()
     let timer: number | undefined
+    const schedule = () => {
+      if (!closed) timer ??= window.setTimeout(flush, 250)
+    }
     const flush = () => {
       timer = undefined
-      for (const key of pending.values()) void qc.invalidateQueries({ queryKey: key })
-      pending.clear()
+      for (const [id, key] of [...pending]) {
+        if (reading.has(id)) continue
+        pending.delete(id)
+        reading.add(id)
+        void qc.invalidateQueries({ queryKey: key }).finally(() => {
+          reading.delete(id)
+          if (pending.has(id)) schedule()
+        })
+      }
       // Issues: each changed one read once and the lists from their first page, not every page.
       if (issues.size) void refreshIssues(qc, [...issues])
       issues.clear()
@@ -70,7 +83,7 @@ export function useLiveEvents(): LiveState {
       } catch {
         return
       }
-      timer ??= window.setTimeout(flush, 250)
+      schedule()
     }
     // Start after the newest event: the stream would otherwise replay the whole history.
     void api
