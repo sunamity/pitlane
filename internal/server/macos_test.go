@@ -34,15 +34,27 @@ const macosFixtures = "../../macos/Tests/PitlaneCoreTests/Fixtures"
 var fixtureVolatile = []string{"wait_reason", "estimated_start", "estimated_machine", "sched_cost", "estimate", "waiting", "host", "phase", "usage", "image"}
 
 func TestMacOSFixtures(t *testing.T) {
-	h, gh := newWorkHarness(t)
+	src := gittest.New(t)
+	c1 := src.Commit()
+	// A pull request, merged and released, and an open one.
+	now := time.Now().UTC()
+	merged := now.Add(-time.Hour)
+	h := newWorkHarness(t, func(f *vcstest.Fake) {
+		f.PRs = []vcstest.PR{
+			{Number: 7, Title: "feat: login form", Author: "dev-a", HeadRef: "feature/login", HeadSHA: c1, BaseRef: "main", State: "open", Updated: now},
+			{Number: 6, Title: "fix: empty list", Author: "dev-b", HeadRef: "fix/empty", HeadSHA: strings.Repeat("e", 40), BaseRef: "main", State: "closed",
+				Updated: merged, Closed: &merged, Merged: &merged, MergeSHA: strings.Repeat("f", 40)},
+		}
+		f.Tags = []string{"v0.3.0"}
+		f.Compares["v0.3.0...main"] = vcstest.Compare{Status: "ahead", Commits: []vcstest.Commit{{SHA: strings.Repeat("f", 40), Message: "fix: empty list (#6)"}}}
+		f.Compares["v0.3.0..."+strings.Repeat("f", 40)] = vcstest.Compare{Status: "ahead"}
+	})
 	dev := h.token("dev-laptop", "submit")
 	app := h.token("menubar", "operate")
 	reader := h.token("viewer", "read")
 	coder := h.token("coder-agent", "operate") // asks for approval of pull requests (vcs.expose operate)
 	machine, mtok := h.joinMachine("studio-mac")
 
-	src := gittest.New(t)
-	c1 := src.Commit()
 	h.call("POST", "/v1/projects/demo/git/upload", dev, src.Bundle("HEAD"), &api.UploadResult{})
 	agent := map[string]string{"agent": "coder", "session": "s-1", "session_title": "Login form", "model": "a-model"}
 	never := ""
@@ -72,19 +84,6 @@ func TestMacOSFixtures(t *testing.T) {
 	h.call("POST", "/v1/jobs/"+running.ID+"/attempt/log?lease="+l.LeaseID+"&offset=0", mtok, []byte("running\n"), &api.LogReply{})
 	queued := submit("Waiting its turn")
 
-	// A pull request, merged and released, and an open one.
-	now := time.Now().UTC()
-	merged := now.Add(-time.Hour)
-	gh.Do(func(f *vcstest.Fake) {
-		f.PRs = []vcstest.PR{
-			{Number: 7, Title: "feat: login form", Author: "dev-a", HeadRef: "feature/login", HeadSHA: c1, BaseRef: "main", State: "open", Updated: now},
-			{Number: 6, Title: "fix: empty list", Author: "dev-b", HeadRef: "fix/empty", HeadSHA: strings.Repeat("e", 40), BaseRef: "main", State: "closed",
-				Updated: merged, Closed: &merged, Merged: &merged, MergeSHA: strings.Repeat("f", 40)},
-		}
-		f.Tags = []string{"v0.3.0"}
-		f.Compares["v0.3.0...main"] = vcstest.Compare{Status: "ahead", Commits: []vcstest.Commit{{SHA: strings.Repeat("f", 40), Message: "fix: empty list (#6)"}}}
-		f.Compares["v0.3.0..."+strings.Repeat("f", 40)] = vcstest.Compare{Status: "ahead"}
-	})
 	var work api.Work
 	waitUntil(t, func() bool {
 		h.call("GET", "/v1/work?project=demo", app, nil, &work)
