@@ -273,6 +273,17 @@ func TestOutputsOfDowngradedCacheHit(t *testing.T) {
 	check()
 	moveSome(t, s, 10)
 	check()
+	// "source" is past every cutoff, but "hit" is not and has no copy: its source's stay.
+	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET finished_at = 100 WHERE id IN ('hit', 'own')`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.PurgeOutputs(ctx, "default", time.UnixMilli(50), time.UnixMilli(50)); err != nil || n != 0 {
+		t.Fatalf("purged %d, %v", n, err)
+	}
+	check()
+	if n, err := s.PurgeOutputs(ctx, "default", time.UnixMilli(200), time.UnixMilli(200)); err != nil || n != 2 {
+		t.Fatalf("purged %d, %v; want source and own", n, err)
+	}
 }
 
 // readBytes is how much this process has read so far, page cache included.
@@ -346,6 +357,13 @@ func TestJobReadsSkipOutputs(t *testing.T) {
 	cheap("commits", func() error { _, err := s.Commits(ctx, "default"); return err })
 	cheap("scheduler", func() error {
 		return s.tx(ctx, func(t *txn) error { _, err := t.loadBase(ctx, "default"); return err })
+	})
+	cheap("purgeable outputs", func() error {
+		ids, err := s.purgeableOutputs(ctx, "default", until, until)
+		if err == nil && len(ids) != bigJobs {
+			err = fmt.Errorf("%d jobs", len(ids))
+		}
+		return err
 	})
 	cheap("reaper", func() error { _, err := s.Reap(ctx, "default"); return err })
 	cheap("every job", func() error {

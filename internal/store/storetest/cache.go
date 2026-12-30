@@ -286,3 +286,55 @@ func testCacheRetry(t *testing.T, e *env) {
 		}
 	}
 }
+
+// PurgeOutputs deletes old outputs and nothing else: those of a job that may still answer later
+// ones stay, a cache hit keeps its own, and a job whose outputs went answers none.
+func testPurgeOutputs(t *testing.T, e *env) {
+	e.project()
+	m := e.join("m", 8, "32GiB")
+	files := map[string][]byte{"report.xml": []byte("<ok/>")}
+	has := func(j api.Job, want bool, why string) {
+		t.Helper()
+		out, err := e.s.Outputs(e.ctx, org, j.ID)
+		e.must(err)
+		if got := string(out["report.xml"]) == "<ok/>"; got != want || !want && len(out) != 0 {
+			t.Fatalf("%s: outputs %v, want them: %v", why, out, want)
+		}
+	}
+	purge := func(keep, cached time.Duration, want int) {
+		t.Helper()
+		now := e.clock.Now()
+		n, err := e.s.PurgeOutputs(e.ctx, org, now.Add(-keep), now.Add(-cached))
+		e.must(err)
+		if n != want {
+			t.Fatalf("purged %d, want %d", n, want)
+		}
+	}
+	const day = 24 * time.Hour
+	e.submit("unit", tree("t1"))
+	source := e.finishJob(m, api.StatePassed, 0, "ok\n", files)
+	e.submit("unit", tree("t2"))
+	failed := e.finishJob(m, api.StateFailed, 1, "", files)
+	e.clock.Advance(2 * day)
+	hit := e.submit("unit", tree("t1"))
+	e.wantHit(hit, source.ID)
+	recent := e.submit("unit", tree("t3"))
+	e.finishJob(m, api.StateFailed, 1, "", files)
+
+	purge(3*day, 7*day, 0)
+	purge(day, 7*day, 1)
+	has(failed, false, "a failed job answers no later one")
+	has(source, true, "a source within the cache's time")
+	has(hit, true, "a hit younger than the cutoff")
+	has(recent, true, "a job younger than the cutoff")
+	e.wantHit(e.submit("unit", tree("t1")), source.ID)
+
+	purge(day, 2*day-time.Hour, 1)
+	has(source, false, "a source past the cache's time")
+	has(hit, true, "a hit whose source's outputs went")
+	purge(day, 2*day-time.Hour, 0)
+	e.wantMiss(e.submit("unit", tree("t1")), "the source's outputs are gone")
+	if j := e.job(source.ID); j.State != api.StatePassed || !strings.Contains(e.log(source.ID), "ok\n") {
+		t.Fatalf("the job and its log stay: %+v", j)
+	}
+}

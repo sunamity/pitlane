@@ -249,6 +249,11 @@ type Store interface {
 	// (active or retained), which the git mirrors must keep.
 	Purge(ctx context.Context, org string, before time.Time) (int, error)
 	Commits(ctx context.Context, org string) (map[string]map[string]bool, error)
+	// PurgeOutputs deletes the outputs of jobs that ended before `before`, and keeps the jobs;
+	// those of a job that later ones may be cached from only when it ended before cachedBefore, and
+	// not while a cache hit that ended since `before` shows them as its own. It returns how many
+	// jobs it did. A job whose outputs were purged answers no later job.
+	PurgeOutputs(ctx context.Context, org string, before, cachedBefore time.Time) (int, error)
 
 	// Work: what the VCS sync last read of a project's repository (architecture, "Work and
 	// VCS"), keyed by project and repo. PutWork upserts pull requests and replaces the release

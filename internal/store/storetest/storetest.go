@@ -131,6 +131,7 @@ func Run(t *testing.T, open Factory) {
 		{"CacheFailures", testCacheFailures},
 		{"CacheOptOutAndBypass", testCacheOptOutAndBypass},
 		{"CacheTTL", testCacheTTL},
+		{"PurgeOutputs", testPurgeOutputs},
 		{"CacheShards", testCacheShards},
 		{"CacheRetry", testCacheRetry},
 		{"Supersede", testSupersede},

@@ -274,6 +274,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	approvalRetention := cf.String("approval-retention", "", "delete approvals decided (or whose PR closed) this long ago, e.g. 14d (0 = keep)")
 	agentUpgrades := cf.String("agent-upgrades", "", "upgrade machines to the server's release one by one, each after its running jobs: on or off")
 	upgradeParallel := cf.Int("upgrade-parallel", 0, "machines that may upgrade at once (at least 1)")
+	outputsRetention := cf.String("outputs-retention", "", "delete finished jobs' outputs after this, before the jobs themselves, e.g. 7d (0 = with the job)")
 	cacheTTL := cf.String("cache-ttl", "", "how long a passed job answers later jobs with the same inputs, e.g. 7d (0 = no cache hits)")
 	minFreeDisk := cf.String("min-free-disk", "", "free disk a machine keeps for jobs; below it, it takes no new jobs, e.g. 15GiB (0 = off)")
 	infraRetries := cf.Int("infra-retries", -1, "run a job that hit an infrastructure error again on another machine up to N times (0 = off)")
@@ -283,7 +284,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
 		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" || *respectHost != "" ||
 		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *cacheSyncMax != "" || *cacheEntryMax != "" || *buildLabels != "" ||
-		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != "" || *cacheTTL != "" || *minFreeDisk != "" || *infraRetries >= 0
+		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != "" || *outputsRetention != "" || *cacheTTL != "" || *minFreeDisk != "" || *infraRetries >= 0
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "" || *joinRequests != "") {
 		return a.usageErr(cf, "use `pitlane settings set` to change settings")
 	}
@@ -323,7 +324,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 			{starveAfter, &s.StarveAfter}, {holdMax, &s.HoldMax}, {fairHalflife, &s.FairHalflife}, {preemptAfter, &s.PreemptAfter}, {backfill, &s.Backfill},
 			{buildTimeout, &s.BuildTimeout}, {imageMax, &s.ImageMax}, {imageRetention, &s.ImageRetention}, {joinRequests, &s.JoinRequests},
 			{imagesTotalMax, &s.ImagesTotalMax}, {cacheSyncMax, &s.CacheSyncMax}, {cacheEntryMax, &s.CacheEntryMax}, {respectHost, &s.RespectHostMemory}, {attachmentMax, &s.AttachmentMax}, {attachmentsProjectMax, &s.AttachmentsProjectMax},
-			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}, {cacheTTL, &s.CacheTTL}, {agentUpgrades, &s.AgentUpgrades}, {minFreeDisk, &s.MinFreeDisk}} {
+			{attachmentsTotalMax, &s.AttachmentsTotalMax}, {approvalRetention, &s.ApprovalRetention}, {cacheTTL, &s.CacheTTL}, {outputsRetention, &s.OutputsRetention}, {agentUpgrades, &s.AgentUpgrades}, {minFreeDisk, &s.MinFreeDisk}} {
 			if *f.val != "" {
 				*f.dst = *f.val // the server validates
 			}
@@ -395,7 +396,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	fmt.Fprintf(a.Stdout, "infra_retries: %s\n", retries)
 	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
 		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
-	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\ncache_ttl:     %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax), dash(s.CacheTTL))
+	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\ncache_ttl:     %s\noutputs_retention: %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax), dash(s.CacheTTL), dash(s.OutputsRetention))
 	fmt.Fprintf(a.Stdout, "attachment_max: %s\nattachments_project_max: %s\nattachments_total_max: %s\napproval_retention: %s\n",
 		dash(s.AttachmentMax), dash(s.AttachmentsProjectMax), dash(s.AttachmentsTotalMax), dash(s.ApprovalRetention))
 	return 0
