@@ -46,7 +46,7 @@ func getGroup(ctx context.Context, q querier, org, id string) (api.Group, error)
 // groupJobsQuery reads a group's jobs. Keys such as group_id, dedupe_key, supersede_key and
 // fingerprint have partial indexes that leave out the empty key, and SQLite uses one only when
 // the query itself rules the empty key out: a parameter does not. Without them it reads every
-// job of the org from the table, and these columns sit after the large outputs column.
+// job of the org from the table.
 const groupJobsQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND group_id = ? AND group_id != '' ORDER BY seq`
 
 // groupJobs reads every job of a group, retried shards' earlier jobs included.
@@ -372,19 +372,7 @@ func (s *Store) RetryGroup(ctx context.Context, org, id string, shard int, actor
 			return api.E(api.CodeConflict, "groups.get "+id, "group %s has no finished shard that did not pass", id)
 		}
 		for _, old := range redo {
-			nid := newID("j")
-			if _, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
-				dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible,
-				title, description, branch, repo, group_id, shard, shards, fingerprint)
-				SELECT ?, org, project, scope, commit_sha, project_ver, spec, labels, priority, '', 0, 'queued', ?, ?, class, cpus, mem,
-				requires, ?, profile_key, fair_key, preemptible, title, description, branch, repo, group_id, shard, shards, fingerprint
-				FROM jobs WHERE id = ?`, nid, actor, ms(t.now), ms(t.now), old.ID); err != nil {
-				return err
-			}
-			if err := t.wantImages(ctx, org, old.Spec); err != nil {
-				return err
-			}
-			if err := t.queued(ctx, org, nid, actor); err != nil {
+			if _, err := t.requeueCopy(ctx, org, old, actor); err != nil {
 				return err
 			}
 		}
@@ -392,6 +380,63 @@ func (s *Store) RetryGroup(ctx context.Context, org, id string, shard int, actor
 		return err
 	})
 	return out, err
+}
+
+// RetryJob queues a copy of a finished job that is in no group (a shard is retried through
+// RetryGroup), linked to it by retry_of. A job the server pinned to a machine is not retried: it
+// is the server's own, and its machine may be gone.
+func (s *Store) RetryJob(ctx context.Context, org, id, actor string) (api.Job, error) {
+	var out api.Job
+	err := s.tx(ctx, func(t *txn) error {
+		old, err := getJob(ctx, t, org, id)
+		if err != nil {
+			return err
+		}
+		switch {
+		case old.Group != "":
+			return api.E(api.CodeConflict, "groups.retry "+old.Group, "job %s is shard %d of group %s: retry the shard", id, old.Shard, old.Group)
+		case !api.Final(old.State):
+			return api.E(api.CodeConflict, "jobs.wait "+id, "job %s is %s, not finished", id, old.State)
+		case old.Pin != "":
+			return api.E(api.CodeConflict, "", "job %s is pinned to machine %s by the server and is not retried", id, old.Pin)
+		}
+		nid, err := t.requeueCopy(ctx, org, old, actor)
+		if err != nil {
+			return err
+		}
+		out, err = getJob(ctx, t, org, nid)
+		return err
+	})
+	return out, err
+}
+
+// requeueCopy queues a new job with what old was submitted with (its group and shard too),
+// owned by actor and linked to old by retry_of, and returns its id. No dedupe key: a retry is
+// asked for on purpose. It only reads the snapshot cache.
+func (t *txn) requeueCopy(ctx context.Context, org string, old api.Job, actor string) (string, error) {
+	nid := newID("j")
+	if _, err := t.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
+		dedupe_key, handoff, state, submitted_by, created_at, class, cpus, mem, requires, queued_at, profile_key, fair_key, preemptible,
+		title, description, branch, repo, group_id, shard, shards, fingerprint, retry_of)
+		SELECT ?, org, project, scope, commit_sha, project_ver, spec, labels, priority, '', 0, 'queued', ?, ?, class, cpus, mem,
+		requires, ?, profile_key, fair_key, preemptible, title, description, branch, repo, group_id, shard, shards, fingerprint, id
+		FROM jobs WHERE org = ? AND id = ?`, nid, actor, ms(t.now), ms(t.now), org, old.ID); err != nil {
+		return "", err
+	}
+	// The snapshot write grant was decided for the first submission, under the project's config
+	// then: a retry only reads the cache.
+	if sn := old.Spec.Snapshots; sn != nil && sn.Write {
+		spec, copied := old.Spec, *sn
+		copied.Write, copied.Why = false, "read only: a retry"
+		spec.Snapshots = &copied
+		if _, err := t.ExecContext(ctx, `UPDATE jobs SET spec = ? WHERE id = ?`, toJSON(spec), nid); err != nil {
+			return "", err
+		}
+	}
+	if err := t.wantImages(ctx, org, old.Spec); err != nil {
+		return "", err
+	}
+	return nid, t.queued(ctx, org, nid, actor)
 }
 
 func atoi(s string) int {

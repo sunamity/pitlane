@@ -47,7 +47,7 @@ func (s *Server) Login(ctx context.Context, secret string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	if p.Machine != "" || !api.ScopeAllows(p.Scopes, api.ScopeRead) {
+	if p.Machine != "" || api.IsDeviceToken(p.Name) || !api.ScopeAllows(p.Scopes, api.ScopeRead) {
 		return Session{}, api.E(api.CodeForbidden, "log in with a read, submit, operate or admin token", "token %s cannot open the web UI", p.Name)
 	}
 	now := s.now()

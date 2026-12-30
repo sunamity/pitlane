@@ -76,11 +76,15 @@ CREATE TABLE IF NOT EXISTS jobs (
 	cancel_req INTEGER NOT NULL DEFAULT 0, -- v0.1; unused since stop, kept so v0.1 can still open the database
 	class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
-	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
+	outputs TEXT NOT NULL DEFAULT '{}', -- up to v0.12; now in job_outputs (outputs.go), kept so v0.12 can still open the database
+	log_dropped INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs (org, created_at);
+CREATE TABLE IF NOT EXISTS job_outputs (job TEXT PRIMARY KEY, files TEXT NOT NULL); -- jobs.id; JSON name -> base64
+-- A trigger, so that a release from before job_outputs deletes them with the job too.
+CREATE TRIGGER IF NOT EXISTS job_outputs_purge AFTER DELETE ON jobs BEGIN DELETE FROM job_outputs WHERE job = OLD.id; END;
 CREATE TABLE IF NOT EXISTS job_groups (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, org TEXT NOT NULL, project TEXT NOT NULL,
 	scope TEXT NOT NULL, commit_sha TEXT NOT NULL, project_ver INTEGER NOT NULL, labels TEXT NOT NULL,
@@ -115,6 +119,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 	id_hash TEXT PRIMARY KEY, org TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_hash);
+CREATE TABLE IF NOT EXISTS devices (
+	org TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, platform TEXT NOT NULL, person TEXT NOT NULL,
+	token_name TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER,
+	push_token TEXT NOT NULL DEFAULT '', push_env TEXT NOT NULL DEFAULT '', push_at INTEGER, notify TEXT NOT NULL,
+	PRIMARY KEY (org, id));
+CREATE UNIQUE INDEX IF NOT EXISTS devices_token ON devices (org, token_name);
+CREATE TABLE IF NOT EXISTS device_pairings (
+	code_hash TEXT PRIMARY KEY, org TEXT NOT NULL, person TEXT NOT NULL, scopes TEXT NOT NULL,
+	created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS images (
 	org TEXT NOT NULL, key TEXT NOT NULL, platform TEXT NOT NULL, project TEXT NOT NULL, tag TEXT NOT NULL,
 	size INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', built_by TEXT NOT NULL DEFAULT '',
@@ -352,6 +365,8 @@ var addedColumns = []struct{ table, column, def, fill string }{
 	// How long it waited in the queue before it last entered it (ms): earlier attempts' waits,
 	// added at each lease. With queued_at, the time it has waited in all (sched.Job.Waited).
 	{"jobs", "waited_ms", "INTEGER NOT NULL DEFAULT 0", ""},
+	// The job this one retries (jobs.retry, groups.retry), '' for none (api.Job.RetryOf).
+	{"jobs", "retry_of", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // droppedColumns are columns of unreleased versions that are no longer used, dropped once
@@ -361,8 +376,11 @@ var droppedColumns = []struct{ table, column string }{
 	{"jobs", "preempt_for"}, // pre-release: now stop = 'preempt' and stop_for
 }
 
-// repairs run at every open: rows written before a column existed, or by a pre-release build.
-const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
+// repairs run at every open: queued jobs written before a column existed, or by a pre-release
+// build. Only queued ones (found by the jobs_state index) use queued_at, and looking at every
+// job's would read the whole table before the server answers.
+const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0
+	AND seq IN (SELECT seq FROM jobs WHERE state = 'queued');`
 
 // indexes on added columns, created after migrate added them.
 const addedIndexes = `
@@ -374,9 +392,6 @@ CREATE INDEX IF NOT EXISTS jobs_branch ON jobs (org, project, branch, seq) WHERE
 CREATE INDEX IF NOT EXISTS jobs_profile_runs ON jobs (org, profile_key, finished_at) WHERE u_samples > 0 AND state IN ('passed', 'failed');
 CREATE INDEX IF NOT EXISTS jobs_profile_samples ON jobs (org, profile_key, finished_at, state, u_samples, u_peak, u_cpu, u_p95, u_ms)
 	WHERE ` + profileRuns + `;
--- Holds all that work.list reads of a job (workCols), so it never walks a row's outputs.
-CREATE INDEX IF NOT EXISTS jobs_work ON jobs (org, project, seq, state, created_at, started_at, finished_at, id, commit_sha, scope,
-	machine, submitted_by, labels, title, branch, repo, group_id, shard, shards) WHERE seq > 0;
 CREATE INDEX IF NOT EXISTS jobs_pin ON jobs (org, pin) WHERE pin != '';
 CREATE INDEX IF NOT EXISTS issues_list ON issues (org, status_rank, priority_rank, updated_at);
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs (org, fingerprint, finished_at) WHERE fingerprint != '' AND state = 'passed' AND cached_from = '';

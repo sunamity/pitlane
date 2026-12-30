@@ -566,6 +566,8 @@ type Job struct {
 	// Pin is the machine the server pinned the job to (it runs there only, and that machine
 	// runs nothing else), "" for none.
 	Pin string `json:"pin,omitempty"`
+	// RetryOf is the job this one runs again (jobs.retry, groups.retry), "" for none.
+	RetryOf string `json:"retry_of,omitempty"`
 
 	// ProfileKey is the usage profile its runs feed (project/scope[/command hash]). Internal to
 	// the server: the store reads it with the job and uses it to annotate; not part of the API.

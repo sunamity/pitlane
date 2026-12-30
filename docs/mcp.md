@@ -51,7 +51,7 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `jobs_result` | Waits up to `wait_seconds` for a job, or a sharded run (`g…`), and returns its short result, as `jobs_run` does. Follow a job `jobs_run` returned before it finished with this. |
 | `logs_tail`, `logs_get` | The last N lines of a log, or raw bytes from an offset. |
 | `outputs_get` | Files the job wrote to `$PITLANE_OUT`. |
-| `jobs_cancel`, `jobs_withdraw` | Stop your own job, or take back a queued hand-off job. |
+| `jobs_cancel`, `jobs_withdraw`, `jobs_retry` | Stop your own job, take back a queued hand-off job, or run a finished one again. |
 | `jobs_cancel_matching`, `jobs_prioritize` | Cancel by filter, or move to the front (operate). |
 | `machines_list` | Capacity, labels, state, running jobs and the host's latest CPU, memory and disk use per machine. |
 | `machines_drain`, `machines_pause`, `machines_resume` | Machine operations (operate). |
@@ -66,9 +66,10 @@ Most clients take a JSON entry like this (the key that holds servers varies by c
 | `snapshots_list`, `snapshots_delete` | Snapshot caches per project and platform: entries (key, size, sha256, producer), bytes, candidates waiting for their gate; delete one key, a platform's or a project's entries (operate). |
 | `images_list`, `images_delete` | Project images the machines built, per key and platform (built, building, missing); delete one (admin). |
 | `tokens_create`, `tokens_list`, `tokens_revoke` | Access management (admin). |
+| `devices_list`, `devices_revoke` | Paired phones: your own (admin: all), and unpairing one. Pairing itself is a person's, in the web UI. |
 | `events_list`, `usage_report`, `doctor`, `schema` | Audit trail (`job` selects one job's events), usage, health checks, the full contract. |
 | `savings_report`, `savings_config_get`, `savings_config_put` | Hosted-runner equivalent cost of the runs, less what the machines cost; the prices, machine costs and currency rates behind it (admin). |
-| `cloud_status`, `cloud_config_get`, `cloud_config_put`, `cloud_bake`, `cloud_warm_build`, `cloud_warm_delete`, `cloud_worker_remove` | Cloud overflow workers: their state, boot times and the last decision; the per-org provider config (credentials write-only), baking a provider's image, building or deleting a project's prepared disk, deleting a worker (admin; status read, remove operate). |
+| `cloud_status`, `cloud_config_get`, `cloud_config_put`, `cloud_bake`, `cloud_warm_build`, `cloud_warm_delete`, `cloud_worker_remove`, `cloud_pause`, `cloud_resume` | Cloud overflow workers: their state, boot times and the last decision; the per-org provider config (credentials write-only), baking a provider's image, building or deleting a project's prepared disk, deleting a worker, turning overflow off and on with the stored config (admin; status read, remove, pause and resume operate). |
 | `session_me` | Who your token is: name, scopes and kind. |
 
 `tools/list` is authoritative: every tool carries a one-line summary and a JSON Schema for its arguments. A failed call returns `isError: true` with the error JSON `{"code","message","next"}`. Branch on `code`, and call the tool named in `next` when there is one. The error codes are listed in [adapters.md](adapters.md#errors).

@@ -71,8 +71,10 @@ func (t *txn) cacheSource(ctx context.Context, org, fingerprint string, ttl time
 }
 
 func (t *txn) cacheHit(ctx context.Context, org, id string, src api.Job, actor string) error {
-	if _, err := t.ExecContext(ctx, `UPDATE jobs SET outputs = (SELECT outputs FROM jobs WHERE id = ?1), flaky = (SELECT flaky FROM jobs WHERE id = ?1)
-		WHERE id = ?2`, src.ID, id); err != nil {
+	if err := t.copyOutputs(ctx, id, src.ID); err != nil {
+		return err
+	}
+	if _, err := t.ExecContext(ctx, `UPDATE jobs SET flaky = (SELECT flaky FROM jobs WHERE id = ?1) WHERE id = ?2`, src.ID, id); err != nil {
 		return err
 	}
 	j, err := getJob(ctx, t, org, id)

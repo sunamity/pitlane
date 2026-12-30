@@ -29,7 +29,10 @@ func TestConformance(t *testing.T) {
 		// The stall measurement runs on a wall clock that stands still: a slow test machine is no
 		// server stall. StallKeepsLeases moves its own.
 		s.SetWallClock(func() time.Time { return time.Time{} })
-		t.Cleanup(func() { s.Close() })
+		t.Cleanup(func() {
+			slimRows(t, s) // whatever the scenario did
+			s.Close()
+		})
 		return s
 	})
 }
@@ -206,8 +209,8 @@ func TestAgentsQueryPlan(t *testing.T) {
 	}
 	defer s.Close()
 	checkPlan(t, s, agentsQuery, "default", 0, agentsMaxJobs)
-	checkPlanUses(t, s, "COVERING jobs_work", workJobsQuery, "default", 0, "demo", workMaxJobs)
-	checkPlanUses(t, s, "COVERING jobs_work", workHeadJobsQuery, "default", "demo", 0, `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
+	checkPlan(t, s, workJobsQuery, "default", 0, "demo", workMaxJobs)
+	checkPlanUses(t, s, "jobs_commit", workHeadJobsQuery, "default", "demo", 0, `["`+strings.Repeat("a", 40)+`"]`, workMaxJobs)
 }
 
 func checkPlan(t *testing.T, s *Store, query string, args ...any) {
