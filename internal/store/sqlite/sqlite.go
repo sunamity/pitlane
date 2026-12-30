@@ -76,11 +76,15 @@ CREATE TABLE IF NOT EXISTS jobs (
 	cancel_req INTEGER NOT NULL DEFAULT 0, -- v0.1; unused since stop, kept so v0.1 can still open the database
 	class TEXT NOT NULL, cpus REAL NOT NULL, mem INTEGER NOT NULL,
 	requires TEXT NOT NULL, attempt_bytes INTEGER NOT NULL DEFAULT 0, log_size INTEGER NOT NULL DEFAULT 0,
-	outputs TEXT NOT NULL DEFAULT '{}', log_dropped INTEGER NOT NULL DEFAULT 0);
+	outputs TEXT NOT NULL DEFAULT '{}', -- up to v0.12; now in job_outputs (outputs.go), kept so v0.12 can still open the database
+	log_dropped INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (org, state);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs (org, dedupe_key) WHERE dedupe_key != '';
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (org, finished_at);
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs (org, created_at);
+CREATE TABLE IF NOT EXISTS job_outputs (job TEXT PRIMARY KEY, files TEXT NOT NULL); -- jobs.id; JSON name -> base64
+-- A trigger, so that a release from before job_outputs deletes them with the job too.
+CREATE TRIGGER IF NOT EXISTS job_outputs_purge AFTER DELETE ON jobs BEGIN DELETE FROM job_outputs WHERE job = OLD.id; END;
 CREATE TABLE IF NOT EXISTS job_groups (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, org TEXT NOT NULL, project TEXT NOT NULL,
 	scope TEXT NOT NULL, commit_sha TEXT NOT NULL, project_ver INTEGER NOT NULL, labels TEXT NOT NULL,
@@ -372,8 +376,11 @@ var droppedColumns = []struct{ table, column string }{
 	{"jobs", "preempt_for"}, // pre-release: now stop = 'preempt' and stop_for
 }
 
-// repairs run at every open: rows written before a column existed, or by a pre-release build.
-const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0;`
+// repairs run at every open: queued jobs written before a column existed, or by a pre-release
+// build. Only queued ones (found by the jobs_state index) use queued_at, and looking at every
+// job's would read the whole table before the server answers.
+const repairs = `UPDATE jobs SET queued_at = created_at WHERE queued_at = 0
+	AND seq IN (SELECT seq FROM jobs WHERE state = 'queued');`
 
 // indexes on added columns, created after migrate added them.
 const addedIndexes = `

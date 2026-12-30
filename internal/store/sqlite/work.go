@@ -143,11 +143,16 @@ func (s *Store) ReleaseState(ctx context.Context, org, project, repo string) (ap
 }
 
 // workJobsQuery reads a project's jobs for the Work view: created or finished since the cutoff,
-// or active, newest first. Each OR term carries org and project, like agentsQuery, so SQLite
-// answers it from the jobs_created, jobs_finished and jobs_state indexes.
-const workJobsQuery = `SELECT ` + jobCols + ` FROM jobs
-	WHERE (org = ?1 AND created_at >= ?2 AND project = ?3) OR (org = ?1 AND finished_at >= ?2 AND project = ?3)
-	OR (org = ?1 AND state IN ('queued', 'running') AND project = ?3)
+// or active, newest first. It walks the table from the newest job down (NOT INDEXED leaves the
+// seq order) and so stops at the limit, where the created_at and finished_at indexes would read
+// and sort every job of the window in full. It goes no further than the oldest job that counts,
+// which each term of the inner query answers from its index alone.
+const workJobsQuery = `SELECT ` + jobCols + ` FROM jobs NOT INDEXED
+	WHERE seq >= (SELECT MIN(first) FROM (
+		SELECT MIN(seq) AS first FROM jobs INDEXED BY jobs_created WHERE org = ?1 AND created_at >= ?2
+		UNION ALL SELECT MIN(seq) FROM jobs INDEXED BY jobs_finished WHERE org = ?1 AND finished_at >= ?2
+		UNION ALL SELECT MIN(seq) FROM jobs INDEXED BY jobs_state WHERE org = ?1 AND state IN ('queued', 'running')))
+	AND org = ?1 AND project = ?3 AND (created_at >= ?2 OR finished_at >= ?2 OR state IN ('queued', 'running'))
 	ORDER BY seq DESC LIMIT ?4`
 
 // workHeadJobsQuery reads the jobs on given commits (the open pull requests' heads) that

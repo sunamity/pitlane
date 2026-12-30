@@ -46,7 +46,7 @@ func getGroup(ctx context.Context, q querier, org, id string) (api.Group, error)
 // groupJobsQuery reads a group's jobs. Keys such as group_id, dedupe_key, supersede_key and
 // fingerprint have partial indexes that leave out the empty key, and SQLite uses one only when
 // the query itself rules the empty key out: a parameter does not. Without them it reads every
-// job of the org from the table, and these columns sit after the large outputs column.
+// job of the org from the table.
 const groupJobsQuery = `SELECT ` + jobCols + ` FROM jobs WHERE org = ? AND group_id = ? AND group_id != '' ORDER BY seq`
 
 // groupJobs reads every job of a group, retried shards' earlier jobs included.
