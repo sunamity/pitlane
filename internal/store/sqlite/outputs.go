@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
 
 // A job's outputs are a row of job_outputs, a table of their own: they can be tens of MiB, and
@@ -12,8 +13,10 @@ import (
 // the only statements on either.
 
 // movedOutputs is a job's outputs (j: its row), wherever they are: MoveOutputs may not have
-// come to it yet.
-const movedOutputs = `COALESCE((SELECT files FROM job_outputs WHERE job = j.id), j.outputs)`
+// come to it yet. A cache hit without any has its source's: v0.12, run again after a downgrade,
+// finds none to copy from a job already moved.
+const movedOutputs = `COALESCE((SELECT files FROM job_outputs WHERE job = j.id), NULLIF(j.outputs, '{}'),
+	(SELECT files FROM job_outputs WHERE job = j.cached_from), '{}')`
 
 func (s *Store) Outputs(ctx context.Context, org, id string) (map[string][]byte, error) {
 	var out string
@@ -75,7 +78,7 @@ func (s *Store) MoveOutputs(ctx context.Context, before int64) (next int64, move
 		return err
 	})
 	if err != nil {
-		return before, false, err
+		return seq, false, fmt.Errorf("job seq %d: %w", seq, err)
 	}
 	return seq, true, nil
 }

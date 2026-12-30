@@ -238,6 +238,43 @@ func TestMoveOutputs(t *testing.T) {
 	}
 }
 
+// After a downgrade, v0.12 copies nothing to a cache hit of a job whose outputs moved: the hit
+// shows its source's. A hit with its own outputs, in the row or moved, keeps them.
+func TestOutputsOfDowngradedCacheHit(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, Options{Path: filepath.Join(t.TempDir(), "p.db"), LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, j := range []struct{ id, from, outputs string }{
+		{"source", "", `{"a.txt":"aGk="}`}, {"hit", "source", `{}`}, {"own", "source", `{"b.txt":"aGk="}`}, {"none", "", `{}`},
+	} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO jobs (id, org, project, scope, commit_sha, project_ver, spec, labels, priority,
+			dedupe_key, handoff, state, submitted_by, created_at, finished_at, class, cpus, mem, requires, cached_from, outputs)
+			VALUES (?, 'default', 'p', 's', 'c', 1, '{}', '{}', 0, '', 0, 'passed', 'alice', 1, 2, '', 1, 1, '[]', ?, ?)`, j.id, j.from, j.outputs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func() {
+		t.Helper()
+		for id, want := range map[string]string{"source": "a.txt", "hit": "a.txt", "own": "b.txt", "none": ""} {
+			out, err := s.Outputs(ctx, "default", id)
+			if err != nil || len(out) != min(len(want), 1) || want != "" && string(out[want]) != "hi" {
+				t.Errorf("outputs of %s: %v, %v; want %q", id, out, err, want)
+			}
+		}
+	}
+	// "source" moved, then v0.12 added the hits.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO job_outputs SELECT id, outputs FROM jobs WHERE id = 'source';
+		UPDATE jobs SET outputs = '{}' WHERE id = 'source'`); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	moveSome(t, s, 10)
+	check()
+}
+
 // readBytes is how much this process has read so far, page cache included.
 func readBytes(t *testing.T) (n int64) {
 	t.Helper()

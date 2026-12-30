@@ -277,7 +277,7 @@ func (s *Server) Run(ctx context.Context) {
 	pass.Add(1)
 	go func() {
 		defer pass.Done()
-		s.moveOutputs(ctx)
+		s.moveOutputs(ctx, time.Minute)
 	}()
 	for {
 		select {
@@ -316,8 +316,9 @@ func (s *Server) Run(ctx context.Context) {
 
 // moveOutputs moves the outputs of jobs from before job_outputs out of their rows, once per
 // start (Store.MoveOutputs). It rests after each job as long as that one took, so requests get
-// the database in between.
-func (s *Server) moveOutputs(ctx context.Context) {
+// the database in between. A job that cannot be moved is logged and left to the next start; the
+// move goes on after errorRest, so a failure of every job (a full disk) does not fill the log.
+func (s *Server) moveOutputs(ctx context.Context, errorRest time.Duration) {
 	start, moved, next := time.Now(), 0, int64(0)
 	for {
 		at := time.Now()
@@ -327,8 +328,8 @@ func (s *Server) moveOutputs(ctx context.Context) {
 		case ctx.Err() != nil:
 			return
 		case err != nil:
-			s.log.Error("moving job outputs out of the job rows: trying again in a minute", "err", err)
-			rest = time.Minute
+			s.log.Error("moving job outputs out of the job rows: going on without this job until the next start", "err", err)
+			rest = errorRest
 		case n == 0:
 			if moved > 0 {
 				s.log.Info("moved job outputs out of the job rows", "jobs", moved, "took", time.Since(start).Round(time.Second))

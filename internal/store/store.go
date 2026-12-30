@@ -137,7 +137,8 @@ type Store interface {
 	Outputs(ctx context.Context, org, id string) (map[string][]byte, error)
 	// MoveOutputs moves the outputs that releases up to v0.12 kept in the job's row to where they
 	// are now, newest job first, at most one job per call. before is where to go on (0: from the
-	// newest job); next is the before of the next call, 0 when none is left. Outputs finds a
+	// newest job); next is the before of the next call, 0 when none is left. After an error too:
+	// next is then past a job that could not be moved, which the error names. Outputs finds a
 	// job's either way, so it may stop anywhere and start over.
 	MoveOutputs(ctx context.Context, before int64) (next int64, moved bool, err error)
 	// ReadLog returns up to max bytes of the job log from offset, the job, and the log size.
