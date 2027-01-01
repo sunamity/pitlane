@@ -131,7 +131,9 @@ func (r *Runner) finish(s *slot, srv Server, spec api.ScreensSpec, w api.Screens
 	r.recycle(ctx, s)
 	if _, err := r.prepare(ctx, srv, s, spec, w, w.BaseCommit, "", w.Mode); err != nil {
 		r.cfg.Logf("screens: %s slot %d: after recycling: %v", s.project.name, s.index, err)
+		return
 	}
+	r.prime(ctx, s, spec)
 }
 
 // hardReset puts s at commit with no change of its own, whatever the slot thinks it has, and
@@ -185,9 +187,7 @@ func (r *Runner) healthy(ctx context.Context, sv *server, path string) error {
 // recycle stops s's servers and removes its worktree (dependencies included): the next prepare
 // makes the slot from nothing.
 func (r *Runner) recycle(ctx context.Context, s *slot) {
-	s.dev.stop()
-	s.story.stop()
-	s.dev, s.story = nil, nil
+	s.stopServers()
 	os.RemoveAll(s.dir)
 	git(ctx, s.project.mirror, nil, "worktree", "prune")
 	s.commit, s.patched, s.installed, s.mode, s.version = "", nil, "", "", 0

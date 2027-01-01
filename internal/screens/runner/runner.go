@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sunamity/pitlane/internal/api"
@@ -49,7 +51,7 @@ type Config struct {
 	// Env is added to every command's environment (e.g. PATH with the project's tools).
 	Env    map[string]string
 	Logf   func(format string, args ...any)
-	Health time.Duration // how long a dev server may take to answer (default 3 min)
+	Health time.Duration // how long a dev server may take to answer (default 5 min)
 }
 
 // Runner keeps the warm slots and the browser.
@@ -64,6 +66,10 @@ type Runner struct {
 	pool    *cdp.Pool
 
 	unlock func()
+
+	bg     context.Context // the runner's own work (warm-ups), ended by Close
+	stop   context.CancelFunc
+	bgWait sync.WaitGroup
 }
 
 // New makes a runner; slots and the browser start when first needed.
@@ -78,7 +84,7 @@ func New(cfg Config) (*Runner, error) {
 		cfg.Logf = func(string, ...any) {}
 	}
 	if cfg.Health == 0 {
-		cfg.Health = 3 * time.Minute
+		cfg.Health = 5 * time.Minute
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		return nil, errors.New("screens: git is not installed (slots are git worktrees)")
@@ -91,6 +97,7 @@ func New(cfg Config) (*Runner, error) {
 		return nil, fmt.Errorf("screens: another agent uses %s: %w", cfg.Dir, err)
 	}
 	r := &Runner{cfg: cfg, projects: map[string]*project{}, unlock: unlock}
+	r.bg, r.stop = context.WithCancel(context.Background())
 	r.recoverSlots()
 	return r, nil
 }
@@ -100,13 +107,19 @@ type project struct {
 	mirror string     // bare repository the slots are worktrees of
 	fetch  sync.Mutex // one fetch at a time
 	slots  []*slot
+
+	mu   sync.Mutex
+	last known // what the project's last run brought (projects/<name>/known.json)
 }
 
 type slot struct {
 	project *project
 	index   int
 	dir     string
-	lock    chan struct{} // held during a run (buffered 1)
+	lock    chan struct{} // held during a run or a warm-up (buffered 1)
+
+	warming atomic.Bool // a warm-up holds lock
+	up      atomic.Bool // the dev server answered and has not been stopped since (readable without lock)
 
 	// Guarded by lock.
 	commit    string   // checked out, clean
@@ -176,6 +189,9 @@ func (r *Runner) Warm() []api.ScreensWarm {
 	for _, p := range ps {
 		w := api.ScreensWarm{Project: p.name}
 		for _, s := range p.slots {
+			if s.warming.Load() {
+				continue // not ready until it is: a capture sent here would wait for it
+			}
 			select {
 			case s.lock <- struct{}{}:
 				if s.dev.alive() {
@@ -183,8 +199,10 @@ func (r *Runner) Warm() []api.ScreensWarm {
 				}
 				<-s.lock
 			default:
-				w.Ready++ // capturing (or warming): it is, or soon will be, up
-				w.Busy++
+				if s.up.Load() {
+					w.Ready++ // capturing
+					w.Busy++
+				}
 			}
 		}
 		if w.Ready > 0 {
@@ -195,20 +213,34 @@ func (r *Runner) Warm() []api.ScreensWarm {
 	return out
 }
 
+// Warming reports whether a slot of any project is being warmed.
+func (r *Runner) Warming() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.projects {
+		for _, s := range p.slots {
+			if s.warming.Load() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Postgres reports whether db mode is possible here.
 func (r *Runner) Postgres() bool { return r.cfg.Postgres != "" }
 
 // Close stops every server and the browser.
 func (r *Runner) Close() {
+	r.stop()
+	r.bgWait.Wait()
 	r.mu.Lock()
 	ps := slices.Collect(maps.Values(r.projects))
 	r.mu.Unlock()
 	for _, p := range ps {
 		for _, s := range p.slots {
 			s.lock <- struct{}{}
-			s.dev.stop()
-			s.story.stop()
-			s.dev, s.story = nil, nil
+			s.stopServers()
 			<-s.lock
 		}
 	}
@@ -255,6 +287,8 @@ func (r *Runner) Watch(ctx context.Context, every time.Duration, spec func(proje
 					r.cfg.Logf("screens: %s slot %d: the dev server exited; starting it again", p.name, s.index)
 					if err := r.ensureDev(ctx, s, sp, version, s.mode); err != nil {
 						r.cfg.Logf("screens: %s slot %d: %v", p.name, s.index, err)
+					} else {
+						r.prime(ctx, s, screens.WithDefaults(sp))
 					}
 				}
 				<-s.lock
@@ -276,7 +310,12 @@ func (r *Runner) Run(ctx context.Context, srv Server, w api.ScreensWork) {
 		r.warm(ctx, srv, p, spec, w)
 		return
 	}
-	s, err := r.acquire(ctx, p, w.Mode, w.BaseCommit)
+	p.remember(w)
+	if err := r.ensureCommit(ctx, srv, p, w.RunID, w.BaseCommit); err != nil {
+		srv.Report(context.WithoutCancel(ctx), w.RunID, api.ScreensReport{Error: err.Error()})
+		return
+	}
+	s, err := r.acquire(ctx, p, spec, w)
 	if err != nil {
 		srv.Report(context.WithoutCancel(ctx), w.RunID, api.ScreensReport{Error: err.Error()})
 		return
@@ -289,6 +328,9 @@ func (r *Runner) Run(ctx context.Context, srv Server, w api.ScreensWork) {
 	up := time.Now()
 	r.upload(ctx, srv, w, pics, &rep)
 	rep.Timings.DiffAndUpload = time.Since(up).Milliseconds()
+	t := rep.Timings
+	r.cfg.Logf("screens: %s slot %d: run %s: %d pictures, %d failed; patch_sync %dms, compile %dms, data_setup %dms, capture %dms, upload %dms",
+		p.name, s.index, w.RunID, len(pics), len(rep.Errors), t.PatchSync, t.Compile, t.DataSetup, t.Capture, t.DiffAndUpload)
 	if err := srv.Report(context.WithoutCancel(ctx), w.RunID, rep); err != nil {
 		r.cfg.Logf("screens: reporting run %s: %v", w.RunID, err)
 	}
@@ -298,26 +340,17 @@ func (r *Runner) Run(ctx context.Context, srv Server, w api.ScreensWork) {
 	<-s.lock
 }
 
-// warm brings every slot of the project up at the run's commit, one after another.
+// warm has every free slot of the project brought up at the run's commit, each in the
+// background and on its own budget: a large app takes minutes per slot, more than the server
+// waits for a warm-up run. The run reports once the commit is here and the warm-ups started;
+// the server sees each slot as ready when it is (Warm).
 func (r *Runner) warm(ctx context.Context, srv Server, p *project, spec api.ScreensSpec, w api.ScreensWork) {
 	var errs []string
-	for _, s := range p.slots {
-		select {
-		case s.lock <- struct{}{}:
-		default:
-			continue // in use: it is warm
-		}
-		_, err := r.prepare(ctx, srv, s, spec, w, w.BaseCommit, "", w.Mode)
-		if err == nil {
-			r.prime(ctx, s, spec)
-		}
-		<-s.lock
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("slot %d: %v", s.index, err))
-			r.cfg.Logf("screens: warming %s slot %d: %v", p.name, s.index, err)
-			break
-		}
-		r.cfg.Logf("screens: %s slot %d warm at %.12s", p.name, s.index, w.BaseCommit)
+	if err := r.ensureCommit(ctx, srv, p, w.RunID, w.BaseCommit); err != nil {
+		errs = append(errs, err.Error())
+	} else {
+		p.remember(w)
+		r.warmSlots(p, spec, w.Version, w.BaseCommit, w.Mode)
 	}
 	if _, err := r.tabs(ctx); err != nil {
 		errs = append(errs, err.Error())
@@ -325,32 +358,236 @@ func (r *Runner) warm(ctx context.Context, srv Server, p *project, spec api.Scre
 	srv.Report(context.WithoutCancel(ctx), w.RunID, api.ScreensReport{Error: strings.Join(errs, "; ")})
 }
 
-// prime opens the app's root page once, so the dev server has transformed the app before the
-// first capture needs it (Vite transforms modules on first request).
+// warmSlots warms every free slot of p in the background, one after another: on a busy
+// machine two dev servers compiling at once each take twice as long, and the first slot up is
+// what lets captures start.
+func (r *Runner) warmSlots(p *project, spec api.ScreensSpec, version int, commit, mode string) {
+	var take []*slot
+	for _, s := range p.slots {
+		select {
+		case s.lock <- struct{}{}:
+			s.warming.Store(true)
+			take = append(take, s)
+		default: // in use: it is warm, or being warmed
+		}
+	}
+	r.bgWait.Add(1)
+	go func() {
+		defer r.bgWait.Done()
+		for _, s := range take {
+			r.warmHeld(s, spec, version, commit, mode)
+		}
+	}()
+}
+
+// warmAttempts is how often a warm-up tries to bring a slot up before it leaves the slot cold.
+const warmAttempts = 3
+
+// warmSlot brings s (whose lock the caller took) up at commit in the background, primes it and
+// then lets go of it. commit must be in the project's mirror already.
+func (r *Runner) warmSlot(s *slot, spec api.ScreensSpec, version int, commit, mode string) {
+	s.warming.Store(true)
+	r.bgWait.Add(1)
+	go func() {
+		defer r.bgWait.Done()
+		r.warmHeld(s, spec, version, commit, mode)
+	}()
+}
+
+// warmHeld brings s up (the caller holds it and set warming), primes it and lets go of it,
+// trying warmAttempts times. commit must be in the project's mirror already.
+func (r *Runner) warmHeld(s *slot, spec api.ScreensSpec, version int, commit, mode string) {
+	defer func() {
+		s.warming.Store(false)
+		<-s.lock
+	}()
+	w := api.ScreensWork{RunID: "warm", Project: s.project.name, Version: version, BaseCommit: commit, Mode: mode}
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(r.bg, r.cfg.Health+10*time.Minute) // installing included
+		_, err := r.prepare(ctx, noServer{}, s, spec, w, commit, "", mode)
+		if err == nil {
+			r.prime(ctx, s, spec)
+		}
+		cancel()
+		if err == nil {
+			r.cfg.Logf("screens: %s slot %d warm at %.12s in %s", s.project.name, s.index, commit, time.Since(start).Round(100*time.Millisecond))
+			return
+		}
+		if r.bg.Err() != nil {
+			return
+		}
+		r.cfg.Logf("screens: warming %s slot %d (attempt %d of %d): %v", s.project.name, s.index, attempt, warmAttempts, err)
+		if attempt == warmAttempts {
+			return
+		}
+		select {
+		case <-r.bg.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// noServer is the server of a warm-up the runner starts itself: the commit is in the mirror.
+type noServer struct{}
+
+func (noServer) Bundle(context.Context, string, string, []string, io.Writer) (bool, error) {
+	return false, errors.New("the commit is not on this machine")
+}
+func (noServer) Put(context.Context, string, int, []byte) error          { return nil }
+func (noServer) Report(context.Context, string, api.ScreensReport) error { return nil }
+
+// WarmKnown warms every slot of each project this machine served before (what its last run
+// brought: spec, commit, mode), in the background, and returns those projects' specs.
+func (r *Runner) WarmKnown() []Known {
+	files, _ := filepath.Glob(filepath.Join(r.cfg.Dir, "projects", "*", "known.json"))
+	var out []Known
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var k known
+		if json.Unmarshal(b, &k) != nil || k.Commit == "" || k.Spec.DevCmd == "" {
+			continue
+		}
+		name := filepath.Base(filepath.Dir(f))
+		p := r.project(name)
+		if _, err := git(r.bg, p.mirror, nil, "cat-file", "-e", k.Commit+"^{commit}"); err != nil {
+			continue
+		}
+		p.mu.Lock()
+		if p.last.Commit == "" {
+			p.last = k
+		}
+		p.mu.Unlock()
+		out = append(out, Known{Project: name, Spec: k.Spec, Version: k.Version})
+		r.cfg.Logf("screens: warming the %d slots of %s at %.12s", len(p.slots), name, k.Commit)
+		r.warmSlots(p, screens.WithDefaults(k.Spec), k.Version, k.Commit, k.Mode)
+	}
+	return out
+}
+
+// Known is a project WarmKnown warms.
+type Known struct {
+	Project string
+	Spec    api.ScreensSpec
+	Version int
+}
+
+// known is what a project's last run brought, kept for the next start and for priming.
+type known struct {
+	Spec    api.ScreensSpec `json:"spec"`
+	Version int             `json:"version"`
+	Commit  string          `json:"commit"`
+	Mode    string          `json:"mode"`
+	Routes  []string        `json:"routes,omitempty"` // captured lately, the latest first
+}
+
+// maxKnownRoutes is how many of the routes captured lately a slot primes.
+const maxKnownRoutes = 8
+
+// remember notes a run's spec, commit and routes (projects/<name>/known.json).
+func (p *project) remember(w api.ScreensWork) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if w.Version < p.last.Version {
+		return
+	}
+	var routes []string
+	for _, t := range w.Targets {
+		if t.Kind == api.ScreenRoute && !slices.Contains(routes, t.Path) {
+			routes = append(routes, t.Path)
+		}
+	}
+	for _, r := range p.last.Routes {
+		if !slices.Contains(routes, r) {
+			routes = append(routes, r)
+		}
+	}
+	p.last = known{Spec: w.Spec, Version: w.Version, Commit: w.BaseCommit, Mode: w.Mode, Routes: routes[:min(len(routes), maxKnownRoutes)]}
+	b, err := json.Marshal(p.last)
+	if err != nil {
+		return
+	}
+	f := filepath.Join(filepath.Dir(p.mirror), "known.json")
+	if os.MkdirAll(filepath.Dir(f), 0o700) == nil && os.WriteFile(f+".tmp", b, 0o600) == nil {
+		os.Rename(f+".tmp", f)
+	}
+}
+
+// primeRoutes are the routes a slot opens once its dev server is up: the spec's prime_routes,
+// then those captured lately, else /.
+func (p *project) primeRoutes(spec api.ScreensSpec) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	routes := slices.Clone(spec.PrimeRoutes)
+	for _, r := range p.last.Routes {
+		if !slices.Contains(routes, r) {
+			routes = append(routes, r)
+		}
+	}
+	if len(routes) == 0 {
+		routes = []string{"/"}
+	}
+	return routes[:min(len(routes), screens.MaxPrimeRoutes)]
+}
+
+// prime opens the project's common routes on s (which the caller holds), over the warm tabs, so
+// the dev server has compiled them (Vite compiles a route's modules, and finds the dependencies
+// it still has to bundle, on its first request) before a capture needs them.
 func (r *Runner) prime(ctx context.Context, s *slot, spec api.ScreensSpec) {
+	if !s.dev.alive() {
+		return
+	}
 	pool, err := r.tabs(ctx)
 	if err != nil {
 		return
 	}
-	tab, err := pool.Get(ctx)
-	if err != nil {
-		return
-	}
-	defer pool.Put(tab)
 	start := time.Now()
 	base := "http://127.0.0.1:" + strconv.Itoa(s.dev.port)
 	vars := screens.Vars{State: "default", Theme: api.ThemeLight}
-	u := screens.PageURL(base, spec, api.WorkTarget{Kind: api.ScreenRoute, Path: "/"}, vars)
-	if _, _, err := tab.Capture(ctx, cdp.Shot{URL: u, Width: 1440, Height: 960, Headers: screens.Headers(spec, vars)}); err != nil {
-		r.cfg.Logf("screens: %s slot %d: priming /: %v", s.project.name, s.index, err)
-		return
+	routes := s.project.primeRoutes(spec)
+	var wg sync.WaitGroup
+	var failed atomic.Int32
+	for _, route := range routes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tab, err := pool.Get(ctx)
+			if err != nil {
+				failed.Add(1)
+				return
+			}
+			defer pool.Put(tab)
+			u := screens.PageURL(base, spec, api.WorkTarget{Kind: api.ScreenRoute, Path: route}, vars)
+			shot := cdp.Shot{URL: u, Width: 1440, Height: 960, Headers: screens.Headers(spec, vars), Ready: readyOf(spec)}
+			if _, _, err := tab.Capture(ctx, shot); err != nil {
+				failed.Add(1)
+				r.cfg.Logf("screens: %s slot %d: priming %s: %v", s.project.name, s.index, route, err)
+			}
+		}()
 	}
-	r.cfg.Logf("screens: %s slot %d: primed / in %s", s.project.name, s.index, time.Since(start).Round(100*time.Millisecond))
+	wg.Wait()
+	r.cfg.Logf("screens: %s slot %d: primed %d routes in %s (%d failed)", s.project.name, s.index, len(routes),
+		time.Since(start).Round(100*time.Millisecond), failed.Load())
+}
+
+// readyOf is when a page of spec is ready for its picture.
+func readyOf(spec api.ScreensSpec) cdp.Ready {
+	rd := cdp.Ready{Loading: spec.LoadingSelector, Timeout: time.Duration(spec.ReadyTimeoutMs) * time.Millisecond}
+	if spec.ReadySelector != "" {
+		rd.Selector = []string{spec.ReadySelector}
+	}
+	return rd
 }
 
 // acquire takes a free slot, the best first: up in the run's mode at its base commit, then up in
-// its mode, then up, then any. It waits while every slot is busy.
-func (r *Runner) acquire(ctx context.Context, p *project, mode, commit string) (*slot, error) {
+// its mode, then up. A cold slot is taken only when no slot of the project is up or coming up;
+// otherwise a free cold slot is warmed in the background, and the run waits for a warm one (a
+// capture on a slot that is up takes seconds, starting a dev server minutes).
+func (r *Runner) acquire(ctx context.Context, p *project, spec api.ScreensSpec, w api.ScreensWork) (*slot, error) {
 	for {
 		var free []*slot
 		for _, s := range p.slots {
@@ -360,27 +597,39 @@ func (r *Runner) acquire(ctx context.Context, p *project, mode, commit string) (
 			default:
 			}
 		}
-		if len(free) > 0 {
-			score := func(s *slot) int {
-				n := 0
-				if s.dev.alive() {
-					n += 4
-					if s.mode == mode {
-						n += 2
-					}
-					if s.commit == commit {
-						n++
-					}
+		score := func(s *slot) int {
+			n := 0
+			if s.dev.alive() {
+				n += 4
+				if s.mode == w.Mode {
+					n += 2
 				}
-				return n
+				if s.commit == w.BaseCommit {
+					n++
+				}
 			}
-			best := slices.MaxFunc(free, func(a, b *slot) int { return cmp.Compare(score(a), score(b)) })
+			return n
+		}
+		var best *slot
+		if len(free) > 0 {
+			best = slices.MaxFunc(free, func(a, b *slot) int { return cmp.Compare(score(a), score(b)) })
+			if !best.dev.alive() && slices.ContainsFunc(p.slots, func(o *slot) bool {
+				return !slices.Contains(free, o) && (o.warming.Load() || o.up.Load())
+			}) {
+				best = nil // wait for the slot that is up or coming up
+			}
+		}
+		if best != nil {
 			for _, s := range free {
 				if s != best {
 					<-s.lock
 				}
 			}
 			return best, nil
+		}
+		for _, s := range free {
+			r.cfg.Logf("screens: %s slot %d is cold while another is busy; warming it", p.name, s.index)
+			r.warmSlot(s, spec, w.Version, w.BaseCommit, w.Mode)
 		}
 		select {
 		case <-ctx.Done():
@@ -571,9 +820,7 @@ func (r *Runner) ensureDev(ctx context.Context, s *slot, spec api.ScreensSpec, v
 	if h := installHash(s.dir, spec); h != s.installed {
 		if spec.InstallCmd != "" {
 			start := time.Now()
-			s.dev.stop()
-			s.story.stop()
-			s.dev, s.story = nil, nil
+			s.stopServers()
 			if out, err := r.run(ctx, web, r.env(spec, mode, 0), spec.InstallCmd); err != nil {
 				return fmt.Errorf("install_cmd: %w\n%s", err, tailOf(out, 20))
 			}
@@ -586,16 +833,23 @@ func (r *Runner) ensureDev(ctx context.Context, s *slot, spec api.ScreensSpec, v
 	if !restart {
 		return nil
 	}
-	s.dev.stop()
-	s.story.stop()
-	s.dev, s.story = nil, nil
+	s.stopServers()
 	dev, err := r.start(ctx, s, web, spec.DevCmd, r.env(spec, mode, 0), spec.HealthPath, "dev")
 	if err != nil {
 		return err
 	}
 	s.dev, s.version, s.mode = dev, version, mode
+	s.up.Store(true)
 	s.saveState()
 	return nil
+}
+
+// stopServers stops s's dev and story servers (the caller holds s).
+func (s *slot) stopServers() {
+	s.up.Store(false)
+	s.dev.stop()
+	s.story.stop()
+	s.dev, s.story = nil, nil
 }
 
 // ensureStory starts the story server when it is not up.
@@ -678,7 +932,9 @@ func (r *Runner) start(ctx context.Context, s *slot, dir, command string, env []
 	}()
 	start := time.Now()
 	url := "http://127.0.0.1:" + strconv.Itoa(port) + health
-	hc := &http.Client{Timeout: 5 * time.Second}
+	// No timeout per request: a dev server's first answer is its first compile, minutes for a
+	// large app on a busy machine, and a request given up and sent again starts that over.
+	hc := &http.Client{}
 	hctx, cancel := context.WithTimeout(ctx, r.cfg.Health)
 	defer cancel()
 	for {
@@ -698,6 +954,10 @@ func (r *Runner) start(ctx context.Context, s *slot, dir, command string, env []
 		case <-hctx.Done():
 			sv.stop()
 			b, _ := os.ReadFile(logPath)
+			if ctx.Err() != nil { // the run (or the runner) stopped waiting, not the health timeout
+				return nil, fmt.Errorf("stopped waiting for the %s server to answer %s after %s: %w:\n%s", what, health,
+					time.Since(start).Round(100*time.Millisecond), context.Cause(ctx), tailOf(b, 20))
+			}
 			return nil, fmt.Errorf("the %s server did not answer %s within %s:\n%s", what, health, r.cfg.Health, tailOf(b, 20))
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -797,7 +1057,7 @@ func (r *Runner) shoot(ctx context.Context, s *slot, spec api.ScreensSpec, w api
 		vars := screens.Vars{State: t.State, Theme: t.Theme, DB: db}
 		shotSpec := cdp.Shot{URL: screens.PageURL(base, spec, t, vars), Width: t.Viewport.Width, Height: t.Viewport.Height,
 			Mobile: t.Device == api.DeviceMobile, Dark: t.Theme == api.ThemeDark, Headers: screens.Headers(spec, vars),
-			WaitFor: spec.WaitFor, Flow: w.Flow}
+			WaitFor: spec.WaitFor, Flow: w.Flow, Ready: readyOf(spec)}
 		if spec.AuthSeed != "" {
 			shotSpec.AuthSeed = base + spec.AuthSeed
 		}
@@ -821,6 +1081,15 @@ func (r *Runner) shoot(ctx context.Context, s *slot, spec api.ScreensSpec, w api
 			}
 			pics[t.Index] = png
 			load, shot = max(load, tm.Load), max(shot, tm.Capture)
+			again := ""
+			if tm.Reopened {
+				again = ", opened again"
+			}
+			if tm.Retaken > 0 {
+				again += fmt.Sprintf(", taken again %d×", tm.Retaken)
+			}
+			r.cfg.Logf("screens: %s slot %d: %s: load %s (ready wait %s%s), capture %s", s.project.name, s.index, t.Path,
+				tm.Load.Round(10*time.Millisecond), tm.Ready.Round(10*time.Millisecond), again, tm.Capture.Round(10*time.Millisecond))
 		}()
 	}
 	wg.Wait()

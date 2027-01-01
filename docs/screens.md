@@ -63,15 +63,19 @@ screens:
 | `dev_cmd` | starts the dev server that stays up in each slot; `{port}` (also `$PORT`) is its port on 127.0.0.1. Required |
 | `web_dir` | where the commands run, relative to the repository (default `.`) |
 | `install_cmd`, `install_on` | installs dependencies when a slot is made and whenever an `install_on` file changes (default: `package.json` and the usual lockfiles, at the root and in `web_dir`); the dev server then restarts |
-| `health_path` | fetched until it answers below 500 (default `/`) |
+| `health_path` | fetched until it answers below 500, for up to 5 minutes (default `/`). A request is not given up while the dev server compiles its first answer |
 | `storybook_cmd`, `story_path` | a story server, started when a story is first asked for; `story_path` defaults to `/iframe.html?id={story}&viewMode=story` |
 | `auth_seed` | a path opened in each capture's context before the page, to set the cookies a signed-in page needs |
 | `env`, `fixture_env` | set on the servers; `fixture_env` in `fixtures` mode only |
 | `db_template`, `db_paths` | `db` mode: each run gets `CREATE DATABASE job_scr_… TEMPLATE <db_template>` on the machine's Postgres, dropped after it. `PITLANE_SCREENS_POSTGRES` on the server is the DSN, and the database's name comes in a header. `auto` picks `db` when the patch touches a `db_paths` glob |
 | `headers`, `query` | sent with every request of a capture; `{state}`, `{theme}` and `{db}` are replaced. Default headers: `X-Pitlane-Screen-State`, `X-Pitlane-Screen-Theme` and, in `db` mode, `X-Pitlane-Screen-Db` |
-| `wait_for`, `settle_ms` | a CSS selector to wait for before the capture; milliseconds to wait after writing a patch (default 200) |
+| `ready_selector`, `wait_for` | CSS selectors that must match an element before the capture (e.g. the loaded sidebar) |
+| `loading_selector` | what the page shows while it loads: no visible element may match it at the capture. Default: `[aria-busy="true"]`, `[data-loading]` (unless `"false"`), `[class*="animate-pulse"]` skeletons (also `motion-safe:animate-pulse`) and `[role="progressbar"]` without `aria-valuenow`. Setting it replaces the default |
+| `ready_timeout_ms` | how long a page may take to become ready (default 15000, at most 60000) |
+| `prime_routes` | routes each slot opens once its dev server is up, so their modules are compiled before a capture needs them; the routes captured lately are primed too (at most 16) |
+| `settle_ms` | milliseconds to wait after writing a patch (default 200) |
 
-A capture waits for the page's load event, for Chrome's network idle (no request open for 500 ms, WebSockets aside), for fonts, for `wait_for` and for two frames. Animations and transitions are off, and `prefers-reduced-motion` is set.
+A capture waits for the page's load event, for Chrome's network idle (no request open for 500 ms, WebSockets aside), for fonts, then until the page is **ready**: the ready selectors match and no loading marker is visible. When a marker was visible, the capture also waits until the page has shown none for 250 ms and no request has been open for 300 ms since. Then it waits two frames and takes the screenshot, which draws a fresh frame. Right after it, the ready check runs again: a page whose loading markers came back in between (a refetch) is waited for and taken again, at most twice. A page that is not ready within `ready_timeout_ms` is opened again. If it is still not ready, its picture fails with what was still loading, for example `the page was not ready within 15s, nor within 15s after opening it again: still loading: 2 visible elements div.bg-accent.motion-safe:animate-pulse ([class*="animate-pulse"])`. The command then exits 1. A placeholder picture is never returned as a success. Animations and transitions are off, and `prefers-reduced-motion` is set.
 
 The servers run with `PITLANE_SCREENS=1`, `PITLANE_SCREENS_MODE` (`fixtures` or `db`), `PORT` and a short list of the agent's variables (`PATH`, `HOME`, `USER`, `LANG`, `TZ`, `TMPDIR` and a few more), plus `screens_env` and the spec's. The agent's token and runtime settings are not passed.
 
@@ -98,7 +102,9 @@ screens_env:                # added to every slot command (e.g. the toolchain's 
   PATH: /home/screens/.bun/bin:/usr/local/bin:/usr/bin:/bin
 ```
 
-Alternatively, pass `pitlane agent --screens-slots 2`. Restart the agent after changing it. The agent log then shows `screens: taking screens runs, 2 slots per project`. The first request for a project answers `screens_warming` and queues a warm-up: the slots are made and installed, and their dev servers started. Later requests take a second or two per picture.
+Alternatively, pass `pitlane agent --screens-slots 2`. Restart the agent after changing it. The agent log then shows `screens: taking screens runs, 2 slots per project`. The first request for a project answers `screens_warming` and queues a warm-up. Every slot is then made and installed, and its dev server started, in the background and one slot after another: on a busy machine two dev servers compiling at once each take twice as long, and the first slot up is what lets captures start. The warm-up has no deadline from the request: each slot gets 5 minutes for its dev server to answer, and 3 tries. A slot counts as warm once its dev server answers and its prime routes are open. Later requests take a second or two per picture.
+
+The machine remembers each project's last spec, commit and captured routes (`projects/<project>/known.json`). When the agent starts, every slot of those projects is warmed the same way, without waiting for a request. A capture that finds only cold slots free while another slot is up or warming waits for that slot. It does not start a dev server itself; the cold slot is warmed meanwhile.
 
 Slots live in `<work_dir>/screens/projects/<project>/`: a bare mirror, plus `slot-N` worktrees with their own dependencies. Budget the disk for `screens_slots` copies of the project's `node_modules`. Dev server logs go to `slot-N-dev.log` beside them.
 
