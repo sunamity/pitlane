@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pitlane — CI that keeps up with your coding agents.</title>
+    <meta
+      name="description"
+      content="Pitlane is a self-hosted test runner for coding agents. Run checks on machines you already own and add cloud workers for peak demand."
+    />
+    <link rel="canonical" href="https://usepitlane.dev/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/style.css" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Pitlane" />
+    <meta property="og:url" content="https://usepitlane.dev/" />
+    <meta property="og:title" content="Pitlane — CI that keeps up with your coding agents." />
+    <meta
+      property="og:description"
+      content="Pitlane is a self-hosted test runner for coding agents. Run checks on machines you already own and add cloud workers for peak demand."
+    />
+    <meta property="og:image" content="https://usepitlane.dev/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Pitlane — CI that keeps up with your coding agents. A plus sign marks optional cloud capacity alongside your machines."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body id="top">
+    <header class="wrap">
+      <a href="#top" class="brand"><img width="36" height="36" src="/favicon.svg" alt="" />Pitlane</a>
+      <nav aria-label="Main">
+        <a href="#how">How it works</a><a href="#machines">Machines</a
+        ><a href="https://github.com/sunamity/pitlane/blob/main/docs/operations.md"
+          >Docs
+          <svg
+            class="ext"
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+          >
+            <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+        ></a>
+      </nav>
+      <a class="git" href="https://github.com/sunamity/pitlane"
+        >GitHub
+        <svg
+          class="ext"
+          aria-hidden="true"
+          width="18"
+          height="18"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+        >
+          <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+      ></a>
+      <a class="btn" href="#start"
+        >Get started
+        <svg
+          aria-hidden="true"
+          width="18"
+          height="18"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+        >
+          <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+      ></a>
+    </header>
+    <main>
+      <section class="hero wrap">
+        <div class="label">Self-hosted test runner</div>
+        <h1>CI that keeps up with <em>your coding agents.</em></h1>
+        <div>
+          <p>
+            Agents write code faster than CI can check it. Pitlane runs tests on machines you already
+            own, with optional cloud workers for peak demand.
+          </p>
+          <div class="calls">
+            <a class="btn" href="#start"
+              >Get started
+              <svg
+                aria-hidden="true"
+                width="18"
+                height="18"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+              >
+                <path d="M2 10h15m-6-6 6 6-6 6" /></svg></a
+            ><a class="secondary" href="https://github.com/sunamity/pitlane/blob/main/docs/operations.md"
+              >Read the docs
+              <svg
+                class="ext"
+                aria-hidden="true"
+                width="18"
+                height="18"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+              >
+                <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+            ></a>
+          </div>
+        </div>
+        <img
+          class="hardware"
+          src="/machines.svg"
+          width="660"
+          height="540"
+          alt="Pitlane connects a Linux server, a Mac and a Windows PC running WSL2. A dashed cable leads to optional cloud capacity."
+        />
+      </section>
+      <section class="workflow wrap" id="how">
+        <h2>How it works</h2>
+        <div class="steps">
+          <article>
+            <div class="index">
+              <svg
+                aria-hidden="true"
+                width="46"
+                height="46"
+                viewBox="0 0 48 48"
+                stroke="currentColor"
+                fill="none"
+                stroke-width="1.85"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              >
+                <rect x="4" y="7" width="40" height="34" rx="4" />
+                <path d="M4 15h40M10 11h.2m4 0h.2" />
+                <path stroke="#f55c19" d="m13 22 6 6-6 6m11 0h10" /></svg
+              ><span>/ 01</span>
+            </div>
+            <h3>Send a check</h3>
+            <p>
+              Run <code>pitlane run</code> from your checkout or let an agent call
+              <code>jobs_run</code> over MCP. Both include uncommitted changes.
+            </p>
+          </article>
+          <article>
+            <div class="index">
+              <svg
+                aria-hidden="true"
+                width="46"
+                height="46"
+                viewBox="0 0 48 48"
+                stroke="currentColor"
+                fill="none"
+                stroke-width="1.85"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              >
+                <path d="M4 24 24 35 44 24M4 32l20 11 20-11" />
+                <path stroke="#f55c19" d="M4 16 24 5l20 11-20 11Z" /></svg
+              ><span>/ 02</span>
+            </div>
+            <h3>Find room to run</h3>
+            <p>
+              Pitlane looks for a machine with enough capacity. The machine runs your checks in a fresh
+              container using your project’s image.
+            </p>
+          </article>
+          <article>
+            <div class="index">
+              <svg
+                aria-hidden="true"
+                width="46"
+                height="46"
+                viewBox="0 0 48 48"
+                stroke="currentColor"
+                fill="none"
+                stroke-width="1.85"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              >
+                <path d="M43 22a19 19 0 1 1-8-14" />
+                <path stroke="#f55c19" d="m15 22 8 8L43 9" /></svg
+              ><span>/ 03</span>
+            </div>
+            <h3>Get the result</h3>
+            <p>
+              The CLI streams logs and returns the test exit code. Agent reports can include failing
+              tests and the log lines around an error.
+            </p>
+          </article>
+        </div>
+        <p class="review">
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+          >
+            <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+          ><span
+            ><b>Ready for review?</b> Agents can attach screenshots, videos and preview links to a pull
+            request in Pitlane and wait for your approval.</span
+          >
+        </p>
+      </section>
+      <section class="capacity" id="machines">
+        <div class="wrap">
+          <div>
+            <div class="label">Capacity</div>
+            <h2>Your hardware first.<br />Cloud for peaks.</h2>
+            <div class="hatch"></div>
+          </div>
+          <div>
+            <div class="row">
+              <svg
+                aria-hidden="true"
+                width="46"
+                height="46"
+                viewBox="0 0 48 48"
+                stroke="currentColor"
+                fill="none"
+                stroke-width="1.85"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              >
+                <rect x="4" y="6" width="40" height="15" rx="3" />
+                <rect x="4" y="27" width="40" height="15" rx="3" />
+                <path d="M11 13h8m-8 21h8M36 13h.1M36 34h.1" />
+              </svg>
+              <div>
+                <h3>Set limits for each machine</h3>
+                <p>
+                  Give each Mac or Linux server its own CPU, RAM and job limits. Pause a machine to stop
+                  new jobs. With <code>join_url</code> configured, you can also send a Windows user a
+                  join link. The PowerShell installer runs the Linux agent in WSL2.
+                </p>
+              </div>
+            </div>
+            <div class="row">
+              <svg
+                aria-hidden="true"
+                width="46"
+                height="46"
+                viewBox="0 0 48 48"
+                stroke="currentColor"
+                fill="none"
+                stroke-width="1.85"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              >
+                <path
+                  d="M14 37a10 10 0 0 1-2-20 13 13 0 0 1 25 3 8.5 8.5 0 0 1-1 17ZM24 19v12m-6-6h12"
+                />
+              </svg>
+              <div>
+                <h3>Turn on overflow when you need it</h3>
+                <p>
+                  Cloud workers are off by default. Pitlane can start a Ubicloud worker if the predicted
+                  wait exceeds your limit or no machine of yours can run the job. It favors the
+                  lowest-cost size that fits and deletes idle workers. You can cap workers and vCPUs.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="wrap setup" id="start">
+        <div>
+          <div class="label">Get started</div>
+          <h2>Add your first machine.</h2>
+          <p>
+            Follow the
+            <a
+              href="https://github.com/sunamity/pitlane/blob/main/docs/operations.md#1-install-the-server"
+              >Linux server guide
+              <svg
+                class="ext"
+                aria-hidden="true"
+                width="18"
+                height="18"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+              >
+                <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+            ></a>
+            to install and configure Pitlane. Fetch the installer files on the server, then run the
+            invite command as an admin.
+          </p>
+          <p>
+            On the new machine, use the exact command from your invite. It includes your server address,
+            a one-time join code and any required certificate pin.
+          </p>
+          <p>
+            For the examples here, set <code>SERVER</code> to your own server’s full HTTPS URL without a
+            trailing slash and <code>JOIN_CODE</code> to your invite code. These examples assume a
+            publicly trusted certificate.
+          </p>
+          <a class="more" href="https://github.com/sunamity/pitlane#quickstart"
+            >Set up a project and run a test
+            <svg
+              aria-hidden="true"
+              width="18"
+              height="18"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+            >
+              <path d="M2 10h15m-6-6 6 6-6 6" /></svg
+          ></a>
+        </div>
+        <div class="commands">
+          <div>
+            <span>On the server</span>
+            <pre><code>sudo GH_TOKEN="$(gh auth token)" \
+  pitlane release fetch</code></pre>
+          </div>
+          <div>
+            <span>In the admin CLI</span>
+            <pre><code>pitlane machine invite</code></pre>
+          </div>
+          <div>
+            <span>Install and join · macOS or Linux</span>
+            <pre><code>curl -fsSL \
+  "$SERVER/install.sh" | \
+  PITLANE_JOIN_CODE="$JOIN_CODE" \
+  sh -s -- \
+  --server "$SERVER"</code></pre>
+          </div>
+          <div>
+            <span>Already installed? Join this way instead</span>
+            <pre><code>PITLANE_JOIN_CODE="$JOIN_CODE" \
+  pitlane machine join \
+  --server "$SERVER"</code></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a href="#top" class="brand"><img width="36" height="36" src="/favicon.svg" alt="" />Pitlane</a
+      ><a href="https://github.com/sunamity/pitlane/blob/main/docs/operations.md">Docs</a
+      ><a href="https://github.com/sunamity/pitlane/blob/main/docs/mcp.md">MCP</a
+      ><a href="https://github.com/sunamity/pitlane">GitHub</a
+      ><a href="https://github.com/sunamity/pitlane/blob/main/LICENSE">FSL-1.1-MIT</a>
+    </footer>
+  </body>
+</html>
