@@ -45,7 +45,7 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	// Its container runtime stopped working or works again.
 	sick := (had && sickOf(prev, now) != "") != (h.RuntimeError != "")
 	wake := owner || disk || sick || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h) ||
-		quieter(store.SchedSettings(set).QuietExtra, name, prev, had, h, now) && s.queuedHasClass(org, set.QuietExtra.Class)
+		quieter(set.QuietExtra, name, prev, had, h, now) && s.queuedHasClass(org, set.QuietExtra.Class)
 	if owner || disk || sick {
 		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
 	}
@@ -182,7 +182,7 @@ func (s *Store) queuedMayUse(org string, h api.HostStats) bool {
 // quieter reports whether next may let a quiet extra start on machine name that prev held back:
 // q names the machine, next is quiet (load1 below the threshold, memory known), and prev was
 // not (missing, stale, loaded or without memory) or next has hostWake more available.
-func quieter(q *sched.QuietExtra, name string, prev api.HostStats, had bool, next api.HostStats, now time.Time) bool {
+func quieter(q *api.QuietExtra, name string, prev api.HostStats, had bool, next api.HostStats, now time.Time) bool {
 	if q == nil || !slices.Contains(q.Machines, name) || !quiet(q, next, now) {
 		return false
 	}
@@ -190,7 +190,7 @@ func quieter(q *sched.QuietExtra, name string, prev api.HostStats, had bool, nex
 }
 
 // quiet is whether h is a fresh sample with the host's memory and its load1 below q's threshold.
-func quiet(q *sched.QuietExtra, h api.HostStats, now time.Time) bool {
+func quiet(q *api.QuietExtra, h api.HostStats, now time.Time) bool {
 	_, mem := h.MemAvailable()
 	return mem && h.Load1 != nil && *h.Load1 < q.Load1Below && now.Sub(h.SampledAt) < api.HostStatsStale
 }
@@ -225,27 +225,30 @@ func (s *Store) hostStats(org, name string, now time.Time) *api.HostStats {
 	return &h
 }
 
-// hostMem is, per machine of the org with a fresh sample that knows it, the memory its host has
-// available (what the scheduler's HostMem takes) and its load1 when the sample has it
-// (HostLoad1), and the earliest time one of them goes stale.
-func (s *Store) hostMem(org string, now time.Time) (map[string]int64, map[string]float64, time.Time) {
+// hostMem is what a fresh host sample that knows its memory gives the scheduler: the memory
+// available (HostMem) and the load1, nil if the sample has none (HostLoad1).
+type hostMem struct {
+	avail int64
+	load1 *float64
+}
+
+// hostMem is, per machine of the org with a fresh sample that knows its memory, what it gives the
+// scheduler, and the earliest time one of them goes stale.
+func (s *Store) hostMem(org string, now time.Time) (map[string]hostMem, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out, load := map[string]int64{}, map[string]float64{}
+	out := map[string]hostMem{}
 	var stale time.Time
 	for name, h := range s.host[org] {
 		if now.Sub(h.SampledAt) >= api.HostStatsStale {
 			continue
 		}
 		if avail, ok := h.MemAvailable(); ok {
-			out[name] = avail
-			if h.Load1 != nil {
-				load[name] = *h.Load1
-			}
+			out[name] = hostMem{avail, h.Load1}
 			stale = earliest(stale, h.SampledAt.Add(api.HostStatsStale))
 		}
 	}
-	return out, load, stale
+	return out, stale
 }
 
 // ownerAway is the machines whose owner does not let them take jobs now, as their fresh samples

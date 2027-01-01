@@ -99,7 +99,7 @@ func (s *State) NeedsRoom(id string) bool {
 		return false
 	}
 	j := s.order[i]
-	return s.classOpen(j) && !s.fitsSomewhere(j)
+	return s.classOpen(j.Class) && !s.fitsSomewhere(j)
 }
 
 // roomSoonest is the earliest time some machine is predicted to have room for j (its shadow

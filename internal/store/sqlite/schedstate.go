@@ -138,9 +138,9 @@ func (t *txn) schedState(ctx context.Context, org string, seen map[string]seenRo
 	// A disk sample going stale lets its machine take jobs again.
 	h.disk, hostStale = t.s.diskShort(org, t.now, b.set.MinFreeDisk)
 	hostStale = earliest(hostStale, b.quarantineEnds(t.now)) // a quarantine's trial is due then
-	if b.set.HostMemory || b.set.QuietExtra != nil {
+	if b.set.ReadsHost() {
 		var memStale time.Time
-		if h.avail, h.load, memStale = t.s.hostMem(org, t.now); len(h.avail) > 0 {
+		if h.mem, memStale = t.s.hostMem(org, t.now); len(h.mem) > 0 {
 			// Heartbeats change it without a scheduling change, so the cached inputs have it old.
 			if h.memNow, err = runningMemNow(ctx, t, org); err != nil {
 				return nil, nil, time.Time{}, err
@@ -178,11 +178,10 @@ func (s *Store) activeHolds(org string, holds map[string]store.ReleaseHold, view
 }
 
 // hostInput is what the hosts' samples add to a decision: per machine with a fresh sample, the
-// memory its host has available and its load (with the memory only), and what each running job
-// uses now (fresh, by job id).
+// memory its host has available and its load, and what each running job uses now (fresh, by job
+// id).
 type hostInput struct {
-	avail  map[string]int64
-	load   map[string]float64
+	mem    map[string]hostMem
 	memNow map[string]int64
 	away   map[string]bool            // the owner does not let it take jobs now
 	disk   map[string]sched.DiskShort // its disk for jobs is below min_free_disk
@@ -201,14 +200,11 @@ func (h hostInput) apply(m *sched.Machine) {
 	if why := h.sick[m.Name]; why != "" && m.Online {
 		m.Online, m.Held = false, m.Name+" is unhealthy: "+why
 	}
-	avail, ok := h.avail[m.Name]
+	hm, ok := h.mem[m.Name]
 	if !ok {
 		return
 	}
-	m.HostMem = &avail
-	if l, ok := h.load[m.Name]; ok {
-		m.HostLoad1 = &l
-	}
+	m.HostMem, m.HostLoad1 = &hm.avail, hm.load1
 	m.Running = slices.Clone(m.Running) // the cached one is shared
 	for i := range m.Running {
 		if n, ok := h.memNow[m.Running[i].ID]; ok {

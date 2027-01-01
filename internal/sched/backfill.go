@@ -171,7 +171,7 @@ func (s *State) computeShadow() *Shadow {
 	if s.Policy.Backfill {
 		used, rel := s.current()
 		for _, j := range s.order {
-			if !s.classOpen(j) || s.fitsSomewhere(j) {
+			if !s.classOpen(j.Class) || s.fitsSomewhere(j) {
 				continue
 			}
 			k, at, extra, able := s.soonest(j, used, rel)
@@ -220,7 +220,7 @@ func (s *State) reservation() *Shadow {
 		return nil
 	}
 	for _, j := range s.order {
-		if j.Queued.IsZero() || s.Now.Sub(j.Queued) < after || !s.classOpen(j) {
+		if j.Queued.IsZero() || s.Now.Sub(j.Queued) < after || !s.classOpen(j.Class) {
 			continue
 		}
 		if s.fitsSomewhere(j) {

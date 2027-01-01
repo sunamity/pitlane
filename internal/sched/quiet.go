@@ -32,12 +32,7 @@ func (s *State) quietExtra(m *Machine, j Job) (ok bool, why string) {
 	if q == nil || j.Class == "" || j.Class != q.Class || m.Provisioned || !slices.Contains(q.Machines, m.Name) {
 		return false, ""
 	}
-	running := 0
-	for _, r := range m.Running {
-		if r.Class == j.Class {
-			running++
-		}
-	}
+	running := m.classRunning(j.Class)
 	limit, limited := s.limitsOn(m)[j.Class]
 	if !limited || limit <= 0 || running < limit {
 		return false, ""
@@ -60,15 +55,10 @@ func (s *State) quietExtra(m *Machine, j Job) (ok bool, why string) {
 	return true, ""
 }
 
-// quietStarts reports whether some online machine takes j now as a quiet extra.
+// quietStarts reports whether some online machine takes j now as a quiet extra, for a job whose
+// class is at its limit everywhere (so only an extra lets it fit).
 func (s *State) quietStarts(j Job) bool {
-	if s.Policy.QuietExtra == nil {
-		return false
-	}
-	return s.anyOnline(func(m *Machine) bool {
-		ok, _ := s.quietExtra(m, j)
-		return ok && s.fits(m, j)
-	})
+	return s.Policy.QuietExtra != nil && s.fitsSomewhere(j)
 }
 
 // quietWhy is why no machine takes j now as a quiet extra, for a job whose class is at its

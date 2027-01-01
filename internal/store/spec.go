@@ -959,6 +959,10 @@ type Sched struct {
 	MinFreeDisk       int64         // bytes; 0: off
 }
 
+// ReadsHost reports whether decisions read the hosts' memory samples (respect_host_memory or
+// quiet_extra).
+func (s Sched) ReadsHost() bool { return s.HostMemory || s.QuietExtra != nil }
+
 // Learning reports whether costs are learned from measured runs.
 func (s Sched) Learning() bool { return s.ProfileWindow > 0 }
 

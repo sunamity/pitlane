@@ -517,16 +517,10 @@ func (s *State) Overflow() map[string]time.Duration {
 }
 
 // classOpen reports whether j's class may start on some machine that could take it: no limit
-// anywhere, a machine below its limit, or a machine that takes j now as a quiet extra. A limit
-// of 0 in Policy.Limits holds the class entirely. A quiet extra opens the class only where j
-// fits now: a job that waits for one is no backfill head, reserves nothing and preempts nothing,
-// as when the class is at its limit everywhere.
-func (s *State) classOpen(j Job) bool {
-	return s.classOpenAnywhere(j.Class) || s.quietStarts(j)
-}
-
-// classOpenAnywhere is classOpen by the class limits alone.
-func (s *State) classOpenAnywhere(class string) bool {
+// anywhere, or a machine below its limit. A limit of 0 in Policy.Limits holds the class entirely.
+// A quiet extra does not open it: a job that waits for one is no backfill head, reserves nothing
+// and preempts nothing, as when the class is at its limit everywhere.
+func (s *State) classOpen(class string) bool {
 	if class == "" {
 		return true
 	}
@@ -547,13 +541,18 @@ func (s *State) classOpenAnywhere(class string) bool {
 
 // classOpenOn reports whether one more job of class may start on m: class limits apply per machine.
 func (s *State) classOpenOn(m *Machine, class string) bool {
-	running := 0
+	return ClassOpen(class, m.classRunning(class), s.limitsOn(m))
+}
+
+// classRunning is how many jobs of class m runs.
+func (m *Machine) classRunning(class string) int {
+	n := 0
 	for _, r := range m.Running {
 		if r.Class == class {
-			running++
+			n++
 		}
 	}
-	return ClassOpen(class, running, s.limitsOn(m))
+	return n
 }
 
 // classRoomOn reports whether one more job j may start on m by its class: below the limit, or as
