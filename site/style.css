@@ -327,8 +327,8 @@ header {
 .hero {
   display: grid;
   grid-template-columns: 48% 52%;
-  align-items: center;
-  padding: 76px 0 84px;
+  align-items: start;
+  padding: 65px 0 42px;
 }
 .label:before {
   content: "";
@@ -339,10 +339,13 @@ header {
   margin-left: 3px;
 }
 .hero .label {
+  grid-column: 1 / -1;
   margin-bottom: 29px;
 }
 h1 {
-  font-size: min(5.62vw, 79px);
+  grid-column: 1 / -1;
+  font-size: min(5vw, 70px);
+  text-wrap: balance;
   line-height: 1.025;
   font-weight: 625;
   letter-spacing: -0.079em;
@@ -356,13 +359,14 @@ h1 em {
   letter-spacing: -0.027em;
   line-height: 1.53;
   max-width: 480px;
-  margin: 26px 0 33px;
+  margin: min(5.3vw, 76px) 0 33px;
+  text-wrap: balance;
 }
 .hardware {
   display: block;
   height: auto;
-  width: 106%;
-  margin-left: -1%;
+  width: 85%;
+  margin: 40px auto 0;
 }
 .calls .btn {
   background: var(--accent);
@@ -507,15 +511,15 @@ article code {
   .hero {
     grid-template-columns: 1fr;
     padding: 55px 0 39px;
-    gap: 32px;
   }
   .hardware {
     width: 100%;
-    margin: 0 auto;
+    margin: 32px auto 0;
     max-width: 550px;
   }
   h1 {
-    font-size: min(12.1vw, 76px);
+    font-size: min(10vw, 76px);
+    line-height: 1.08;
   }
   .hero .label {
     margin-bottom: 23px;
