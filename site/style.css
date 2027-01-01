@@ -344,11 +344,11 @@ header {
 }
 h1 {
   grid-column: 1 / -1;
-  font-size: min(5vw, 70px);
+  font-size: min(4.45vw, 62px);
   text-wrap: balance;
   line-height: 1.025;
   font-weight: 625;
-  letter-spacing: -0.079em;
+  letter-spacing: -0.02em;
 }
 h1 em {
   color: var(--accent);
@@ -518,7 +518,7 @@ article code {
     max-width: 550px;
   }
   h1 {
-    font-size: min(10vw, 76px);
+    font-size: min(8.9vw, 68px);
     line-height: 1.08;
   }
   .hero .label {
