@@ -213,6 +213,20 @@ func (r *Runner) Warm() []api.ScreensWarm {
 	return out
 }
 
+// Warming reports whether a slot of any project is being warmed.
+func (r *Runner) Warming() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.projects {
+		for _, s := range p.slots {
+			if s.warming.Load() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Postgres reports whether db mode is possible here.
 func (r *Runner) Postgres() bool { return r.cfg.Postgres != "" }
 
