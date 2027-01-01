@@ -70,10 +70,11 @@ func (a *App) checkoutBranch(ctx context.Context) string {
 }
 
 func (a *App) cmdAttach(ctx context.Context, args []string) int {
-	cf := a.newFlags("attach", "--project P (--pr N | --branch B) (--image FILE | --video FILE | --preview-url URL)... [--variant light|dark] [--role before|after] [--caption TEXT]")
+	cf := a.newFlags("attach", "--project P (--pr N | --branch B) (--image FILE | --video FILE | --preview-url URL | --artifact ID)... [--variant light|dark] [--role before|after] [--caption TEXT]")
 	sf := addSubjectFlags(cf)
-	var images, videos, previews multi
+	var images, videos, previews, artifacts multi
 	cf.Var(&images, "image", "a screenshot (png, jpeg, webp or gif); repeat for several")
+	cf.Var(&artifacts, "artifact", "a screenshot `pitlane screens` stored (art_...), without downloading it; repeat for several")
 	cf.Var(&videos, "video", "a video (mp4 or webm); repeat for several")
 	cf.Var(&previews, "preview-url", "an https link to a running preview; repeat for several")
 	variant := cf.String("variant", "", "light or dark: the theme the screenshots show")
@@ -82,8 +83,8 @@ func (a *App) cmdAttach(ctx context.Context, args []string) int {
 	if _, code, ok := a.parseExact(cf, args, 0); !ok {
 		return code
 	}
-	if len(images.vals)+len(videos.vals)+len(previews.vals) == 0 {
-		return a.usageErr(cf, "give --image, --video or --preview-url")
+	if len(images.vals)+len(videos.vals)+len(previews.vals)+len(artifacts.vals) == 0 {
+		return a.usageErr(cf, "give --image, --video, --preview-url or --artifact")
 	}
 	c, err := a.client(cf.c)
 	if err != nil {
@@ -106,15 +107,20 @@ func (a *App) cmdAttach(ctx context.Context, args []string) int {
 	for _, g := range []struct {
 		kind string
 		vals []string
-	}{{api.AttachImage, images.vals}, {api.AttachVideo, videos.vals}, {api.AttachPreview, previews.vals}} {
+	}{{api.AttachImage, images.vals}, {api.AttachVideo, videos.vals}, {api.AttachPreview, previews.vals}, {"artifact", artifacts.vals}} {
 		for _, v := range g.vals {
 			q := meta(g.kind)
 			var at api.Attachment
 			var err error
-			if g.kind == api.AttachPreview {
+			switch g.kind {
+			case api.AttachPreview:
 				q.Set("url", v)
 				at, err = c.Attach(ctx, project, subject, q, nil)
-			} else {
+			case "artifact":
+				q.Set("kind", api.AttachImage)
+				q.Set("artifact", v)
+				at, err = c.Attach(ctx, project, subject, q, nil)
+			default:
 				at, err = c.AttachFile(ctx, project, subject, q, v)
 			}
 			if err != nil {

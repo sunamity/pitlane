@@ -104,6 +104,8 @@ type Server struct {
 
 	cloud *cloudState // cloud overflow workers (cloud.go)
 
+	screens *screensHub // screens runs waiting for or taken by screens machines (screens.go)
+
 	// cop refuses cross-origin state-changing requests authenticated by the session cookie.
 	cop *http.CrossOriginProtection
 	// csrfKey keys the CSRF tokens of people the proxy logs in (proxyCSRF).
@@ -186,7 +188,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s := &Server{opts: opts, log: opts.Logger, waiting: map[string]int{}, baseIDs: map[string]baseIDs{}, mismatched: map[string]mismatch{}, gitSlots: make(chan struct{}, gitConcurrency),
 		uploadWait: uploadSlotWait, cop: http.NewCrossOriginProtection(), joinBuckets: newBuckets(joinBurst, joinRefill, maxBuckets),
 		joinPolls: newLivePolls(maxPollsPerRequest), pollSlots: make(chan struct{}, maxJoinPolls),
-		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{},
+		attachBuckets: newBuckets(attachBurst, attachRefill, maxBuckets), screens: newScreensHub(), renderSlots: make(chan struct{}, renderConcurrency), httpClient: &http.Client{},
 		tailnetKeyBuckets: newBuckets(tailnetKeyBurst, tailnetKeyRefill, 1),
 		publicAnon:        newBuckets(publicAnonBurst, publicAnonRefill, maxBuckets), publicAuth: newBuckets(publicAuthBurst, publicAuthRefill, maxBuckets)}
 	if opts.Tailscale != nil {
@@ -308,6 +310,9 @@ func (s *Server) Run(ctx context.Context) {
 				defer pass.Done()
 				s.retainWork(ctx, time.Now())
 				s.retain(ctx, time.Now())
+				if n := s.sweepScreens(time.Now().Add(-screensRetention)); n > 0 {
+					s.log.Info("retention: removed unused screenshots", "files", n)
+				}
 				retain.Reset(retentionEvery)
 			}()
 		}

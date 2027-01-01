@@ -559,6 +559,19 @@ func (s *Server) approvalsAttach(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if id := c.r.URL.Query().Get("artifact"); id != "" {
+		// A screenshot screens.capture stored: its file is the upload.
+		f, size, err := s.openArtifact(c.org(), id)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if c.r.ContentLength > 0 || strings.HasPrefix(c.r.Header.Get("Content-Type"), "multipart/") {
+			return nil, api.E(api.CodeBadRequest, "", "send a file, a url or an artifact, not several")
+		}
+		c.r.Body, c.r.ContentLength = f, size
+		c.r.Header.Del("Content-Type")
+	}
 	return s.receiveAttachment(c, api.Attachment{Project: p.Name, Subject: subject}, nil,
 		func(ctx context.Context, a api.Attachment, lim store.AttachLimits) (api.Attachment, error) {
 			return s.store.Attach(ctx, c.org(), a, lim, only)

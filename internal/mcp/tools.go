@@ -119,7 +119,7 @@ func buildTools() []tool {
 			"round":        {"type": "integer", "description": "the round to wait on, from approvals_request (default: the current one): its decision is returned even after a new round opened"},
 		}, []string{"project", "subject"}),
 		call: approvalsWait,
-	})
+	}, screensTool)
 	return ts
 }
 

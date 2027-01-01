@@ -52,7 +52,11 @@ const (
 	CodeJoinRejected    = "join_rejected"          // an admin rejected the join request
 	CodeJoinExpired     = "join_expired"           // the join request expired or was replaced
 	CodeSuperseded      = "superseded"             // a newer long poll of the same join request took over
-	CodeInternal        = "internal"
+	// Screens.
+	CodeNoScreenWorker = "no_screen_worker" // no machine with screens_slots is online
+	CodeScreensWarming = "screens_warming"  // no slot of the project is warm yet; one is being warmed
+	CodeScreensTimeout = "screens_timeout"  // the screens machine did not answer in time
+	CodeInternal       = "internal"
 )
 
 var statusOf = map[string]int{
@@ -64,7 +68,8 @@ var statusOf = map[string]int{
 	CodeImageBuilding: 409, CodeBaseMismatch: 409,
 	CodeJoinExpired:   410,
 	CodeCommitMissing: 412, CodeTooLarge: 413, CodeUnsupportedType: 415, CodeNoCapacity: 422, CodeBusy: 429,
-	CodeInternal: 500,
+	CodeInternal:       500,
+	CodeNoScreenWorker: 503, CodeScreensWarming: 503, CodeScreensTimeout: 504,
 }
 
 // E builds an Error with the HTTP status for its code.

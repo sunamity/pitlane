@@ -31,6 +31,7 @@ Pitlane pools your laptops, workstations and build boxes. A run from any checkou
 - **Agent-native:** every operation is an MCP tool, a CLI command with `--json` and an HTTP endpoint. Jobs show which agent session asked for them. Agents get a short result: the failing tests with file and line, and the log lines around the first error.
 - **Work view:** pull requests by stage, from building to released, with checks, reviews, the latest job per scope and the next release.
 - **Approvals:** agents attach screenshots, videos and preview links. A person approves in the web UI, and the agent waits for the decision. Pending hides requests for older commits. The requester or an admin can withdraw an early request and keep its evidence. The person can mark spots on a screenshot with numbered comments; the agent gets each comment plus a copy of the screenshot with the marks drawn on, and the next round shows the old marks to check.
+- **Screens:** `pitlane screens --route /invoices` returns screenshots of your work tree in seconds, in light and dark, desktop and mobile, optionally diffed against `main`. A machine keeps warm copies of the project with its dev server running. See [Screens](docs/screens.md).
 - **Issues:** each project has its own issue tracker (`WEB-12`), with a list and a board in the web UI, the `pitlane issue` command and MCP tools for agents. A pull request that mentions an issue links to it, and merging one that says `Fixes WEB-12` closes it. Issues can block each other, and `pitlane issue ready` lists what may start. `pitlane issue import linear` brings a Linear team's issues over with their numbers. See [Issues](docs/architecture.md#12-issues).
 - **Easy machines:** one install command per machine (macOS or Linux, with Docker, OrbStack or Docker Desktop). It runs as a service. **Add machine** in the web UI (or `pitlane machine invite --prompt`) also gives a prompt to paste into a coding agent on the new machine, which checks what is missing and runs the right command.
 - **Cloud overflow:** when your machines would leave jobs waiting too long, the server starts workers at a cloud provider (Ubicloud for now), runs those jobs there and deletes the workers once idle. Off by default, with caps on workers and vCPUs; turn it on from the Machines page. See [Cloud overflow workers](docs/operations.md#cloud-overflow-workers).
@@ -107,7 +108,7 @@ Start with the `jobs_run` tool, and read [llms.txt](llms.txt).
 
 ## Docs
 
-[Architecture](docs/architecture.md) · [Operations](docs/operations.md) · [Adapters](docs/adapters.md) · [MCP](docs/mcp.md) · [macOS menu bar app](docs/macos-app.md) · `pitlane help`
+[Architecture](docs/architecture.md) · [Operations](docs/operations.md) · [Adapters](docs/adapters.md) · [MCP](docs/mcp.md) · [Screens](docs/screens.md) · [macOS menu bar app](docs/macos-app.md) · `pitlane help`
 
 ## Development
 

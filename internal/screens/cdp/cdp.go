@@ -1,0 +1,789 @@
+// Package cdp drives a headless Chrome (chrome-headless-shell, or Chrome or Chromium) over the
+// DevTools protocol on a pipe (--remote-debugging-pipe): a long-lived browser with a pool of
+// warm tabs, each in a browser context of its own, that capture pages in parallel.
+package cdp
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sunamity/pitlane/internal/screens"
+)
+
+// Candidates are the browser binaries FindChrome looks for, in order, on PATH and in the usual
+// install places.
+var Candidates = []string{"chrome-headless-shell", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"}
+
+// FindChrome returns the browser to run: path when set, else the first candidate found (also in
+// Playwright's download cache).
+func FindChrome(path string) (string, error) {
+	if path != "" {
+		if _, err := os.Stat(path); err != nil {
+			return "", fmt.Errorf("screens_chrome %s: %w", path, err)
+		}
+		return path, nil
+	}
+	for _, c := range Candidates {
+		if p, err := exec.LookPath(c); err == nil {
+			return p, nil
+		}
+	}
+	home, _ := os.UserHomeDir()
+	var globs []string
+	switch runtime.GOOS {
+	case "darwin":
+		globs = []string{"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium",
+			filepath.Join(home, "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell")}
+	default:
+		globs = []string{filepath.Join(home, ".cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell")}
+	}
+	for _, g := range globs {
+		m, _ := filepath.Glob(g)
+		if len(m) > 0 {
+			return m[len(m)-1], nil // the newest version sorts last
+		}
+	}
+	return "", errors.New("no headless Chrome found: install chrome-headless-shell (npx @puppeteer/browsers install chrome-headless-shell@stable, or npx playwright install chromium-headless-shell) or set screens_chrome")
+}
+
+// Browser is a running Chrome.
+type Browser struct {
+	cmd     *exec.Cmd
+	dataDir string
+	w       io.WriteCloser
+
+	mu      sync.Mutex
+	next    int64
+	calls   map[int64]chan reply
+	subs    map[string][]*queue // sessionID -> subscribers
+	closed  chan struct{}
+	dead    atomic.Bool
+	readErr error
+}
+
+type reply struct {
+	Result json.RawMessage
+	Err    error
+}
+
+type event struct {
+	Method string
+	Params json.RawMessage
+}
+
+type message struct {
+	ID        int64           `json:"id,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     *cdpError       `json:"error,omitempty"`
+	SessionID string          `json:"sessionId,omitempty"`
+}
+
+type cdpError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// Launch starts the browser at path with its own profile directory under tmp.
+func Launch(ctx context.Context, path, tmp string) (*Browser, error) {
+	dataDir, err := os.MkdirTemp(tmp, "chrome-")
+	if err != nil {
+		return nil, err
+	}
+	// fd 3: Chrome reads the commands; fd 4: Chrome writes the answers.
+	cmdR, cmdW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"--headless", "--remote-debugging-pipe", "--user-data-dir=" + dataDir,
+		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars", "--mute-audio",
+		"--disable-background-networking", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding", "--disable-extensions", "--disable-sync", "--disable-default-apps",
+		"--disable-component-update", "--disable-breakpad", "--disable-dev-shm-usage", "--metrics-recording-only",
+		"--force-color-profile=srgb", "--font-render-hinting=none", "--disable-features=Translate,MediaRouter,OptimizationHints",
+		"--password-store=basic", "--use-mock-keychain", "about:blank"}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		args = append(args, "--no-sandbox") // Chrome refuses to run as root with its sandbox
+	}
+	cmd := exec.Command(path, args...)
+	cmd.ExtraFiles = []*os.File{cmdR, outW}
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	screens.SetProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		os.RemoveAll(dataDir)
+		return nil, fmt.Errorf("starting %s: %w", path, err)
+	}
+	cmdR.Close()
+	outW.Close()
+	b := &Browser{cmd: cmd, dataDir: dataDir, w: cmdW, calls: map[int64]chan reply{}, subs: map[string][]*queue{}, closed: make(chan struct{})}
+	go b.read(outR)
+	go func() {
+		cmd.Wait()
+		b.dead.Store(true)
+	}()
+	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if _, err := b.Call(vctx, "", "Browser.getVersion", nil); err != nil {
+		b.Close()
+		return nil, fmt.Errorf("the browser did not answer: %w", err)
+	}
+	return b, nil
+}
+
+// Alive reports whether the browser process runs and its pipe is open.
+func (b *Browser) Alive() bool {
+	select {
+	case <-b.closed:
+		return false
+	default:
+		return !b.dead.Load()
+	}
+}
+
+func (b *Browser) read(r io.ReadCloser) {
+	defer r.Close()
+	br := bufio.NewReaderSize(r, 1<<20)
+	for {
+		raw, err := br.ReadBytes(0)
+		if err != nil {
+			b.mu.Lock()
+			b.readErr = err
+			calls := b.calls
+			b.calls = map[int64]chan reply{}
+			b.mu.Unlock()
+			for _, ch := range calls {
+				ch <- reply{Err: fmt.Errorf("browser closed: %v", err)}
+			}
+			close(b.closed)
+			return
+		}
+		var m message
+		if json.Unmarshal(raw[:len(raw)-1], &m) != nil {
+			continue
+		}
+		b.mu.Lock()
+		if m.ID != 0 {
+			ch := b.calls[m.ID]
+			delete(b.calls, m.ID)
+			b.mu.Unlock()
+			if ch != nil {
+				if m.Error != nil {
+					ch <- reply{Err: fmt.Errorf("%s (%d)", m.Error.Message, m.Error.Code)}
+				} else {
+					ch <- reply{Result: m.Result}
+				}
+			}
+			continue
+		}
+		subs := append([]*queue(nil), b.subs[m.SessionID]...)
+		b.mu.Unlock()
+		for _, q := range subs {
+			q.push(event{Method: m.Method, Params: m.Params})
+		}
+	}
+}
+
+// Call sends a command (to a session's target when session is set) and waits for its result.
+func (b *Browser) Call(ctx context.Context, session, method string, params any) (json.RawMessage, error) {
+	var raw json.RawMessage
+	if params != nil {
+		var err error
+		if raw, err = json.Marshal(params); err != nil {
+			return nil, err
+		}
+	}
+	ch := make(chan reply, 1)
+	b.mu.Lock()
+	if b.readErr != nil {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("browser closed: %v", b.readErr)
+	}
+	b.next++
+	id := b.next
+	b.calls[id] = ch
+	msg, _ := json.Marshal(message{ID: id, Method: method, Params: raw, SessionID: session})
+	_, err := b.w.Write(append(msg, 0))
+	b.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, fmt.Errorf("%s: %w", method, r.Err)
+		}
+		return r.Result, nil
+	case <-ctx.Done():
+		b.mu.Lock()
+		delete(b.calls, id)
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%s: %w", method, ctx.Err())
+	}
+}
+
+// queue holds a subscriber's events, however many come: a page's requests come as hundreds of
+// events at once, and waiting for the network to go quiet needs every one.
+type queue struct {
+	mu    sync.Mutex
+	items []event
+	ready chan struct{} // has a value while items is not empty
+}
+
+func newQueue() *queue { return &queue{ready: make(chan struct{}, 1)} }
+
+func (q *queue) push(e event) {
+	q.mu.Lock()
+	q.items = append(q.items, e)
+	q.mu.Unlock()
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+}
+
+// next waits for the next event.
+func (q *queue) next(ctx context.Context) (event, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			e := q.items[0]
+			q.items = q.items[1:]
+			if len(q.items) > 0 {
+				select {
+				case q.ready <- struct{}{}:
+				default:
+				}
+			}
+			q.mu.Unlock()
+			return e, true
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.ready:
+		case <-ctx.Done():
+			return event{}, false
+		}
+	}
+}
+
+// poll returns the next event if there is one.
+func (q *queue) poll() (event, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return event{}, false
+	}
+	e := q.items[0]
+	q.items = q.items[1:]
+	return e, true
+}
+
+func (q *queue) clear() {
+	q.mu.Lock()
+	q.items = nil
+	q.mu.Unlock()
+}
+
+func (b *Browser) subscribe(session string) (*queue, func()) {
+	q := newQueue()
+	b.mu.Lock()
+	b.subs[session] = append(b.subs[session], q)
+	b.mu.Unlock()
+	return q, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		s := b.subs[session]
+		for i, c := range s {
+			if c == q {
+				b.subs[session] = append(s[:i], s[i+1:]...)
+				break
+			}
+		}
+		if len(b.subs[session]) == 0 {
+			delete(b.subs, session)
+		}
+	}
+}
+
+// Close stops the browser and removes its profile.
+func (b *Browser) Close() {
+	b.w.Close()
+	screens.KillProcessGroup(b.cmd)
+	select {
+	case <-b.closed:
+	case <-time.After(5 * time.Second):
+	}
+	os.RemoveAll(b.dataDir)
+}
+
+// Tab is a page in a browser context of its own: cookies and storage are its own.
+type Tab struct {
+	b         *Browser
+	contextID string
+	targetID  string
+	session   string
+	events    *queue
+	unsub     func()
+	seeded    map[string]bool // origins whose auth_seed this tab opened
+	frame     string          // the main frame, once navigate ran
+}
+
+// killAnimations runs in every document before its scripts: no transitions, animations or caret,
+// so two captures of the same page are the same picture.
+const killAnimations = `(() => {
+  const css = '*,*::before,*::after{transition:none!important;animation:none!important;caret-color:transparent!important;scroll-behavior:auto!important}';
+  const add = () => { const s = document.createElement('style'); s.setAttribute('data-pitlane-screens',''); s.textContent = css; (document.head || document.documentElement).appendChild(s); };
+  if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add, { once: true });
+})();`
+
+// NewTab opens a warm tab.
+func (b *Browser) NewTab(ctx context.Context) (*Tab, error) {
+	var bc struct {
+		BrowserContextID string `json:"browserContextId"`
+	}
+	raw, err := b.Call(ctx, "", "Target.createBrowserContext", map[string]any{"disposeOnDetach": true})
+	if err != nil {
+		return nil, err
+	}
+	json.Unmarshal(raw, &bc)
+	var tg struct {
+		TargetID string `json:"targetId"`
+	}
+	if raw, err = b.Call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank", "browserContextId": bc.BrowserContextID}); err != nil {
+		return nil, err
+	}
+	json.Unmarshal(raw, &tg)
+	var at struct {
+		SessionID string `json:"sessionId"`
+	}
+	if raw, err = b.Call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": tg.TargetID, "flatten": true}); err != nil {
+		return nil, err
+	}
+	json.Unmarshal(raw, &at)
+	t := &Tab{b: b, contextID: bc.BrowserContextID, targetID: tg.TargetID, session: at.SessionID, seeded: map[string]bool{}}
+	t.events, t.unsub = b.subscribe(at.SessionID)
+	for _, c := range []struct {
+		m string
+		p any
+	}{
+		{"Page.enable", nil},
+		{"Page.setLifecycleEventsEnabled", map[string]any{"enabled": true}},
+		{"Network.enable", nil},
+		{"Runtime.enable", nil},
+		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": killAnimations}},
+	} {
+		if _, err := t.call(ctx, c.m, c.p); err != nil {
+			t.Close()
+			return nil, err
+		}
+	}
+	return t, nil
+}
+
+func (t *Tab) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return t.b.Call(ctx, t.session, method, params)
+}
+
+// Close closes the tab and its browser context.
+func (t *Tab) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t.unsub()
+	t.b.Call(ctx, "", "Target.closeTarget", map[string]any{"targetId": t.targetID})
+	t.b.Call(ctx, "", "Target.disposeBrowserContext", map[string]any{"browserContextId": t.contextID})
+}
+
+// Shot is one capture.
+type Shot struct {
+	URL     string
+	Width   int
+	Height  int
+	Mobile  bool
+	Dark    bool
+	Headers map[string]string
+	// AuthSeed is a URL to open once per tab and origin before the first capture ("" none).
+	AuthSeed string
+	WaitFor  string // CSS selector to wait for
+	Flow     string // JavaScript (async function body) run before the capture
+	Timeout  time.Duration
+}
+
+// Timings of a capture: until the page was ready, and the screenshot itself.
+type Timings struct {
+	Load, Capture time.Duration
+}
+
+// Capture opens s.URL and returns its screenshot (PNG).
+func (t *Tab) Capture(ctx context.Context, s Shot) ([]byte, Timings, error) {
+	var tm Timings
+	ctx, cancel := context.WithTimeout(ctx, cmpDur(s.Timeout, 45*time.Second))
+	defer cancel()
+	start := time.Now()
+	scheme := "light"
+	if s.Dark {
+		scheme = "dark"
+	}
+	headers := map[string]string{}
+	for k, v := range s.Headers {
+		headers[k] = v
+	}
+	setup := []struct {
+		m string
+		p any
+	}{
+		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": s.Width, "height": s.Height, "deviceScaleFactor": 1, "mobile": s.Mobile}},
+		{"Emulation.setTouchEmulationEnabled", map[string]any{"enabled": s.Mobile}},
+		{"Emulation.setEmulatedMedia", map[string]any{"media": "screen", "features": []map[string]string{
+			{"name": "prefers-color-scheme", "value": scheme}, {"name": "prefers-reduced-motion", "value": "reduce"}}}},
+		{"Network.setExtraHTTPHeaders", map[string]any{"headers": headers}},
+	}
+	for _, c := range setup {
+		if _, err := t.call(ctx, c.m, c.p); err != nil {
+			return nil, tm, err
+		}
+	}
+	if s.AuthSeed != "" {
+		origin := originOf(s.AuthSeed)
+		if !t.seeded[origin] {
+			if err := t.navigate(ctx, s.AuthSeed); err != nil {
+				return nil, tm, fmt.Errorf("auth_seed %s: %w", s.AuthSeed, err)
+			}
+			t.seeded[origin] = true
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		png, reloaded, err := t.open(ctx, s, &tm)
+		if err != nil && ctx.Err() == nil && t.frame != "" && t.restarted() {
+			reloaded, err = true, nil // a script ran into the reload ("execution context was destroyed")
+		}
+		if err != nil || !reloaded || attempt == 2 {
+			tm.Load = time.Since(start) - tm.Capture
+			return png, tm, err
+		}
+		// The dev server reloaded the page while it was taken (Vite does after a file change
+		// its watcher saw late): what it showed may be half a page, or the old code.
+	}
+}
+
+// open loads the page and takes the picture. reloaded says the page started over meanwhile.
+func (t *Tab) open(ctx context.Context, s Shot, tm *Timings) (png []byte, reloaded bool, err error) {
+	if err := t.navigate(ctx, s.URL); err != nil {
+		return nil, false, err
+	}
+	if _, err := t.eval(ctx, `document.fonts ? document.fonts.ready.then(() => true) : true`); err != nil {
+		return nil, false, err
+	}
+	if s.WaitFor != "" {
+		sel, _ := json.Marshal(s.WaitFor)
+		if _, err := t.eval(ctx, `new Promise((ok, fail) => { const t0 = Date.now(); const f = () => {
+			if (document.querySelector(`+string(sel)+`)) return ok(true);
+			if (Date.now() - t0 > 15000) return fail(new Error('wait_for: no element matches ' + `+string(sel)+` + ' after 15 s'));
+			setTimeout(f, 25); }; f(); })`); err != nil {
+			return nil, false, err
+		}
+	}
+	if s.Flow != "" {
+		if _, err := t.eval(ctx, "(async () => {\n"+s.Flow+"\n})()"); err != nil {
+			return nil, false, fmt.Errorf("flow: %w", err)
+		}
+		t.quiet(ctx, 300*time.Millisecond, 5*time.Second)
+	}
+	// Two frames, so what the last step changed is painted.
+	t.eval(ctx, `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`)
+	shotStart := time.Now()
+	raw, err := t.call(ctx, "Page.captureScreenshot", map[string]any{"format": "png", "optimizeForSpeed": true})
+	if err != nil {
+		return nil, false, err
+	}
+	var out struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, false, err
+	}
+	png, err = base64.StdEncoding.DecodeString(out.Data)
+	tm.Capture = time.Since(shotStart)
+	return png, t.restarted(), err
+}
+
+// restarted says whether a new document started in the page's frame since navigate returned.
+func (t *Tab) restarted() bool {
+	for {
+		e, ok := t.events.poll()
+		if !ok {
+			return false
+		}
+		if e.Method != "Page.lifecycleEvent" {
+			continue
+		}
+		var lc struct {
+			FrameID string `json:"frameId"`
+			Name    string `json:"name"`
+		}
+		json.Unmarshal(e.Params, &lc)
+		if lc.FrameID == t.frame && lc.Name == "init" {
+			return true
+		}
+	}
+}
+
+func cmpDur(a, b time.Duration) time.Duration {
+	if a > 0 {
+		return a
+	}
+	return b
+}
+
+func originOf(u string) string {
+	if i := strings.Index(u, "://"); i >= 0 {
+		if j := strings.IndexByte(u[i+3:], '/'); j >= 0 {
+			return u[:i+3+j]
+		}
+	}
+	return u
+}
+
+// navigate opens url and waits until it loaded and its network went idle (Chrome's own
+// networkIdle: no request open for 500 ms; WebSockets and EventSource do not count). A page the
+// dev server reloads while it loads (Vite after a file change) starts over, and its requests
+// that were cut off never report an end, which is why this is not counted from Network events.
+func (t *Tab) navigate(ctx context.Context, url string) error {
+	t.drain()
+	raw, err := t.call(ctx, "Page.navigate", map[string]any{"url": url})
+	if err != nil {
+		return err
+	}
+	var nav struct {
+		FrameID   string `json:"frameId"`
+		LoaderID  string `json:"loaderId"`
+		ErrorText string `json:"errorText"`
+	}
+	json.Unmarshal(raw, &nav)
+	if nav.ErrorText != "" {
+		return fmt.Errorf("opening %s: %s", url, nav.ErrorText)
+	}
+	t.frame = nav.FrameID
+	loaded, idle := false, false
+	var idleBy time.Time // after load, a page that keeps polling is captured as it is
+	for !loaded || !idle {
+		wait, cancel := ctx, context.CancelFunc(func() {})
+		if !idleBy.IsZero() {
+			wait, cancel = context.WithDeadline(ctx, idleBy)
+		}
+		e, ok := t.events.next(wait)
+		cancel()
+		if !ok {
+			if ctx.Err() != nil {
+				return fmt.Errorf("opening %s: not loaded: %w", url, ctx.Err())
+			}
+			return nil
+		}
+		if e.Method != "Page.lifecycleEvent" {
+			continue
+		}
+		var lc struct {
+			FrameID  string `json:"frameId"`
+			LoaderID string `json:"loaderId"`
+			Name     string `json:"name"`
+		}
+		json.Unmarshal(e.Params, &lc)
+		if lc.FrameID != nav.FrameID {
+			continue
+		}
+		switch lc.Name {
+		case "init": // a new document in the frame: a reload, or the navigation itself
+			nav.LoaderID = lc.LoaderID
+			loaded, idle = false, false
+		case "load":
+			if lc.LoaderID == nav.LoaderID || nav.LoaderID == "" {
+				loaded = true
+				if idleBy.IsZero() {
+					idleBy = time.Now().Add(10 * time.Second)
+				}
+			}
+		case "networkIdle":
+			if lc.LoaderID == nav.LoaderID || nav.LoaderID == "" {
+				idle = true
+			}
+		}
+	}
+	return nil
+}
+
+// quiet waits until no request has been open for idle (at most max): after a flow, whose
+// requests do not make lifecycle events.
+func (t *Tab) quiet(ctx context.Context, idle, max time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, max)
+	defer cancel()
+	inflight := map[string]bool{}
+	for {
+		wait, done := context.WithTimeout(ctx, idle)
+		e, ok := t.events.next(wait)
+		done()
+		switch {
+		case ok:
+			var p struct {
+				RequestID string `json:"requestId"`
+				Type      string `json:"type"`
+			}
+			json.Unmarshal(e.Params, &p)
+			switch e.Method {
+			case "Network.requestWillBeSent":
+				if p.Type != "EventSource" && p.Type != "WebSocket" {
+					inflight[p.RequestID] = true
+				}
+			case "Network.loadingFinished", "Network.loadingFailed", "Network.requestServedFromCache":
+				delete(inflight, p.RequestID)
+			}
+		case ctx.Err() != nil:
+			return
+		case len(inflight) == 0:
+			return // idle passed without a request open
+		}
+	}
+}
+
+// drain drops events of an earlier page.
+func (t *Tab) drain() { t.events.clear() }
+
+// eval runs JavaScript in the page, awaiting a promise it returns.
+func (t *Tab) eval(ctx context.Context, expr string) (json.RawMessage, error) {
+	raw, err := t.call(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "awaitPromise": true, "returnByValue": true})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Result           json.RawMessage `json:"result"`
+		ExceptionDetails *struct {
+			Text      string `json:"text"`
+			Exception *struct {
+				Description string `json:"description"`
+			} `json:"exception"`
+		} `json:"exceptionDetails"`
+	}
+	json.Unmarshal(raw, &out)
+	if d := out.ExceptionDetails; d != nil {
+		msg := d.Text
+		if d.Exception != nil && d.Exception.Description != "" {
+			msg = d.Exception.Description
+		}
+		if i := strings.IndexByte(msg, '\n'); i > 0 && len(msg) > 300 {
+			msg = msg[:i]
+		}
+		return nil, errors.New(msg)
+	}
+	return out.Result, nil
+}
+
+// Pool hands out tabs for captures, at most n at a time. Every tab has its own browser context
+// (cookies, storage, cache) and serves one capture: Put closes it and disposes of its context,
+// so nothing one capture left behind reaches another. Spare tabs are opened ahead, so a capture
+// does not wait for one.
+type Pool struct {
+	b      *Browser
+	slots  chan struct{} // one per tab in use
+	spare  chan *Tab
+	mu     sync.Mutex
+	closed bool
+	quit   chan struct{}
+	wg     sync.WaitGroup
+}
+
+// NewPool opens n spare tabs.
+func (b *Browser) NewPool(ctx context.Context, n int) (*Pool, error) {
+	p := &Pool{b: b, slots: make(chan struct{}, n), spare: make(chan *Tab, n), quit: make(chan struct{})}
+	for range n {
+		t, err := b.NewTab(ctx)
+		if err != nil {
+			p.Close()
+			return nil, err
+		}
+		p.spare <- t
+	}
+	return p, nil
+}
+
+// Get waits until fewer than n tabs are in use and returns a fresh one.
+func (p *Pool) Get(ctx context.Context) (*Tab, error) {
+	select {
+	case p.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.quit:
+		return nil, errors.New("tab pool closed")
+	}
+	select {
+	case t := <-p.spare:
+		return t, nil
+	default:
+	}
+	t, err := p.b.NewTab(ctx)
+	if err != nil {
+		<-p.slots
+		return nil, err
+	}
+	return t, nil
+}
+
+// Put closes a tab Get returned and opens a spare in its place.
+func (p *Pool) Put(t *Tab) {
+	t.Close()
+	<-p.slots
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		n, err := p.b.NewTab(ctx)
+		if err != nil {
+			return
+		}
+		select {
+		case p.spare <- n:
+		default:
+			n.Close()
+		}
+	}()
+}
+
+// Close closes the spare tabs; tabs in use are closed by their Put.
+func (p *Pool) Close() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.quit)
+	}
+	p.mu.Unlock()
+	p.wg.Wait()
+	for {
+		select {
+		case t := <-p.spare:
+			t.Close()
+		default:
+			return
+		}
+	}
+}

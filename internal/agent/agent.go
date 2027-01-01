@@ -49,12 +49,16 @@ func Main(ctx context.Context, args []string) error {
 	cfgPath := fs.String("config", DefaultConfigPath(), "agent config file")
 	grace := fs.Duration("grace", 2*time.Minute, "on shutdown, how long running jobs may finish before they are stopped")
 	once := fs.Bool("once", false, "take one job at a time and exit once the server has the result of one (a VM that builds a prepared disk)")
+	screensSlots := fs.Int("screens-slots", -1, "take screens.capture runs with this many warm slots per project (0: off; default: the config's screens_slots)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg, err := LoadConfig(*cfgPath)
 	if err != nil {
 		return err
+	}
+	if *screensSlots >= 0 {
+		cfg.ScreensSlots = *screensSlots
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("%s: %w", *cfgPath, err)
@@ -315,6 +319,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.checkAvailability() // before the first host report and lease poll
 	go a.reportHost(ctx, cmp.Or(a.hostEvery, api.HostStatsInterval))
 	go a.watchAvailability(ctx)
+	if a.cfg.ScreensSlots > 0 {
+		stopScreens, err := a.startScreens(ctx)
+		if err != nil {
+			a.logf("screens: not taking screens runs: %v", err)
+		} else {
+			defer stopScreens()
+		}
+	}
 	return a.serve(ctx, a.runJob)
 }
 
