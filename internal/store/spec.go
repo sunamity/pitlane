@@ -865,10 +865,46 @@ func NormalizeSettings(s api.Settings) (api.Settings, error) {
 			errs = append(errs, fmt.Sprintf("limit %s=%d: class must be a valid name and the limit >= 0", class, n))
 		}
 	}
+	if s.QuietExtra != nil {
+		q := *s.QuietExtra // the caller's stays as it was
+		if q.HostFreeAfter == "" {
+			q.HostFreeAfter = "0"
+		}
+		s.QuietExtra = &q
+		errs = append(errs, quietExtraErrs(q)...)
+	}
 	if len(errs) > 0 {
 		return s, api.E(api.CodeBadRequest, "settings.get", "%s", strings.Join(errs, "; "))
 	}
 	return s, nil
+}
+
+// quietExtraMax caps quiet_extra's max: a few extras on one host at most.
+const quietExtraMax = 16
+
+func quietExtraErrs(q api.QuietExtra) []string {
+	var errs []string
+	if !ValidName(q.Class) {
+		errs = append(errs, fmt.Sprintf("quiet_extra class %q must be a valid name", q.Class))
+	}
+	if len(q.Machines) == 0 {
+		errs = append(errs, "quiet_extra machines must name at least one machine")
+	}
+	for _, m := range q.Machines {
+		if !ValidName(m) {
+			errs = append(errs, fmt.Sprintf("quiet_extra machines: %q is not a machine name", m))
+		}
+	}
+	if q.Max < 2 || q.Max > quietExtraMax {
+		errs = append(errs, fmt.Sprintf("quiet_extra max %d must be 2..%d (the most of the class running on such a machine)", q.Max, quietExtraMax))
+	}
+	if !(q.Load1Below > 0) {
+		errs = append(errs, fmt.Sprintf("quiet_extra load1_below %g must be above 0", q.Load1Below))
+	}
+	if _, err := api.ParseSize(q.HostFreeAfter); err != nil {
+		errs = append(errs, fmt.Sprintf("quiet_extra host_free_after %q must be a size, e.g. 10GiB", q.HostFreeAfter))
+	}
+	return errs
 }
 
 // valid returns s normalized, or the defaults if s does not validate (stored settings always
@@ -940,6 +976,7 @@ func SchedSettings(s api.Settings) Sched {
 			PreemptAfter:  duration(n.PreemptAfter),
 			Backfill:      n.Backfill == "on",
 			HostMemory:    n.RespectHostMemory == "on",
+			QuietExtra:    quietExtra(n.QuietExtra),
 		},
 		ProfileWindow:     n.ProfileWindow,
 		MemoryHeadroom:    n.MemoryHeadroom,
@@ -947,6 +984,15 @@ func SchedSettings(s api.Settings) Sched {
 		FairHalflife:      duration(n.FairHalflife),
 		MinFreeDisk:       MinFreeDisk(n),
 	}
+}
+
+// quietExtra is the quiet_extra setting for the scheduler, nil when off.
+func quietExtra(q *api.QuietExtra) *sched.QuietExtra {
+	if q == nil {
+		return nil
+	}
+	free, _ := api.ParseSize(q.HostFreeAfter)
+	return &sched.QuietExtra{Class: q.Class, Machines: q.Machines, Max: q.Max, Load1Below: q.Load1Below, FreeAfter: free}
 }
 
 // ProfileKey names the usage profile a job's runs feed: project/scope, plus 12 hex digits of

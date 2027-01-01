@@ -125,6 +125,17 @@ pitlane machine budget big-box --limit full=2                 # this machine alo
 
 A class limit set on one machine (`pitlane machine budget NAME --limit class=N`, `limits` in `machines.set_budget`) stands in for the settings limit on that machine: higher or lower, and `0` keeps the class off it. A class the settings hold (`0`) stays held everywhere. `--reset` clears these limits with the budget. Lowering one leaves running jobs alone. A job that no machine of yours may take because of such a limit counts as an overflow job at once, so a cloud worker can run it. `pitlane machines` shows a machine's own limits in BUDGET.
 
+**A second job of a class on a quiet host.** To let one machine run a second full suite while it has nothing else to do, without raising its limit for busy hours:
+
+```sh
+pitlane settings set --quiet-extra 'class=full machines=hukot max=2 load1_below=8 host_free_after=10GiB'
+pitlane settings set --quiet-extra off                        # back to the class limit alone
+```
+
+With `full=1`, hukot then starts a second full only while all of these hold. Its latest host stats are under a minute old, load1 is below 8, and its host would still have 10 GiB free with the new job's memory taken. Memory is counted as for `respect_host_memory`, whether that is on or off. A third full never starts. The first full, other classes and other machines are unaffected, and cloud workers never take an extra. `machines` is comma-separated; `host_free_after` defaults to 0. `pitlane settings` shows the rule as `quiet_extra:` in the same form, and `quiet_extra` in `settings.get`/`settings.put` holds the same fields (`class`, `machines`, `max`, `load1_below`, `host_free_after`).
+
+A second full that waits says why, e.g. `hukot runs 1 full and its host is not quiet (load 12.3)` or `hukot runs 1 full and has no recent host stats`. It waits without a predicted start and never preempts or reserves anything for itself (architecture §3, Quiet extra).
+
 Queued jobs keep the spec they were submitted with; a new version affects only new jobs. A repository can carry `.pitlane.yml` with `project: <name>` so that `pitlane run` there needs no `--project`.
 
 ### Share build caches between machines
@@ -705,7 +716,7 @@ Start with `pitlane doctor`: on the server it checks the database, disk space, g
 
 | Symptom | Check | Usual fix |
 | --- | --- | --- |
-| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit on every machine`, `held for #3`, `starts ~3m on build-1`, `waiting for a free job slot on NAME`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, a free job slot if limited, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
+| Job stays `queued` | `pitlane jobs` shows why in REASON (`needs 5 CPU`, `needs label arm64`, `full class at limit on every machine`, `hukot runs 1 full and its host is not quiet (load 12.3)`, `held for #3`, `starts ~3m on build-1`, `waiting for a free job slot on NAME`); `pitlane machines`: is any machine online and `active`, with enough `free_cpus`/`free_memory`, a free job slot if limited, and HOST memory to spare? | Resume or add a machine, lower the scope's cost, raise the budget, add the label; for host memory, free memory on that machine, wait, or `--respect-host-memory off` |
 | Machines look busy but run little | `pitlane profiles`: declared costs far above the measured ones (`doctor` warns) | Lower the cost in the project config; the scheduler already packs by the measured cost after 3 passed runs |
 | Machine shows offline | On it: `pitlane doctor`, the agent log, `tailscale status`, `docker info` | Start OrbStack/Docker, sign in to Tailscale, restart the agent |
 | Installer: the server does not answer | `tailscale status`: is the server shared with you, or are you in its tailnet? | Accept the server's share link (own tailnet) or sign in to the server's tailnet; check the URL (`public_url`) |

@@ -44,7 +44,8 @@ func (s *Store) SetHostStats(ctx context.Context, org, name string, h api.HostSt
 	disk := (had && diskShortOf(prev, floor, now) != nil) != (diskShortOf(h, floor, now) != nil)
 	// Its container runtime stopped working or works again.
 	sick := (had && sickOf(prev, now) != "") != (h.RuntimeError != "")
-	wake := owner || disk || sick || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h)
+	wake := owner || disk || sick || had && moreRoom(prev, h, now) && s.queuedMayUse(org, h) ||
+		quieter(store.SchedSettings(set).QuietExtra, name, prev, had, h, now) && s.queuedHasClass(org, set.QuietExtra.Class)
 	if owner || disk || sick {
 		s.gen++ // a decision made from the old view (Preempt's idle mark) does not stand
 	}
@@ -178,6 +179,29 @@ func (s *Store) queuedMayUse(org string, h api.HostStats) bool {
 	return !ok || slices.ContainsFunc(c.base.queue, func(j sched.Job) bool { return j.Need.Mem <= avail })
 }
 
+// quieter reports whether next may let a quiet extra start on machine name that prev held back:
+// q names the machine, next is quiet (load1 below the threshold, memory known), and prev was
+// not (missing, stale, loaded or without memory) or next has hostWake more available.
+func quieter(q *sched.QuietExtra, name string, prev api.HostStats, had bool, next api.HostStats, now time.Time) bool {
+	if q == nil || !slices.Contains(q.Machines, name) || !quiet(q, next, now) {
+		return false
+	}
+	return !had || !quiet(q, prev, now) || moreRoom(prev, next, now)
+}
+
+// quiet is whether h is a fresh sample with the host's memory and its load1 below q's threshold.
+func quiet(q *sched.QuietExtra, h api.HostStats, now time.Time) bool {
+	_, mem := h.MemAvailable()
+	return mem && h.Load1 != nil && *h.Load1 < q.Load1Below && now.Sub(h.SampledAt) < api.HostStatsStale
+}
+
+// queuedHasClass reports whether the org's queue may hold a job of class, as far as the cached
+// scheduler inputs tell (without them, it may). Hold s.mu.
+func (s *Store) queuedHasClass(org, class string) bool {
+	c := s.cache[org]
+	return c == nil || c.base == nil || slices.ContainsFunc(c.base.queue, func(j sched.Job) bool { return j.Class == class })
+}
+
 // moreRoom reports whether next may let a job start that prev held back: prev was fresh and
 // knew the host's memory, and next has hostWake more available or no longer says.
 func moreRoom(prev, next api.HostStats, now time.Time) bool {
@@ -202,11 +226,12 @@ func (s *Store) hostStats(org, name string, now time.Time) *api.HostStats {
 }
 
 // hostMem is, per machine of the org with a fresh sample that knows it, the memory its host has
-// available (what the scheduler's HostMem takes), and the earliest time one of them goes stale.
-func (s *Store) hostMem(org string, now time.Time) (map[string]int64, time.Time) {
+// available (what the scheduler's HostMem takes) and its load1 when the sample has it
+// (HostLoad1), and the earliest time one of them goes stale.
+func (s *Store) hostMem(org string, now time.Time) (map[string]int64, map[string]float64, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := map[string]int64{}
+	out, load := map[string]int64{}, map[string]float64{}
 	var stale time.Time
 	for name, h := range s.host[org] {
 		if now.Sub(h.SampledAt) >= api.HostStatsStale {
@@ -214,10 +239,13 @@ func (s *Store) hostMem(org string, now time.Time) (map[string]int64, time.Time)
 		}
 		if avail, ok := h.MemAvailable(); ok {
 			out[name] = avail
+			if h.Load1 != nil {
+				load[name] = *h.Load1
+			}
 			stale = earliest(stale, h.SampledAt.Add(api.HostStatsStale))
 		}
 	}
-	return out, stale
+	return out, load, stale
 }
 
 // ownerAway is the machines whose owner does not let them take jobs now, as their fresh samples

@@ -57,7 +57,7 @@ func (s *State) Explain() map[string]Wait {
 		lastSeq[j.Priority] = max(lastSeq[j.Priority], j.Seq)
 		var w Wait
 		w.Reason = s.reason(j, i, picks, behindFair)
-		if i >= maxPlan || !s.classOpen(j.Class) {
+		if i >= maxPlan || !s.classOpen(j) {
 			out[j.ID] = w
 			continue
 		}
@@ -164,9 +164,12 @@ func (s *State) reason(j Job, i int, picks map[string]Job, behindFair bool) stri
 		}
 		return fmt.Sprintf("no machine has %s memory", api.FormatMem(j.Need.Mem))
 	}
-	if !s.classOpen(j.Class) {
+	if !s.classOpen(j) {
 		if limit, ok := s.Policy.Limits[j.Class]; ok && limit <= 0 {
 			return j.Class + " class at limit"
+		}
+		if why := s.quietWhy(j, labelled); why != "" {
+			return why
 		}
 		return j.Class + " class at limit on every machine"
 	}

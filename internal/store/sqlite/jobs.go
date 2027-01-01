@@ -528,8 +528,8 @@ func (t *txn) idleMachineFits(ctx context.Context, org string, spec api.JobSpec,
 	st := &sched.State{Policy: set.Policy}
 	host := hostInput{away: t.s.ownerAway(org, t.now), sick: t.s.unhealthy(org, t.now)} // the views are fresh: their jobs' current memory too
 	host.disk, _ = t.s.diskShort(org, t.now, set.MinFreeDisk)
-	if set.HostMemory {
-		host.avail, _ = t.s.hostMem(org, t.now)
+	if set.HostMemory || set.QuietExtra != nil {
+		host.avail, host.load, _ = t.s.hostMem(org, t.now)
 	}
 	for _, name := range waiting {
 		if _, short := host.disk[name]; short || host.sick[name] != "" {

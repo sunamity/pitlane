@@ -119,8 +119,12 @@ type Machine struct {
 	Running []Running
 	// HostMem is the memory its host has available by its latest fresh sample, everything
 	// running there counted (Pitlane's jobs and other work); nil: unknown, or jobs run in a VM
-	// the host's numbers do not describe. Used only with Policy.HostMemory.
+	// the host's numbers do not describe. Used with Policy.HostMemory, and by Policy.QuietExtra
+	// whatever that says.
 	HostMem *int64
+	// HostLoad1 is its host's 1-minute load average by that same sample; nil: unknown. Used only
+	// by Policy.QuietExtra.
+	HostLoad1 *float64
 	// DiskShort is set while the disk its jobs fill has less free than the floor (min_free_disk)
 	// by its latest fresh sample: it takes no new jobs and counts as offline, and a job that only
 	// it could run says why it waits.
@@ -195,6 +199,9 @@ type Policy struct {
 	PreemptAfter  time.Duration  // 0: no preemption
 	Backfill      bool           // duration-aware (EASY) backfill
 	HostMemory    bool           // a job's memory must also fit what the host has left (HostMem)
+	// QuietExtra lets the machines it names run one more job of its class past the class limit
+	// while their hosts are otherwise quiet (quiet.go); nil: off.
+	QuietExtra *QuietExtra
 	// OverflowAfter makes a job an overflow job when no machine of the org's own (not
 	// Provisioned) is predicted to start it before it has waited this long, or none could ever
 	// run it.
@@ -399,7 +406,7 @@ func (s *State) fits(m *Machine, j Job) bool {
 // fitsBudget is fits without the host: Pitlane's own accounting only.
 func (s *State) fitsBudget(m *Machine, j Job) bool {
 	return m.State == Active && s.may(m, j) && m.hasSlot(len(m.Running)) &&
-		fitsIn(s.free(m), j.Need) && s.classOpenOn(m, j.Class)
+		fitsIn(s.free(m), j.Need) && s.classRoomOn(m, j)
 }
 
 // roomFor is the scheduler's one capacity test: whether m, holding used, has room for need within
@@ -421,7 +428,16 @@ func (s *State) hostFits(m *Machine, used, need Resources) bool {
 // it, and a job leased after the sample is not in it at all). ok is false when that is unknown
 // or the policy ignores the host.
 func (s *State) hostRoom(m *Machine) (room int64, ok bool) {
-	if !s.Policy.HostMemory || m.HostMem == nil {
+	if !s.Policy.HostMemory {
+		return 0, false
+	}
+	return hostLeft(m)
+}
+
+// hostLeft is hostRoom whatever the policy says: ok is false only when m's host memory is
+// unknown.
+func hostLeft(m *Machine) (room int64, ok bool) {
+	if m.HostMem == nil {
 		return 0, false
 	}
 	room = *m.HostMem
@@ -501,8 +517,16 @@ func (s *State) Overflow() map[string]time.Duration {
 }
 
 // classOpen reports whether j's class may start on some machine that could take it: no limit
-// anywhere, or a machine below its limit. A limit of 0 in Policy.Limits holds the class entirely.
-func (s *State) classOpen(class string) bool {
+// anywhere, a machine below its limit, or a machine that takes j now as a quiet extra. A limit
+// of 0 in Policy.Limits holds the class entirely. A quiet extra opens the class only where j
+// fits now: a job that waits for one is no backfill head, reserves nothing and preempts nothing,
+// as when the class is at its limit everywhere.
+func (s *State) classOpen(j Job) bool {
+	return s.classOpenAnywhere(j.Class) || s.quietStarts(j)
+}
+
+// classOpenAnywhere is classOpen by the class limits alone.
+func (s *State) classOpenAnywhere(class string) bool {
 	if class == "" {
 		return true
 	}
@@ -530,6 +554,16 @@ func (s *State) classOpenOn(m *Machine, class string) bool {
 		}
 	}
 	return ClassOpen(class, running, s.limitsOn(m))
+}
+
+// classRoomOn reports whether one more job j may start on m by its class: below the limit, or as
+// a quiet extra.
+func (s *State) classRoomOn(m *Machine, j Job) bool {
+	if s.classOpenOn(m, j.Class) {
+		return true
+	}
+	ok, _ := s.quietExtra(m, j)
+	return ok
 }
 
 // limitsOn are the class limits in force on m: Policy.Limits with m's own over them, but a class
