@@ -185,9 +185,7 @@ func (r *Runner) healthy(ctx context.Context, sv *server, path string) error {
 // recycle stops s's servers and removes its worktree (dependencies included): the next prepare
 // makes the slot from nothing.
 func (r *Runner) recycle(ctx context.Context, s *slot) {
-	s.dev.stop()
-	s.story.stop()
-	s.dev, s.story = nil, nil
+	s.stopServers()
 	os.RemoveAll(s.dir)
 	git(ctx, s.project.mirror, nil, "worktree", "prune")
 	s.commit, s.patched, s.installed, s.mode, s.version = "", nil, "", "", 0

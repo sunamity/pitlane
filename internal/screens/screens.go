@@ -31,7 +31,16 @@ const (
 	MaxTargets        = 64
 	MaxPatch          = 32 << 20 // a decoded patch
 	MaxFlow           = 64 << 10
+
+	DefaultReadyTimeoutMs = 15000
+	MaxReadyTimeoutMs     = 60000
+	MaxPrimeRoutes        = 16
 )
+
+// DefaultLoadingSelector matches what pages commonly show while they load: a busy region,
+// a data-loading flag, a Tailwind animate-pulse skeleton (also motion-safe:animate-pulse) and a
+// progress bar without a value. Only visible matches count.
+const DefaultLoadingSelector = `[aria-busy="true"], [data-loading]:not([data-loading="false"]), [class*="animate-pulse"], [role="progressbar"]:not([aria-valuenow])`
 
 // DefaultHeaders are sent when a spec names none.
 var DefaultHeaders = map[string]string{
@@ -51,6 +60,10 @@ func WithDefaults(s api.ScreensSpec) api.ScreensSpec {
 	if s.SettleMs == 0 {
 		s.SettleMs = DefaultSettleMs
 	}
+	if s.ReadyTimeoutMs == 0 {
+		s.ReadyTimeoutMs = DefaultReadyTimeoutMs
+	}
+	s.LoadingSelector = cmpOr(s.LoadingSelector, DefaultLoadingSelector)
 	if len(s.Headers) == 0 {
 		s.Headers = maps.Clone(DefaultHeaders)
 	}
@@ -138,6 +151,22 @@ func CheckSpec(s api.ScreensSpec) []string {
 	for k := range s.Query {
 		if k == "" {
 			bad("query: empty parameter name")
+		}
+	}
+	if s.ReadyTimeoutMs < 0 || s.ReadyTimeoutMs > MaxReadyTimeoutMs {
+		bad("ready_timeout_ms %d must be between 0 (default %d) and %d", s.ReadyTimeoutMs, DefaultReadyTimeoutMs, MaxReadyTimeoutMs)
+	}
+	for what, sel := range map[string]string{"ready_selector": s.ReadySelector, "loading_selector": s.LoadingSelector, "wait_for": s.WaitFor} {
+		if len(sel) > 1024 || strings.ContainsAny(sel, "\x00\n") {
+			bad("%s must be one CSS selector list of at most 1024 characters", what)
+		}
+	}
+	if len(s.PrimeRoutes) > MaxPrimeRoutes {
+		bad("prime_routes lists %d routes; at most %d", len(s.PrimeRoutes), MaxPrimeRoutes)
+	}
+	for _, r := range s.PrimeRoutes {
+		if t := (api.ScreenTarget{Kind: api.ScreenRoute, Path: r}); !strings.HasPrefix(r, "/") || CheckTargetPath(t) != nil {
+			bad("prime_routes %q must be a path on the app, starting with /", r)
 		}
 	}
 	if s.SettleMs < 0 || s.SettleMs > MaxSettleMs {
@@ -305,9 +334,8 @@ func ResolveMode(mode string, s api.ScreensSpec, files []string) (string, error)
 func CheckTarget(t *api.ScreenTarget) error {
 	switch t.Kind {
 	case api.ScreenRoute:
-		u, err := url.Parse(t.Path)
-		if err != nil || !strings.HasPrefix(t.Path, "/") || strings.HasPrefix(t.Path, "//") || u.Host != "" || len(t.Path) > 2048 {
-			return fmt.Errorf("route %q must be a path on the app, starting with /", t.Path)
+		if err := CheckTargetPath(*t); err != nil {
+			return err
 		}
 	case api.ScreenStory:
 		if !storyRE.MatchString(t.Path) {
@@ -337,6 +365,15 @@ func CheckTarget(t *api.ScreenTarget) error {
 	}
 	if h := t.ClosureHash; h != "" && (len(strings.TrimPrefix(h, "sha256:")) != 64 || !isHex(strings.TrimPrefix(h, "sha256:"))) {
 		return fmt.Errorf("closure_hash %q must be a sha256 in hex", h)
+	}
+	return nil
+}
+
+// CheckTargetPath checks a route's path: a path on the app, starting with /.
+func CheckTargetPath(t api.ScreenTarget) error {
+	u, err := url.Parse(t.Path)
+	if err != nil || !strings.HasPrefix(t.Path, "/") || strings.HasPrefix(t.Path, "//") || u.Host != "" || len(t.Path) > 2048 {
+		return fmt.Errorf("route %q must be a path on the app, starting with /", t.Path)
 	}
 	return nil
 }
@@ -375,7 +412,7 @@ func CacheKey(in KeyInputs) string {
 		vw, vh = t.Viewport.Width, t.Viewport.Height
 	}
 	h := sha256.New()
-	for _, f := range []string{"pitlane-screens-v1", in.Project, strconv.Itoa(in.Version), t.Kind, t.Path, t.State, t.Theme, t.Device,
+	for _, f := range []string{"pitlane-screens-v2", in.Project, strconv.Itoa(in.Version), t.Kind, t.Path, t.State, t.Theme, t.Device,
 		strconv.Itoa(vw) + "x" + strconv.Itoa(vh), in.Mode, hex.EncodeToString(fh[:]), content} {
 		fmt.Fprintf(h, "%d:%s;", len(f), f)
 	}

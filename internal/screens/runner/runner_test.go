@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 const serverJS = `const http = require('http'), fs = require('fs');
 http.createServer((q, s) => {
   if (q.url === '/health') { s.end('ok'); return; }
+  if (q.url === '/skeleton') { s.end('<!doctype html><div class="animate-pulse" style="height:40px;background:#ddd"></div>'); return; }
   let color = 'white';
   try { color = fs.readFileSync('color.txt', 'utf8').trim(); } catch (e) {}
   s.setHeader('content-type', 'text/html');
@@ -388,23 +390,119 @@ func TestAcquirePrefersWarmSlotInMode(t *testing.T) {
 	p.slots[1].dev, p.slots[1].mode, p.slots[1].commit = alive, api.ScreensDB, "c1"
 	p.slots[2].dev, p.slots[2].mode, p.slots[2].commit = alive, api.ScreensFixtures, "c2"
 	r := &Runner{}
-	s, err := r.acquire(context.Background(), p, api.ScreensFixtures, "c1")
+	s, err := r.acquire(context.Background(), p, api.ScreensSpec{}, api.ScreensWork{Mode: api.ScreensFixtures, BaseCommit: "c1"})
 	if err != nil || s.index != 2 {
 		t.Fatalf("got slot %v %v, want 2 (up in the mode)", s, err)
 	}
-	s2, _ := r.acquire(context.Background(), p, api.ScreensFixtures, "c1")
+	s2, _ := r.acquire(context.Background(), p, api.ScreensSpec{}, api.ScreensWork{Mode: api.ScreensFixtures, BaseCommit: "c1"})
 	if s2.index != 1 {
 		t.Fatalf("got slot %d, want 1 (up)", s2.index)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	s3, _ := r.acquire(ctx, p, api.ScreensFixtures, "c1")
+	s3, _ := r.acquire(ctx, p, api.ScreensSpec{}, api.ScreensWork{Mode: api.ScreensFixtures, BaseCommit: "c1"})
 	if s3.index != 0 {
 		t.Fatalf("got slot %d, want 0", s3.index)
 	}
-	if _, err := r.acquire(ctx, p, api.ScreensFixtures, "c1"); err == nil {
+	if _, err := r.acquire(ctx, p, api.ScreensSpec{}, api.ScreensWork{Mode: api.ScreensFixtures, BaseCommit: "c1"}); err == nil {
 		t.Fatal("acquired a slot while every slot is busy")
 	}
+}
+
+// A page that never gets past its skeleton fails its picture, naming what still loaded; the
+// run's other pictures are taken.
+func TestNotReadyPageFails(t *testing.T) {
+	rp := newRepo(t)
+	base := rp.commit("base")
+	r := newRunner(t, 1)
+	srv := &fakeServer{r: rp, pics: map[int][]byte{}}
+	w := work(base, "", api.ScreensFixtures, api.WorkTarget{Path: "/"}, api.WorkTarget{Path: "/skeleton"})
+	w.Spec.ReadyTimeoutMs = 500
+	r.Run(context.Background(), srv, w)
+	rep, pics := srv.last()
+	if pics[0] == nil || pics[1] != nil {
+		t.Fatalf("pictures %v, want / only", len(pics))
+	}
+	if msg := rep.Errors["1"]; !strings.Contains(msg, "not ready") || !strings.Contains(msg, "animate-pulse") {
+		t.Fatalf("errors %v, want /skeleton not ready", rep.Errors)
+	}
+}
+
+// A machine that served a project warms all its slots when it starts again, before any run.
+func TestWarmKnownAtStart(t *testing.T) {
+	rp := newRepo(t)
+	base := rp.commit("base")
+	if _, err := cdp.FindChrome(""); err != nil {
+		skipScreens(t, err)
+	}
+	dir := t.TempDir()
+	a, err := New(Config{Dir: dir, Slots: 2, Tabs: 2, Logf: t.Logf, Health: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &fakeServer{r: rp, pics: map[int][]byte{}}
+	a.Run(context.Background(), srv, work(base, "", api.ScreensFixtures, api.WorkTarget{Path: "/"}, api.WorkTarget{Path: "/a"}))
+	a.Close()
+
+	b, err := New(Config{Dir: dir, Slots: 2, Tabs: 2, Logf: t.Logf, Health: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	known := b.WarmKnown()
+	if len(known) != 1 || known[0].Project != "demo" || known[0].Version != 1 {
+		t.Fatalf("known %+v", known)
+	}
+	if w := b.Warm(); len(w) != 0 {
+		t.Fatalf("warm %+v while the slots come up, want none ready", w)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		w := b.Warm()
+		if len(w) == 1 && w[0].Ready == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("warm %+v, want both slots ready", w)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got := b.project("demo").primeRoutes(spec()); !slices.Equal(got, []string{"/", "/a"}) {
+		t.Fatalf("prime routes %v, want the routes captured before", got)
+	}
+}
+
+// A run waits for a busy slot that is up rather than start a dev server on a cold one, which
+// it warms meanwhile.
+func TestAcquireWaitsForWarmSlot(t *testing.T) {
+	r, err := New(Config{Dir: t.TempDir(), Slots: 2, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	p := r.project("x")
+	busy := p.slots[1]
+	busy.lock <- struct{}{}
+	busy.up.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if s, err := r.acquire(ctx, p, spec(), api.ScreensWork{Mode: api.ScreensFixtures, BaseCommit: "c1"}); err == nil {
+		t.Fatalf("took cold slot %d while slot 1 is up", s.index)
+	}
+	if !p.slots[0].warming.Load() {
+		t.Fatal("the cold slot was not warmed meanwhile")
+	}
+	// The warm-up (of a commit the mirror lacks) fails and waits to try again; stopping the
+	// runner's background work ends it. With no slot up or coming up, a cold slot is taken.
+	r.stop()
+	r.bgWait.Wait()
+	busy.up.Store(false)
+	s, err := r.acquire(context.Background(), p, spec(), api.ScreensWork{Mode: api.ScreensFixtures, BaseCommit: "c1"})
+	if err != nil || s.index != 0 {
+		t.Fatalf("got %v %v, want the cold slot 0", s, err)
+	}
+	<-s.lock
+	<-busy.lock
 }
 
 // TestRealPostgres runs db mode against PITLANE_TEST_POSTGRES (a DSN whose database server has

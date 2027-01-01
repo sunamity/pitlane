@@ -3,14 +3,19 @@ package cdp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sunamity/pitlane/internal/screens"
 )
 
 // browser starts the local headless Chrome, or skips the test when there is none.
@@ -173,6 +178,128 @@ func TestParallelCaptures(t *testing.T) {
 		}
 	}
 	t.Logf("8 captures on 4 tabs: %s", time.Since(start))
+}
+
+// The pages of the readiness tests: a skeleton (Tailwind's motion-safe:animate-pulse, as
+// Moniary's) that the page's script replaces with the real content after a delay, long after
+// the network went idle. /never keeps the skeleton; /once keeps it on its first visit only.
+const skeletonPage = `<!doctype html><html><body style="margin:0;background:#fff">
+<div id="root"><div class="motion-safe:animate-pulse" style="width:200px;height:100px;background:rgb(200,200,200)"></div>
+<div aria-busy="true" style="display:contents"><span>loading rows</span></div>
+<div class="animate-pulse" hidden style="width:200px;height:100px"></div></div>
+<script>
+const after = %d;
+if (after >= 0) setTimeout(async () => {
+  const r = await fetch('/data'); const color = await r.text();
+  document.getElementById('root').innerHTML = '<div id="sidebar" style="width:200px;height:100px;background:' + color + '"></div>';
+}, after);
+</script></body></html>`
+
+func skeletonServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	var visits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/data":
+			time.Sleep(200 * time.Millisecond)
+			w.Write([]byte("rgb(0,255,0)"))
+		case "/late":
+			fmt.Fprintf(w, skeletonPage, 1500)
+		case "/never":
+			visits.Add(1)
+			fmt.Fprintf(w, skeletonPage, -1)
+		case "/once":
+			after := 100
+			if visits.Add(1) == 1 {
+				after = -1
+			}
+			fmt.Fprintf(w, skeletonPage, after)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &visits
+}
+
+func TestCaptureWaitsForSkeletonToGo(t *testing.T) {
+	b := browser(t)
+	srv, visits := skeletonServer(t)
+	ctx := context.Background()
+	pool, err := b.NewPool(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ready := Ready{Loading: screens.DefaultLoadingSelector, Timeout: 5 * time.Second}
+
+	tab, _ := pool.Get(ctx)
+	png, _, err := tab.Capture(ctx, Shot{URL: srv.URL + "/late", Width: 400, Height: 300, Ready: ready})
+	pool.Put(tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, g, bl := pixel(t, png, 50, 50); r != 0 || g != 255 || bl != 0 {
+		t.Fatalf("captured %d,%d,%d, want the green content that replaced the skeleton", r, g, bl)
+	}
+
+	// A ready selector is waited for as well.
+	tab, _ = pool.Get(ctx)
+	png, _, err = tab.Capture(ctx, Shot{URL: srv.URL + "/late", Width: 400, Height: 300, Ready: Ready{Selector: []string{"#sidebar"}, Timeout: 5 * time.Second}})
+	pool.Put(tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, g, bl := pixel(t, png, 50, 50); r != 0 || g != 255 || bl != 0 {
+		t.Fatalf("captured %d,%d,%d, want green once #sidebar is there", r, g, bl)
+	}
+
+	// Not ready on the first visit, ready on the second: the reload saves the picture.
+	tab, _ = pool.Get(ctx)
+	png, _, err = tab.Capture(ctx, Shot{URL: srv.URL + "/once", Width: 400, Height: 300, Ready: Ready{Loading: screens.DefaultLoadingSelector, Timeout: time.Second}})
+	pool.Put(tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, g, bl := pixel(t, png, 50, 50); r != 0 || g != 255 || bl != 0 || visits.Load() != 2 {
+		t.Fatalf("captured %d,%d,%d after %d visits, want green after 2", r, g, bl, visits.Load())
+	}
+}
+
+func TestCaptureFailsWhenNeverReady(t *testing.T) {
+	b := browser(t)
+	srv, visits := skeletonServer(t)
+	ctx := context.Background()
+	pool, err := b.NewPool(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	tab, _ := pool.Get(ctx)
+	defer pool.Put(tab)
+	start := time.Now()
+	png, _, err := tab.Capture(ctx, Shot{URL: srv.URL + "/never", Width: 400, Height: 300,
+		Ready: Ready{Loading: screens.DefaultLoadingSelector, Timeout: time.Second}})
+	var nr *NotReadyError
+	if !errors.As(err, &nr) || png != nil {
+		t.Fatalf("got %d bytes, err %v; want a NotReadyError and no picture", len(png), err)
+	}
+	for _, want := range []string{"still loading", `[class*="animate-pulse"]`, `[aria-busy="true"]`, "opening it again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "3 visible") {
+		t.Errorf("error %q counts the hidden skeleton", err)
+	}
+	if visits.Load() != 2 {
+		t.Fatalf("opened the page %d times, want twice (once more after the timeout)", visits.Load())
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	// A ready selector that never matches fails the same way, naming it.
+	_, _, err = tab.Capture(ctx, Shot{URL: srv.URL + "/late", Width: 400, Height: 300, Ready: Ready{Selector: []string{"nav.loaded"}, Timeout: 500 * time.Millisecond}})
+	if !errors.As(err, &nr) || !strings.Contains(err.Error(), `"nav.loaded"`) {
+		t.Fatalf("err %v, want not ready naming nav.loaded", err)
+	}
 }
 
 // skipScreens skips a test that needs a browser or node, or fails it where

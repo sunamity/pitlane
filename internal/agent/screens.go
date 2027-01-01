@@ -33,6 +33,10 @@ func (a *Agent) startScreens(ctx context.Context) (func(), error) {
 	sctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	specs := &screenSpecs{m: map[string]screenSpec{}}
+	// Every slot of each project served before comes up now, not at its first capture.
+	for _, k := range r.WarmKnown() {
+		specs.m[k.Project] = screenSpec{k.Spec, k.Version}
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()

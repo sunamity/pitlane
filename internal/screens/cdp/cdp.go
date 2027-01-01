@@ -344,6 +344,7 @@ type Tab struct {
 	unsub     func()
 	seeded    map[string]bool // origins whose auth_seed this tab opened
 	frame     string          // the main frame, once navigate ran
+	reloaded  bool            // quiet saw a new document start in frame
 }
 
 // killAnimations runs in every document before its scripts: no transitions, animations or caret,
@@ -421,20 +422,52 @@ type Shot struct {
 	Headers map[string]string
 	// AuthSeed is a URL to open once per tab and origin before the first capture ("" none).
 	AuthSeed string
-	WaitFor  string // CSS selector to wait for
+	WaitFor  string // CSS selector to wait for (as Ready.Selector)
 	Flow     string // JavaScript (async function body) run before the capture
+	Ready    Ready
 	Timeout  time.Duration
 }
 
-// Timings of a capture: until the page was ready, and the screenshot itself.
-type Timings struct {
-	Load, Capture time.Duration
+// Ready is when a page counts as ready for its picture, besides loaded with its network idle and
+// fonts ready: every Selector matches an element and no visible element matches Loading, both
+// for a moment and with no request open since.
+type Ready struct {
+	Selector []string // each must match an element
+	Loading  string   // no visible element may match ("" none)
+	Timeout  time.Duration
 }
+
+// NotReadyError is a page that stayed unready: what it still showed.
+type NotReadyError struct {
+	URL     string
+	After   time.Duration // each time
+	Waiting string        // what was still loading, or which selector was missing
+}
+
+func (e *NotReadyError) Error() string {
+	return fmt.Sprintf("the page was not ready within %s, nor within %s after opening it again: %s", e.After.Round(100*time.Millisecond), e.After.Round(100*time.Millisecond), e.Waiting)
+}
+
+// Timings of a capture: until the page was ready, and the screenshot itself. Ready is the part
+// of Load spent waiting for the page to be ready after its network went idle; Reopened says the
+// page was not ready in time and was opened again.
+type Timings struct {
+	Load, Capture, Ready time.Duration
+	Reopened             bool
+}
+
+// DefaultTimeout is a capture's budget besides its ready waits: a route's first request makes a
+// dev server compile it, which takes more than a minute for a large app on a busy machine.
+const DefaultTimeout = 2 * time.Minute
 
 // Capture opens s.URL and returns its screenshot (PNG).
 func (t *Tab) Capture(ctx context.Context, s Shot) ([]byte, Timings, error) {
 	var tm Timings
-	ctx, cancel := context.WithTimeout(ctx, cmpDur(s.Timeout, 45*time.Second))
+	if s.WaitFor != "" {
+		s.Ready.Selector = append(s.Ready.Selector, s.WaitFor)
+	}
+	s.Ready.Timeout = cmpDur(s.Ready.Timeout, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, cmpDur(s.Timeout, DefaultTimeout+2*s.Ready.Timeout))
 	defer cancel()
 	start := time.Now()
 	scheme := "light"
@@ -491,20 +524,32 @@ func (t *Tab) open(ctx context.Context, s Shot, tm *Timings) (png []byte, reload
 	if _, err := t.eval(ctx, `document.fonts ? document.fonts.ready.then(() => true) : true`); err != nil {
 		return nil, false, err
 	}
-	if s.WaitFor != "" {
-		sel, _ := json.Marshal(s.WaitFor)
-		if _, err := t.eval(ctx, `new Promise((ok, fail) => { const t0 = Date.now(); const f = () => {
-			if (document.querySelector(`+string(sel)+`)) return ok(true);
-			if (Date.now() - t0 > 15000) return fail(new Error('wait_for: no element matches ' + `+string(sel)+` + ' after 15 s'));
-			setTimeout(f, 25); }; f(); })`); err != nil {
+	readyStart := time.Now()
+	if err := t.ready(ctx, s); err != nil {
+		var nr *NotReadyError
+		if !errors.As(err, &nr) {
+			return nil, false, err
+		}
+		tm.Reopened = true
+		// Not ready in time: a first visit can hang on a module the dev server compiled late, on
+		// a request that failed while it did, or on the dev server's own reload. Once more from
+		// the start.
+		if err := t.navigate(ctx, s.URL); err != nil {
+			return nil, false, err
+		}
+		if err := t.ready(ctx, s); err != nil {
 			return nil, false, err
 		}
 	}
+	tm.Ready += time.Since(readyStart) // the reopened navigation counts as waiting for ready
 	if s.Flow != "" {
 		if _, err := t.eval(ctx, "(async () => {\n"+s.Flow+"\n})()"); err != nil {
 			return nil, false, fmt.Errorf("flow: %w", err)
 		}
 		t.quiet(ctx, 300*time.Millisecond, 5*time.Second)
+		if err := t.ready(ctx, s); err != nil {
+			return nil, false, fmt.Errorf("after the flow: %w", err)
+		}
 	}
 	// Two frames, so what the last step changed is painted.
 	t.eval(ctx, `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`)
@@ -524,8 +569,132 @@ func (t *Tab) open(ctx context.Context, s Shot, tm *Timings) (png []byte, reload
 	return png, t.restarted(), err
 }
 
+// readyCheck is what the page itself checks, for up to wait ms: every selector matches an
+// element and nothing visible matches loading, without a break for stable ms (at once, when it
+// holds at the first look). It resolves to what it still waited for (waiting null when ready).
+const readyCheck = `((sels, loading, wait, stable) => new Promise(done => {
+  const visible = el => {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'contents') return [...el.children].some(visible);
+    if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const describe = el => {
+    let d = el.tagName.toLowerCase();
+    if (el.id) d += '#' + el.id;
+    const c = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
+    if (c) d += '.' + c;
+    return d;
+  };
+  const waiting = () => {
+    for (const s of sels) {
+      let found = false;
+      try { found = document.querySelector(s) !== null; } catch (e) { return 'selector ' + JSON.stringify(s) + ' is not valid CSS'; }
+      if (!found) return 'no element matches ' + JSON.stringify(s);
+    }
+    if (loading) {
+      let els = [];
+      try { els = [...document.querySelectorAll(loading)].filter(visible); } catch (e) { return 'loading_selector ' + JSON.stringify(loading) + ' is not valid CSS'; }
+      if (els.length) {
+        const shown = [...new Set(els.map(el => describe(el) + ' (' + (parts.find(p => { try { return el.matches(p); } catch (e) { return false; } }) || loading) + ')'))];
+        return 'still loading: ' + els.length + ' visible element' + (els.length > 1 ? 's' : '') + ' ' + shown.slice(0, 3).join(', ') + (shown.length > 3 ? ', ...' : '');
+      }
+    }
+    return null;
+  };
+  // The selectors of the loading list, to say which one an element matched.
+  const parts = [];
+  { let depth = 0, quote = '', cur = '';
+    for (const ch of loading) {
+      if (quote) { if (ch === quote) quote = ''; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      else if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    if (cur.trim()) parts.push(cur.trim()); }
+  const t0 = performance.now();
+  let since = null;
+  let first = true;
+  const tick = () => {
+    const w = waiting(), now = performance.now();
+    if (w === null) {
+      if (first) return done({ waiting: null, at_once: true });
+      if (since === null) since = now;
+      if (now - since >= stable) return done({ waiting: null, at_once: false });
+    } else since = null;
+    first = false;
+    if (now - t0 >= wait) return done({ waiting: w || 'the page kept changing', at_once: false });
+    setTimeout(tick, 50);
+  };
+  tick();
+}))`
+
+// ready waits until the page is ready for its picture (Shot.Ready) and its network has gone quiet
+// since, for at most Ready.Timeout. A NotReadyError says what the page still showed.
+func (t *Tab) ready(ctx context.Context, s Shot) error {
+	sels, _ := json.Marshal(cmpSlice(s.Ready.Selector))
+	loading, _ := json.Marshal(s.Ready.Loading)
+	end := time.Now().Add(s.Ready.Timeout)
+	if d, ok := ctx.Deadline(); ok && d.Add(-time.Second).Before(end) {
+		end = d.Add(-time.Second) // say what it waited for before the capture's own deadline
+	}
+	check := func(wait time.Duration, stable int) (*string, bool, error) {
+		raw, err := t.eval(ctx, fmt.Sprintf("%s(%s, %s, %d, %d)", readyCheck, sels, loading, wait.Milliseconds(), stable))
+		if err != nil {
+			return nil, false, err
+		}
+		var out struct {
+			Value struct {
+				Waiting *string `json:"waiting"`
+				AtOnce  bool    `json:"at_once"`
+			} `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, false, err
+		}
+		return out.Value.Waiting, out.Value.AtOnce, nil
+	}
+	for {
+		waiting, atOnce, err := check(max(time.Until(end), 0), 250)
+		if err != nil {
+			return err
+		}
+		if waiting != nil {
+			return &NotReadyError{URL: s.URL, After: s.Ready.Timeout, Waiting: *waiting}
+		}
+		if atOnce {
+			return nil // ready as soon as the network went idle (navigate waited for that)
+		}
+		// What the page fetches once its markers went away (the data of the rows that replaced
+		// the skeleton, their images) is part of the picture too.
+		if !t.quiet(ctx, 300*time.Millisecond, max(time.Until(end), 500*time.Millisecond)) {
+			return nil // a page that keeps polling is captured as it is
+		}
+		if waiting, _, err = check(0, 0); err != nil || waiting == nil {
+			return err
+		}
+		if time.Now().After(end) {
+			return &NotReadyError{URL: s.URL, After: s.Ready.Timeout, Waiting: *waiting}
+		}
+	}
+}
+
+func cmpSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
 // restarted says whether a new document started in the page's frame since navigate returned.
 func (t *Tab) restarted() bool {
+	if t.reloaded {
+		t.reloaded = false
+		return true
+	}
 	for {
 		e, ok := t.events.poll()
 		if !ok {
@@ -567,6 +736,7 @@ func originOf(u string) string {
 // that were cut off never report an end, which is why this is not counted from Network events.
 func (t *Tab) navigate(ctx context.Context, url string) error {
 	t.drain()
+	t.reloaded = false
 	raw, err := t.call(ctx, "Page.navigate", map[string]any{"url": url})
 	if err != nil {
 		return err
@@ -628,9 +798,10 @@ func (t *Tab) navigate(ctx context.Context, url string) error {
 	return nil
 }
 
-// quiet waits until no request has been open for idle (at most max): after a flow, whose
-// requests do not make lifecycle events.
-func (t *Tab) quiet(ctx context.Context, idle, max time.Duration) {
+// quiet waits until no request has been open for idle (at most max) and says whether it was:
+// after a flow, or once a page looks ready, when requests no longer make lifecycle events.
+// Requests already open when it starts are not known to it.
+func (t *Tab) quiet(ctx context.Context, idle, max time.Duration) bool {
 	ctx, cancel := context.WithTimeout(ctx, max)
 	defer cancel()
 	inflight := map[string]bool{}
@@ -643,9 +814,15 @@ func (t *Tab) quiet(ctx context.Context, idle, max time.Duration) {
 			var p struct {
 				RequestID string `json:"requestId"`
 				Type      string `json:"type"`
+				FrameID   string `json:"frameId"`
+				Name      string `json:"name"`
 			}
 			json.Unmarshal(e.Params, &p)
 			switch e.Method {
+			case "Page.lifecycleEvent":
+				if p.FrameID == t.frame && p.Name == "init" {
+					t.reloaded = true // for restarted, which no longer sees this event
+				}
 			case "Network.requestWillBeSent":
 				if p.Type != "EventSource" && p.Type != "WebSocket" {
 					inflight[p.RequestID] = true
@@ -654,9 +831,9 @@ func (t *Tab) quiet(ctx context.Context, idle, max time.Duration) {
 				delete(inflight, p.RequestID)
 			}
 		case ctx.Err() != nil:
-			return
+			return false
 		case len(inflight) == 0:
-			return // idle passed without a request open
+			return true // idle passed without a request open
 		}
 	}
 }

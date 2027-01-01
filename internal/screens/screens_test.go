@@ -14,6 +14,7 @@ import (
 
 func TestCheckSpec(t *testing.T) {
 	ok := api.ScreensSpec{WebDir: "web", DevCmd: "vite --port {port}", DBTemplate: "seed_db", DBPaths: []string{"db/**"},
+		ReadySelector: `[data-sidebar="sidebar"]`, LoadingSelector: ".skeleton", ReadyTimeoutMs: 20000, PrimeRoutes: []string{"/dashboard"},
 		Headers: map[string]string{"X-App-State": "{state}"}, FixtureEnv: map[string]string{"APP_FIXTURES": "1"}}
 	if errs := CheckSpec(ok); len(errs) != 0 {
 		t.Fatalf("a good spec: %v", errs)
@@ -34,6 +35,10 @@ func TestCheckSpec(t *testing.T) {
 		{api.ScreensSpec{DevCmd: "x {port}", StoryPath: "/iframe.html"}, "{story}"},
 		{api.ScreensSpec{DevCmd: "x {port}", SettleMs: 99999}, "settle_ms"},
 		{api.ScreensSpec{DevCmd: "x {port}", InstallOn: []string{"../x"}}, "install_on"},
+		{api.ScreensSpec{DevCmd: "x {port}", ReadyTimeoutMs: 120000}, "ready_timeout_ms"},
+		{api.ScreensSpec{DevCmd: "x {port}", ReadySelector: "nav\nmain"}, "ready_selector"},
+		{api.ScreensSpec{DevCmd: "x {port}", PrimeRoutes: []string{"dashboard"}}, "prime_routes"},
+		{api.ScreensSpec{DevCmd: "x {port}", PrimeRoutes: make([]string, 17)}, "at most 16"},
 	} {
 		errs := CheckSpec(c.spec)
 		if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, c.want) }) {
@@ -44,8 +49,12 @@ func TestCheckSpec(t *testing.T) {
 
 func TestWithDefaults(t *testing.T) {
 	s := WithDefaults(api.ScreensSpec{DevCmd: "x {port}", WebDir: "web/"})
-	if s.WebDir != "web" || s.HealthPath != "/" || s.SettleMs != DefaultSettleMs || s.StoryPath != DefaultStoryPath {
+	if s.WebDir != "web" || s.HealthPath != "/" || s.SettleMs != DefaultSettleMs || s.StoryPath != DefaultStoryPath ||
+		s.ReadyTimeoutMs != DefaultReadyTimeoutMs || s.LoadingSelector != DefaultLoadingSelector {
 		t.Fatalf("%+v", s)
+	}
+	if own := WithDefaults(api.ScreensSpec{DevCmd: "x {port}", LoadingSelector: ".skeleton"}); own.LoadingSelector != ".skeleton" {
+		t.Fatalf("a spec's loading_selector replaces the default: %q", own.LoadingSelector)
 	}
 	if s.Headers["X-Pitlane-Screen-State"] != "{state}" || len(s.Headers) != 3 {
 		t.Fatalf("headers %v", s.Headers)

@@ -50,6 +50,21 @@ type ScreensSpec struct {
 	// WaitFor is a CSS selector a page must show before it is captured. Default: the page has
 	// loaded, its fonts are ready and no request has been open for a moment.
 	WaitFor string `json:"wait_for,omitempty" yaml:"wait_for,omitempty"`
+	// ReadySelector is a CSS selector that must match an element before a page is captured
+	// (e.g. the app's loaded sidebar). Optional; wait_for works the same way.
+	ReadySelector string `json:"ready_selector,omitempty" yaml:"ready_selector,omitempty"`
+	// LoadingSelector matches what a page shows while it still loads; no visible element may
+	// match it when the page is captured. It replaces the built-in markers
+	// (screens.DefaultLoadingSelector: aria-busy, data-loading, animate-pulse skeletons,
+	// indeterminate progress bars).
+	LoadingSelector string `json:"loading_selector,omitempty" yaml:"loading_selector,omitempty"`
+	// ReadyTimeoutMs is how long a page may take to become ready (default 15000, at most
+	// 60000). A page not ready by then is opened again once; still not ready, its picture fails.
+	ReadyTimeoutMs int `json:"ready_timeout_ms,omitempty" yaml:"ready_timeout_ms,omitempty"`
+	// PrimeRoutes are opened on each slot after its dev server starts, so their modules are
+	// compiled before a capture needs them. The routes captured lately on the machine are
+	// primed too. Optional.
+	PrimeRoutes []string `json:"prime_routes,omitempty" yaml:"prime_routes,omitempty"`
 	// SettleMs is how long a slot waits after writing a patch, for the dev server's file
 	// watcher to see it (default 200, at most 5000).
 	SettleMs int `json:"settle_ms,omitempty" yaml:"settle_ms,omitempty"`
