@@ -226,6 +226,8 @@ type ProjectSpec struct {
 	Snapshots *SnapshotSpec `json:"snapshots,omitempty" yaml:"snapshots,omitempty"`
 	// Warm names the scope that fills a prepared disk for the project's cloud workers. Optional.
 	Warm *WarmSpec `json:"warm,omitempty" yaml:"warm,omitempty"`
+	// Screens lets screens.capture take screenshots of the project on a screens machine. Optional.
+	Screens *ScreensSpec `json:"screens,omitempty" yaml:"screens,omitempty"`
 }
 
 // WarmSpec is a project's warm-up for cloud workers (ProjectSpec.Warm). Scope runs once, as the

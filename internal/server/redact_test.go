@@ -56,12 +56,18 @@ func TestReadScopeRedactsEnv(t *testing.T) {
 		if op.Name == "attachments.get" || op.Name == "attachments.marked" {
 			continue // a file, by an attachment id: TestApprovals
 		}
+		if op.Name == "artifacts.get" {
+			continue // a picture, by an artifact id: TestScreensCaptureCacheAndArtifacts
+		}
 		if strings.HasPrefix(op.Path, "/v1/groups/") {
 			continue // by a group id: TestShardedRun
 		}
 		p := path.Replace(op.Path)
 		if op.Name == "logs.get" {
 			p += "?wait_ms=0"
+		}
+		if op.Name == "screens.queue" {
+			p += "?project=demo"
 		}
 		resp, data := h.do("GET", p, reader, nil)
 		if resp.StatusCode != 200 && resp.StatusCode != 204 {

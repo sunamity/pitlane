@@ -770,3 +770,20 @@ func (c *Client) GroupDigest(ctx context.Context, g api.Group) (report.GroupDige
 	}
 	return gd, nil
 }
+
+// Screens takes screenshots (screens.capture).
+func (c *Client) Screens(ctx context.Context, r api.ScreensRequest) (api.ScreensResult, error) {
+	var out api.ScreensResult
+	return out, c.Do(ctx, "screens.capture", nil, nil, r, &out)
+}
+
+// ScreensQueue is a project's screens queue now (screens.queue).
+func (c *Client) ScreensQueue(ctx context.Context, project string) (api.ScreensQueue, error) {
+	var out api.ScreensQueue
+	return out, c.Do(ctx, "screens.queue", nil, url.Values{"project": {project}}, nil, &out)
+}
+
+// Artifact downloads a stored screenshot (artifacts.get) into w.
+func (c *Client) Artifact(ctx context.Context, id string, w io.Writer) error {
+	return c.Do(ctx, "artifacts.get", map[string]string{"id": id}, nil, nil, w)
+}

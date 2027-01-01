@@ -54,6 +54,21 @@ type Config struct {
 	// AvailabilityFile is the owner's pause and schedule (availability.yaml, written by
 	// `pitlane availability`). Default: availability.yaml next to this config.
 	AvailabilityFile string `yaml:"availability_file,omitempty"`
+	// Screens (docs/screens.md): ScreensSlots > 0 makes this machine take screens.capture runs,
+	// with that many warm slots per project. Off by default. Slots run the project's dev server
+	// and install command on this host as the agent's user, outside containers: enable it only
+	// on a machine meant for it, never on one that holds other work's secrets.
+	ScreensSlots int `yaml:"screens_slots,omitempty"`
+	// ScreensChrome is the headless browser (default: chrome-headless-shell, Chromium or Chrome
+	// found on PATH or in Playwright's cache).
+	ScreensChrome string `yaml:"screens_chrome,omitempty"`
+	// ScreensTabs is how many pages it captures at once (default 4).
+	ScreensTabs int `yaml:"screens_tabs,omitempty"`
+	// ScreensPostgres is the DSN of the Postgres db mode copies its template on (psql must be
+	// installed); without it this machine does fixtures mode only.
+	ScreensPostgres string `yaml:"screens_postgres,omitempty"`
+	// ScreensEnv is added to the environment of the slots' commands (e.g. PATH with node or bun).
+	ScreensEnv map[string]string `yaml:"screens_env,omitempty"`
 }
 
 // Defaults for the optional config fields.
@@ -179,6 +194,12 @@ func (c *Config) Validate() error {
 	}
 	if c.PidsLimit < 0 {
 		errs = append(errs, fmt.Errorf("pids_limit must be > 0, got %d", c.PidsLimit))
+	}
+	if c.ScreensSlots < 0 || c.ScreensSlots > 16 {
+		errs = append(errs, fmt.Errorf("screens_slots must be between 0 (off) and 16, got %d", c.ScreensSlots))
+	}
+	if c.ScreensTabs < 0 || c.ScreensTabs > 32 {
+		errs = append(errs, fmt.Errorf("screens_tabs must be between 0 (default 4) and 32, got %d", c.ScreensTabs))
 	}
 	if c.VolumeRetention != "" {
 		if d, err := api.ParseDuration(c.VolumeRetention); err != nil || d < 0 {

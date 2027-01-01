@@ -4,6 +4,7 @@ package gitsnap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -286,4 +287,24 @@ func RemoteRepo(remote string) string {
 		return ""
 	}
 	return strings.ToLower(host) + "/" + path
+}
+
+// MergeBase returns the best common ancestor of two commits.
+func MergeBase(ctx context.Context, dir, a, b string) (string, error) {
+	return git(ctx, dir, nil, nil, "merge-base", a, b)
+}
+
+// Diff returns the patch from commit from to commit to as `git apply --binary` takes it (binary
+// files included, no renames, whatever the user's diff settings).
+func Diff(ctx context.Context, dir, from, to string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.quotePath=false", "diff", "--binary", "--full-index", "--no-color",
+		"--no-ext-diff", "--no-renames", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", from, to)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git diff: %s", cmp.Or(strings.TrimSpace(errb.String()), err.Error()))
+	}
+	return out.String(), nil // untrimmed: git apply needs the last newline
 }

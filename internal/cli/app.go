@@ -158,6 +158,7 @@ func commands() []command {
 		{"agents", "Agent sessions and their recent jobs", (*App).cmdAgents},
 		{"work", "Pull requests and branches by stage, synced with the VCS", (*App).cmdWork},
 		{"approvals", "List approvals, inspect one with --pr/--branch, --wait for a decision, or withdraw a request", (*App).cmdApprovals},
+		{"screens", "Screenshots of routes or stories of the work tree in seconds, from a machine that keeps the project warm (--json for agents)", (*App).cmdScreens},
 		{"attach", "Attach screenshots, videos or preview links to a pull request or branch for approval", (*App).cmdAttach},
 		{"request-approval", "Ask a person to approve a pull request or branch from its attachments", (*App).cmdRequestApproval},
 		{"attachment", "get ID [--decision SEQ] -o FILE: save an attachment, or a screenshot marked by a decision; delete ID: remove one", (*App).cmdAttachment},
@@ -256,6 +257,14 @@ pitlane approvals --wait (and request-approval --wait), for the round it waits o
   2       error, or nothing to wait for (no request yet: a draft)
   3       changes requested: read the comment
   4       the approval was deleted (approval_retention)
+
+pitlane screens:
+  0       every picture taken (or from the cache)
+  1       some pictures failed: their error is in the table (or the JSON)
+  2       usage error, server or client error, screens_timeout
+  5       unavailable: no screens machine online (no_screen_worker), or none has
+          the project warm yet (screens_warming): retry later, or take the
+          screenshots another way
 
 Other commands: 0 success, 1 doctor found failing checks, 2 error.
 `

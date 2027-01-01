@@ -21,6 +21,7 @@ import (
 
 	"github.com/sunamity/pitlane/internal/api"
 	"github.com/sunamity/pitlane/internal/sched"
+	"github.com/sunamity/pitlane/internal/screens"
 	"gopkg.in/yaml.v3"
 )
 
@@ -145,6 +146,11 @@ func ValidateSpec(s api.ProjectSpec) error {
 			bad("warm.scope %q is not a scope of the project", w.Scope)
 		case sc.Shards > 1:
 			bad("warm.scope %s has shards: one job fills a prepared disk", w.Scope)
+		}
+	}
+	if sc := s.Screens; sc != nil {
+		for _, e := range screens.CheckSpec(*sc) {
+			bad("screens: %s", e)
 		}
 	}
 	if is := s.Issues; is != nil {
