@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -161,10 +162,10 @@ func newRunner(t *testing.T, slots int) *Runner {
 	return r
 }
 
-var runN int
+var runN atomic.Int64
 
 func work(commit, patch, mode string, targets ...api.WorkTarget) api.ScreensWork {
-	runN++
+	n := runN.Add(1)
 	for i := range targets {
 		targets[i].Index = i
 		if targets[i].Viewport.Width == 0 {
@@ -180,7 +181,7 @@ func work(commit, patch, mode string, targets ...api.WorkTarget) api.ScreensWork
 			targets[i].Device = api.DeviceDesktop
 		}
 	}
-	return api.ScreensWork{RunID: fmt.Sprintf("scr_test%d", runN), Project: "demo", Version: 1, Spec: spec(), BaseCommit: commit,
+	return api.ScreensWork{RunID: fmt.Sprintf("scr_test%d", n), Project: "demo", Version: 1, Spec: spec(), BaseCommit: commit,
 		Patch: patch, Mode: mode, Targets: targets, DeadlineMs: 60000}
 }
 
