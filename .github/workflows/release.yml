@@ -32,7 +32,17 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go vet ./...
-      - run: go test -race -timeout 20m ./... # as in ci.yml: internal/server nears the 10m default
+      - name: headless Chrome for the screens tests
+        # what screens machines run; Ubuntu's AppArmor blocks the user namespaces its sandbox needs
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          npx -y @puppeteer/browsers@2 install chrome-headless-shell@stable --path "$RUNNER_TEMP/chrome"
+          dirname "$(ls "$RUNNER_TEMP"/chrome/chrome-headless-shell/*/chrome-headless-shell-linux64/chrome-headless-shell)" >> "$GITHUB_PATH"
+      - name: go test
+        env:
+          PITLANE_TEST_SCREENS: required # Chrome (above) and node are there: screens tests must run
+        # as in ci.yml: internal/server nears the 10m default
+        run: go test -race -timeout 20m ./...
       - name: shellcheck the installer
         run: for s in sh bash dash; do shellcheck -s "$s" scripts/install.sh scripts/uninstall.sh; done
 
