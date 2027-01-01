@@ -302,6 +302,80 @@ func TestCaptureFailsWhenNeverReady(t *testing.T) {
 	}
 }
 
+// The picture is of the page as it is at the screenshot: content the DOM got just before it
+// (after every check passed, with no frame drawn since) is in it, not an earlier frame.
+func TestCaptureShowsTheCurrentFrame(t *testing.T) {
+	b := browser(t)
+	srv, _ := skeletonServer(t)
+	ctx := context.Background()
+	pool, err := b.NewPool(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ready := Ready{Loading: screens.DefaultLoadingSelector, Timeout: 5 * time.Second}
+	for i := range 5 {
+		tab, _ := pool.Get(ctx)
+		tab.beforeShot = func(tab *Tab) {
+			// Synchronously, in one task: no frame is produced between this and the screenshot
+			// but the one the screenshot asks for.
+			tab.eval(ctx, `document.getElementById('sidebar').style.background = 'rgb(255,0,255)'; true`)
+		}
+		png, _, err := tab.Capture(ctx, Shot{URL: srv.URL + "/late", Width: 400, Height: 300, Ready: ready})
+		pool.Put(tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, g, bl := pixel(t, png, 50, 50); r != 255 || g != 0 || bl != 255 {
+			t.Fatalf("try %d: captured %d,%d,%d, want the magenta the DOM had at the screenshot (a stale frame)", i, r, g, bl)
+		}
+	}
+}
+
+// A page whose loading markers come back between the ready check and the screenshot (a
+// refetch) is waited for and taken again; one that keeps coming back fails as not ready.
+func TestCaptureRetakesWhenThePageLoadsAgain(t *testing.T) {
+	b := browser(t)
+	srv, _ := skeletonServer(t)
+	ctx := context.Background()
+	pool, err := b.NewPool(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ready := Ready{Loading: screens.DefaultLoadingSelector, Timeout: 3 * time.Second}
+	refetch := func(tab *Tab) {
+		// The rows go back to a skeleton for 600 ms, then show in another color.
+		tab.eval(ctx, `(() => { const s = document.getElementById('sidebar'); s.className = 'animate-pulse'; s.style.background = 'rgb(200,200,200)';
+		  setTimeout(() => { s.className = ''; s.style.background = 'rgb(0,0,255)'; }, 600); return true; })()`)
+	}
+	tab, _ := pool.Get(ctx)
+	once := false
+	tab.beforeShot = func(tab *Tab) {
+		if !once {
+			once = true
+			refetch(tab)
+		}
+	}
+	png, tm, err := tab.Capture(ctx, Shot{URL: srv.URL + "/late", Width: 400, Height: 300, Ready: ready})
+	pool.Put(tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, g, bl := pixel(t, png, 50, 50); r != 0 || g != 0 || bl != 255 || tm.Retaken != 1 {
+		t.Fatalf("captured %d,%d,%d after %d retakes, want blue after 1", r, g, bl, tm.Retaken)
+	}
+
+	tab, _ = pool.Get(ctx)
+	defer pool.Put(tab)
+	tab.beforeShot = refetch // every time
+	_, _, err = tab.Capture(ctx, Shot{URL: srv.URL + "/late", Width: 400, Height: 300, Ready: ready})
+	var nr *NotReadyError
+	if !errors.As(err, &nr) || !strings.Contains(err.Error(), "at the screenshot: still loading") {
+		t.Fatalf("err %v, want not ready at the screenshot", err)
+	}
+}
+
 // skipScreens skips a test that needs a browser or node, or fails it where
 // PITLANE_TEST_SCREENS=required (CI): there a skip would hide that it did not run.
 func skipScreens(t *testing.T, why any) {

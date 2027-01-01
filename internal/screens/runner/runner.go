@@ -1085,6 +1085,9 @@ func (r *Runner) shoot(ctx context.Context, s *slot, spec api.ScreensSpec, w api
 			if tm.Reopened {
 				again = ", opened again"
 			}
+			if tm.Retaken > 0 {
+				again += fmt.Sprintf(", taken again %d×", tm.Retaken)
+			}
 			r.cfg.Logf("screens: %s slot %d: %s: load %s (ready wait %s%s), capture %s", s.project.name, s.index, t.Path,
 				tm.Load.Round(10*time.Millisecond), tm.Ready.Round(10*time.Millisecond), again, tm.Capture.Round(10*time.Millisecond))
 		}()

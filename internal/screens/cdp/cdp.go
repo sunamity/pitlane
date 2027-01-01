@@ -345,6 +345,8 @@ type Tab struct {
 	seeded    map[string]bool // origins whose auth_seed this tab opened
 	frame     string          // the main frame, once navigate ran
 	reloaded  bool            // quiet saw a new document start in frame
+	// beforeShot runs just before each screenshot (tests change the page there).
+	beforeShot func(*Tab)
 }
 
 // killAnimations runs in every document before its scripts: no transitions, animations or caret,
@@ -450,10 +452,11 @@ func (e *NotReadyError) Error() string {
 
 // Timings of a capture: until the page was ready, and the screenshot itself. Ready is the part
 // of Load spent waiting for the page to be ready after its network went idle; Reopened says the
-// page was not ready in time and was opened again.
+// page was not ready in time and was opened again; Retaken counts pictures taken again.
 type Timings struct {
 	Load, Capture, Ready time.Duration
 	Reopened             bool
+	Retaken              int // pictures taken again: the page was not ready any more after one
 }
 
 // DefaultTimeout is a capture's budget besides its ready waits: a route's first request makes a
@@ -518,6 +521,7 @@ func (t *Tab) Capture(ctx context.Context, s Shot) ([]byte, Timings, error) {
 
 // open loads the page and takes the picture. reloaded says the page started over meanwhile.
 func (t *Tab) open(ctx context.Context, s Shot, tm *Timings) (png []byte, reloaded bool, err error) {
+	tm.Capture, tm.Retaken = 0, 0
 	if err := t.navigate(ctx, s.URL); err != nil {
 		return nil, false, err
 	}
@@ -551,22 +555,53 @@ func (t *Tab) open(ctx context.Context, s Shot, tm *Timings) (png []byte, reload
 			return nil, false, fmt.Errorf("after the flow: %w", err)
 		}
 	}
-	// Two frames, so what the last step changed is painted.
+	// The picture is checked against the page as it is after it: a page whose loading markers
+	// came back between the ready check and the screenshot (a refetch, a late suspense
+	// boundary) is waited for and taken again, at most twice; still not ready, it fails.
+	for shots := 1; ; shots++ {
+		png, err = t.screenshot(ctx, tm)
+		if err != nil {
+			return nil, false, err
+		}
+		waiting, err := t.readyNow(ctx, s)
+		if err != nil || waiting == nil {
+			return png, t.restarted(), err
+		}
+		if shots == 3 {
+			return nil, false, &NotReadyError{URL: s.URL, After: s.Ready.Timeout, Waiting: "at the screenshot: " + *waiting}
+		}
+		tm.Retaken++
+		again := time.Now()
+		err = t.ready(ctx, s)
+		tm.Ready += time.Since(again)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+}
+
+// screenshot takes the picture of a fresh frame: two animation frames first, so what the page
+// changed last is laid out and painted, then Page.captureScreenshot, which has the compositor
+// draw a new frame of its own rather than hand back the last one.
+func (t *Tab) screenshot(ctx context.Context, tm *Timings) ([]byte, error) {
+	if t.beforeShot != nil {
+		t.beforeShot(t)
+	}
 	t.eval(ctx, `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`)
-	shotStart := time.Now()
+	start := time.Now()
 	raw, err := t.call(ctx, "Page.captureScreenshot", map[string]any{"format": "png", "optimizeForSpeed": true})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	var out struct {
 		Data string `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	png, err = base64.StdEncoding.DecodeString(out.Data)
-	tm.Capture = time.Since(shotStart)
-	return png, t.restarted(), err
+	png, err := base64.StdEncoding.DecodeString(out.Data)
+	tm.Capture += time.Since(start)
+	return png, err
 }
 
 // readyCheck is what the page itself checks, for up to wait ms: every selector matches an
@@ -680,6 +715,26 @@ func (t *Tab) ready(ctx context.Context, s Shot) error {
 			return &NotReadyError{URL: s.URL, After: s.Ready.Timeout, Waiting: *waiting}
 		}
 	}
+}
+
+// readyNow checks once, without waiting, whether the page is ready; nil when it is, else what it
+// still waits for.
+func (t *Tab) readyNow(ctx context.Context, s Shot) (*string, error) {
+	sels, _ := json.Marshal(cmpSlice(s.Ready.Selector))
+	loading, _ := json.Marshal(s.Ready.Loading)
+	raw, err := t.eval(ctx, fmt.Sprintf("%s(%s, %s, 0, 0)", readyCheck, sels, loading))
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Value struct {
+			Waiting *string `json:"waiting"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out.Value.Waiting, nil
 }
 
 func cmpSlice(s []string) []string {
