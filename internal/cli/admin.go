@@ -268,6 +268,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	buildLabels := cf.String("build-labels", "", "only machines with all these labels build images, comma-separated (none = any machine)")
 	joinRequests := cf.String("join-requests", "", "let machines without a join code ask to join, for an admin to approve: on or off")
 	respectHost := cf.String("respect-host-memory", "", "keep a job off a machine whose host, its other work counted, lacks the job's memory: on or off")
+	quietExtra := cf.String("quiet-extra", "", "let machines run one more job of a class past its limit while their host is quiet, e.g. 'class=full machines=hukot max=2 load1_below=8 host_free_after=10GiB' (off = never)")
 	attachmentMax := cf.String("attachment-max", "", "largest approval attachment (screenshot, video), e.g. 25MiB")
 	attachmentsProjectMax := cf.String("attachments-project-max", "", "cap on one project's attachments, e.g. 2GiB (0 = no cap)")
 	attachmentsTotalMax := cf.String("attachments-total-max", "", "cap on all attachments together, e.g. 10GiB (0 = no cap)")
@@ -282,7 +283,7 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		return code
 	}
 	schedFlags := *profileWindow != 0 || *headroom != 0 || *limitFactor != "" || *overcommit != 0 || *packWindow != 0 || *holdMax != "" ||
-		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" || *respectHost != "" ||
+		*starveAfter != "" || *fairHalflife != "" || *preemptAfter != "" || *backfill != "" || *respectHost != "" || *quietExtra != "" ||
 		*buildTimeout != "" || *imageMax != "" || *imageRetention != "" || *imageKeep != 0 || *imagesTotalMax != "" || *cacheSyncMax != "" || *cacheEntryMax != "" || *buildLabels != "" ||
 		*attachmentMax != "" || *attachmentsProjectMax != "" || *attachmentsTotalMax != "" || *approvalRetention != "" || *outputsRetention != "" || *cacheTTL != "" || *minFreeDisk != "" || *infraRetries >= 0
 	if !set && (schedFlags || len(limits) > 0 || *leaseTTL != "" || *maxAttempts != 0 || *logMax != "" || *retention != "" || *reserveAfter != "" || *joinRequests != "") {
@@ -341,6 +342,17 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 		if *imageKeep != 0 {
 			s.ImageKeep = *imageKeep
 		}
+		switch *quietExtra {
+		case "":
+		case "off":
+			s.QuietExtra = nil
+		default:
+			q, err := api.ParseQuietExtra(*quietExtra)
+			if err != nil {
+				return a.usageErr(cf, "--quiet-extra: %v", err)
+			}
+			s.QuietExtra = &q // the server validates
+		}
 		switch *buildLabels {
 		case "":
 		case "none":
@@ -393,7 +405,11 @@ func (a *App) cmdSettings(ctx context.Context, args []string) int {
 	if n := s.InfraRetries; n != nil {
 		retries = strconv.Itoa(*n)
 	}
-	fmt.Fprintf(a.Stdout, "infra_retries: %s\n", retries)
+	quiet := "off"
+	if q := s.QuietExtra; q != nil {
+		quiet = q.String()
+	}
+	fmt.Fprintf(a.Stdout, "infra_retries: %s\nquiet_extra:   %s\n", retries, quiet)
 	fmt.Fprintf(a.Stdout, "build_timeout: %s\nimage_max:     %s\nimage_retention: %s\nimage_keep:    %d\nimages_total_max: %s\nbuild_labels:  %s\n",
 		dash(s.BuildTimeout), dash(s.ImageMax), dash(s.ImageRetention), s.ImageKeep, dash(s.ImagesTotalMax), dash(strings.Join(s.BuildLabels, ",")))
 	fmt.Fprintf(a.Stdout, "cache_sync_max: %s\ncache_entry_max: %s\ncache_ttl:     %s\noutputs_retention: %s\n", dash(s.CacheSyncMax), dash(s.CacheEntryMax), dash(s.CacheTTL), dash(s.OutputsRetention))

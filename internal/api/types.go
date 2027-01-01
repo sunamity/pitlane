@@ -366,6 +366,9 @@ type Settings struct {
 	// "off" counts the budget only. Machines without a recent sample, and macOS machines (jobs
 	// run in a VM), are not held back.
 	RespectHostMemory string `json:"respect_host_memory"`
+	// QuietExtra lets the machines it names run one more job of its class past the class limit,
+	// while their hosts are otherwise quiet. Absent (the default): off.
+	QuietExtra *QuietExtra `json:"quiet_extra,omitempty"`
 
 	// Approvals (architecture, "Approvals").
 
@@ -399,6 +402,19 @@ type Settings struct {
 	// run again automatically, each time on a machine that has not failed it so. Absent: 2; 0
 	// turns it off. Such retries do not count against max_attempts.
 	InfraRetries *int `json:"infra_retries"`
+}
+
+// QuietExtra is the quiet_extra setting: on each of Machines, a job of Class may start past the
+// class limit in force there, as long as the machine runs fewer than Max of the class and its
+// host's latest sample (at most HostStatsStale old) has load1 below Load1Below and, once the
+// job's scheduling memory is taken from what the host has left (as respect_host_memory counts
+// it), at least HostFreeAfter free. A class whose limit is 0 stays held.
+type QuietExtra struct {
+	Class         string   `json:"class"`
+	Machines      []string `json:"machines"`
+	Max           int      `json:"max"`
+	Load1Below    float64  `json:"load1_below"`
+	HostFreeAfter string   `json:"host_free_after"`
 }
 
 // DefaultInfraRetries is the infra_retries setting when absent.

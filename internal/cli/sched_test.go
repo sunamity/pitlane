@@ -69,6 +69,27 @@ func TestSchedulingCommands(t *testing.T) {
 	expect(ExitUsage, "settings", "--respect-host-memory", "off")
 	expect(ExitUsage, "settings", "--min-free-disk", "0")
 	expect(ExitUsage, "settings", "set", "--memory-limit-factor", "lots")
+
+	// quiet_extra: set, shown, and turned off.
+	expect(0, "settings", "set", "--quiet-extra", "class=full machines=hukot,mini max=2 load1_below=8 host_free_after=10GiB")
+	json.Unmarshal(f.CallsOf("settings.put")[1].Body, &put)
+	if q := put.QuietExtra; q == nil || q.Class != "full" || len(q.Machines) != 2 || q.Machines[1] != "mini" || q.Max != 2 ||
+		q.Load1Below != 8 || q.HostFreeAfter != "10GiB" {
+		t.Fatalf("settings.put quiet_extra %+v", put.QuietExtra)
+	}
+	f.Canned["settings.get"] = api.Settings{QuietExtra: put.QuietExtra}
+	if out := expect(0, "settings"); !strings.Contains(out, "quiet_extra:   class=full machines=hukot,mini max=2 load1_below=8 host_free_after=10GiB\n") {
+		t.Fatalf("settings: %s", out)
+	}
+	expect(0, "settings", "set", "--quiet-extra", "off")
+	put = api.Settings{}
+	json.Unmarshal(f.CallsOf("settings.put")[2].Body, &put)
+	if put.QuietExtra != nil {
+		t.Fatalf("quiet_extra off sent %+v", put.QuietExtra)
+	}
+	expect(ExitUsage, "settings", "set", "--quiet-extra", "class=full max=2 load1_below=8")
+	expect(ExitUsage, "settings", "set", "--quiet-extra", "class=full machines=hukot max=two load1_below=8")
+	expect(ExitUsage, "settings", "--quiet-extra", "off")
 }
 
 func TestJobReason(t *testing.T) {

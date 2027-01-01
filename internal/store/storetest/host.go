@@ -302,3 +302,64 @@ func testHostDisk(t *testing.T, e *env) {
 		t.Fatalf("no floor: %q %d", got.DiskState, got.MinFreeDisk)
 	}
 }
+
+// quiet_extra: with full=1, hukot takes a second full only while its fresh host sample is quiet
+// (load and memory), never a third; a sample that makes it quiet wakes the lease polls. It reads
+// the host whether respect_host_memory is on or off.
+func testQuietExtra(t *testing.T, e *env) {
+	e.project()
+	_, err := e.s.PutSettings(e.ctx, org, api.Settings{Limits: map[string]int{"full": 1},
+		QuietExtra: &api.QuietExtra{Class: "full", Machines: []string{"hukot"}, Max: 1, Load1Below: 8}}, "admin")
+	e.wantCode(err, api.CodeBadRequest) // max must allow an extra
+	e.settings(func(s *api.Settings) {
+		s.Limits = map[string]int{"full": 1}
+		s.RespectHostMemory = "off"
+		s.QuietExtra = &api.QuietExtra{Class: "full", Machines: []string{"hukot"}, Max: 2, Load1Below: 8, HostFreeAfter: "10GiB"}
+	})
+	got, err := e.s.Settings(e.ctx, org)
+	e.must(err)
+	if q := got.QuietExtra; q == nil || q.Max != 2 || q.HostFreeAfter != "10GiB" || q.Machines[0] != "hukot" {
+		t.Fatalf("stored quiet_extra: %+v", q)
+	}
+	m := e.join("hukot", 32, "64GiB")
+	sample := func(load float64) api.HostStats {
+		h := hostSample(64, 20) // 44 GiB available; the running full may take 8 more: 36, 28 after another
+		h.Load1 = &load
+		return h
+	}
+	f1, f2, f3 := e.submit("full"), e.submit("full"), e.submit("full")
+	if l := e.claim(m); l == nil || l.JobID != f1.ID {
+		t.Fatalf("first full, no sample needed: %+v", l)
+	}
+	if l := e.claim(m); l != nil {
+		t.Fatalf("claimed %s without a host sample", l.JobID)
+	}
+	if got := e.shown(f2.ID); got.WaitReason != "hukot runs 1 full and has no recent host stats" {
+		t.Fatalf("no sample: %q", got.WaitReason)
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, m, sample(12)))
+	if l := e.claim(m); l != nil {
+		t.Fatalf("claimed %s on a loaded host", l.JobID)
+	}
+	if got := e.shown(f2.ID); got.WaitReason != "hukot runs 1 full and its host is not quiet (load 12.0)" {
+		t.Fatalf("loaded: %q", got.WaitReason)
+	}
+	ch := e.s.SchedChanges()
+	e.must(e.s.SetHostStats(e.ctx, org, m, sample(9)))
+	if fired(ch) {
+		t.Fatal("a sample still loaded is a scheduling change")
+	}
+	e.must(e.s.SetHostStats(e.ctx, org, m, sample(3)))
+	if !fired(ch) {
+		t.Fatal("a sample that makes the host quiet is no scheduling change")
+	}
+	if l := e.claim(m); l == nil || l.JobID != f2.ID {
+		t.Fatalf("second full on a quiet host: %+v", l)
+	}
+	if l := e.claim(m); l != nil {
+		t.Fatalf("claimed %s as a third full", l.JobID)
+	}
+	if got := e.shown(f3.ID); got.WaitReason != "hukot runs 2 full, the most quiet_extra allows" {
+		t.Fatalf("third: %q", got.WaitReason)
+	}
+}
