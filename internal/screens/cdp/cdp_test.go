@@ -385,3 +385,84 @@ func skipScreens(t *testing.T, why any) {
 	}
 	t.Skip(why)
 }
+
+// storyPage mimics Storybook's preview iframe: the render's phase moves through Storybook's
+// phases to %[1]q after 400 ms, with body class %[2]q. The story itself is a green box next to a
+// skeleton (a "loading" story), and the page has no app sidebar.
+const storyPage = `<!doctype html><html><body style="margin:0">
+<div id="storybook-root"><div style="width:200px;height:200px;background:rgb(0,255,0)"></div>
+<div class="animate-pulse" aria-busy="true" style="width:100px;height:20px;background:#ccc"></div></div>
+<div id="error-message" style="display:none"></div>
+<script>
+const render = { phase: 'preparing' };
+if (%[3]t) window.__STORYBOOK_PREVIEW__ = { currentRender: render };
+setTimeout(() => { render.phase = 'rendering'; }, 100);
+setTimeout(() => {
+  render.phase = %[1]q;
+  if (%[1]q === 'errored') document.getElementById('error-message').textContent = '  Cannot read  properties of undefined ';
+  document.body.classList.add(%[2]q);
+}, 400);
+</script></body></html>`
+
+func TestStoryReadyByStorybookState(t *testing.T) {
+	b := browser(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("id") {
+		case "ok":
+			fmt.Fprintf(w, storyPage, "completed", "sb-show-main", true)
+		case "old": // a Storybook without currentRender.phase: the body class says it
+			fmt.Fprintf(w, storyPage, "completed", "sb-show-main", false)
+		case "broken":
+			fmt.Fprintf(w, storyPage, "errored", "sb-show-errordisplay", true)
+		case "missing":
+			fmt.Fprintf(w, storyPage, "preparing", "sb-show-nopreview", false)
+		case "stuck":
+			fmt.Fprintf(w, storyPage, "playing", "sb-show-main", true)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	pool, err := b.NewPool(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	shot := func(id string, timeout time.Duration) ([]byte, time.Duration, error) {
+		tab, err := pool.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Put(tab)
+		start := time.Now()
+		png, _, err := tab.Capture(ctx, Shot{URL: srv.URL + "/iframe.html?id=" + id, Width: 400, Height: 300,
+			Ready: Ready{Storybook: true, Timeout: timeout}})
+		return png, time.Since(start), err
+	}
+	for _, id := range []string{"ok", "old"} {
+		png, _, err := shot(id, 5*time.Second)
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if r, g, bl := pixel(t, png, 50, 50); r != 0 || g != 255 || bl != 0 {
+			t.Fatalf("%s: captured %d,%d,%d, want the rendered story", id, r, g, bl)
+		}
+	}
+	// A story that failed to render fails at once, with Storybook's message; it is not waited
+	// for until the timeout, nor opened again.
+	var se *StoryError
+	png, took, err := shot("broken", 10*time.Second)
+	if !errors.As(err, &se) || png != nil || err.Error() != "the story failed to render: Cannot read properties of undefined" {
+		t.Fatalf("got %d bytes, err %v; want a StoryError with the story's message", len(png), err)
+	}
+	if took > 5*time.Second {
+		t.Fatalf("a broken story took %s to fail", took)
+	}
+	if _, _, err := shot("missing", 10*time.Second); !errors.As(err, &se) || !strings.Contains(err.Error(), "no story") {
+		t.Fatalf("err %v, want a StoryError for an unknown story", err)
+	}
+	// A story whose render never completes is not ready, and says where it stopped.
+	var nr *NotReadyError
+	if _, _, err := shot("stuck", 500*time.Millisecond); !errors.As(err, &nr) || !strings.Contains(err.Error(), "still rendering the story (playing)") {
+		t.Fatalf("err %v, want not ready while the story plays", err)
+	}
+}

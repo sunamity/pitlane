@@ -28,6 +28,14 @@ import (
 const serverJS = `const http = require('http'), fs = require('fs');
 http.createServer((q, s) => {
   if (q.url === '/health') { s.end('ok'); return; }
+  if (q.url.startsWith('/iframe.html')) { // a story server: Storybook's preview, rendered after 300 ms
+    const broken = q.url.includes('id=broken');
+    s.setHeader('content-type', 'text/html');
+    s.end('<!doctype html><body style="margin:0;background:rgb(0,255,0)"><div class="animate-pulse" style="height:40px;background:#ddd"></div>' +
+      '<div id="error-message"></div><script>const r = { phase: "rendering" }; window.__STORYBOOK_PREVIEW__ = { currentRender: r };' +
+      'setTimeout(() => { r.phase = ' + (broken ? '"errored"; document.getElementById("error-message").textContent = "boom"' : '"completed"') + '; }, 300);</script></body>');
+    return;
+  }
   if (q.url === '/skeleton') { s.end('<!doctype html><div class="animate-pulse" style="height:40px;background:#ddd"></div>'); return; }
   let color = 'white';
   try { color = fs.readFileSync('color.txt', 'utf8').trim(); } catch (e) {}
@@ -425,6 +433,34 @@ func TestNotReadyPageFails(t *testing.T) {
 	}
 	if msg := rep.Errors["1"]; !strings.Contains(msg, "not ready") || !strings.Contains(msg, "animate-pulse") {
 		t.Fatalf("errors %v, want /skeleton not ready", rep.Errors)
+	}
+}
+
+// A story is ready by Storybook's state: the project's ready_selector and loading markers are
+// the app's, and hold for its routes only. A story that fails to render fails with its error.
+func TestStoryReadyByStorybook(t *testing.T) {
+	rp := newRepo(t)
+	base := rp.commit("base")
+	r := newRunner(t, 1)
+	srv := &fakeServer{r: rp, pics: map[int][]byte{}}
+	w := work(base, "", api.ScreensFixtures, api.WorkTarget{Kind: api.ScreenStory, Path: "ok"},
+		api.WorkTarget{Kind: api.ScreenStory, Path: "broken"}, api.WorkTarget{Path: "/"})
+	w.Spec.StorybookCmd = "PORT={port} exec node server.js"
+	w.Spec.ReadySelector = `[data-sidebar="sidebar"]`
+	w.Spec.ReadyTimeoutMs = 500
+	r.Run(context.Background(), srv, w)
+	rep, pics := srv.last()
+	if pics[0] == nil || pics[1] != nil || pics[2] != nil {
+		t.Fatalf("pictures %d (errors %v), want the ok story only", len(pics), rep.Errors)
+	}
+	if rd, g, bl := center(t, pics[0]); rd != 0 || g != 255 || bl != 0 {
+		t.Fatalf("story captured %d,%d,%d, want green", rd, g, bl)
+	}
+	if msg := rep.Errors["1"]; msg != "the story failed to render: boom" {
+		t.Fatalf("broken story: %q", msg)
+	}
+	if msg := rep.Errors["2"]; !strings.Contains(msg, "not ready") || !strings.Contains(msg, "data-sidebar") {
+		t.Fatalf("route without the sidebar: %q, want not ready", msg)
 	}
 }
 
