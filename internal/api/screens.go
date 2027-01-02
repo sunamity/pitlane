@@ -47,14 +47,15 @@ type ScreensSpec struct {
 	// StoryPath is a story's page on the story server; {story} is its id. Default
 	// /iframe.html?id={story}&viewMode=story.
 	StoryPath string `json:"story_path,omitempty" yaml:"story_path,omitempty"`
-	// WaitFor is a CSS selector a page must show before it is captured. Default: the page has
-	// loaded, its fonts are ready and no request has been open for a moment.
+	// WaitFor is a CSS selector a route must show before it is captured. Default: the page has
+	// loaded, its fonts are ready and no request has been open for a moment. Routes only: a
+	// story is ready when Storybook has rendered it.
 	WaitFor string `json:"wait_for,omitempty" yaml:"wait_for,omitempty"`
-	// ReadySelector is a CSS selector that must match an element before a page is captured
-	// (e.g. the app's loaded sidebar). Optional; wait_for works the same way.
+	// ReadySelector is a CSS selector that must match an element before a route is captured
+	// (e.g. the app's loaded sidebar). Optional; wait_for works the same way. Routes only.
 	ReadySelector string `json:"ready_selector,omitempty" yaml:"ready_selector,omitempty"`
-	// LoadingSelector matches what a page shows while it still loads; no visible element may
-	// match it when the page is captured. It replaces the built-in markers
+	// LoadingSelector matches what a route shows while it still loads; no visible element may
+	// match it when the page is captured (routes only: a story may show a loading state). It replaces the built-in markers
 	// (screens.DefaultLoadingSelector: aria-busy, data-loading, animate-pulse skeletons,
 	// indeterminate progress bars).
 	LoadingSelector string `json:"loading_selector,omitempty" yaml:"loading_selector,omitempty"`

@@ -436,7 +436,11 @@ type Shot struct {
 type Ready struct {
 	Selector []string // each must match an element
 	Loading  string   // no visible element may match ("" none)
-	Timeout  time.Duration
+	// Storybook: the page is a Storybook story, ready once Storybook has rendered it (its play
+	// function and animations done). A story that failed to render, or a story id Storybook
+	// does not know, fails at once with a StoryError.
+	Storybook bool
+	Timeout   time.Duration
 }
 
 // NotReadyError is a page that stayed unready: what it still showed.
@@ -445,6 +449,14 @@ type NotReadyError struct {
 	After   time.Duration // each time
 	Waiting string        // what was still loading, or which selector was missing
 }
+
+// StoryError is a story Storybook could not render: its error display, or no such story.
+type StoryError struct {
+	URL string
+	Msg string
+}
+
+func (e *StoryError) Error() string { return e.Msg }
 
 func (e *NotReadyError) Error() string {
 	return fmt.Sprintf("the page was not ready within %s, nor within %s after opening it again: %s", e.After.Round(100*time.Millisecond), e.After.Round(100*time.Millisecond), e.Waiting)
@@ -607,7 +619,7 @@ func (t *Tab) screenshot(ctx context.Context, tm *Timings) ([]byte, error) {
 // readyCheck is what the page itself checks, for up to wait ms: every selector matches an
 // element and nothing visible matches loading, without a break for stable ms (at once, when it
 // holds at the first look). It resolves to what it still waited for (waiting null when ready).
-const readyCheck = `((sels, loading, wait, stable) => new Promise(done => {
+const readyCheck = `((sels, loading, sb, wait, stable) => new Promise(done => {
   const visible = el => {
     const cs = getComputedStyle(el);
     if (cs.display === 'contents') return [...el.children].some(visible);
@@ -622,7 +634,23 @@ const readyCheck = `((sels, loading, wait, stable) => new Promise(done => {
     if (c) d += '.' + c;
     return d;
   };
+  // Storybook's own state of the story: its current render's phase (Storybook 7+), else the
+  // body class its preview shows.
+  const story = () => {
+    const cl = document.body ? document.body.classList : null;
+    const r = window.__STORYBOOK_PREVIEW__ && window.__STORYBOOK_PREVIEW__.currentRender;
+    const phase = r && typeof r.phase === 'string' ? r.phase : '';
+    if (phase === 'errored' || (cl && cl.contains('sb-show-errordisplay'))) {
+      const el = document.getElementById('error-message');
+      const msg = ((el && el.textContent) || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+      return { failed: 'the story failed to render' + (msg ? ': ' + msg : '') };
+    }
+    if (cl && cl.contains('sb-show-nopreview')) return { failed: 'Storybook has no story at this URL: check the story id' };
+    if (phase) return ['completed', 'afterEach', 'finished'].includes(phase) ? null : 'Storybook is still rendering the story (' + phase + ')';
+    return cl && cl.contains('sb-show-main') ? null : 'Storybook has not shown the story';
+  };
   const waiting = () => {
+    if (sb) { const w = story(); if (w !== null) return w; }
     for (const s of sels) {
       let found = false;
       try { found = document.querySelector(s) !== null; } catch (e) { return 'selector ' + JSON.stringify(s) + ' is not valid CSS'; }
@@ -655,6 +683,7 @@ const readyCheck = `((sels, loading, wait, stable) => new Promise(done => {
   let first = true;
   const tick = () => {
     const w = waiting(), now = performance.now();
+    if (w !== null && typeof w === 'object') return done({ waiting: null, failed: w.failed });
     if (w === null) {
       if (first) return done({ waiting: null, at_once: true });
       if (since === null) since = now;
@@ -670,27 +699,12 @@ const readyCheck = `((sels, loading, wait, stable) => new Promise(done => {
 // ready waits until the page is ready for its picture (Shot.Ready) and its network has gone quiet
 // since, for at most Ready.Timeout. A NotReadyError says what the page still showed.
 func (t *Tab) ready(ctx context.Context, s Shot) error {
-	sels, _ := json.Marshal(cmpSlice(s.Ready.Selector))
-	loading, _ := json.Marshal(s.Ready.Loading)
 	end := time.Now().Add(s.Ready.Timeout)
 	if d, ok := ctx.Deadline(); ok && d.Add(-time.Second).Before(end) {
 		end = d.Add(-time.Second) // say what it waited for before the capture's own deadline
 	}
 	check := func(wait time.Duration, stable int) (*string, bool, error) {
-		raw, err := t.eval(ctx, fmt.Sprintf("%s(%s, %s, %d, %d)", readyCheck, sels, loading, wait.Milliseconds(), stable))
-		if err != nil {
-			return nil, false, err
-		}
-		var out struct {
-			Value struct {
-				Waiting *string `json:"waiting"`
-				AtOnce  bool    `json:"at_once"`
-			} `json:"value"`
-		}
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, false, err
-		}
-		return out.Value.Waiting, out.Value.AtOnce, nil
+		return t.readyEval(ctx, s, wait, stable)
 	}
 	for {
 		waiting, atOnce, err := check(max(time.Until(end), 0), 250)
@@ -720,21 +734,33 @@ func (t *Tab) ready(ctx context.Context, s Shot) error {
 // readyNow checks once, without waiting, whether the page is ready; nil when it is, else what it
 // still waits for.
 func (t *Tab) readyNow(ctx context.Context, s Shot) (*string, error) {
+	waiting, _, err := t.readyEval(ctx, s, 0, 0)
+	return waiting, err
+}
+
+// readyEval runs readyCheck in the page: what it still waits for (nil when ready), whether it
+// was ready at the first look, or a StoryError for a story Storybook failed to render.
+func (t *Tab) readyEval(ctx context.Context, s Shot, wait time.Duration, stable int) (*string, bool, error) {
 	sels, _ := json.Marshal(cmpSlice(s.Ready.Selector))
 	loading, _ := json.Marshal(s.Ready.Loading)
-	raw, err := t.eval(ctx, fmt.Sprintf("%s(%s, %s, 0, 0)", readyCheck, sels, loading))
+	raw, err := t.eval(ctx, fmt.Sprintf("%s(%s, %s, %t, %d, %d)", readyCheck, sels, loading, s.Ready.Storybook, wait.Milliseconds(), stable))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var out struct {
 		Value struct {
 			Waiting *string `json:"waiting"`
+			AtOnce  bool    `json:"at_once"`
+			Failed  string  `json:"failed"`
 		} `json:"value"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out.Value.Waiting, nil
+	if out.Value.Failed != "" {
+		return nil, false, &StoryError{URL: s.URL, Msg: out.Value.Failed}
+	}
+	return out.Value.Waiting, out.Value.AtOnce, nil
 }
 
 func cmpSlice(s []string) []string {

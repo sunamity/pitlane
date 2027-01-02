@@ -562,7 +562,7 @@ func (r *Runner) prime(ctx context.Context, s *slot, spec api.ScreensSpec) {
 			}
 			defer pool.Put(tab)
 			u := screens.PageURL(base, spec, api.WorkTarget{Kind: api.ScreenRoute, Path: route}, vars)
-			shot := cdp.Shot{URL: u, Width: 1440, Height: 960, Headers: screens.Headers(spec, vars), Ready: readyOf(spec)}
+			shot := cdp.Shot{URL: u, Width: 1440, Height: 960, Headers: screens.Headers(spec, vars), Ready: readyOf(spec, api.ScreenRoute)}
 			if _, _, err := tab.Capture(ctx, shot); err != nil {
 				failed.Add(1)
 				r.cfg.Logf("screens: %s slot %d: priming %s: %v", s.project.name, s.index, route, err)
@@ -574,11 +574,19 @@ func (r *Runner) prime(ctx context.Context, s *slot, spec api.ScreensSpec) {
 		time.Since(start).Round(100*time.Millisecond), failed.Load())
 }
 
-// readyOf is when a page of spec is ready for its picture.
-func readyOf(spec api.ScreensSpec) cdp.Ready {
-	rd := cdp.Ready{Loading: spec.LoadingSelector, Timeout: time.Duration(spec.ReadyTimeoutMs) * time.Millisecond}
-	if spec.ReadySelector != "" {
-		rd.Selector = []string{spec.ReadySelector}
+// readyOf is when a page of spec is ready for its picture. A route: the spec's ready selectors
+// match and no loading marker shows. A story: Storybook has rendered it; the app's selectors
+// and markers are not for stories (a story shows one component, often its loading state).
+func readyOf(spec api.ScreensSpec, kind string) cdp.Ready {
+	timeout := time.Duration(spec.ReadyTimeoutMs) * time.Millisecond
+	if kind == api.ScreenStory {
+		return cdp.Ready{Storybook: true, Timeout: timeout}
+	}
+	rd := cdp.Ready{Loading: spec.LoadingSelector, Timeout: timeout}
+	for _, sel := range []string{spec.ReadySelector, spec.WaitFor} {
+		if sel != "" {
+			rd.Selector = append(rd.Selector, sel)
+		}
 	}
 	return rd
 }
@@ -1057,7 +1065,7 @@ func (r *Runner) shoot(ctx context.Context, s *slot, spec api.ScreensSpec, w api
 		vars := screens.Vars{State: t.State, Theme: t.Theme, DB: db}
 		shotSpec := cdp.Shot{URL: screens.PageURL(base, spec, t, vars), Width: t.Viewport.Width, Height: t.Viewport.Height,
 			Mobile: t.Device == api.DeviceMobile, Dark: t.Theme == api.ThemeDark, Headers: screens.Headers(spec, vars),
-			WaitFor: spec.WaitFor, Flow: w.Flow, Ready: readyOf(spec)}
+			Flow: w.Flow, Ready: readyOf(spec, t.Kind)}
 		if spec.AuthSeed != "" {
 			shotSpec.AuthSeed = base + spec.AuthSeed
 		}
